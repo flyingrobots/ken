@@ -1,0 +1,49 @@
+{
+  "vectors": [
+    {
+      "id": "G01-key-order-utf16",
+      "domain": "ken.test/v1",
+      "input": "{\"b\":1,\"a\":2,\"\uE000\":3,\"\uD83D\uDE00\":4}",
+      "canonical": "{\"a\":2,\"b\":1,\"\uD83D\uDE00\":4,\"\uE000\":3}"
+    },
+    {
+      "id": "G02-nfc-nfd-preserved",
+      "domain": "ken.test/v1",
+      "input": "{\"nfd\":\"e\\u0301\",\"nfc\":\"\\u00e9\"}",
+      "canonical": "{\"nfc\":\"\u00e9\",\"nfd\":\"e\u0301\"}"
+    },
+    {
+      "id": "G03-exact-int",
+      "domain": "ken.int/v1",
+      "input": "{\"value\":\"9007199254740995\",\"$type\":\"ken.int/v1\"}",
+      "canonical": "{\"$type\":\"ken.int/v1\",\"value\":\"9007199254740995\"}"
+    },
+    {
+      "id": "G04-exact-rational",
+      "domain": "ken.rational/v1",
+      "input": "{\"num\":\"3\",\"$type\":\"ken.rational/v1\",\"den\":\"2\"}",
+      "canonical": "{\"$type\":\"ken.rational/v1\",\"den\":\"2\",\"num\":\"3\"}"
+    },
+    {
+      "id": "G05-empty-and-nested",
+      "domain": "wesley-data-catalog/v2",
+      "input": "{\"relations\":[{\"name\":\"daily_traffic\",\"grain\":[\"day\",\"repo\"],\"fields\":{\"views\":{\"law\":\"SUM\",\"unit\":\"count\",\"kind\":\"PageViewCount\"}}}],\"semanticProfile\":\"ken/v4\",\"format\":\"wesley-data-catalog/v2\"}",
+      "canonical": "{\"format\":\"wesley-data-catalog/v2\",\"relations\":[{\"fields\":{\"views\":{\"kind\":\"PageViewCount\",\"law\":\"SUM\",\"unit\":\"count\"}},\"grain\":[\"day\",\"repo\"],\"name\":\"daily_traffic\"}],\"semanticProfile\":\"ken/v4\"}"
+    },
+    {
+      "id": "G06-negative-zero-normalized",
+      "domain": "ken.test/v1",
+      "input": "{\"z\":-0.0}",
+      "canonical": "{\"z\":0}"
+    }
+  ],
+  "reject_inputs": [
+    { "id": "R01-duplicate-key", "input": "{\"a\":1,\"a\":2}" },
+    { "id": "R02-unsafe-int-pos", "input": "{\"x\":9007199254740992}" },
+    { "id": "R03-unsafe-int-neg", "input": "{\"x\":-9007199254740992}" },
+    { "id": "R04-nul-escape", "input": "{\"s\":\"a\\u0000b\"}" },
+    { "id": "R05-lone-high-surrogate", "input": "{\"s\":\"\\uD800\"}" },
+    { "id": "R06-lone-low-surrogate", "input": "{\"s\":\"\\uDC00\"}" },
+    { "id": "R07-trailing-garbage", "input": "{\"a\":1}x" }
+  ]
+}
