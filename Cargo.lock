@@ -95,9 +95,11 @@ name = "ken-numeric"
 version = "0.1.0"
 dependencies = [
  "bunny-num",
+ "ken-canon",
  "num-bigint",
  "num-integer",
  "num-traits",
+ "serde_json",
  "thiserror",
 ]
 

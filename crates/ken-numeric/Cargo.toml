@@ -12,7 +12,9 @@ workspace = true
 
 [dependencies]
 bunny-num = "0.8.0"
+ken-canon = { path = "../ken-canon" }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
+serde_json = "1.0"
 thiserror = "2.0"
