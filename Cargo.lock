@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bunny-num"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90f7a457dbade5e1efdffe931eb128325bcfcd4c2bc0ec42327c6afefe529ccc"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -75,6 +81,14 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "ken-numeric"
+version = "0.1.0"
+dependencies = [
+ "bunny-num",
  "thiserror",
 ]
 
