@@ -1,0 +1,264 @@
+{
+  "format": "proposed-data-roadmap/v1",
+  "tasks": [
+    {
+      "id": "G0",
+      "title": "Ratify amendments and audit repository APIs",
+      "dependsOn": [],
+      "acceptance": "I01\u2013I04; schema encoding, profile and IR decisions recorded",
+      "unlock": "Specification only",
+      "status": "proposed"
+    },
+    {
+      "id": "G1",
+      "title": "Implement canonical primitives and independent vectors",
+      "dependsOn": [
+        "G0"
+      ],
+      "acceptance": "G01\u2013G06; I03",
+      "unlock": "Rosetta bell",
+      "status": "proposed"
+    },
+    {
+      "id": "G2A",
+      "title": "Implement required Bunny profiles",
+      "dependsOn": [
+        "G1"
+      ],
+      "acceptance": "N01\u2013N03",
+      "unlock": "Exact numerical law",
+      "status": "proposed"
+    },
+    {
+      "id": "G2B",
+      "title": "Implement committed Parley-vous cuts",
+      "dependsOn": [
+        "G1"
+      ],
+      "acceptance": "L01\u2013L06",
+      "unlock": "Freeze history",
+      "status": "proposed"
+    },
+    {
+      "id": "G2C",
+      "title": "Compile KEN catalog and gh-profile overlay",
+      "dependsOn": [
+        "G1"
+      ],
+      "acceptance": "D01\u2013D11; S01",
+      "unlock": "Just add schema",
+      "status": "proposed"
+    },
+    {
+      "id": "F1",
+      "title": "Generate adversarial catalog fixtures",
+      "dependsOn": [
+        "G2C"
+      ],
+      "acceptance": "F01",
+      "unlock": "Wesley Fuzz",
+      "status": "proposed"
+    },
+    {
+      "id": "G3",
+      "title": "Implement semantic query compiler",
+      "dependsOn": [
+        "G2A",
+        "G2C",
+        "F1"
+      ],
+      "acceptance": "S02\u2013S05; R01; Q01",
+      "unlock": "Illegal analytics fail compilation",
+      "status": "proposed"
+    },
+    {
+      "id": "G4",
+      "title": "Implement linear reference executor",
+      "dependsOn": [
+        "G3",
+        "G2B"
+      ],
+      "acceptance": "Q02\u2013Q09; Q11; R02\u2013R03",
+      "unlock": "Every number is a receipt",
+      "status": "proposed"
+    },
+    {
+      "id": "F2",
+      "title": "Run independent differential and shrinking harness",
+      "dependsOn": [
+        "G4",
+        "F1"
+      ],
+      "acceptance": "F02\u2013F03",
+      "unlock": "Portable regression cases",
+      "status": "proposed"
+    },
+    {
+      "id": "G5",
+      "title": "Reconcile gh-profile on frozen cut",
+      "dependsOn": [
+        "F2"
+      ],
+      "acceptance": "D08; Q11; real parity evidence",
+      "unlock": "Make KEN solve the case",
+      "status": "proposed"
+    },
+    {
+      "id": "X",
+      "title": "Implement EXPLAIN DELTA",
+      "dependsOn": [
+        "G5"
+      ],
+      "acceptance": "X01\u2013X03",
+      "unlock": "Explain changed knowledge",
+      "status": "proposed"
+    },
+    {
+      "id": "C",
+      "title": "Verify structured claims and conservation",
+      "dependsOn": [
+        "G4",
+        "F2"
+      ],
+      "acceptance": "C01\u2013C02",
+      "unlock": "Fact Court and invariant audit",
+      "status": "proposed"
+    },
+    {
+      "id": "G6",
+      "title": "Ship authorized workbench and portable bundles",
+      "dependsOn": [
+        "G5",
+        "X"
+      ],
+      "acceptance": "W01\u2013W02; Q10",
+      "unlock": "Click the number; first release",
+      "status": "proposed"
+    },
+    {
+      "id": "PUB",
+      "title": "Compile executable publications",
+      "dependsOn": [
+        "G6"
+      ],
+      "acceptance": "W03",
+      "unlock": "Self-reproducing papers",
+      "status": "proposed"
+    },
+    {
+      "id": "P0",
+      "title": "Verify sidecar acceleration",
+      "dependsOn": [
+        "G5"
+      ],
+      "acceptance": "Q04 including strict omitted-offset test",
+      "unlock": "Faster queries",
+      "status": "proposed"
+    },
+    {
+      "id": "P1",
+      "title": "Implement bounded columnar and WASM target",
+      "dependsOn": [
+        "G6",
+        "P0"
+      ],
+      "acceptance": "P01\u2013P02",
+      "unlock": "Take the warehouse with you",
+      "status": "proposed"
+    },
+    {
+      "id": "H1",
+      "title": "Implement Git-Warp provider",
+      "dependsOn": [
+        "G6"
+      ],
+      "acceptance": "R04 native frontier parity",
+      "unlock": "SQL over causal history",
+      "status": "proposed"
+    },
+    {
+      "id": "H2",
+      "title": "Implement Echo provider",
+      "dependsOn": [
+        "H1"
+      ],
+      "acceptance": "R04 native worldline parity",
+      "unlock": "SQL over a universe",
+      "status": "proposed"
+    },
+    {
+      "id": "INC",
+      "title": "Implement incremental circuits",
+      "dependsOn": [
+        "G5",
+        "F2"
+      ],
+      "acceptance": "P03",
+      "unlock": "Incremental history replay",
+      "status": "proposed"
+    },
+    {
+      "id": "BLADE",
+      "title": "Rehearse analytical contract changes",
+      "dependsOn": [
+        "G5",
+        "X"
+      ],
+      "acceptance": "B01",
+      "unlock": "Deploy on a Friday",
+      "status": "proposed"
+    },
+    {
+      "id": "FORK",
+      "title": "Compare counterfactual worldlines",
+      "dependsOn": [
+        "H2",
+        "X"
+      ],
+      "acceptance": "B02",
+      "unlock": "Fork the conclusion",
+      "status": "proposed"
+    },
+    {
+      "id": "HOLMES",
+      "title": "Integrate structured investigations",
+      "dependsOn": [
+        "G6",
+        "C"
+      ],
+      "acceptance": "B04",
+      "unlock": "INDUBITABLY",
+      "status": "proposed"
+    },
+    {
+      "id": "GPU",
+      "title": "Research GPU scrubbing",
+      "dependsOn": [
+        "P1"
+      ],
+      "acceptance": "P04",
+      "unlock": "Measured interactive history",
+      "status": "proposed"
+    },
+    {
+      "id": "AMBYTE",
+      "title": "Evaluate bounded Ambyte lowering",
+      "dependsOn": [
+        "P1"
+      ],
+      "acceptance": "P01\u2013P02 plus native authority conformance",
+      "unlock": "Bounded analytical execution",
+      "status": "proposed"
+    },
+    {
+      "id": "ZK",
+      "title": "Research authenticated completeness and ZK",
+      "dependsOn": [
+        "G4"
+      ],
+      "acceptance": "B03",
+      "unlock": "Private evidence, public verification",
+      "status": "proposed"
+    }
+  ]
+}
