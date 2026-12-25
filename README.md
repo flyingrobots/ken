@@ -1,2 +1,126 @@
-# ken
-Analytical semantics, query compilation and execution
+# KEN
+
+**Knowledge. Evidence. Numbers.**
+
+An analytical computing system that treats conclusions as compiled artifacts: defined, typed, and independently verifiable.
+
+It’s one thing to know something; it’s quite another to show how you know it.
+
+Data warehouses grow. Pipelines multiply. Dashboards proliferate. Agents explain. Yet the elementary questions remain expensive:
+
+* Where did this number come from?
+* Why did it change?
+* Why do these two reports disagree?
+* What was known when this decision was made?
+* Do these measurements lawfully aggregate?
+* Can someone outside this system reproduce the result?
+
+The problem isn’t a shortage of data. It’s that the relationship between evidence, rules, and conclusions is rarely treated as a first-class artifact. We preserve the inputs. We preserve the code. We rarely preserve the derivation.
+
+A query runs against a store that will be different tomorrow. A metric definition drifts without a complete account of its consequences. An agent produces a persuasive narrative whose supporting evidence no longer exists in recoverable form. Teams spend their time reverse-engineering what the system itself discarded.
+
+KEN exists to make those relationships explicit and executable.
+
+---
+
+## Compile numbers like code.
+
+Analytical contracts describe what measurements mean, which relationships between them are lawful, and which combinations are prohibited or left as open proof obligations. So where are the tools that operate on analytical conclusions?
+
+Code can be type-checked, built deterministically, and stepped through in a debugger. With version control, we can identify the exact commit that breaks a build, reproduce the failure years later, and prove why it fails and under what conditions. But the moment code becomes conclusions, we cast aside the discipline and rigor that gave us those tools.
+
+Code is an artifact. Conclusions are side effects. Why?
+
+### What if...
+
+What if a calculation like this—
+
+```sql
+SELECT SUM(unique_visitors)
+FROM daily_traffic
+
+```
+
+—failed to compile, with an error like this?
+
+```text
+error: unlawful aggregation
+
+`unique_visitors` is non-additive across the `day` dimension.
+
+The same visitor may participate in multiple daily populations.
+
+A lawful rollup requires compatible distinct-count evidence
+or an independently observed window-level count.
+
+```
+
+What if any result could be opened and inspected to show the observations, corrections, exclusions, and intermediate computations that produced it?
+
+What if historical cuts bound each computation to the evidence available at the time, so earlier conclusions could be reconstructed without contamination by later information?
+
+What if you could diff two results and attribute the change between them to specific observations, retracted evidence, a revised definition, or a shift in numerical policy?
+
+What if alternative policies and counterfactual histories could be explored without rewriting the original record?
+
+What if an entire investigation could travel with its evidence, contracts, computations, and verification receipts, so another party could reproduce it without access to your infrastructure?
+
+What if verifiable evidence accompanied every analytical claim?
+
+---
+
+## What is KEN?
+
+> **Project status:** KEN is under active development. This manifesto describes its intended architecture and capabilities, not a claim that every capability has been implemented or independently verified.
+
+KEN compiles an analytical conclusion into an artifact that carries its definition, its type constraints, and a derivation that can be examined without dependence on any particular engine, dashboard, or runtime. A number can answer what it measures, under which rules, against what historical evidence, and what residual obligations remain unresolved.
+
+### Lawful questions.
+
+Structural compatibility is not semantic compatibility. A database can tell you that two columns are integers; that doesn’t license adding them.
+
+KEN treats the meaning of your data as part of the type system. If a calculation violates additivity, mixes incompatible units, or crosses a grain boundary it shouldn’t, it doesn’t silently render a nonsense chart. Violations are compilation failures or explicit proof obligations, not silent results.
+
+### Immutable history.
+
+Most analytical systems answer questions about the past using what is known today. That is not the same as answering a question using what was known at the time.
+
+A late observation, a correction, or a revised metric definition can change the answer to a historical question. Unless the original evidence and the rules that applied to it are preserved together, reconstructing earlier conclusions becomes a separate engineering problem. KEN makes that distinction fundamental, separating knowledge into three explicit layers that never lose sight of each other:
+
+* **Bronze** holds raw testimony: what was observed, when it arrived, and where it came from. It is never rewritten.
+* **Silver** holds the facts resolved from that testimony under the applicable contracts, including corrections, retractions, tombstones, and unresolved conflicts.
+* **Gold** holds the measurements, aggregations, and conclusions derived from those resolved facts.
+
+Every computation binds to an immutable historical cut, a versioned analytical contract, and explicit numerical semantics. A number is never a dead end.
+
+### Why? What if?
+
+KEN makes why a number changed inspectable. Was it a new observation? A retracted batch? A revised definition or a shift in policy? Instead of starting a forensic investigation from scratch, you diff the derivations themselves.
+
+And because the original evidence never mutates, you can branch off it. Rehearse a new business rule. Stage a counterfactual retraction. Ask what your conclusions would have been under a different assumption. Preserve what happened while you explore what could have happened.
+
+### Portable knowledge.
+
+A report shouldn’t lose its capacity to be verified the moment it leaves the infrastructure that produced it. With KEN, investigations are self-contained, executable artifacts that carry their own contracts, evidence, computations, and verification receipts, so anyone can reproduce them independently. Independent implementations can execute the same specification and demonstrate conformance. The meaning of a result is not permitted to depend on which engine produced it.
+
+---
+
+## What KEN is not.
+
+KEN is not an oracle. Recording an observation does not make it true. Absence of evidence is not proof of absence. Correlation is not causation. Unjustified assumptions are not laundered into facts.
+
+> **Evidence → Facts → Knowledge → Understanding**
+
+KEN operates on the first three. It preserves evidence, resolves facts under explicit rules, and compiles knowledge into inspectable artifacts. Only you can bring understanding.
+
+An independently verified derivation shows that a conclusion follows from a stated body of evidence under a stated set of rules. It does not establish that those premises accurately describe the world. KEN can demonstrate that the calculation is correct without pretending that the premises are true.
+
+---
+
+KEN exists because correctness shouldn’t be optional, because reproducibility shouldn’t require heroic reconstruction, and because time spent arguing about where numbers come from is time not spent understanding what they mean.
+
+**KEN.**
+
+Compile. Inspect. Replay. Verify.
+
+*If you know, you know.*
