@@ -7,8 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admit;
 pub mod ir;
 pub mod typecheck;
+
+pub use admit::{
+    AdmissionError, AdmissionOutcome, AdmittedPlan, Obligation, ObligationEvidence,
+    ObligationKind, ObligationStatus, admit_query, run_if_admitted,
+};
 
 pub use ir::{
     AggregateOp, BooleanOp, CompareOp, DATA_QUERY_IR_DOMAIN, DATA_QUERY_IR_VERSION,
