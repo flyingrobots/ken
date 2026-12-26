@@ -1,0 +1,581 @@
+//! Linear reference executor for `Scan`, `Filter`, `Project`, `Sort`, and `Limit` (`G4a`).
+//!
+//! Enforces:
+//! - Authorization scope checks before scanning a relation (`R03`).
+//! - Cooperative cancellation before scanning and between rows (`R03`).
+//! - Unavailable history reported as a typed error, never an empty result (`R03`).
+//! - Explicit `SortDirection` and `NullsOrder` with deterministic canonical
+//!   tie-breaking so permuted input orders yield identical output (`E16`).
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+use ken_compiler::{
+    AdmittedPlan, BooleanOp, CompareOp, Expr, LiteralValue, NullsOrder, QueryIr, QueryNode,
+    RelationRef, SortDirection, SortKey,
+};
+use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget, ExactError, ExactTracker};
+use thiserror::Error;
+
+/// Runtime typed cell value produced by a [`CutProvider`] or expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL `NULL`.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// UTF-8 string value.
+    String(String),
+    /// Exact arbitrary-precision signed integer.
+    ExactInt(ExactBigInt),
+    /// Exact arbitrary-precision reduced rational.
+    ExactRational(ExactBigRational),
+    /// Finite IEEE-754 binary64 number (`-0.0` normalized to `0.0`).
+    Binary64Finite(f64),
+}
+
+/// Witnessed row emitted by a [`CutProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    /// Column values keyed by resolved field ID or projection alias.
+    pub fields: BTreeMap<String, Value>,
+    /// Native evidence references backing this row for lineage reconstruction.
+    pub evidence_refs: Vec<String>,
+}
+
+impl Row {
+    /// Creates a row with the given field values and no evidence references.
+    #[must_use]
+    pub const fn new(fields: BTreeMap<String, Value>) -> Self {
+        Self {
+            fields,
+            evidence_refs: Vec::new(),
+        }
+    }
+
+    /// Creates a row carrying native evidence references.
+    #[must_use]
+    pub const fn with_evidence(fields: BTreeMap<String, Value>, evidence_refs: Vec<String>) -> Self {
+        Self {
+            fields,
+            evidence_refs,
+        }
+    }
+
+    fn canonical_tie_key(&self) -> String {
+        let mut parts = Vec::with_capacity(self.fields.len());
+        for (k, v) in &self.fields {
+            parts.push(format!("{k}={}", value_debug_key(v)));
+        }
+        parts.join("\0")
+    }
+}
+
+/// Authorization and cancellation context propagated into every provider call.
+#[derive(Debug, Clone)]
+pub struct ExecContext {
+    /// Authorized relation names permitted for scanning.
+    pub authorized_scopes: BTreeSet<String>,
+    /// Cooperative cancellation flag checked before scans and per row.
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl ExecContext {
+    /// Creates a context authorizing the given relation names.
+    #[must_use]
+    pub fn with_scopes<I, S>(scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            authorized_scopes: scopes.into_iter().map(Into::into).collect(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Requests cooperative cancellation.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// Returns true if cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Checks cancellation and returns [`ExecError::Cancelled`] if set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Cancelled`] when cancellation was requested.
+    pub fn check_cancelled(&self) -> Result<(), ExecError> {
+        if self.is_cancelled() {
+            return Err(ExecError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Checks that `relation` is authorized in this execution context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::ScopeDenied`] if `relation` is not authorized.
+    pub fn require_scope(&self, relation: &str) -> Result<(), ExecError> {
+        if self.authorized_scopes.contains(relation) {
+            Ok(())
+        } else {
+            Err(ExecError::ScopeDenied {
+                relation: relation.to_owned(),
+            })
+        }
+    }
+}
+
+/// Typed errors returned by the reference executor.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ExecError {
+    /// Caller lacked authorization to scan the requested relation.
+    #[error("access denied for relation {relation:?}")]
+    ScopeDenied {
+        /// Relation name denied.
+        relation: String,
+    },
+    /// Required provider history or cut was unavailable.
+    #[error("history unavailable for cut {cut_digest:?}, relation {relation:?}")]
+    HistoryUnavailable {
+        /// Cut digest requested.
+        cut_digest: String,
+        /// Relation name requested.
+        relation: String,
+    },
+    /// Execution was cancelled cooperatively.
+    #[error("execution cancelled")]
+    Cancelled,
+    /// Query node is not supported by the linear reference executor.
+    #[error("operator {op:?} is not supported by linear executor")]
+    UnsupportedOperator {
+        /// Unsupported operator name.
+        op: &'static str,
+    },
+    /// Referenced field was absent from an input row.
+    #[error("missing field {field_id:?} in row")]
+    MissingField {
+        /// Missing field identifier.
+        field_id: String,
+    },
+    /// Type mismatch or non-boolean predicate encountered at runtime.
+    #[error("runtime type error: {detail}")]
+    TypeMismatch {
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Exact literal parsing failed under budget.
+    #[error("exact literal error: {0}")]
+    Exact(#[from] ExactError),
+    /// Non-finite binary64 literal encountered.
+    #[error("non-finite binary64 value")]
+    NonFinite,
+}
+
+/// Historical provider interface returning witnessed rows at a fixed cut (`R03`).
+pub trait CutProvider {
+    /// Scans `relation` at `cut_digest`, propagating authorization and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if cancelled, unauthorized, or history is unavailable.
+    fn scan(
+        &self,
+        relation: &RelationRef,
+        cut_digest: &str,
+        ctx: &ExecContext,
+    ) -> Result<Vec<Row>, ExecError>;
+}
+
+/// Deterministic in-memory [`CutProvider`] for reference execution and tests.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryCutProvider {
+    tables: BTreeMap<(String, String), Vec<Row>>,
+}
+
+impl InMemoryCutProvider {
+    /// Creates an empty in-memory provider.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts rows for `(cut_digest, relation_name)`.
+    pub fn insert(&mut self, cut_digest: &str, relation: &str, rows: Vec<Row>) {
+        self.tables
+            .insert((cut_digest.to_owned(), relation.to_owned()), rows);
+    }
+}
+
+impl CutProvider for InMemoryCutProvider {
+    fn scan(
+        &self,
+        relation: &RelationRef,
+        cut_digest: &str,
+        ctx: &ExecContext,
+    ) -> Result<Vec<Row>, ExecError> {
+        ctx.check_cancelled()?;
+        ctx.require_scope(&relation.name)?;
+        self.tables
+            .get(&(cut_digest.to_owned(), relation.name.clone()))
+            .cloned()
+            .ok_or_else(|| ExecError::HistoryUnavailable {
+                cut_digest: cut_digest.to_owned(),
+                relation: relation.name.clone(),
+            })
+    }
+}
+
+/// Executes an admitted linear query (`Scan`, `Filter`, `Project`, `Sort`, `Limit`).
+///
+/// # Errors
+///
+/// Returns [`ExecError`] on denied scope, unavailable history, cancellation,
+/// unsupported operators (such as `Group`), or runtime expression errors.
+pub fn execute_linear(
+    plan: &AdmittedPlan,
+    ir: &QueryIr,
+    provider: &dyn CutProvider,
+    ctx: &ExecContext,
+) -> Result<Vec<Row>, ExecError> {
+    let mut tracker = ExactTracker::new(ExactBudget::default());
+    eval_node(&ir.root, &plan.cut_digest, provider, ctx, &mut tracker)
+}
+
+fn eval_node(
+    node: &QueryNode,
+    cut_digest: &str,
+    provider: &dyn CutProvider,
+    ctx: &ExecContext,
+    tracker: &mut ExactTracker,
+) -> Result<Vec<Row>, ExecError> {
+    ctx.check_cancelled()?;
+    match node {
+        QueryNode::Scan { relation } => provider.scan(relation, cut_digest, ctx),
+        QueryNode::Filter { input, predicate } => {
+            let rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let mut out = Vec::new();
+            for row in rows {
+                ctx.check_cancelled()?;
+                if eval_predicate(predicate, &row, tracker)? {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
+        QueryNode::Project { input, fields } => {
+            let rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                ctx.check_cancelled()?;
+                let mut projected = BTreeMap::new();
+                for field in fields {
+                    let val = eval_expr(&field.expr, &row, tracker)?;
+                    projected.insert(field.alias.clone(), val);
+                }
+                out.push(Row::with_evidence(projected, row.evidence_refs));
+            }
+            Ok(out)
+        }
+        QueryNode::Sort { input, keys } => {
+            let mut rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let mut keyed = Vec::with_capacity(rows.len());
+            for row in rows.drain(..) {
+                ctx.check_cancelled()?;
+                let mut sort_vals = Vec::with_capacity(keys.len());
+                for key in keys {
+                    sort_vals.push(eval_expr(&key.expr, &row, tracker)?);
+                }
+                let tie = row.canonical_tie_key();
+                keyed.push((sort_vals, tie, row));
+            }
+            keyed.sort_by(|(a_vals, a_tie, _), (b_vals, b_tie, _)| {
+                compare_sort_tuples(a_vals, b_vals, keys).then_with(|| a_tie.cmp(b_tie))
+            });
+            Ok(keyed.into_iter().map(|(_, _, r)| r).collect())
+        }
+        QueryNode::Limit { input, count } => {
+            let rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let limit = usize::try_from(*count).unwrap_or(usize::MAX);
+            Ok(rows.into_iter().take(limit).collect())
+        }
+        QueryNode::Group { .. } => Err(ExecError::UnsupportedOperator { op: "group" }),
+    }
+}
+
+fn eval_predicate(
+    expr: &Expr,
+    row: &Row,
+    tracker: &mut ExactTracker,
+) -> Result<bool, ExecError> {
+    match eval_expr(expr, row, tracker)? {
+        Value::Bool(b) => Ok(b),
+        Value::Null => Ok(false),
+        other => Err(ExecError::TypeMismatch {
+            detail: format!("expected boolean predicate, found {other:?}"),
+        }),
+    }
+}
+
+fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value, ExecError> {
+    match expr {
+        Expr::Field { field_id, .. } => row
+            .fields
+            .get(field_id)
+            .cloned()
+            .ok_or_else(|| ExecError::MissingField {
+                field_id: field_id.clone(),
+            }),
+        Expr::Literal { value } => eval_literal(value, tracker),
+        Expr::Compare { cmp, left, right } => {
+            let l = eval_expr(left, row, tracker)?;
+            let r = eval_expr(right, row, tracker)?;
+            if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let ord = cmp_non_null(&l, &r)?;
+            let matched = match cmp {
+                CompareOp::Eq => ord == Ordering::Equal,
+                CompareOp::Ne => ord != Ordering::Equal,
+                CompareOp::Lt => ord == Ordering::Less,
+                CompareOp::Lte => ord != Ordering::Greater,
+                CompareOp::Gt => ord == Ordering::Greater,
+                CompareOp::Gte => ord != Ordering::Less,
+            };
+            Ok(Value::Bool(matched))
+        }
+        Expr::Boolean { bool_op, args } => eval_boolean(*bool_op, args, row, tracker),
+        Expr::IsNull { input, negated } => {
+            let is_null = matches!(eval_expr(input, row, tracker)?, Value::Null);
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        Expr::In {
+            input,
+            values,
+            negated,
+        } => {
+            let candidate = eval_expr(input, row, tracker)?;
+            if matches!(candidate, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut found = false;
+            for v in values {
+                let item = eval_expr(v, row, tracker)?;
+                if !matches!(item, Value::Null) && cmp_non_null(&candidate, &item)? == Ordering::Equal
+                {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(Value::Bool(if *negated { !found } else { found }))
+        }
+        Expr::Like {
+            input,
+            pattern,
+            case_insensitive,
+            negated,
+        } => {
+            let val = eval_expr(input, row, tracker)?;
+            let Value::String(text) = val else {
+                return if matches!(val, Value::Null) {
+                    Ok(Value::Null)
+                } else {
+                    Err(ExecError::TypeMismatch {
+                        detail: "LIKE requires string operand".to_owned(),
+                    })
+                };
+            };
+            let matched = simple_like(&text, pattern, *case_insensitive);
+            Ok(Value::Bool(if *negated { !matched } else { matched }))
+        }
+        Expr::AggregateRef { .. } => Err(ExecError::UnsupportedOperator {
+            op: "aggregate_ref",
+        }),
+    }
+}
+
+fn eval_literal(lit: &LiteralValue, tracker: &mut ExactTracker) -> Result<Value, ExecError> {
+    match lit {
+        LiteralValue::Null => Ok(Value::Null),
+        LiteralValue::Bool(b) => Ok(Value::Bool(*b)),
+        LiteralValue::String(s) => Ok(Value::String(s.clone())),
+        LiteralValue::ExactInt(s) => Ok(Value::ExactInt(ExactBigInt::parse_str(s, tracker)?)),
+        LiteralValue::ExactRational(s) => {
+            let (num, den) = s.split_once('/').ok_or_else(|| ExecError::TypeMismatch {
+                detail: "invalid exact rational literal".to_owned(),
+            })?;
+            let n = ExactBigInt::parse_str(num, tracker)?;
+            let d = ExactBigInt::parse_str(den, tracker)?;
+            Ok(Value::ExactRational(ExactBigRational::from_ints(
+                &n, &d, tracker,
+            )?))
+        }
+        LiteralValue::Binary64Finite(v) => {
+            if !v.is_finite() {
+                return Err(ExecError::NonFinite);
+            }
+            let normalized = if *v == 0.0 { 0.0 } else { *v };
+            Ok(Value::Binary64Finite(normalized))
+        }
+    }
+}
+
+fn eval_boolean(
+    op: BooleanOp,
+    args: &[Expr],
+    row: &Row,
+    tracker: &mut ExactTracker,
+) -> Result<Value, ExecError> {
+    match op {
+        BooleanOp::Not => {
+            let val = eval_expr(&args[0], row, tracker)?;
+            match val {
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                Value::Null => Ok(Value::Null),
+                other => Err(ExecError::TypeMismatch {
+                    detail: format!("NOT expected boolean, found {other:?}"),
+                }),
+            }
+        }
+        BooleanOp::And => {
+            let mut saw_null = false;
+            for arg in args {
+                match eval_expr(arg, row, tracker)? {
+                    Value::Bool(false) => return Ok(Value::Bool(false)),
+                    Value::Bool(true) => {}
+                    Value::Null => saw_null = true,
+                    other => {
+                        return Err(ExecError::TypeMismatch {
+                            detail: format!("AND expected boolean, found {other:?}"),
+                        });
+                    }
+                }
+            }
+            Ok(if saw_null {
+                Value::Null
+            } else {
+                Value::Bool(true)
+            })
+        }
+        BooleanOp::Or => {
+            let mut saw_null = false;
+            for arg in args {
+                match eval_expr(arg, row, tracker)? {
+                    Value::Bool(true) => return Ok(Value::Bool(true)),
+                    Value::Bool(false) => {}
+                    Value::Null => saw_null = true,
+                    other => {
+                        return Err(ExecError::TypeMismatch {
+                            detail: format!("OR expected boolean, found {other:?}"),
+                        });
+                    }
+                }
+            }
+            Ok(if saw_null {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            })
+        }
+    }
+}
+
+fn compare_sort_tuples(a: &[Value], b: &[Value], keys: &[SortKey]) -> Ordering {
+    for ((av, bv), key) in a.iter().zip(b.iter()).zip(keys.iter()) {
+        let ord = match (av, bv) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => match key.nulls {
+                NullsOrder::First => Ordering::Less,
+                NullsOrder::Last => Ordering::Greater,
+            },
+            (_, Value::Null) => match key.nulls {
+                NullsOrder::First => Ordering::Greater,
+                NullsOrder::Last => Ordering::Less,
+            },
+            _ => {
+                let raw = cmp_non_null(av, bv)
+                    .unwrap_or_else(|_| value_debug_key(av).cmp(&value_debug_key(bv)));
+                match key.direction {
+                    SortDirection::Asc => raw,
+                    SortDirection::Desc => raw.reverse(),
+                }
+            }
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn cmp_non_null(a: &Value, b: &Value) -> Result<Ordering, ExecError> {
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
+        (Value::String(x), Value::String(y)) => Ok(x.cmp(y)),
+        (Value::ExactInt(x), Value::ExactInt(y)) => Ok(x.cmp(y)),
+        (Value::ExactRational(x), Value::ExactRational(y)) => Ok(x.cmp(y)),
+        (Value::Binary64Finite(x), Value::Binary64Finite(y)) => {
+            Ok(x.partial_cmp(y).unwrap_or(Ordering::Equal))
+        }
+        _ => Err(ExecError::TypeMismatch {
+            detail: format!("cannot compare {a:?} and {b:?}"),
+        }),
+    }
+}
+
+fn value_debug_key(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => format!("bool:{b}"),
+        Value::String(s) => format!("str:{s}"),
+        Value::ExactInt(i) => format!("int:{}", i.to_canonical_string()),
+        Value::ExactRational(r) => format!("rat:{}/{}", r.num_string(), r.den_string()),
+        Value::Binary64Finite(f) => format!("f64:{f}"),
+    }
+}
+
+fn simple_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let t = if case_insensitive {
+        text.to_lowercase()
+    } else {
+        text.to_owned()
+    };
+    let p = if case_insensitive {
+        pattern.to_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    let tb: Vec<char> = t.chars().collect();
+    let pb: Vec<char> = p.chars().collect();
+    let (mut ti, mut pi) = (0, 0);
+    let (mut star_pi, mut match_ti) = (None, 0);
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == '_' || pb[pi] == tb[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pb.len() && pb[pi] == '%' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == '%' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
