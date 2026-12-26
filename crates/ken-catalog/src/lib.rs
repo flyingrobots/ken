@@ -14,11 +14,18 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod compat;
 
 pub use catalog::{
     CATALOG_V2_DOMAIN, CATALOG_V2_FORMAT, CatalogError, CatalogV2, FieldV2, MeasureLaw,
     RelationLayer, RelationV2, SUPPORTED_LAW_IDS, SemanticTypeV2, TemporalRole,
     ZeroDenominatorPolicy, catalog_digest_hex, is_supported_law_id, load_catalog_v2_json,
     validate_catalog_v2,
+};
+pub use compat::{
+    CATALOG_V1_DOMAIN, CATALOG_V1_FORMAT, CATALOG_V3_FORMAT, CATALOG_V4_FORMAT, CatalogArtifact,
+    CatalogV1, CompatError, FieldV1, RelationV1, catalog_v1_digest_hex, digest_for_domain,
+    load_catalog_compat_json, load_catalog_v1_json, reject_silent_v3_to_v4, validate_catalog_v1,
+    verify_no_silent_upgrade,
 };
 pub use wesley_ir::SemanticProfileId;
