@@ -1,0 +1,276 @@
+{
+  "format": "wesley-data-catalog/v2",
+  "semanticProfile": "ken.semantic/v1",
+  "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+  "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+  "relations": [
+    {
+      "name": "gh_profile_events",
+      "layer": "bronze",
+      "grain": ["event_id", "observed_at"],
+      "fields": [
+        {
+          "id": "event_id",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "EventId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "repo",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RepositoryId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "occurred_at",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "Timestamp",
+            "unit": "timestamp",
+            "currency": null,
+            "temporalRole": "EVENT_TIME",
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "observed_at",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "Timestamp",
+            "unit": "timestamp",
+            "currency": null,
+            "temporalRole": "OBSERVATION_TIME",
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "event_count",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "EventCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["event_id", "observed_at"],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "gh_profile_repo_daily",
+      "layer": "silver",
+      "grain": ["day", "repo"],
+      "fields": [
+        {
+          "id": "day",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CalendarDay",
+            "unit": "day",
+            "currency": null,
+            "temporalRole": "EVENT_TIME",
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "repo",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RepositoryId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "observed_at",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "Timestamp",
+            "unit": "timestamp",
+            "currency": null,
+            "temporalRole": "OBSERVATION_TIME",
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "commits",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "CommitCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["day", "repo"],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "views",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "PageViewCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["day", "repo"],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "clones",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "CloneCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["day", "repo"],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "unique_visitors",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "UniqueVisitorCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "unique_cloners",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "UniqueClonerCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "clone_to_view_ratio",
+          "physicalType": "Rational",
+          "semanticType": {
+            "quantityKind": "CloneToViewRatio",
+            "unit": "ratio",
+            "currency": null,
+            "temporalRole": null,
+            "law": "RATIO",
+            "additiveAcross": [],
+            "zeroDenominator": "NULL"
+          }
+        }
+      ]
+    },
+    {
+      "name": "gh_profile_summary",
+      "layer": "gold",
+      "grain": ["repo"],
+      "fields": [
+        {
+          "id": "repo",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RepositoryId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "as_of",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "Timestamp",
+            "unit": "timestamp",
+            "currency": null,
+            "temporalRole": "OBSERVATION_TIME",
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "total_stars",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "StarCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "total_views",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "PageViewCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["repo"],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "star_per_view_ratio",
+          "physicalType": "Rational",
+          "semanticType": {
+            "quantityKind": "StarPerViewRatio",
+            "unit": "ratio",
+            "currency": null,
+            "temporalRole": null,
+            "law": "RATIO",
+            "additiveAcross": [],
+            "zeroDenominator": "NULL"
+          }
+        }
+      ]
+    }
+  ]
+}
