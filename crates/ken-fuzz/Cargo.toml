@@ -1,0 +1,19 @@
+[package]
+name = "ken-fuzz"
+description = "Deterministic seeded catalog and ledger fixture generator for KEN conformance testing (F1a, F01)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ken-canon = { path = "../ken-canon" }
+ken-catalog = { path = "../ken-catalog" }
+ken-numeric = { path = "../ken-numeric" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"

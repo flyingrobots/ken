@@ -156,6 +156,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ken-fuzz"
+version = "0.1.0"
+dependencies = [
+ "ken-canon",
+ "ken-catalog",
+ "ken-numeric",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ken-numeric"
 version = "0.1.0"
 dependencies = [
