@@ -1,0 +1,28 @@
+{
+  "format": "wesley-data-catalog/v1",
+  "relations": [
+    {
+      "name": "repo_daily_traffic",
+      "layer": "silver",
+      "grain": ["day", "repo"],
+      "fields": [
+        {
+          "id": "day",
+          "physicalType": "String"
+        },
+        {
+          "id": "repo",
+          "physicalType": "String"
+        },
+        {
+          "id": "views",
+          "physicalType": "Int64"
+        },
+        {
+          "id": "unique_visitors",
+          "physicalType": "Int64"
+        }
+      ]
+    }
+  ]
+}
