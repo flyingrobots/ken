@@ -4,7 +4,7 @@
 
 An analytical computing system that treats conclusions as compiled artifacts: defined, typed, and independently verifiable.
 
-It’s one thing to know something; it’s quite another to show how you know it.
+## It’s one thing to know something; it’s quite another to show how you know it.
 
 Data warehouses grow. Pipelines multiply. Dashboards proliferate. Agents explain. Yet the elementary questions remain expensive:
 
