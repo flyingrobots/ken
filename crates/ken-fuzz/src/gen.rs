@@ -122,6 +122,8 @@ pub enum GenError {
 pub enum ObligationClass {
     /// Fixture satisfies all catalog and ledger validity invariants.
     Valid,
+    /// Fixture intentionally violates one or more catalog, framing, or ledger invariants.
+    Invalid,
 }
 
 /// Schema and digest identities recorded on every [`FixtureBundle`] (`F01`).
@@ -273,16 +275,16 @@ impl FixtureConfig {
 
 /// Self-contained `SplitMix64` PRNG (deterministic across platforms, zero dependencies).
 #[derive(Debug, Clone)]
-struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -290,7 +292,7 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    fn next_usize_inclusive(&mut self, min: usize, max: usize) -> usize {
+    pub(crate) fn next_usize_inclusive(&mut self, min: usize, max: usize) -> usize {
         debug_assert!(min <= max);
         if min == max {
             return min;
@@ -300,7 +302,7 @@ impl SplitMix64 {
         min + usize::try_from(offset).unwrap_or(0)
     }
 
-    fn next_i64_inclusive(&mut self, min: i64, max: i64) -> i64 {
+    pub(crate) fn next_i64_inclusive(&mut self, min: i64, max: i64) -> i64 {
         debug_assert!(min <= max);
         if min == max {
             return min;
@@ -310,12 +312,12 @@ impl SplitMix64 {
         min + offset
     }
 
-    fn gen_bool(&mut self, numerator: u64, denominator: u64) -> bool {
+    pub(crate) fn gen_bool(&mut self, numerator: u64, denominator: u64) -> bool {
         debug_assert!(denominator > 0);
         (self.next_u64() % denominator) < numerator
     }
 
-    fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(crate) fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         let idx = self.next_usize_inclusive(0, items.len() - 1);
         &items[idx]
     }

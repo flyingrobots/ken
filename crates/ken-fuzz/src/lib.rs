@@ -1,15 +1,23 @@
-//! Deterministic seeded fixture generator for KEN conformance testing (`F1a`, `F01`).
+//! Deterministic seeded fixture generator for KEN conformance testing (`F1a`, `F1b`, `F01`).
 //!
 //! Emits bounded, valid `wesley-data-catalog/v2` catalogs and conforming ledger
-//! fixtures with explicit generator version, seed, obligation class, and schema
-//! identities. Uses a self-contained `SplitMix64` PRNG with no host clock or
-//! external entropy so identical inputs always produce byte-identical RFC 8785
-//! JCS output.
+//! fixtures alongside separately generated adversarial invalid fixtures with
+//! explicit generator version, seed, obligation class, expected rejection, and
+//! preserved raw invalid bytes. Uses a self-contained `SplitMix64` PRNG with no
+//! host clock or external entropy so identical inputs always produce
+//! byte-identical RFC 8785 JCS output.
 
 #![forbid(unsafe_code)]
 
+pub mod adversarial;
 pub mod r#gen;
 
+pub use adversarial::{
+    ADVERSARIAL_FIXTURE_DOMAIN, ADVERSARIAL_FIXTURE_FORMAT, AdversarialClass, AdversarialFixture,
+    AdversarialTargetKind, CanonErrorKind, CatalogErrorKind, CompatErrorKind, ExpectedRejection,
+    LedgerObligationKind, adversarial_fixture_digest_hex, generate_adversarial_fixture,
+    generate_adversarial_suite, serialize_adversarial_fixture_canonical,
+};
 pub use r#gen::{
     FIXTURE_DOMAIN, FIXTURE_FORMAT, FixtureBundle, FixtureConfig, GENERATOR_NAME,
     GENERATOR_VERSION, GenError, LEDGER_SCHEMA_ID, LedgerRecord, MAX_GRAIN_DIMS_LIMIT,
