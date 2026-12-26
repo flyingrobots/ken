@@ -1,0 +1,80 @@
+{
+  "format": "wesley-data-catalog/v2",
+  "semanticProfile": "ken.semantic/v1",
+  "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+  "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+  "relations": [
+    {
+      "name": "repo_daily_traffic",
+      "layer": "silver",
+      "grain": ["day", "repo"],
+      "fields": [
+        {
+          "id": "day",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CalendarDay",
+            "unit": "day",
+            "currency": null,
+            "temporalRole": "EVENT_TIME",
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "repo",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RepositoryId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "views",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "PageViewCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["day", "repo"],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "unique_visitors",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "UniqueVisitorCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "conversion_rate",
+          "physicalType": "Rational",
+          "semanticType": {
+            "quantityKind": "ConversionRate",
+            "unit": "ratio",
+            "currency": null,
+            "temporalRole": null,
+            "law": "RATIO",
+            "additiveAcross": [],
+            "zeroDenominator": "NULL"
+          }
+        }
+      ]
+    }
+  ]
+}

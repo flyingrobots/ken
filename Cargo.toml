@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ken-canon", "crates/ken-numeric", "crates/ken-compiler", "crates/ken-exec"]
+members = ["crates/ken-canon", "crates/ken-numeric", "crates/ken-catalog", "crates/ken-compiler", "crates/ken-exec"]
 
 [workspace.package]
 version = "0.1.0"
