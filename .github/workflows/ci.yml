@@ -117,10 +117,13 @@ jobs:
         with:
           toolchain: 1.100.1
 
-      - name: Install MSRV Rust toolchain (1.88)
+      - name: Install effective workspace MSRV toolchain (1.100.0)
+        # Cargo.toml declares rust-version = "1.88", but locked dependency
+        # parley-vous-core@0.4.0 requires rustc 1.100. Verify the lowest
+        # toolchain supported by the full workspace dependency graph.
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.88"
+          toolchain: 1.100.0
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -134,9 +137,9 @@ jobs:
           rustc --version
           cargo check --workspace --no-default-features --locked
 
-      - name: Check workspace on MSRV (1.88)
+      - name: Check workspace on effective MSRV (1.100.0)
         env:
-          RUSTUP_TOOLCHAIN: "1.88"
+          RUSTUP_TOOLCHAIN: 1.100.0
         run: |
           rustc --version
           cargo check --workspace --all-targets --locked
