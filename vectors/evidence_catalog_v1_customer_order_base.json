@@ -1,0 +1,87 @@
+{
+  "format": "wesley-data-catalog/v2",
+  "semanticProfile": "ken.semantic/v1",
+  "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+  "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+  "relations": [
+    {
+      "name": "Customer",
+      "layer": "silver",
+      "grain": ["id"],
+      "fields": [
+        {
+          "id": "id",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CustomerId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "region",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RegionCode",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "Order",
+      "layer": "silver",
+      "grain": ["id"],
+      "fields": [
+        {
+          "id": "id",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "OrderId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "buyer",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CustomerId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "cents",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "OrderAmountCents",
+            "unit": "cent",
+            "currency": "USD",
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["id"],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    }
+  ]
+}

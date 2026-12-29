@@ -1,0 +1,62 @@
+{
+  "format": "ken.evidence-catalog/v1",
+  "baseCatalogDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+  "relations": {
+    "Customer": {
+      "privacyUnit": {
+        "domain": "storeA.customer/v1",
+        "key": ["id"]
+      },
+      "fields": {
+        "id": {
+          "nullable": false,
+          "domain": "storeA.customer/v1",
+          "roles": ["pseudonymous"]
+        },
+        "region": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        }
+      }
+    },
+    "Order": {
+      "privacyUnit": {
+        "domain": "storeA.customer/v1",
+        "key": ["buyer"]
+      },
+      "fields": {
+        "buyer": {
+          "nullable": true,
+          "domain": "storeA.customer/v1",
+          "roles": ["pseudonymous"]
+        },
+        "cents": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        },
+        "id": {
+          "nullable": false,
+          "domain": "storeA.order/v1",
+          "roles": ["pseudonymous"]
+        }
+      }
+    }
+  },
+  "relationships": {
+    "purchase": {
+      "from": {
+        "relation": "Order",
+        "key": ["buyer"]
+      },
+      "to": {
+        "relation": "Customer",
+        "key": ["id"]
+      },
+      "cardinality": "MANY_TO_ONE",
+      "alignment": "SAME_CUT",
+      "roles": ["sensitive"]
+    }
+  }
+}

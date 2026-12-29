@@ -54,7 +54,7 @@ The keys on the right are local work items. Each family also has an acceptance r
 
 | Probe | Independent check and expected observation | Cards |
 |---|---|---|
-| J01 | Mutate one role. The v2 digest remains stable and the companion changes. Reject a stale pair. | M01 |
+| J01 | Mutate one role. The v2 digest remains stable and the companion changes. Reject a stale pair. Fixtures: `vectors/evidence_catalog_v1_customer_order_base.json`, `vectors/evidence_catalog_v1_customer_order_companion.json`, `vectors/evidence_catalog_v1_valid.json` (`crates/ken-catalog/tests/ken_m01_contract.rs`). | M01 |
 | J02 | Compare a manual companion with Wesley transport and KEN normalization, including a composite key and missing annotation. | M02–M03 |
 | J03 | V1 refuses a join. A wrong tenant, reversed key or incompatible type cannot reach a provider. | V01–V02 |
 | J04 | Produce the distinct demanded keys independently. Missing B is a coverage gap, even if the returned output never mentions B. A skewed cut rejects. | V03 |
