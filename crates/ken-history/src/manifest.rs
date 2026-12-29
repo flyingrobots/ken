@@ -660,7 +660,7 @@ fn compute_manifest_digest(
     )?)
 }
 
-fn read_prefix_bytes(
+pub(crate) fn read_prefix_bytes(
     fs: &impl Filesystem,
     path: &str,
     len: u64,
