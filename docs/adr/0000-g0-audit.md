@@ -35,7 +35,7 @@ These findings anchor the ratified G0 decisions below without introducing siblin
 ## JCS Subtlety Found
 
 - `wesley-cli-canon` and `axio-core` both sort **JSON object keys** by **RFC 8785 §3.2.3 UTF-16 code-unit order**.
-- `RFC-00-integration.md` says *"Unordered named collections sort by UTF-8 name"*. Clarify in ratification that UTF-8 name sort applies only to **arrays of named entries**, while JCS object keys always use RFC 8785 UTF-16 code-unit order.
+- [rfc-00-integration.md](rfc-00-integration.md) says *"Unordered named collections sort by UTF-8 name"*. Clarify in ratification that UTF-8 name sort applies only to **arrays of named entries**, while JCS object keys always use RFC 8785 UTF-16 code-unit order.
 
 ## Ratified Decisions (2026-12-25)
 
@@ -44,7 +44,7 @@ These findings anchor the ratified G0 decisions below without introducing siblin
 3. **`bunny.exact/v1` home (N01 / G2A):** Bunny owns numerical semantics (`flyingrobots/bunny#522`); `flyingrobots/bunny#521` (published in `bunny-num` `0.8.0`) delivers finite `binary64` literal conversion. KEN wires `ken-numeric` against published `bunny-num` from crates.io (no sibling path/git deps).
 4. **Directive syntax (S01 / G2C):** `@measure(kind:, unit:, additiveAcross:, law:)` and `@temporal(role:)` (no collisions with `gh-profile` / Wesley / Parley-vous directives).
 5. **Logical IR target (R01 / G3):** Minimal tagged tree (`Scan`, `Filter`, `Group`, `Project`, `Sort`, `Limit`) for `data-query-ir/v1`; Substrait adapter deferred post-G6.
-6. **`baseline-v3/` pointer:** Removed from `docs/README.md` with explicit note that historical `baseline-v3/` is not included in this checkout.
+6. **`baseline-v3/` pointer:** Removed from [docs/README.md](../README.md) with explicit note that historical `baseline-v3/` is not included in this checkout.
 
 ## Next Gate
 

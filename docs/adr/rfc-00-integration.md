@@ -28,7 +28,7 @@ Wesley owns structural lowering; KEN owns semantic catalog and relational laws; 
 * Query identity binds the typed logical IR in RFC 03, not source formatting or a physical plan. Source text is optional provenance.
 * Keep ledger cut independent of catalog. Do not call a timestamp filter a cut. Keep invocation IDs outside semantic hashes.
 * Catalog extension fields are versioned and included in semantic identity. Use `wesley-data-catalog/v2` for the extended format; retain v1 for old catalogs. Reject unknown semantic fields. Do not relabel old digests.
-* Existing v3 test IDs D/L/Q and G01–G06 remain required. New tests supplement them. The original roadmap is historical; BUILD-PLAN.md is the proposed replacement dependency order.
+* Existing v3 test IDs D/L/Q and G01–G06 remain required. New tests supplement them. The original roadmap is historical; [build-plan.md](../topics/delivery/build-plan.md) is the proposed replacement dependency order.
 
 ## Canonical framing (I03)
 

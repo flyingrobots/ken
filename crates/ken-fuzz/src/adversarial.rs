@@ -8,7 +8,7 @@
 //!   object keys, untagged unsafe integers, and truncated tails that `serde_json::Value` would
 //!   otherwise reject or normalize away).
 //!
-//! Uses `crate::gen::SplitMix64` with no host clock or external entropy so identical
+//! Uses `SplitMix64` with no host clock or external entropy so identical
 //! `(seed, class)` inputs always produce byte-identical fixtures.
 
 use ken_canon::{canonicalize_value_jcs, domain_digest_hex};
