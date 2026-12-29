@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 ken-canon = { path = "../ken-canon" }
 ken-catalog = { path = "../ken-catalog" }
+ken-compiler = { path = "../ken-compiler" }
+ken-exec = { path = "../ken-exec" }
 ken-numeric = { path = "../ken-numeric" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
