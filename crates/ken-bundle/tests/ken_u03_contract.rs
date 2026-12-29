@@ -1362,5 +1362,58 @@ mod ken_u03_contract {
                 UnitResolutionOutcome::Checked(_) => panic!("must block"),
             }
         }
+
+        #[test]
+        fn f7_deserialized_invalid_protection_unit_spec_rejected_with_duplicate_keys_or_empty_domain()
+         {
+            // Regression (F-7): Deserializing `ProtectionUnitSpec` must route through
+            // `ProtectionUnitSpec::new` validation so invalid specs cannot bypass invariants.
+            let invalid_cases = [
+                (
+                    "duplicate_keys",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer_id","buyer_id"]}"#,
+                ),
+                ("empty_domain", r#"{"domain":"","keyFields":["buyer_id"]}"#),
+                (
+                    "whitespace_domain",
+                    r#"{"domain":"   ","keyFields":["buyer_id"]}"#,
+                ),
+                (
+                    "nul_in_domain",
+                    r#"{"domain":"domain\u0000buyer","keyFields":["buyer_id"]}"#,
+                ),
+                (
+                    "empty_key_fields",
+                    r#"{"domain":"domain.buyer","keyFields":[]}"#,
+                ),
+                (
+                    "empty_key_component",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer_id","  "]}"#,
+                ),
+                (
+                    "nul_in_key_component",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer\u0000id"]}"#,
+                ),
+                (
+                    "unknown_field",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer_id"],"extra":true}"#,
+                ),
+            ];
+            for (label, raw) in invalid_cases {
+                let parsed: Result<ProtectionUnitSpec, _> = serde_json::from_str(raw);
+                assert!(
+                    parsed.is_err(),
+                    "invalid ProtectionUnitSpec ({label}) must fail deserialization: {parsed:?}"
+                );
+            }
+
+            let valid_raw = r#"{"domain":"domain.buyer","keyFields":["dept_id","buyer_id"]}"#;
+            let parsed: ProtectionUnitSpec =
+                serde_json::from_str(valid_raw).expect("valid ProtectionUnitSpec deserializes");
+            assert_eq!(parsed.domain(), "domain.buyer");
+            assert_eq!(parsed.key_fields(), &["dept_id", "buyer_id"]);
+            let round_trip = serde_json::to_string(&parsed).expect("serializes cleanly");
+            assert_eq!(round_trip, valid_raw);
+        }
     }
 }

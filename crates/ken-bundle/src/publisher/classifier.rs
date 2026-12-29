@@ -125,8 +125,8 @@ use super::inventory::{
     validate_inventory_id,
 };
 use super::linkage::{
-    LinkagePass, classify_source_field, detect_intra_quasi_and_parent_refs, merge_classification,
-    summarize_candidate,
+    LinkagePass, classify_source_field, detect_intra_quasi_and_parent_refs,
+    merge_association_record, merge_classification, summarize_candidate,
 };
 use super::policy::{FieldClassification, GrantEffect, ReleaseGrant, ReleaseMode, ReleasePolicy};
 
@@ -198,7 +198,7 @@ pub struct PriorReleaseSummary {
     pub exposed_fields: BTreeSet<SourceFieldRef>,
     /// `Quasi` fields exposed in the prior release.
     pub exposed_quasi_fields: BTreeSet<SourceFieldRef>,
-    /// Identity or commitment domains exposed in the prior release.
+    /// Non-commitment identity domains exposed via output surfaces or pseudonyms.
     pub exposed_domains: BTreeSet<String>,
     /// Stable references (pseudonyms, row hashes, source digests, parent references) exposed.
     pub stable_references: BTreeSet<StableReference>,
@@ -475,7 +475,7 @@ struct InventoryBuilder<'a> {
 }
 
 struct ClassifiedParts {
-    scanned_relations: BTreeSet<String>,
+    referenced_relations: BTreeSet<String>,
     entries: BTreeMap<String, FieldProvenance>,
     associations: BTreeMap<String, AssociationRecord>,
     stable_references: BTreeSet<StableReference>,
@@ -530,6 +530,7 @@ impl DisclosureClassifier {
         linkage.detect_cross_release(
             &candidate.dataset_id,
             catalog_pair,
+            &parts.after_projection_graph.edges,
             &parts.entries,
             &parts.stable_references,
         );
@@ -582,6 +583,7 @@ impl DisclosureClassifier {
         linkage.detect_cross_release(
             &candidate.dataset_id,
             catalog_pair,
+            &parts.after_projection_graph.edges,
             &parts.entries,
             &parts.stable_references,
         );
@@ -604,7 +606,7 @@ impl DisclosureClassifier {
             authorizer,
             resolved_policy,
             auth_request,
-            &parts.scanned_relations,
+            &parts.referenced_relations,
             inventory,
             &parts.hidden_channel_index,
             &budget,
@@ -688,7 +690,7 @@ impl DisclosureClassifier {
             authorizer,
             resolved_policy,
             auth_request,
-            &merged.scanned_relations,
+            &merged.referenced_relations,
             inventory,
             &merged.hidden_channel_index,
             &budget,
@@ -699,7 +701,7 @@ impl DisclosureClassifier {
 #[derive(Default)]
 struct BatchAccumulator {
     seen_ids: BTreeSet<String>,
-    scanned_relations: BTreeSet<String>,
+    referenced_relations: BTreeSet<String>,
     entries: BTreeMap<String, FieldProvenance>,
     associations: BTreeMap<String, AssociationRecord>,
     stable_refs: BTreeSet<StableReference>,
@@ -721,11 +723,11 @@ impl BatchAccumulator {
         parts: ClassifiedParts,
     ) -> Result<(), InventoryError> {
         let prefix = format!("dataset[{}:{dataset_id}]", dataset_id.len());
-        self.scanned_relations.extend(parts.scanned_relations);
+        self.referenced_relations.extend(parts.referenced_relations);
         self.summaries.push(summarize_candidate(
             dataset_id,
             Some(catalog_pair),
-            None,
+            Some(&parts.after_projection_graph.edges),
             &parts.entries,
             &parts.stable_references,
         ));
@@ -749,7 +751,9 @@ impl BatchAccumulator {
                 .or_default()
                 .extend(channels);
         }
-        self.associations.extend(parts.associations);
+        for (_, assoc) in parts.associations {
+            merge_association_record(&mut self.associations, assoc);
+        }
         self.stable_refs.extend(parts.stable_references);
         self.parent_refs.extend(parts.all_parent_refs);
         self.audits.extend(parts.simplification_audits);
@@ -819,8 +823,8 @@ fn classify_single_parts(
         group_stage_count: 0,
     };
 
-    let mut scanned_relations = BTreeSet::new();
-    collect_scanned_relations(&candidate.query.root, &mut scanned_relations);
+    let mut referenced_relations = BTreeSet::new();
+    collect_referenced_relations(candidate, &mut referenced_relations);
 
     let (mut final_env, hidden_ctx) = run.walk_node(&candidate.query.root)?;
     for col in final_env.values_mut() {
@@ -829,9 +833,7 @@ fn classify_single_parts(
 
     let mut builder = InventoryBuilder::new(catalog_pair, policy, &candidate.dataset_id, context);
     for join_assoc in &hidden_ctx.join_associations {
-        builder
-            .associations
-            .insert(join_assoc.association_id.clone(), join_assoc.clone());
+        merge_association_record(&mut builder.associations, join_assoc.clone());
     }
     builder.add_row_entries(&final_env, run.budget);
     builder.add_presence_context_if_empty_schema(&final_env, &hidden_ctx, run.budget);
@@ -856,7 +858,7 @@ fn classify_single_parts(
     );
 
     Ok(ClassifiedParts {
-        scanned_relations,
+        referenced_relations,
         entries: builder.entries,
         associations: builder.associations,
         stable_references: builder.stable_references,
@@ -1103,8 +1105,8 @@ impl<'a> InventoryBuilder<'a> {
         let unclassified =
             roles.contains(&EvidenceRole::Unknown) || class == FieldClassification::Unknown;
 
-        self.associations.insert(
-            assoc_id.clone(),
+        merge_association_record(
+            &mut self.associations,
             AssociationRecord {
                 association_id: assoc_id,
                 policy_relationship_label: policy_label,
@@ -1145,16 +1147,9 @@ impl<'a> InventoryBuilder<'a> {
         };
         let unclassified = effective_roles.contains(&EvidenceRole::Unknown)
             || class == FieldClassification::Unknown;
-        self.associations
-            .entry(assoc_id.clone())
-            .and_modify(|existing| {
-                existing.source_fields.extend(source_fields.iter().cloned());
-                existing.roles.extend(effective_roles.iter().copied());
-                existing.effective_classification =
-                    merge_classification(existing.effective_classification, class);
-                existing.unclassified |= unclassified;
-            })
-            .or_insert(AssociationRecord {
+        merge_association_record(
+            &mut self.associations,
+            AssociationRecord {
                 association_id: assoc_id,
                 policy_relationship_label: policy_label,
                 kind: AssociationKind::StableReferenceExposure,
@@ -1165,7 +1160,8 @@ impl<'a> InventoryBuilder<'a> {
                 roles: effective_roles,
                 effective_classification: class,
                 unclassified,
-            });
+            },
+        );
     }
 
     fn add_query_literals(&mut self, literals: &[QueryLiteralWitness]) {
@@ -1202,8 +1198,8 @@ impl<'a> InventoryBuilder<'a> {
                 .cloned();
             let unclassified = lit.roles.contains(&EvidenceRole::Unknown)
                 || lit.classification == FieldClassification::Unknown;
-            self.associations.insert(
-                assoc_id.clone(),
+            merge_association_record(
+                &mut self.associations,
                 AssociationRecord {
                     association_id: assoc_id,
                     policy_relationship_label: policy_label,
@@ -1385,8 +1381,8 @@ impl<'a> InventoryBuilder<'a> {
             || effective == FieldClassification::Unknown
         {
             let assoc_id = format!("assoc.unclassified.{}", surface.logical_location);
-            self.associations.insert(
-                assoc_id.clone(),
+            merge_association_record(
+                &mut self.associations,
                 AssociationRecord {
                     association_id: assoc_id,
                     policy_relationship_label: surface.association_label.clone(),
@@ -1402,8 +1398,8 @@ impl<'a> InventoryBuilder<'a> {
             );
         } else if let Some(label) = &surface.association_label {
             let assoc_id = format!("assoc.surface.{}", surface.logical_location);
-            self.associations.insert(
-                assoc_id.clone(),
+            merge_association_record(
+                &mut self.associations,
                 AssociationRecord {
                     association_id: assoc_id,
                     policy_relationship_label: Some(label.clone()),
@@ -1911,19 +1907,24 @@ impl PropagationRun<'_> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal decision finalizer binds policy, scanned relations, inventory, and budget"
+    reason = "internal decision finalizer binds policy, referenced relations, inventory, and budget"
 )]
 fn finalize_decision(
     catalog_pair: &CheckedCatalogPair,
     authorizer: &ReleaseAuthorizer,
     resolved_policy: Option<&ReleasePolicy>,
     auth_request: &ReleaseAuthRequest,
-    scanned_relations: &BTreeSet<String>,
+    referenced_relations: &BTreeSet<String>,
     inventory: DisclosureInventory,
     hidden_channel_index: &BTreeMap<(String, SourceFieldRef), BTreeSet<DependencyChannel>>,
     budget: &WorkBudget,
 ) -> DisclosureDecision {
-    let effective_request = build_effective_auth_request(auth_request, resolved_policy, &inventory);
+    let effective_request = build_effective_auth_request(
+        auth_request,
+        resolved_policy,
+        referenced_relations,
+        &inventory,
+    );
     let authority_decision = authorizer.authorize(&effective_request);
     let mut eval = DecisionEvalContext {
         catalog_pair,
@@ -1960,7 +1961,12 @@ fn finalize_decision(
             });
     }
 
-    eval.check_scanned_relation_scopes(&effective_request, &authority_decision, scanned_relations);
+    eval.check_referenced_relation_scopes(
+        &effective_request,
+        &authority_decision,
+        referenced_relations,
+        &inventory,
+    );
     eval.check_dependencies(&inventory);
     eval.check_associations(&authority_decision, &inventory);
 
@@ -1981,24 +1987,11 @@ fn finalize_decision(
     }
 }
 
-fn build_effective_auth_request(
-    auth_request: &ReleaseAuthRequest,
-    resolved_policy: Option<&ReleasePolicy>,
-    inventory: &DisclosureInventory,
-) -> ReleaseAuthRequest {
-    let mut effective = auth_request.clone();
+fn collect_inventory_source_fields(inventory: &DisclosureInventory) -> BTreeSet<SourceFieldRef> {
     let mut discovered_sources = BTreeSet::new();
-
     for entry in inventory.entries().values() {
         discovered_sources.extend(entry.value_dependencies.iter().cloned());
         discovered_sources.extend(entry.hidden_dependencies.iter().cloned());
-        if entry.surface_kind == SurfaceKind::RowField {
-            for transform in &entry.transformations {
-                effective
-                    .requested_transformations
-                    .insert(canonical_policy_transformation(transform, resolved_policy));
-            }
-        }
     }
     for sref in inventory.stable_references() {
         discovered_sources.extend(sref.source_fields.iter().cloned());
@@ -2010,12 +2003,34 @@ fn build_effective_auth_request(
             .iter()
             .cloned(),
     );
+    discovered_sources
+}
+
+fn build_effective_auth_request(
+    auth_request: &ReleaseAuthRequest,
+    resolved_policy: Option<&ReleasePolicy>,
+    referenced_relations: &BTreeSet<String>,
+    inventory: &DisclosureInventory,
+) -> ReleaseAuthRequest {
+    let mut effective = auth_request.clone();
+    let discovered_sources = collect_inventory_source_fields(inventory);
+
+    for entry in inventory.entries().values() {
+        if entry.surface_kind == SurfaceKind::RowField {
+            for transform in &entry.transformations {
+                effective
+                    .requested_transformations
+                    .insert(canonical_policy_transformation(transform, resolved_policy));
+            }
+        }
+    }
 
     for src in &discovered_sources {
         collect_effective_field_names(
             src,
             resolved_policy,
             auth_request,
+            referenced_relations,
             &mut effective.requested_fields,
         );
     }
@@ -2025,6 +2040,7 @@ fn build_effective_auth_request(
             assoc,
             resolved_policy,
             auth_request,
+            referenced_relations,
             &mut effective.requested_relationships,
         );
     }
@@ -2077,7 +2093,7 @@ fn classify_stable_ref_sources(
     (roles, domains, effective)
 }
 
-fn is_active_deny_grant_for_request(grant: &ReleaseGrant, req: &ReleaseAuthRequest) -> bool {
+fn is_active_deny_grant_base(grant: &ReleaseGrant, req: &ReleaseAuthRequest) -> bool {
     grant.effect == GrantEffect::Deny
         && grant.mode == req.mode
         && grant.principals.contains(&req.principal)
@@ -2086,10 +2102,18 @@ fn is_active_deny_grant_for_request(grant: &ReleaseGrant, req: &ReleaseAuthReque
         && grant.destination == req.destination
         && grant.operations.contains(&req.operation)
         && grant.catalog_pair == req.catalog_pair
-        && grant.scopes.contains(&req.scope)
         && grant
             .effective_interval
             .contains(req.evaluated_at_epoch_secs)
+}
+
+fn is_active_deny_grant_for_request(
+    grant: &ReleaseGrant,
+    req: &ReleaseAuthRequest,
+    referenced_relations: &BTreeSet<String>,
+) -> bool {
+    is_active_deny_grant_base(grant, req)
+        && (grant.scopes.contains(&req.scope) || !grant.scopes.is_disjoint(referenced_relations))
 }
 
 fn is_unclassified_association(assoc: &AssociationRecord) -> bool {
@@ -2102,6 +2126,7 @@ fn collect_effective_relationship_names(
     assoc: &AssociationRecord,
     resolved_policy: Option<&ReleasePolicy>,
     auth_request: &ReleaseAuthRequest,
+    referenced_relations: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
 ) {
     let required = assoc.required_relationship_label();
@@ -2109,7 +2134,7 @@ fn collect_effective_relationship_names(
         out.insert(required.to_owned());
         if let Some(policy) = resolved_policy {
             for grant in policy.grants() {
-                if is_active_deny_grant_for_request(grant, auth_request)
+                if is_active_deny_grant_for_request(grant, auth_request, referenced_relations)
                     && grant.allowed_relationships.contains(&assoc.association_id)
                 {
                     out.insert(assoc.association_id.clone());
@@ -2125,7 +2150,7 @@ fn collect_effective_relationship_names(
         return;
     };
     for grant in policy.grants() {
-        if !is_active_deny_grant_for_request(grant, auth_request) {
+        if !is_active_deny_grant_for_request(grant, auth_request, referenced_relations) {
             continue;
         }
         if grant.allowed_relationships.contains(required) {
@@ -2141,6 +2166,7 @@ fn collect_effective_field_names(
     src: &SourceFieldRef,
     resolved_policy: Option<&ReleasePolicy>,
     auth_request: &ReleaseAuthRequest,
+    referenced_relations: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
 ) {
     let canonical = src.canonical_id();
@@ -2151,18 +2177,25 @@ fn collect_effective_field_names(
     };
     let spec = policy.spec();
 
-    // Never let bare vs qualified field naming sidestep an active explicit Deny grant.
+    // Never let bare vs qualified field naming or scope mismatch sidestep an active Deny grant.
     let mut matched_deny = false;
     for grant in policy.grants() {
-        if is_active_deny_grant_for_request(grant, auth_request) {
-            if grant.allowed_fields.contains(&canonical) {
-                out.insert(canonical.clone());
-                matched_deny = true;
-            }
-            if grant.allowed_fields.contains(bare) {
-                out.insert(bare.clone());
-                matched_deny = true;
-            }
+        if !is_active_deny_grant_base(grant, auth_request) {
+            continue;
+        }
+        let scope_matches_request = grant.scopes.contains(&auth_request.scope)
+            || !grant.scopes.is_disjoint(referenced_relations);
+        let scope_matches_field_relation =
+            grant.scopes.contains(&auth_request.scope) || grant.scopes.contains(&src.relation);
+        if (scope_matches_request || scope_matches_field_relation)
+            && grant.allowed_fields.contains(&canonical)
+        {
+            out.insert(canonical.clone());
+            matched_deny = true;
+        }
+        if scope_matches_field_relation && grant.allowed_fields.contains(bare) {
+            out.insert(bare.clone());
+            matched_deny = true;
         }
     }
     if matched_deny {
@@ -2210,61 +2243,40 @@ fn collect_effective_field_names(
 }
 
 impl DecisionEvalContext<'_> {
-    fn check_scanned_relation_scopes(
+    fn check_referenced_relation_scopes(
         &mut self,
         effective_request: &ReleaseAuthRequest,
         authority_decision: &ReleaseAuthDecision,
-        scanned_relations: &BTreeSet<String>,
+        referenced_relations: &BTreeSet<String>,
+        inventory: &DisclosureInventory,
     ) {
         let Some(policy) = self.policy else {
             return;
         };
         let spec = policy.spec();
-        for rel in scanned_relations {
+        for rel in referenced_relations {
             if !spec.permitted_cut_scopes.contains(rel) {
                 self.deny_reasons.insert(DisclosureReason::AuthorityReason(
                     AuthReason::ScopeNotPermitted { scope: rel.clone() },
                 ));
             }
         }
+        let discovered_sources = collect_inventory_source_fields(inventory);
         for grant in policy.grants() {
-            if grant.effect == GrantEffect::Deny
-                && grant.mode == effective_request.mode
-                && grant.principals.contains(&effective_request.principal)
-                && grant.audience == effective_request.audience
-                && grant.purpose == effective_request.purpose
-                && grant.destination == effective_request.destination
-                && grant.operations.contains(&effective_request.operation)
-                && grant.catalog_pair == effective_request.catalog_pair
-                && !grant.scopes.is_disjoint(scanned_relations)
-                && grant
-                    .effective_interval
-                    .contains(effective_request.evaluated_at_epoch_secs)
+            if is_active_deny_grant_base(grant, effective_request)
+                && !grant.scopes.is_disjoint(referenced_relations)
+                && deny_grant_matches_candidate(
+                    grant,
+                    effective_request,
+                    &discovered_sources,
+                    inventory,
+                )
             {
-                let has_scope_filter = !grant.allowed_fields.is_empty()
-                    || !grant.allowed_relationships.is_empty()
-                    || !grant.allowed_output_shapes.is_empty()
-                    || !grant.allowed_templates.is_empty();
-                let matches_filter = !has_scope_filter
-                    || !grant
-                        .allowed_fields
-                        .is_disjoint(&effective_request.requested_fields)
-                    || !grant
-                        .allowed_relationships
-                        .is_disjoint(&effective_request.requested_relationships)
-                    || grant
-                        .allowed_output_shapes
-                        .contains(&effective_request.output_shape)
-                    || grant
-                        .allowed_templates
-                        .contains(&effective_request.template);
-                if matches_filter {
-                    self.deny_reasons.insert(DisclosureReason::AuthorityReason(
-                        AuthReason::ExplicitGrantDeny {
-                            grant_id: grant.grant_id.clone(),
-                        },
-                    ));
-                }
+                self.deny_reasons.insert(DisclosureReason::AuthorityReason(
+                    AuthReason::ExplicitGrantDeny {
+                        grant_id: grant.grant_id.clone(),
+                    },
+                ));
             }
         }
         let matched_ids: BTreeSet<&str> = authority_decision
@@ -2273,9 +2285,9 @@ impl DecisionEvalContext<'_> {
             .map(String::as_str)
             .collect();
         let covered_by_matched_grant = policy.grants().iter().any(|g| {
-            matched_ids.contains(g.grant_id.as_str()) && scanned_relations.is_subset(&g.scopes)
+            matched_ids.contains(g.grant_id.as_str()) && referenced_relations.is_subset(&g.scopes)
         });
-        if !scanned_relations.is_empty() && !covered_by_matched_grant {
+        if !referenced_relations.is_empty() && !covered_by_matched_grant {
             self.deny_reasons.insert(DisclosureReason::AuthorityReason(
                 AuthReason::MissingExportGrant,
             ));
@@ -2594,6 +2606,76 @@ fn merge_hidden_context_into_column(col: &mut ColumnState, hidden_ctx: &HiddenCo
         .extend(hidden_ctx.extra_domains.iter().cloned());
     col.transformations
         .extend(hidden_ctx.extra_transformations.iter().cloned());
+}
+
+fn deny_grant_matches_candidate(
+    grant: &ReleaseGrant,
+    effective_request: &ReleaseAuthRequest,
+    discovered_sources: &BTreeSet<SourceFieldRef>,
+    inventory: &DisclosureInventory,
+) -> bool {
+    let has_scope_filter = !grant.allowed_fields.is_empty()
+        || !grant.allowed_relationships.is_empty()
+        || !grant.allowed_output_shapes.is_empty()
+        || !grant.allowed_templates.is_empty();
+    if !has_scope_filter {
+        return true;
+    }
+    if !grant
+        .allowed_fields
+        .is_disjoint(&effective_request.requested_fields)
+        || !grant
+            .allowed_relationships
+            .is_disjoint(&effective_request.requested_relationships)
+        || grant
+            .allowed_output_shapes
+            .contains(&effective_request.output_shape)
+        || grant
+            .allowed_templates
+            .contains(&effective_request.template)
+    {
+        return true;
+    }
+    let matches_inventory_field = discovered_sources.iter().any(|src| {
+        grant.allowed_fields.contains(&src.canonical_id())
+            || ((grant.scopes.contains(&src.relation)
+                || grant.scopes.contains(&effective_request.scope))
+                && grant.allowed_fields.contains(&src.field_id))
+    });
+    if matches_inventory_field {
+        return true;
+    }
+    inventory.associations().values().any(|assoc| {
+        grant.allowed_relationships.contains(&assoc.association_id)
+            || grant
+                .allowed_relationships
+                .contains(assoc.required_relationship_label())
+    })
+}
+
+fn collect_referenced_relations(candidate: &CandidateQuerySpec, out: &mut BTreeSet<String>) {
+    collect_scanned_relations(&candidate.query.root, out);
+    for join in &candidate.hidden_joins {
+        out.insert(join.target_relation.clone());
+        for key in join.left_key.iter().chain(join.right_key.iter()) {
+            out.insert(key.relation.clone());
+        }
+    }
+    for surface in &candidate.extra_surfaces {
+        for src in &surface.source_fields {
+            out.insert(src.relation.clone());
+        }
+        for sref in &surface.stable_references {
+            for src in &sref.source_fields {
+                out.insert(src.relation.clone());
+            }
+        }
+    }
+    for sref in &candidate.stable_references {
+        for src in &sref.source_fields {
+            out.insert(src.relation.clone());
+        }
+    }
 }
 
 fn collect_scanned_relations(node: &QueryNode, out: &mut BTreeSet<String>) {
