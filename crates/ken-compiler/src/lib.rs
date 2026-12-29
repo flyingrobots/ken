@@ -36,6 +36,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod admit;
+pub mod evidence;
 pub mod ir;
 pub mod sql;
 pub mod typecheck;
