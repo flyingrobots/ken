@@ -25,6 +25,10 @@ Start with integration rules in Table 1 before moving to domain-specific RFCs, v
 | Path | Category | Purpose |
 | --- | --- | --- |
 | [adr/0000-g0-audit.md](adr/0000-g0-audit.md) | Decision (accepted) | Ecosystem API audit and ratified G0 decisions |
+| [adr/0001-operation-specific-coverage.md](adr/0001-operation-specific-coverage.md) | Decision (accepted) | Operation-specific evidence footprints and coverage verification |
+| [adr/0002-catalog-and-join-versions.md](adr/0002-catalog-and-join-versions.md) | Decision (accepted) | Bound evidence-catalog v1 companion and opt-in bounded joins |
+| [adr/0003-publisher-release-boundary.md](adr/0003-publisher-release-boundary.md) | Decision (accepted) | Whole-carrier publisher responsibility and composition disclosure |
+| [adr/0004-branch-and-carrier-identity.md](adr/0004-branch-and-carrier-identity.md) | Decision (accepted) | Distinct branch receipts for hypothetical source retractions and carrier identity |
 | [adr/rfc-00-integration.md](adr/rfc-00-integration.md) | Decision (draft) | Authority, compatibility, and canonical identity |
 | [adr/rfc-01-semantic-types.md](adr/rfc-01-semantic-types.md) | Decision (draft) | Semantic types and lawful analytics |
 | [adr/rfc-02-numeric-profiles.md](adr/rfc-02-numeric-profiles.md) | Decision (draft) | Bunny numerical profiles |
@@ -35,11 +39,16 @@ Start with integration rules in Table 1 before moving to domain-specific RFCs, v
 | [adr/rfc-07-claims-conservation.md](adr/rfc-07-claims-conservation.md) | Decision (draft) | Fact Court and historical conservation laws |
 | [adr/rfc-08-specialization.md](adr/rfc-08-specialization.md) | Decision (draft) | Bounded execution, incremental, and accelerated backends |
 | [adr/rfc-09-rehearsal-research.md](adr/rfc-09-rehearsal-research.md) | Decision (draft) | BLADE, worldlines, and proof research |
+| [adr/rfc-10-evidence-footprints.md](adr/rfc-10-evidence-footprints.md) | Specification (draft) | Evidence footprints and query completeness (`EF01`–`EF10`) |
+| [adr/rfc-11-wesley-joins.md](adr/rfc-11-wesley-joins.md) | Specification (draft) | Wesley metadata transport and bounded joins (`J01`–`J08`) |
+| [adr/rfc-12-disclosure.md](adr/rfc-12-disclosure.md) | Specification (draft) | Whole-carrier disclosure and release composition (`DC01`–`DC08`) |
+| [adr/rfc-13-portable-replay.md](adr/rfc-13-portable-replay.md) | Specification (draft) | Hypothetical source retractions and portable replay (`PR01`–`PR08`) |
 | [topics/delivery/README.md](topics/delivery/README.md) | Topic index | Delivery planning and task graph overview |
 | [topics/delivery/build-plan.md](topics/delivery/build-plan.md) | Reference | Gate DAG and implementation tickets |
 | [tasks.json](tasks.json) | Data | Portable proposed task DAG, not a Taskalisk import schema |
 | [topics/verification/README.md](topics/verification/README.md) | Topic index | Verification ledger and gate receipts overview |
 | [topics/verification/test-plan.md](topics/verification/test-plan.md) | Reference | Independent exam and evidence protocol (`E01`–`E32`) |
+| [topics/verification/evidence-exam.md](topics/verification/evidence-exam.md) | Reference | Evidence, join, disclosure, and replay acceptance families (`EF01`–`EF10`, `J01`–`J08`, `DC01`–`DC08`, `PR01`–`PR08`) |
 | [topics/verification/g5-reconciliation.md](topics/verification/g5-reconciliation.md) | Report | Frozen-cut reconciliation report for `gh-profile` |
 | [topics/verification/g6-exam-receipt.md](topics/verification/g6-exam-receipt.md) | Report | G6 release exam receipt (`W01`–`W02`, `Q10`, `E21`–`E24`) |
 
