@@ -1,0 +1,146 @@
+{
+  "id": "ef01_05_sort",
+  "description": "Outer Project drops both the sort key (views) and hidden executor tie-break input (clones) only after sorting; Sort retains both and never prunes tie fields too early.",
+  "operator": "sort",
+  "requestedObservations": ["values", "rowOrder"],
+  "ir": {
+    "version": "data-query-ir/v1",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "parameters": {},
+    "root": {
+      "op": "project",
+      "input": {
+        "op": "sort",
+        "input": {
+          "op": "project",
+          "input": {
+            "op": "filter",
+            "input": {
+              "op": "scan",
+              "relation": {
+                "layer": "silver",
+                "name": "gh_profile_repo_daily"
+              }
+            },
+            "predicate": {
+              "op": "compare",
+              "cmp": "gte",
+              "left": {
+                "op": "field",
+                "field_id": "day",
+                "semantic_type": "string"
+              },
+              "right": {
+                "op": "literal",
+                "value": {
+                  "kind": "string",
+                  "value": "2026-01-01"
+                }
+              }
+            }
+          },
+          "fields": [
+            {
+              "alias": "r",
+              "expr": {
+                "op": "field",
+                "field_id": "repo",
+                "semantic_type": "string"
+              },
+              "semanticType": "string"
+            },
+            {
+              "alias": "v",
+              "expr": {
+                "op": "field",
+                "field_id": "views",
+                "semantic_type": "exact_int"
+              },
+              "semanticType": "exact_int"
+            },
+            {
+              "alias": "tie_clones",
+              "expr": {
+                "op": "field",
+                "field_id": "clones",
+                "semantic_type": "exact_int"
+              },
+              "semanticType": "exact_int"
+            }
+          ]
+        },
+        "keys": [
+          {
+            "expr": {
+              "op": "field",
+              "field_id": "v",
+              "semantic_type": "exact_int"
+            },
+            "direction": "desc",
+            "nulls": "last"
+          }
+        ]
+      },
+      "fields": [
+        {
+          "alias": "repo_out",
+          "expr": {
+            "op": "field",
+            "field_id": "r",
+            "semantic_type": "string"
+          },
+          "semanticType": "string"
+        }
+      ]
+    }
+  },
+  "expected": {
+    "scanIrPath": "$.root.input.input.input.input",
+    "relation": "gh_profile_repo_daily",
+    "layer": "silver",
+    "grain": ["day", "repo"],
+    "requiredFields": ["clones", "day", "repo", "views"],
+    "tieFields": ["views", "repo", "clones"],
+    "requiresMultiplicity": false,
+    "requiresNullability": true,
+    "requiresLineage": false,
+    "requiresResolutionHistory": false,
+    "hasUnorderedLimit": false,
+    "locatedPredicates": [
+      {
+        "irPath": "$.root.input.input.input",
+        "predicateIrPath": "$.root.input.input.input.predicate",
+        "postGroup": false,
+        "resolvedBaseFields": ["day"]
+      }
+    ],
+    "nodeSnapshots": [
+      {
+        "irPath": "$.root",
+        "operator": "project",
+        "resolvedBaseFields": ["repo"]
+      },
+      {
+        "irPath": "$.root.input",
+        "operator": "sort",
+        "resolvedBaseFields": ["clones", "repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input",
+        "operator": "project",
+        "resolvedBaseFields": ["clones", "repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input.input",
+        "operator": "filter",
+        "resolvedBaseFields": ["clones", "day", "repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input.input.input",
+        "operator": "scan",
+        "resolvedBaseFields": ["clones", "day", "repo", "views"]
+      }
+    ]
+  }
+}

@@ -1,0 +1,116 @@
+{
+  "id": "ef01_03_group",
+  "description": "Group over Filter and Scan retains group keys, SUM/COUNT(*)/COUNT(x) operands, unprojected WHERE field, multiplicity, and nullability.",
+  "operator": "group",
+  "requestedObservations": ["values"],
+  "ir": {
+    "version": "data-query-ir/v1",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "parameters": {},
+    "root": {
+      "op": "group",
+      "input": {
+        "op": "filter",
+        "input": {
+          "op": "scan",
+          "relation": {
+            "layer": "silver",
+            "name": "gh_profile_repo_daily"
+          }
+        },
+        "predicate": {
+          "op": "compare",
+          "cmp": "gte",
+          "left": {
+            "op": "field",
+            "field_id": "day",
+            "semantic_type": "string"
+          },
+          "right": {
+            "op": "literal",
+            "value": {
+              "kind": "string",
+              "value": "2026-01-01"
+            }
+          }
+        }
+      },
+      "keys": [
+        {
+          "alias": "repo",
+          "expr": {
+            "op": "field",
+            "field_id": "repo",
+            "semantic_type": "string"
+          }
+        }
+      ],
+      "measures": [
+        {
+          "alias": "total_views",
+          "op": "SUM",
+          "expr": {
+            "op": "field",
+            "field_id": "views",
+            "semantic_type": "exact_int"
+          },
+          "semanticType": "exact_int"
+        },
+        {
+          "alias": "row_count",
+          "op": "COUNT",
+          "semanticType": "exact_int"
+        },
+        {
+          "alias": "non_null_clones",
+          "op": "COUNT",
+          "expr": {
+            "op": "field",
+            "field_id": "clones",
+            "semantic_type": "exact_int"
+          },
+          "semanticType": "exact_int"
+        }
+      ]
+    }
+  },
+  "expected": {
+    "scanIrPath": "$.root.input.input",
+    "relation": "gh_profile_repo_daily",
+    "layer": "silver",
+    "grain": ["day", "repo"],
+    "requiredFields": ["clones", "day", "repo", "views"],
+    "tieFields": [],
+    "requiresMultiplicity": true,
+    "requiresNullability": true,
+    "requiresLineage": false,
+    "requiresResolutionHistory": false,
+    "hasUnorderedLimit": false,
+    "locatedPredicates": [
+      {
+        "irPath": "$.root.input",
+        "predicateIrPath": "$.root.input.predicate",
+        "postGroup": false,
+        "resolvedBaseFields": ["day"]
+      }
+    ],
+    "nodeSnapshots": [
+      {
+        "irPath": "$.root",
+        "operator": "group",
+        "resolvedBaseFields": ["clones", "repo", "views"]
+      },
+      {
+        "irPath": "$.root.input",
+        "operator": "filter",
+        "resolvedBaseFields": ["clones", "day", "repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input",
+        "operator": "scan",
+        "resolvedBaseFields": ["clones", "day", "repo", "views"]
+      }
+    ]
+  }
+}
