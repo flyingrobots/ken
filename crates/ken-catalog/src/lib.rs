@@ -12,6 +12,7 @@
 //! - Duplicate keys, invalid UTF-8, NULs, and unsafe untagged integers via [`ken_canon::decode_strict_json`].
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod catalog;
 pub mod compat;

@@ -12,6 +12,7 @@
 //! - Rejection of `OFFSET` in v1 (`RFC-06`).
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod inspector;
 pub mod sql_tab;
