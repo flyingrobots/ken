@@ -184,6 +184,7 @@ struct CanonicalSegmentPayload<'a> {
     grain: &'a [String],
     fields: &'a [TypedFieldRef],
     domain: &'a PopulationDomain,
+    temporal_axis: Option<&'a TemporalAxis>,
     completeness_kind: CompletenessKind,
     rows: Vec<CanonicalSegmentRowPayload<'a>>,
 }
@@ -211,6 +212,14 @@ pub fn reconstruct_segment_coverage(
     let spec = &request.segment_spec;
     if spec.layer != Layer::Silver {
         return Err(CoverageError::UnsupportedLayer { layer: spec.layer });
+    }
+    if request.subject_binding.resolver_version != PARLEY_RESOLVER_VERSION {
+        return Err(CoverageError::InvalidSegmentSpec {
+            reason: format!(
+                "unsupported resolver_version `{}`; this adapter executes `{PARLEY_RESOLVER_VERSION}`",
+                request.subject_binding.resolver_version
+            ),
+        });
     }
     let binding = validate_and_canonicalize_binding(
         &spec.grain,
@@ -398,7 +407,6 @@ fn filter_and_sort_rows(
     grain: &[String],
     binding: &ValidatedDomainBinding,
 ) -> Result<Vec<ReconstructedSilverRow>, CoverageError> {
-    let relation_is_field = binding.field_map.contains_key("relation");
     let mut keyed_rows: Vec<(Vec<u8>, String, ReconstructedSilverRow)> = Vec::new();
 
     for row in resolved_rows {
@@ -410,7 +418,7 @@ fn filter_and_sort_rows(
                 reason: "Silver row payload must be a JSON object".to_owned(),
             })?;
 
-        if !relation_is_field && let Some(rel_val) = obj.get("relation") {
+        if let Some(rel_val) = obj.get("relation") {
             let rel_name = rel_val
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -504,6 +512,7 @@ fn encode_segment_payload(
         grain: &spec.grain,
         fields: &binding.fields,
         domain: &binding.domain,
+        temporal_axis: spec.temporal_axis.as_ref(),
         completeness_kind,
         rows: row_payloads,
     };

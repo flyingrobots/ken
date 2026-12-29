@@ -66,6 +66,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::{CanonError, ExactInt, domain_digest_hex, encode_exact_int};
+use ken_catalog::CheckedCatalogPair;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -129,6 +130,30 @@ pub struct ProtectionUnitSpec {
 }
 
 impl ProtectionUnitSpec {
+    /// Extracts the declared ordered protection-unit tuple (`privacyUnit`) for `relation`
+    /// from a verified [`CheckedCatalogPair`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnitResolutionError::InvalidUnitSpec`] if `relation` is absent from the
+    /// companion catalog or its declared `privacyUnit` is invalid.
+    pub fn from_catalog_relation(
+        catalog_pair: &CheckedCatalogPair,
+        relation: &str,
+    ) -> Result<Self, UnitResolutionError> {
+        let Some(rel_ev) = catalog_pair.relation_evidence(relation) else {
+            return Err(UnitResolutionError::InvalidUnitSpec {
+                detail: format!("relation {relation:?} not found in checked catalog pair"),
+            });
+        };
+        let Some(privacy_unit) = &rel_ev.privacy_unit else {
+            return Err(UnitResolutionError::InvalidUnitSpec {
+                detail: format!("relation {relation:?} does not declare a privacyUnit"),
+            });
+        };
+        Self::new(privacy_unit.domain.clone(), privacy_unit.key.clone())
+    }
+
     /// Constructs a validated ordered protection-unit specification.
     ///
     /// Preserves the declared order of `key_fields`, rejecting empty domains,
@@ -473,13 +498,18 @@ pub struct CellResolutionRequest {
 
 impl CellResolutionRequest {
     /// Builds a [`CellResolutionRequest`] inheriting `min_distinct_units`, `bounds`, and
-    /// `limits` from a validated `ken.release-policy/v1` [`ReleasePolicy`].
+    /// `limits` from a validated `ken.release-policy/v1` [`ReleasePolicy`] for single-field
+    /// `unitOfProtection` declarations.
+    ///
+    /// For composite protection-unit tuples (`key_fields.len() > 1`) or domain-named
+    /// `unitOfProtection` bindings, use [`Self::from_policy_and_catalog`], which binds the
+    /// complete `(domain, ordered key)` tuple to the catalog's declared `privacyUnit`.
     ///
     /// # Errors
     ///
     /// Returns [`UnitResolutionError::RestrictedAggregateNotConfigured`] if `policy` does not
     /// configure `restrictedAggregate` or `unitOfProtection`, or if `unit_spec` disagrees with
-    /// the policy's declared `unitOfProtection`.
+    /// the policy's declared `unitOfProtection` or `identityDomains`.
     #[expect(
         clippy::too_many_arguments,
         reason = "binds all explicit cell coordinates and records to a validated ReleasePolicy"
@@ -504,11 +534,95 @@ impl CellResolutionRequest {
                 detail: "policy does not declare unitOfProtection",
             });
         };
-        let matches_unit = unit_spec.domain() == unit_name
-            || unit_spec.key_fields().iter().any(|f| f == unit_name);
-        if !matches_unit {
+        if !policy.spec().identity_domains.is_empty()
+            && !policy.spec().identity_domains.contains(unit_spec.domain())
+        {
             return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
-                detail: "unit_spec does not bind policy unitOfProtection",
+                detail: "unit_spec domain is not in policy identityDomains",
+            });
+        }
+        let matches_single_field =
+            unit_spec.key_fields().len() == 1 && unit_spec.key_fields()[0] == unit_name;
+        if !matches_single_field {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "unit_spec key tuple must match policy unitOfProtection exactly (use from_policy_and_catalog for composite privacyUnit tuples)",
+            });
+        }
+        Ok(Self {
+            cell_id: cell_id.into(),
+            cut_digest: cut_digest.into(),
+            measure_name: measure_name.into(),
+            time_basis: time_basis.into(),
+            unit_spec,
+            min_distinct_units: rules.min_distinct_units(),
+            bounds: ExactContributionBounds::from(rules.contribution_bounds()),
+            preaggregation,
+            limits: policy.analysis_limits(),
+            records,
+        })
+    }
+
+    /// Builds a [`CellResolutionRequest`] bound to both a validated [`ReleasePolicy`] and a
+    /// [`CheckedCatalogPair`], validating the complete `(domain, ordered key_fields)` tuple
+    /// against `relation`'s declared `privacyUnit` (`RFC 12` §4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnitResolutionError::RestrictedAggregateNotConfigured`] if `policy` does not
+    /// approve restricted aggregates, `catalog_pair` digests disagree with `policy`, or
+    /// `unit_spec` does not exactly match the catalog relation's declared `privacyUnit`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "binds cell coordinates, policy, catalog pair, and records explicitly"
+    )]
+    pub fn from_policy_and_catalog(
+        policy: &ReleasePolicy,
+        catalog_pair: &CheckedCatalogPair,
+        relation: &str,
+        cell_id: impl Into<String>,
+        cut_digest: impl Into<String>,
+        measure_name: impl Into<String>,
+        time_basis: impl Into<String>,
+        unit_spec: ProtectionUnitSpec,
+        preaggregation: PreaggregationMode,
+        records: Vec<ContributionRecord>,
+    ) -> Result<Self, UnitResolutionError> {
+        let Some(rules) = policy.restricted_aggregate() else {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "policy does not declare restrictedAggregate rules",
+            });
+        };
+        let Some(unit_name) = policy.unit_of_protection() else {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "policy does not declare unitOfProtection",
+            });
+        };
+        if catalog_pair.base_digest() != policy.catalog_pair().base_catalog_digest()
+            || catalog_pair.companion_digest() != policy.catalog_pair().sidecar_digest()
+        {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "catalog_pair digests disagree with policy catalogPair",
+            });
+        }
+        let declared = ProtectionUnitSpec::from_catalog_relation(catalog_pair, relation)?;
+        if unit_spec != declared {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "unit_spec disagrees with catalog relation privacyUnit domain or ordered key tuple",
+            });
+        }
+        if !policy.spec().identity_domains.is_empty()
+            && !policy.spec().identity_domains.contains(unit_spec.domain())
+        {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "catalog privacyUnit domain is not in policy identityDomains",
+            });
+        }
+        let policy_matches_declared = unit_spec.domain() == unit_name
+            || (unit_spec.key_fields().len() == 1 && unit_spec.key_fields()[0] == unit_name)
+            || unit_spec.key_fields().join(",") == unit_name;
+        if !policy_matches_declared {
+            return Err(UnitResolutionError::RestrictedAggregateNotConfigured {
+                detail: "catalog privacyUnit does not bind policy unitOfProtection",
             });
         }
         Ok(Self {
@@ -795,6 +909,7 @@ fn validate_non_empty(field: &'static str, value: &str) -> Result<(), UnitResolu
 struct UnitAccumulator {
     total_minor_units: i128,
     record_count: usize,
+    overflowed: bool,
 }
 
 struct ResolutionAccumulator {
@@ -805,7 +920,9 @@ struct ResolutionAccumulator {
     duplicate_unit_count: usize,
     duplicate_grain_count: usize,
     work_steps: u64,
+    bytes_used: usize,
     max_units: usize,
+    max_bytes: usize,
     max_work_steps: u64,
     preagg_allowed: bool,
 }
@@ -824,7 +941,9 @@ impl ResolutionAccumulator {
             duplicate_unit_count: 0,
             duplicate_grain_count: 0,
             work_steps: 0,
+            bytes_used: 0,
             max_units: request.limits.max_units,
+            max_bytes: request.limits.max_bytes,
             max_work_steps: request.limits.max_work_steps,
             preagg_allowed,
         }
@@ -842,6 +961,21 @@ impl ResolutionAccumulator {
             return false;
         }
         self.work_steps = next;
+        true
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        let next = self.bytes_used.saturating_add(bytes);
+        if next > self.max_bytes {
+            self.reasons
+                .insert(UnitResolutionReason::WorkBudgetExceeded {
+                    limit: "maxBytes",
+                    observed: u64::try_from(next).unwrap_or(u64::MAX),
+                    max: u64::try_from(self.max_bytes).unwrap_or(u64::MAX),
+                });
+            return false;
+        }
+        self.bytes_used = next;
         true
     }
 
@@ -887,8 +1021,22 @@ impl ResolutionAccumulator {
             return Ok(());
         }
 
+        let header_bytes = request
+            .cell_id
+            .len()
+            .saturating_add(request.cut_digest.len())
+            .saturating_add(request.measure_name.len())
+            .saturating_add(request.time_basis.len())
+            .saturating_add(request.unit_spec.domain().len());
+        if !self.charge_bytes(header_bytes) {
+            return Ok(());
+        }
+
         for record in &request.records {
             if !self.charge_work(1) {
+                break;
+            }
+            if !self.charge_bytes(estimate_record_bytes(record, &request.unit_spec)) {
                 break;
             }
             if let SourceFanout::KnownFanout { detail } = &record.source_fanout {
@@ -988,20 +1136,18 @@ impl ResolutionAccumulator {
                 self.duplicate_unit_count = self.duplicate_unit_count.saturating_add(1);
                 return;
             }
-            match entry
+            if let Some(sum) = entry
                 .total_minor_units
                 .checked_add(record.contribution_minor_units)
             {
-                Some(sum) => {
-                    entry.total_minor_units = sum;
-                    entry.record_count = entry.record_count.saturating_add(1);
-                }
-                None => {
-                    self.reasons
-                        .insert(UnitResolutionReason::ArithmeticOverflow {
-                            context: "per_unit_sum",
-                        });
-                }
+                entry.total_minor_units = sum;
+                entry.record_count = entry.record_count.saturating_add(1);
+            } else {
+                entry.overflowed = true;
+                self.reasons
+                    .insert(UnitResolutionReason::ArithmeticOverflow {
+                        context: "per_unit_sum",
+                    });
             }
         } else {
             self.units.insert(
@@ -1009,17 +1155,30 @@ impl ResolutionAccumulator {
                 UnitAccumulator {
                     total_minor_units: record.contribution_minor_units,
                     record_count: 1,
+                    overflowed: false,
                 },
             );
         }
     }
 
     fn check_bounds_threshold_and_total(&mut self, request: &CellResolutionRequest) -> i128 {
+        let hit_budget = self
+            .reasons
+            .iter()
+            .any(|r| matches!(r, UnitResolutionReason::WorkBudgetExceeded { .. }));
+        // In CertifiedPerUnitSum mode, unresolved records or budget stops leave per-unit
+        // sums incomplete (an unresolved record could change a unit's final sum), so only
+        // assert bounds violations when sums are complete and non-overflowed.
+        let totals_complete = !self.preagg_allowed || (self.unresolved_count == 0 && !hit_budget);
+
         let mut out_of_range = 0usize;
         let mut cell_total = 0i128;
         let mut total_overflowed = false;
         for entry in self.units.values() {
-            if !request.bounds.contains(entry.total_minor_units) {
+            if totals_complete
+                && !entry.overflowed
+                && !request.bounds.contains(entry.total_minor_units)
+            {
                 out_of_range = out_of_range.saturating_add(1);
             }
             if !total_overflowed {
@@ -1047,10 +1206,6 @@ impl ResolutionAccumulator {
         let distinct_u64 = u64::try_from(distinct).unwrap_or(u64::MAX);
         let max_possible_u64 =
             u64::try_from(distinct.saturating_add(self.unresolved_count)).unwrap_or(u64::MAX);
-        let hit_budget = self
-            .reasons
-            .iter()
-            .any(|r| matches!(r, UnitResolutionReason::WorkBudgetExceeded { .. }));
 
         // Emit Deny(InsufficientDistinctUnits) whenever the threshold is provably impossible
         // (either all records resolved and distinct < k, or even counting every unresolved
@@ -1115,6 +1270,35 @@ impl ResolutionAccumulator {
             map_digest,
         })
     }
+}
+
+fn estimate_record_bytes(record: &ContributionRecord, spec: &ProtectionUnitSpec) -> usize {
+    let mut bytes = record
+        .grain_id
+        .len()
+        .saturating_add(size_of::<i128>())
+        .saturating_add(spec.domain().len());
+    match &record.mapping {
+        UnitMapping::Resolved(map) => {
+            for (k, v) in map {
+                bytes = bytes.saturating_add(k.len());
+                match v {
+                    Some(UnitKeyValue::String(s)) => bytes = bytes.saturating_add(s.len()),
+                    Some(UnitKeyValue::ExactInt(_)) => {
+                        bytes = bytes.saturating_add(size_of::<i128>());
+                    }
+                    Some(UnitKeyValue::Bool(_)) | None => bytes = bytes.saturating_add(1),
+                }
+            }
+        }
+        UnitMapping::Unresolved { detail } => {
+            bytes = bytes.saturating_add(detail.len());
+        }
+    }
+    if let SourceFanout::KnownFanout { detail } = &record.source_fanout {
+        bytes = bytes.saturating_add(detail.len());
+    }
+    bytes
 }
 
 fn compute_contribution_map_digest(

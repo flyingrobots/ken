@@ -3047,3 +3047,432 @@ fn blind6_undeclared_ir_transformation_cannot_bypass_permitted_transformations()
         avg_dec.deny_reasons()
     );
 }
+
+/// Regression (CR-01): Multi-dataset batches with dotted dataset IDs and aliases must never
+/// collide in `entries` and overwrite a protected entry with a later public entry.
+#[test]
+fn cr01_batch_location_dot_collision_cannot_overwrite_protected_entry() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let cand_protected = CandidateQuerySpec {
+        dataset_id: "A".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "x.rows.col.y",
+                "severity_rank",
+                SemanticType::ExactInt,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let cand_public = CandidateQuerySpec {
+        dataset_id: "A.rows.col.x".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected("y", "display_name", SemanticType::String)],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let req = clinic_public_auth_request(&pair, &["display_name"]);
+    let dec = classifier
+        .evaluate_multi_dataset(
+            &pair,
+            &authorizer,
+            &req,
+            "pkg-collision",
+            &[cand_protected, cand_public],
+            &DisclosureContext::default(),
+        )
+        .expect("batch classifies");
+    assert_eq!(dec.verdict(), ReleaseVerdict::Deny);
+    assert_eq!(
+        dec.inventory().entries().len(),
+        2,
+        "both dataset entries must survive without collision"
+    );
+}
+
+/// Regression (CR-02): Attached surfaces must appear in `after_projection_graph().edges`.
+#[test]
+fn cr02_attached_surfaces_appear_in_after_projection_graph() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let cand = CandidateQuerySpec {
+        dataset_id: "ClinicAttachedGraph".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "explanations.row_0".to_owned(),
+            surface_kind: SurfaceKind::Explanation,
+            source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "diagnosis_code")]),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::new(),
+            association_label: None,
+            unclassified: false,
+        }],
+        stable_references: Vec::new(),
+    };
+    let req = clinic_public_auth_request(&pair, &["display_name"]);
+    let dec = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &req,
+            &cand,
+            &DisclosureContext::default(),
+        )
+        .expect("classifies");
+    assert!(
+        dec.inventory()
+            .after_projection_graph()
+            .edges
+            .iter()
+            .any(|edge| {
+                edge.from == "ClinicRoster.diagnosis_code"
+                    && edge.to == "explanations.row_0"
+                    && edge.channel == DependencyChannel::Lineage
+            }),
+        "attached surface edge must be present in after_projection_graph: {:?}",
+        dec.inventory().after_projection_graph().edges
+    );
+}
+
+/// Regression (CR-03): Authorization scope must bind to the candidate's scanned relations so
+/// a grant scoped to `WorkerDepartment` cannot authorize a query scanning `ClinicRoster`.
+#[test]
+fn cr03_relation_scope_mismatch_denied_even_when_field_name_allowed_in_other_scope() {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let mut spec = base_policy.to_spec();
+    // Grant `display_name` ONLY under scope `WorkerDepartment` (NOT `ClinicRoster`).
+    for grant in &mut spec.grants {
+        if grant.grant_id == "grant-hr-marginal-dept" {
+            grant.allowed_fields.insert("display_name".to_owned());
+        }
+    }
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(spec).expect("valid policy"))
+        .expect("registers");
+    let authorizer = ReleaseAuthorizer::new(registry);
+
+    let clinic_cand = CandidateQuerySpec {
+        dataset_id: "ClinicScopeMismatch".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let wrong_scope_req = hr_auth_request(
+        &pair,
+        "analyst.alice",
+        "WorkerDepartment",
+        &["display_name"],
+        &[],
+    );
+    let dec = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &wrong_scope_req,
+            &clinic_cand,
+            &DisclosureContext::default(),
+        )
+        .expect("classifies");
+    assert_eq!(
+        dec.verdict(),
+        ReleaseVerdict::Deny,
+        "grant scoped to WorkerDepartment must not allow scanning ClinicRoster"
+    );
+}
+
+/// Regression (CR-04): Transformations on columns dropped after a Filter/Sort/Limit must be
+/// preserved in `HiddenContext` and enforced against `permitted_transformations`.
+#[test]
+fn cr04_hidden_transformation_on_dropped_aggregate_enforces_permitted_transformations() {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let mut spec = base_policy.to_spec();
+    spec.permitted_transformations = BTreeSet::from([
+        "identity".to_owned(),
+        "rename".to_owned(),
+        "group_key".to_owned(),
+    ]);
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(spec).expect("valid policy"))
+        .expect("registers");
+    let authorizer = ReleaseAuthorizer::new(registry);
+
+    let cand = CandidateQuerySpec {
+        dataset_id: "ClinicHiddenAvgFilter".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(QueryNode::Filter {
+                input: Box::new(QueryNode::Group {
+                    input: Box::new(scan_node("ClinicRoster")),
+                    keys: vec![GroupKey {
+                        alias: "public_ward".to_owned(),
+                        expr: field_expr("public_ward", SemanticType::String),
+                    }],
+                    measures: vec![Measure {
+                        alias: "avg_visits".to_owned(),
+                        op: AggregateOp::Avg,
+                        expr: Some(field_expr("visit_count", SemanticType::ExactInt)),
+                        semantic_type: SemanticType::ExactRational,
+                    }],
+                }),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Gt,
+                    left: Box::new(Expr::AggregateRef {
+                        alias: "avg_visits".to_owned(),
+                        agg: AggregateOp::Avg,
+                        semantic_type: SemanticType::ExactRational,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::ExactInt("10".to_owned()),
+                    }),
+                },
+            }),
+            fields: vec![projected(
+                "public_ward",
+                "public_ward",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let mut req = clinic_public_auth_request(&pair, &["public_ward", "visit_count"]);
+    req.requested_transformations = BTreeSet::from(["identity".to_owned(), "group_key".to_owned()]);
+    let dec = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &req,
+            &cand,
+            &DisclosureContext::default(),
+        )
+        .expect("classifies");
+    assert_eq!(dec.verdict(), ReleaseVerdict::Deny);
+    assert!(
+        dec.deny_reasons().iter().any(|r| matches!(
+            r,
+            DisclosureReason::AuthorityReason(AuthReason::TransformationNotPermitted {
+                transformation
+            }) if transformation == "agg_avg"
+        )),
+        "dropped Avg column used in Filter must still trigger TransformationNotPermitted: {:?}",
+        dec.deny_reasons()
+    );
+}
+
+/// Regression (CR-05 & CR-06): Repeated cross-release quasi associations must merge
+/// `linked_datasets` (order-invariant), and quasi fields must be identified individually
+/// rather than tainting co-located public fields on the same surface.
+#[test]
+fn cr05_cr06_quasi_merges_linked_datasets_and_tracks_individual_quasi_fields() {
+    let (pair, _policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+
+    // CR-06: Surface combining public `department` + quasi `work_region` must NOT put `department`
+    // into exposed_quasi_fields or `assoc.quasi.*`.
+    let mixed_surface_cand = CandidateQuerySpec {
+        dataset_id: "WorkerDeptMixedSurface".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("WorkerDepartment")),
+            fields: vec![projected(
+                "worker_token",
+                "worker_token",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "explanations.dept_region".to_owned(),
+            surface_kind: SurfaceKind::Explanation,
+            source_fields: BTreeSet::from([
+                SourceFieldRef::new("WorkerDepartment", "department"),
+                SourceFieldRef::new("WorkerDepartment", "work_region"),
+            ]),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::new(),
+            association_label: None,
+            unclassified: false,
+        }],
+        stable_references: Vec::new(),
+    };
+    let mixed_inv = classifier
+        .classify_candidate(&pair, &mixed_surface_cand, &DisclosureContext::default())
+        .expect("mixed classifies");
+    let mixed_summary = PriorReleaseSummary::from_inventory("rel-mixed", &mixed_inv);
+    assert!(
+        mixed_summary
+            .exposed_quasi_fields
+            .contains(&SourceFieldRef::new("WorkerDepartment", "work_region"))
+    );
+    assert!(
+        !mixed_summary
+            .exposed_quasi_fields
+            .contains(&SourceFieldRef::new("WorkerDepartment", "department")),
+        "public field must not be classified as quasi in PriorReleaseSummary"
+    );
+
+    // CR-05: Candidate A linked to BOTH prior B and prior C with same quasi field set must
+    // preserve all 3 datasets in `linked_datasets`, independent of prior order.
+    let prior_comp = |ds: &str| PriorReleaseSummary {
+        release_id: format!("rel-{ds}"),
+        dataset_id: ds.to_owned(),
+        exposed_fields: BTreeSet::from([SourceFieldRef::new("WorkerCompensation", "hire_year")]),
+        exposed_quasi_fields: BTreeSet::from([SourceFieldRef::new(
+            "WorkerCompensation",
+            "hire_year",
+        )]),
+        exposed_domains: BTreeSet::from(["hr.worker/v1".to_owned()]),
+        stable_references: BTreeSet::from([StableReference {
+            kind: StableReferenceKind::Pseudonym,
+            domain: "hr.worker/v1".to_owned(),
+            label: "staff_ref".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::from([SourceFieldRef::new("WorkerCompensation", "staff_ref")]),
+        }]),
+    };
+    let inv_bc = classifier
+        .classify_candidate(
+            &pair,
+            &mixed_surface_cand,
+            &DisclosureContext {
+                prior_releases: vec![prior_comp("PriorB"), prior_comp("PriorC")],
+                ..DisclosureContext::default()
+            },
+        )
+        .expect("bc classifies");
+    let inv_cb = classifier
+        .classify_candidate(
+            &pair,
+            &mixed_surface_cand,
+            &DisclosureContext {
+                prior_releases: vec![prior_comp("PriorC"), prior_comp("PriorB")],
+                ..DisclosureContext::default()
+            },
+        )
+        .expect("cb classifies");
+    let expected_id = "assoc.quasi.WorkerCompensation.hire_year+WorkerDepartment.work_region";
+    let q_bc = inv_bc
+        .associations()
+        .get(expected_id)
+        .expect("canonical quasi assoc without public department");
+    let q_cb = inv_cb
+        .associations()
+        .get(expected_id)
+        .expect("canonical quasi assoc reversed");
+    assert_eq!(
+        q_bc.linked_datasets,
+        BTreeSet::from([
+            "PriorB".to_owned(),
+            "PriorC".to_owned(),
+            "WorkerDeptMixedSurface".to_owned(),
+        ])
+    );
+    assert_eq!(q_bc.linked_datasets, q_cb.linked_datasets);
+    assert_eq!(inv_bc.inventory_digest(), inv_cb.inventory_digest());
+}
+
+/// Regression (CR-07 & CR-08): A commitment (`RowHash`) sharing a domain with a surface-exposed
+/// token field (`BadgeDirectory.badge_alias` -> `hr.badge/v1`) must NOT suppress cross-release
+/// `SharedTokenLinkage` against a prior release holding a `Pseudonym` in `hr.badge/v1`.
+#[test]
+fn cr07_cr08_token_domain_preserved_alongside_same_domain_commitment_and_indexed() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+
+    let cand = CandidateQuerySpec {
+        dataset_id: "ClinicBadgeSurfacePlusRowHash".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "explanations.badge".to_owned(),
+            surface_kind: SurfaceKind::Explanation,
+            source_fields: BTreeSet::from([SourceFieldRef::new("BadgeDirectory", "badge_alias")]),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::new(),
+            association_label: None,
+            unclassified: false,
+        }],
+        stable_references: vec![StableReference {
+            kind: StableReferenceKind::RowHash,
+            domain: "hr.badge/v1".to_owned(),
+            label: "badge_row_hash".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::from([SourceFieldRef::new("BadgeDirectory", "badge_alias")]),
+        }],
+    };
+    let prior_badge = PriorReleaseSummary {
+        release_id: "rel-badge-prior".to_owned(),
+        dataset_id: "BadgeDirectory".to_owned(),
+        exposed_fields: BTreeSet::from([SourceFieldRef::new("BadgeDirectory", "badge_alias")]),
+        exposed_quasi_fields: BTreeSet::new(),
+        exposed_domains: BTreeSet::from(["hr.badge/v1".to_owned()]),
+        stable_references: BTreeSet::from([StableReference {
+            kind: StableReferenceKind::Pseudonym,
+            domain: "hr.badge/v1".to_owned(),
+            label: "badge_alias".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::from([SourceFieldRef::new("BadgeDirectory", "badge_alias")]),
+        }]),
+    };
+    let req = hr_auth_request(
+        &pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name"],
+        &[],
+    );
+    let dec = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &req,
+            &cand,
+            &DisclosureContext {
+                prior_releases: vec![prior_badge],
+                ..DisclosureContext::default()
+            },
+        )
+        .expect("classifies");
+    assert_eq!(dec.verdict(), ReleaseVerdict::Deny);
+    assert!(
+        dec.inventory().associations().values().any(|a| {
+            a.kind == AssociationKind::SharedTokenLinkage
+                && a.identity_domains.contains("hr.badge/v1")
+        }),
+        "RowHash in hr.badge/v1 must not suppress SharedTokenLinkage: {:?}",
+        dec.inventory().associations().keys().collect::<Vec<_>>()
+    );
+}

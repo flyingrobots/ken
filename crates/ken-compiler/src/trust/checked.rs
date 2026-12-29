@@ -557,6 +557,14 @@ pub fn verify_coverage_witness(
     request: &VerificationRequest<'_>,
     verifier: &dyn EvidenceVerifier,
 ) -> WitnessVerificationOutcome {
+    verify_coverage_witness_inner(request, verifier, false)
+}
+
+fn verify_coverage_witness_inner(
+    request: &VerificationRequest<'_>,
+    verifier: &dyn EvidenceVerifier,
+    manifest_segment_axis_verified: bool,
+) -> WitnessVerificationOutcome {
     let prepared = match prepare_verification(request) {
         Ok(p) => p,
         Err(reason) => {
@@ -583,6 +591,7 @@ pub fn verify_coverage_witness(
         &prepared.canonical_witness,
         request.expected,
         request.limits,
+        manifest_segment_axis_verified,
         &mut rejections,
     );
     check_trust_snapshot_binding(
@@ -751,6 +760,9 @@ pub fn verify_manifest_witness(
         gaps.push(WitnessGapReason::UnestablishedManifestClaim {
             claim_id: claim.claim_id.clone(),
         });
+        if claim.witness_digest.is_some() {
+            check_manifest_witness_digest(claim, witness, &mut rejections);
+        }
     } else {
         check_manifest_claim_binding(claim, witness, &mut rejections);
     }
@@ -762,7 +774,7 @@ pub fn verify_manifest_witness(
     }
 
     apply_manifest_gaps(
-        verify_coverage_witness(&request.witness_request, verifier),
+        verify_coverage_witness_inner(&request.witness_request, verifier, true),
         gaps,
     )
 }
@@ -783,7 +795,14 @@ fn check_manifest_claim_binding(
                 .to_owned(),
         });
     }
+    check_manifest_witness_digest(claim, witness, rejections);
+}
 
+fn check_manifest_witness_digest(
+    claim: &crate::evidence::CoverageClaim,
+    witness: &CoverageWitness,
+    rejections: &mut Vec<WitnessRejectionReason>,
+) {
     match witness_digest_hex(witness) {
         Ok(computed) => {
             if claim.witness_digest.as_deref() != Some(computed.as_str()) {
@@ -1047,6 +1066,7 @@ fn check_target_bindings(
     witness: &CoverageWitness,
     expected: &ExpectedWitnessBinding,
     limits: &EvidenceLimits,
+    manifest_segment_axis_verified: bool,
     rejections: &mut Vec<WitnessRejectionReason>,
 ) {
     if witness.layer != expected.layer {
@@ -1062,7 +1082,12 @@ fn check_target_bindings(
         rejections.push(WitnessRejectionReason::VerifierProfileMismatch);
     }
 
-    check_temporal_axis_binding(witness, expected.temporal_axis.as_ref(), rejections);
+    check_temporal_axis_binding(
+        witness,
+        expected.temporal_axis.as_ref(),
+        manifest_segment_axis_verified,
+        rejections,
+    );
 
     if let Some(expected_domain) = &expected.domain {
         let mut budget = SortWorkBudget::new(limits.max_sort_work);
@@ -1112,6 +1137,7 @@ fn check_target_bindings(
 fn check_temporal_axis_binding(
     witness: &CoverageWitness,
     expected_axis: Option<&TemporalAxis>,
+    manifest_segment_axis_verified: bool,
     rejections: &mut Vec<WitnessRejectionReason>,
 ) {
     match expected_axis {
@@ -1129,6 +1155,28 @@ fn check_temporal_axis_binding(
             if !witness.domain.intervals.is_empty() && !has_axis_interval {
                 rejections.push(WitnessRejectionReason::TemporalAxisMismatch {
                     detail: "witness interval field disagrees with expected temporal axis fieldId",
+                });
+                return;
+            }
+            let axis_bound_in_domain = has_axis_interval
+                || witness
+                    .domain
+                    .equalities
+                    .iter()
+                    .any(|eq| eq.field_id == axis.field_id)
+                || witness
+                    .domain
+                    .key_sets
+                    .iter()
+                    .any(|ks| ks.field_id == axis.field_id)
+                || witness
+                    .domain
+                    .null_constraints
+                    .iter()
+                    .any(|nc| nc.field_id == axis.field_id);
+            if !axis_bound_in_domain && !manifest_segment_axis_verified {
+                rejections.push(WitnessRejectionReason::TemporalAxisMismatch {
+                    detail: "witness domain does not bind expected temporal axis fieldId",
                 });
             }
         }

@@ -1661,5 +1661,146 @@ mod ken_f04_contract {
             );
             assert_eq!(unsorted.manifest_digest, sorted.manifest_digest);
         }
+
+        #[test]
+        fn cr17_cr18_cr20_field_currency_temporal_axis_and_resolver_version() {
+            let fixture = load_fixture();
+            let root = "/cut1";
+            let (fs, inputs) = mount_cut1(&fixture, root);
+            let inventory = pin_authoritative_inventory(
+                &fs,
+                &fixture.namespace,
+                &fixture.authority_id,
+                &inputs,
+            )
+            .expect("pin inventory");
+            let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture");
+
+            // CR-17: Invalid lowercase currency `"usd"` in TypedFieldRef must fail reconstruction.
+            let mut bad_currency_req =
+                ken_day_slice_request("seg-cr17", "wit-cr17", "2026-01-01", "2026-01-02");
+            bad_currency_req.segment_spec.fields[0].currency = Some("usd".to_owned());
+            assert!(
+                matches!(
+                    reconstruct_segment_coverage(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &bad_currency_req
+                    ),
+                    Err(CoverageError::InvalidSegmentSpec { .. })
+                ),
+                "lowercase currency must be rejected before returning Verified witness"
+            );
+
+            // CR-18: Changing temporal_axis on an identical equality-only domain must change content/witness digest.
+            let mut axis_req_a =
+                ken_day_slice_request("seg-cr18", "wit-cr18", "2026-01-01", "2026-01-02");
+            axis_req_a.segment_spec.temporal_axis = None;
+            axis_req_a.segment_spec.domain = PopulationDomain {
+                unrestricted: false,
+                equalities: vec![FieldEquality {
+                    field_id: "repo".to_owned(),
+                    value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+            };
+            let rec_axis_a =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &axis_req_a)
+                    .expect("axis a reconstructs");
+            let mut axis_req_b = axis_req_a;
+            axis_req_b.segment_spec.temporal_axis = Some(TemporalAxis {
+                field_id: "day".to_owned(),
+                temporal_role: TemporalRole::EventTime,
+            });
+            assert!(
+                matches!(
+                    verify_reconstructed_witness(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &axis_req_b,
+                        &rec_axis_a.witness,
+                    ),
+                    Err(CoverageError::StaleWitness { .. })
+                ),
+                "changing temporal_axis must invalidate prior witness digest"
+            );
+
+            // CR-20: Unsupported resolver_version `"ken.resolver/v2"` must be rejected.
+            let mut bad_resolver_req =
+                ken_day_slice_request("seg-cr20", "wit-cr20", "2026-01-01", "2026-01-02");
+            bad_resolver_req.subject_binding.resolver_version = "ken.resolver/v2".to_owned();
+            assert!(
+                matches!(
+                    reconstruct_segment_coverage(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &bad_resolver_req
+                    ),
+                    Err(CoverageError::InvalidSegmentSpec { .. })
+                ),
+                "unsupported resolver_version must be rejected"
+            );
+        }
+
+        #[test]
+        fn cr19_relation_discriminator_not_bypassed_by_declared_relation_field() {
+            // CR-19: Adding a `relation` field to `spec.fields` must NOT disable relation isolation.
+            let other_rel_row = b"{\"run\":\"r1\",\"seq\":1,\"fact_id\":\"f-other\",\"kind\":\"assert\",\"observed_at\":10,\"payload\":{\"relation\":\"other_rel\",\"id\":\"x\"}}\n";
+            let rel_fs = fs_with_files(&[("/rel/a.jsonl", other_rel_row)]);
+            let rel_inputs = vec![CaptureInput {
+                logical_name: "a.jsonl".to_owned(),
+                path: "/rel/a.jsonl".to_owned(),
+                source: CutFileSource::Receipt,
+            }];
+            let rel_inv =
+                pin_authoritative_inventory(&rel_fs, "ns-rel", "auth/v1", &rel_inputs).unwrap();
+            let rel_manifest = capture_manifest(&rel_fs, "ns-rel", &rel_inputs).unwrap();
+            let mut rel_req =
+                ken_day_slice_request("seg-cr19", "wit-cr19", "2026-01-01", "2026-01-02");
+            rel_req.segment_spec.relation = "target_rel".to_owned();
+            rel_req.segment_spec.grain = vec!["id".to_owned()];
+            rel_req.segment_spec.temporal_axis = None;
+            rel_req.segment_spec.domain = PopulationDomain {
+                unrestricted: true,
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+            };
+            rel_req.segment_spec.fields = vec![
+                TypedFieldRef {
+                    field_id: "id".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: None,
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "relation".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: None,
+                    currency: None,
+                    temporal_role: None,
+                },
+            ];
+            let reconstructed =
+                reconstruct_segment_coverage(&rel_fs, "/rel", &rel_inv, &rel_manifest, &rel_req)
+                    .expect("reconstructs cleanly");
+            assert!(
+                reconstructed.rows.is_empty(),
+                "row with relation=other_rel must never leak into target_rel: {:?}",
+                reconstructed.rows
+            );
+        }
     }
 }

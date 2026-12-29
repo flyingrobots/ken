@@ -210,6 +210,8 @@ impl PriorReleaseSummary {
     pub fn from_inventory(release_id: impl Into<String>, inventory: &DisclosureInventory) -> Self {
         let mut summary = summarize_candidate(
             inventory.dataset_id(),
+            None,
+            Some(&inventory.after_projection_graph().edges),
             inventory.entries(),
             inventory.stable_references(),
         );
@@ -433,6 +435,7 @@ struct HiddenContext {
     deps: BTreeMap<SourceFieldRef, BTreeSet<DependencyChannel>>,
     extra_roles: BTreeSet<EvidenceRole>,
     extra_domains: BTreeSet<String>,
+    extra_transformations: BTreeSet<String>,
     join_associations: Vec<AssociationRecord>,
     query_literals: Vec<QueryLiteralWitness>,
     has_deterministic_order: bool,
@@ -472,6 +475,7 @@ struct InventoryBuilder<'a> {
 }
 
 struct ClassifiedParts {
+    scanned_relations: BTreeSet<String>,
     entries: BTreeMap<String, FieldProvenance>,
     associations: BTreeMap<String, AssociationRecord>,
     stable_references: BTreeSet<StableReference>,
@@ -525,6 +529,7 @@ impl DisclosureClassifier {
         };
         linkage.detect_cross_release(
             &candidate.dataset_id,
+            catalog_pair,
             &parts.entries,
             &parts.stable_references,
         );
@@ -576,6 +581,7 @@ impl DisclosureClassifier {
         };
         linkage.detect_cross_release(
             &candidate.dataset_id,
+            catalog_pair,
             &parts.entries,
             &parts.stable_references,
         );
@@ -598,6 +604,7 @@ impl DisclosureClassifier {
             authorizer,
             resolved_policy,
             auth_request,
+            &parts.scanned_relations,
             inventory,
             &parts.hidden_channel_index,
             &budget,
@@ -640,7 +647,7 @@ impl DisclosureClassifier {
                 context,
                 &mut budget,
             )?;
-            merged.absorb(&candidate.dataset_id, parts);
+            merged.absorb(&candidate.dataset_id, catalog_pair, parts)?;
         }
 
         detect_intra_quasi_and_parent_refs(
@@ -681,6 +688,7 @@ impl DisclosureClassifier {
             authorizer,
             resolved_policy,
             auth_request,
+            &merged.scanned_relations,
             inventory,
             &merged.hidden_channel_index,
             &budget,
@@ -691,6 +699,7 @@ impl DisclosureClassifier {
 #[derive(Default)]
 struct BatchAccumulator {
     seen_ids: BTreeSet<String>,
+    scanned_relations: BTreeSet<String>,
     entries: BTreeMap<String, FieldProvenance>,
     associations: BTreeMap<String, AssociationRecord>,
     stable_refs: BTreeSet<StableReference>,
@@ -705,9 +714,18 @@ struct BatchAccumulator {
 }
 
 impl BatchAccumulator {
-    fn absorb(&mut self, dataset_id: &str, parts: ClassifiedParts) {
+    fn absorb(
+        &mut self,
+        dataset_id: &str,
+        catalog_pair: &CheckedCatalogPair,
+        parts: ClassifiedParts,
+    ) -> Result<(), InventoryError> {
+        let prefix = format!("dataset[{}:{dataset_id}]", dataset_id.len());
+        self.scanned_relations.extend(parts.scanned_relations);
         self.summaries.push(summarize_candidate(
             dataset_id,
+            Some(catalog_pair),
+            None,
             &parts.entries,
             &parts.stable_references,
         ));
@@ -715,12 +733,17 @@ impl BatchAccumulator {
             self.first_before_graph = parts.before_projection_graph;
         }
         for (loc, mut prov) in parts.entries {
-            let prefixed_loc = format!("{dataset_id}.{loc}");
+            let prefixed_loc = format!("{prefix}.{loc}");
+            if self.entries.contains_key(&prefixed_loc) {
+                return Err(InventoryError::DuplicateSurfaceLocation {
+                    location: prefixed_loc,
+                });
+            }
             prov.logical_location.clone_from(&prefixed_loc);
             self.entries.insert(prefixed_loc, prov);
         }
         for ((loc, src), channels) in parts.hidden_channel_index {
-            let prefixed_loc = format!("{dataset_id}.{loc}");
+            let prefixed_loc = format!("{prefix}.{loc}");
             self.hidden_channel_index
                 .entry((prefixed_loc, src))
                 .or_default()
@@ -732,10 +755,11 @@ impl BatchAccumulator {
         self.audits.extend(parts.simplification_audits);
         self.edges.extend(parts.after_projection_graph.edges);
         for vf in parts.after_projection_graph.visible_fields {
-            self.visible_fields.insert(format!("{dataset_id}.{vf}"));
+            self.visible_fields.insert(format!("{prefix}.{vf}"));
         }
         self.hidden_ctx_deps
             .extend(parts.after_projection_graph.hidden_context_dependencies);
+        Ok(())
     }
 }
 
@@ -795,6 +819,9 @@ fn classify_single_parts(
         group_stage_count: 0,
     };
 
+    let mut scanned_relations = BTreeSet::new();
+    collect_scanned_relations(&candidate.query.root, &mut scanned_relations);
+
     let (mut final_env, hidden_ctx) = run.walk_node(&candidate.query.root)?;
     for col in final_env.values_mut() {
         merge_hidden_context_into_column(col, &hidden_ctx);
@@ -819,10 +846,17 @@ fn classify_single_parts(
         &mut builder.associations,
     );
 
-    let after_projection_graph =
+    let mut after_projection_graph =
         build_graph_snapshot("after_projection", catalog_pair, &final_env, &hidden_ctx);
+    append_attached_surface_edges(
+        catalog_pair,
+        &builder.entries,
+        &builder.hidden_channel_index,
+        &mut after_projection_graph.edges,
+    );
 
     Ok(ClassifiedParts {
+        scanned_relations,
         entries: builder.entries,
         associations: builder.associations,
         stable_references: builder.stable_references,
@@ -929,7 +963,7 @@ impl<'a> InventoryBuilder<'a> {
                 output_alias: "presence_context".to_owned(),
                 logical_location: location,
                 surface_kind: SurfaceKind::RowField,
-                transformations: BTreeSet::new(),
+                transformations: hidden_ctx.extra_transformations.clone(),
                 value_dependencies: BTreeSet::new(),
                 hidden_dependencies,
                 channels,
@@ -1875,11 +1909,16 @@ impl PropagationRun<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal decision finalizer binds policy, scanned relations, inventory, and budget"
+)]
 fn finalize_decision(
     catalog_pair: &CheckedCatalogPair,
     authorizer: &ReleaseAuthorizer,
     resolved_policy: Option<&ReleasePolicy>,
     auth_request: &ReleaseAuthRequest,
+    scanned_relations: &BTreeSet<String>,
     inventory: DisclosureInventory,
     hidden_channel_index: &BTreeMap<(String, SourceFieldRef), BTreeSet<DependencyChannel>>,
     budget: &WorkBudget,
@@ -1921,6 +1960,7 @@ fn finalize_decision(
             });
     }
 
+    eval.check_scanned_relation_scopes(&effective_request, &authority_decision, scanned_relations);
     eval.check_dependencies(&inventory);
     eval.check_associations(&authority_decision, &inventory);
 
@@ -2170,6 +2210,78 @@ fn collect_effective_field_names(
 }
 
 impl DecisionEvalContext<'_> {
+    fn check_scanned_relation_scopes(
+        &mut self,
+        effective_request: &ReleaseAuthRequest,
+        authority_decision: &ReleaseAuthDecision,
+        scanned_relations: &BTreeSet<String>,
+    ) {
+        let Some(policy) = self.policy else {
+            return;
+        };
+        let spec = policy.spec();
+        for rel in scanned_relations {
+            if !spec.permitted_cut_scopes.contains(rel) {
+                self.deny_reasons.insert(DisclosureReason::AuthorityReason(
+                    AuthReason::ScopeNotPermitted { scope: rel.clone() },
+                ));
+            }
+        }
+        for grant in policy.grants() {
+            if grant.effect == GrantEffect::Deny
+                && grant.mode == effective_request.mode
+                && grant.principals.contains(&effective_request.principal)
+                && grant.audience == effective_request.audience
+                && grant.purpose == effective_request.purpose
+                && grant.destination == effective_request.destination
+                && grant.operations.contains(&effective_request.operation)
+                && grant.catalog_pair == effective_request.catalog_pair
+                && !grant.scopes.is_disjoint(scanned_relations)
+                && grant
+                    .effective_interval
+                    .contains(effective_request.evaluated_at_epoch_secs)
+            {
+                let has_scope_filter = !grant.allowed_fields.is_empty()
+                    || !grant.allowed_relationships.is_empty()
+                    || !grant.allowed_output_shapes.is_empty()
+                    || !grant.allowed_templates.is_empty();
+                let matches_filter = !has_scope_filter
+                    || !grant
+                        .allowed_fields
+                        .is_disjoint(&effective_request.requested_fields)
+                    || !grant
+                        .allowed_relationships
+                        .is_disjoint(&effective_request.requested_relationships)
+                    || grant
+                        .allowed_output_shapes
+                        .contains(&effective_request.output_shape)
+                    || grant
+                        .allowed_templates
+                        .contains(&effective_request.template);
+                if matches_filter {
+                    self.deny_reasons.insert(DisclosureReason::AuthorityReason(
+                        AuthReason::ExplicitGrantDeny {
+                            grant_id: grant.grant_id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        let matched_ids: BTreeSet<&str> = authority_decision
+            .matched_grant_ids()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let covered_by_matched_grant = policy.grants().iter().any(|g| {
+            matched_ids.contains(g.grant_id.as_str()) && scanned_relations.is_subset(&g.scopes)
+        });
+        if !scanned_relations.is_empty() && !covered_by_matched_grant {
+            self.deny_reasons.insert(DisclosureReason::AuthorityReason(
+                AuthReason::MissingExportGrant,
+            ));
+        }
+    }
+
     fn check_dependencies(&mut self, inventory: &DisclosureInventory) {
         for (loc, entry) in inventory.entries() {
             let mut emitted_forbidden = false;
@@ -2433,6 +2545,9 @@ fn merge_expr_into_hidden_ctx(
     }
     hidden_ctx.extra_roles.extend(state.extra_roles);
     hidden_ctx.extra_domains.extend(state.extra_domains);
+    hidden_ctx
+        .extra_transformations
+        .extend(state.transformations);
 }
 
 fn validate_catalog_field(
@@ -2477,6 +2592,54 @@ fn merge_hidden_context_into_column(col: &mut ColumnState, hidden_ctx: &HiddenCo
         .extend(hidden_ctx.extra_roles.iter().copied());
     col.extra_domains
         .extend(hidden_ctx.extra_domains.iter().cloned());
+    col.transformations
+        .extend(hidden_ctx.extra_transformations.iter().cloned());
+}
+
+fn collect_scanned_relations(node: &QueryNode, out: &mut BTreeSet<String>) {
+    match node {
+        QueryNode::Scan { relation } => {
+            out.insert(relation.name.clone());
+        }
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. }
+        | QueryNode::Group { input, .. }
+        | QueryNode::Project { input, .. } => collect_scanned_relations(input, out),
+    }
+}
+
+fn append_attached_surface_edges(
+    catalog_pair: &CheckedCatalogPair,
+    entries: &BTreeMap<String, FieldProvenance>,
+    hidden_channel_index: &BTreeMap<(String, SourceFieldRef), BTreeSet<DependencyChannel>>,
+    edges: &mut BTreeSet<DependencyEdge>,
+) {
+    for (loc, entry) in entries {
+        if matches!(
+            entry.surface_kind,
+            SurfaceKind::RowField | SurfaceKind::QueryLiteral
+        ) {
+            continue;
+        }
+        for src in &entry.hidden_dependencies {
+            let (roles, domain, _) = classify_source_field(catalog_pair, None, src);
+            let domains: BTreeSet<String> = domain.into_iter().collect();
+            let channels = hidden_channel_index
+                .get(&(loc.clone(), src.clone()))
+                .cloned()
+                .unwrap_or_else(|| BTreeSet::from([DependencyChannel::Lineage]));
+            for channel in channels {
+                edges.insert(DependencyEdge {
+                    from: src.canonical_id(),
+                    to: loc.clone(),
+                    channel,
+                    roles: roles.clone(),
+                    identity_domains: domains.clone(),
+                });
+            }
+        }
+    }
 }
 
 fn build_graph_snapshot(

@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::evidence::limits::{EvidenceLimits, SortWorkBudget};
-use crate::evidence::subject::{canonicalize_digest_set, validate_digest_hex, validate_identifier};
-use crate::evidence::{CoverageWitness, witness_digest_hex};
+use crate::evidence::subject::{
+    canonicalize_digest_set, canonicalize_domain, validate_digest_hex, validate_identifier,
+};
+use crate::evidence::{CompletenessKind, CoverageWitness, PopulationDomain, witness_digest_hex};
+use crate::ir::Layer;
 use crate::trust::error::TrustError;
 use crate::trust::snapshot::TrustedKey;
 
@@ -153,7 +156,7 @@ pub trait EvidenceVerifier {
 }
 
 /// Authoritative committed cut inventory entry registered with [`OfflineTrustVerifier`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AuthoritativeInventoryRecord {
     /// Lowercase 64-hex SHA-256 digest of the authoritative cut inventory.
     pub inventory_digest: String,
@@ -163,6 +166,14 @@ pub struct AuthoritativeInventoryRecord {
     pub namespace: String,
     /// Lowercase 64-hex SHA-256 native cut digest bound by this inventory.
     pub native_cut_digest: String,
+    /// Verified analytical layer covered by the reconstructed segments.
+    pub layer: Layer,
+    /// Verified catalog relation covered by the reconstructed segments.
+    pub relation: String,
+    /// Verified completeness claim kind established by the reconstructed segments.
+    pub claim_kind: CompletenessKind,
+    /// Verified population domain established by the reconstructed segments.
+    pub domain: PopulationDomain,
     /// Canonical set of committed prefix digests covered by this cut inventory.
     pub verified_prefix_digests: Vec<String>,
     /// Canonical set of resolved segment content digests produced from those prefixes.
@@ -181,7 +192,7 @@ struct RegisteredKey {
 #[derive(Default, Clone)]
 pub struct OfflineTrustVerifier {
     keys: BTreeMap<String, RegisteredKey>,
-    inventories: BTreeMap<(String, String, String), AuthoritativeInventoryRecord>,
+    inventories: BTreeMap<(String, String, String), Vec<AuthoritativeInventoryRecord>>,
 }
 
 impl std::fmt::Debug for OfflineTrustVerifier {
@@ -266,6 +277,8 @@ impl OfflineTrustVerifier {
         validate_identifier(&record.provider_kind, "inventory.providerKind", limits)?;
         validate_identifier(&record.namespace, "inventory.namespace", limits)?;
         validate_digest_hex(&record.native_cut_digest, "inventory.nativeCutDigest")?;
+        validate_identifier(&record.relation, "inventory.relation", limits)?;
+        let domain = canonicalize_domain(&record.domain, "inventory.domain", limits, &mut budget)?;
         let verified_prefix_digests = canonicalize_digest_set(
             &record.verified_prefix_digests,
             "prefixDigest",
@@ -287,17 +300,22 @@ impl OfflineTrustVerifier {
             record.namespace.clone(),
             record.native_cut_digest.clone(),
         );
-        self.inventories.insert(
-            key,
-            AuthoritativeInventoryRecord {
-                inventory_digest: record.inventory_digest,
-                provider_kind: record.provider_kind,
-                namespace: record.namespace,
-                native_cut_digest: record.native_cut_digest,
-                verified_prefix_digests,
-                resolved_segment_digests,
-            },
-        );
+        let normalized = AuthoritativeInventoryRecord {
+            inventory_digest: record.inventory_digest,
+            provider_kind: record.provider_kind,
+            namespace: record.namespace,
+            native_cut_digest: record.native_cut_digest,
+            layer: record.layer,
+            relation: record.relation,
+            claim_kind: record.claim_kind,
+            domain,
+            verified_prefix_digests,
+            resolved_segment_digests,
+        };
+        let entries = self.inventories.entry(key).or_default();
+        if !entries.contains(&normalized) {
+            entries.push(normalized);
+        }
         Ok(())
     }
 
@@ -472,80 +490,49 @@ impl EvidenceVerifier for OfflineTrustVerifier {
         ctx: &ReconstructionContext<'_>,
         proof: &ReconstructionProof,
     ) -> AdapterVerdict {
+        let limits = &EvidenceLimits::DEFAULT;
+        let mut budget = SortWorkBudget::new(limits.max_sort_work);
+
+        // Validate proof structure and self-consistency BEFORE checking offline inventory
+        // availability so independently malformed proofs always return Invalid (Rejected).
+        let (prefixes, segments, expected_receipt) =
+            match validate_reconstruction_proof(ctx, proof, limits, &mut budget) {
+                Ok(validated) => validated,
+                Err(detail) => return AdapterVerdict::Invalid { detail },
+            };
+
         let key = (
             ctx.witness.subject.provider_kind.clone(),
             ctx.witness.subject.namespace.clone(),
             ctx.witness.subject.native_cut_digest.clone(),
         );
-        let Some(inventory) = self.inventories.get(&key) else {
+        let Some(records) = self.inventories.get(&key) else {
             return AdapterVerdict::Unavailable {
                 detail: "authoritative cut inventory is not available offline".to_owned(),
             };
         };
-
-        let limits = &EvidenceLimits::DEFAULT;
-        let mut budget = SortWorkBudget::new(limits.max_sort_work);
-        let Ok(prefixes) = canonicalize_digest_set(
-            &proof.verified_prefix_digests,
-            "prefixDigest",
-            "verifiedPrefixDigests",
-            true,
-            limits.max_segments,
-            &mut budget,
-        ) else {
+        let Ok(witness_domain) =
+            canonicalize_domain(&ctx.witness.domain, "witness.domain", limits, &mut budget)
+        else {
             return AdapterVerdict::Invalid {
-                detail: "reconstruction proof has invalid prefix digests".to_owned(),
-            };
-        };
-        let Ok(segments) = canonicalize_digest_set(
-            &proof.resolved_segment_digests,
-            "segmentDigest",
-            "resolvedSegmentDigests",
-            true,
-            limits.max_segments,
-            &mut budget,
-        ) else {
-            return AdapterVerdict::Invalid {
-                detail: "reconstruction proof has invalid resolved segment digests".to_owned(),
+                detail: "witness domain failed canonicalization".to_owned(),
             };
         };
 
-        if proof.authoritative_inventory_digest != inventory.inventory_digest {
+        let matched = records.iter().any(|inv| {
+            inv.inventory_digest == proof.authoritative_inventory_digest
+                && inv.verified_prefix_digests == prefixes
+                && inv.resolved_segment_digests == segments
+                && inv.layer == ctx.witness.layer
+                && inv.relation == ctx.witness.relation
+                && inv.claim_kind == ctx.witness.claim_kind
+                && inv.domain == witness_domain
+        });
+        if !matched {
             return AdapterVerdict::Invalid {
-                detail: "authoritative inventory digest mismatch".to_owned(),
-            };
-        }
-        if prefixes != inventory.verified_prefix_digests {
-            return AdapterVerdict::Invalid {
-                detail: "verified prefix digests do not match authoritative inventory".to_owned(),
-            };
-        }
-        if segments != inventory.resolved_segment_digests
-            || segments != ctx.witness.covered_content_digests
-        {
-            return AdapterVerdict::Invalid {
-                detail: "resolved segment digests disagree with inventory or witness".to_owned(),
-            };
-        }
-
-        let Ok(expected_receipt) = reconstruction_receipt_digest(
-            ctx.witness_digest,
-            ctx.trust_snapshot_digest,
-            ctx.expected_audience,
-            &proof.authoritative_inventory_digest,
-            &prefixes,
-            &segments,
-        ) else {
-            return AdapterVerdict::Invalid {
-                detail: "failed to canonicalize reconstruction receipt".to_owned(),
-            };
-        };
-        if !constant_time_eq(
-            proof.reconstruction_receipt_digest.as_bytes(),
-            expected_receipt.as_bytes(),
-        ) {
-            return AdapterVerdict::Invalid {
-                detail: "reconstruction receipt digest mismatch".to_owned(),
+                detail:
+                    "candidate witness binding disagrees with registered authoritative reconstruction"
+                        .to_owned(),
             };
         }
 
@@ -553,6 +540,74 @@ impl EvidenceVerifier for OfflineTrustVerifier {
             proof_digest: expected_receipt,
         }
     }
+}
+
+fn validate_reconstruction_proof(
+    ctx: &ReconstructionContext<'_>,
+    proof: &ReconstructionProof,
+    limits: &EvidenceLimits,
+    budget: &mut SortWorkBudget,
+) -> Result<(Vec<String>, Vec<String>, String), String> {
+    if validate_digest_hex(
+        &proof.authoritative_inventory_digest,
+        "authoritativeInventoryDigest",
+    )
+    .is_err()
+    {
+        return Err("reconstruction proof has invalid authoritativeInventoryDigest".to_owned());
+    }
+    if validate_digest_hex(
+        &proof.reconstruction_receipt_digest,
+        "reconstructionReceiptDigest",
+    )
+    .is_err()
+    {
+        return Err("reconstruction proof has invalid reconstructionReceiptDigest".to_owned());
+    }
+    if validate_identifier(&proof.bound_audience, "boundAudience", limits).is_err() {
+        return Err("reconstruction proof has invalid boundAudience".to_owned());
+    }
+    let prefixes = canonicalize_digest_set(
+        &proof.verified_prefix_digests,
+        "prefixDigest",
+        "verifiedPrefixDigests",
+        true,
+        limits.max_segments,
+        budget,
+    )
+    .map_err(|_| "reconstruction proof has invalid prefix digests".to_owned())?;
+    let segments = canonicalize_digest_set(
+        &proof.resolved_segment_digests,
+        "segmentDigest",
+        "resolvedSegmentDigests",
+        true,
+        limits.max_segments,
+        budget,
+    )
+    .map_err(|_| "reconstruction proof has invalid resolved segment digests".to_owned())?;
+    if segments != ctx.witness.covered_content_digests {
+        return Err(
+            "resolved segment digests disagree with witness coveredContentDigests".to_owned(),
+        );
+    }
+
+    let expected_receipt = reconstruction_receipt_digest(
+        ctx.witness_digest,
+        ctx.trust_snapshot_digest,
+        ctx.expected_audience,
+        &proof.authoritative_inventory_digest,
+        &prefixes,
+        &segments,
+    )
+    .map_err(|_| "failed to canonicalize reconstruction receipt".to_owned())?;
+    if !constant_time_eq(
+        proof.reconstruction_receipt_digest.as_bytes(),
+        expected_receipt.as_bytes(),
+    ) {
+        return Err("reconstruction receipt digest mismatch".to_owned());
+    }
+
+    Ok((prefixes, segments, expected_receipt))
 }
 
 fn attestation_payload_digest(
