@@ -68,6 +68,7 @@ pub mod classifier;
 pub mod inventory;
 mod linkage;
 pub mod policy;
+pub mod residual_classes;
 pub mod unit_resolution;
 
 pub use authority::{
@@ -92,6 +93,11 @@ pub use policy::{
     GrantEffect, IntervalStatus, PolicyError, RELEASE_POLICY_DOMAIN, RELEASE_POLICY_VERSION,
     RELEASE_SUBJECT_DOMAIN, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
     RestrictedAggregateRules, parse_release_policy_bytes, parse_release_policy_json,
+};
+pub use residual_classes::{
+    KnownUnitDisclosure, ModeledCell, ModeledCellRole, RESIDUAL_PARTITION_DOMAIN,
+    ResidualClassError, ResidualClassOutcome, ResidualClassReason, ResidualClassReport,
+    ResidualClassRequest, ResidualClassSummary, evaluate_residual_classes,
 };
 pub use unit_resolution::{
     CONTRIBUTION_MAP_DOMAIN, CellResolutionRequest, CheckedCellContributions, ContributionRecord,
