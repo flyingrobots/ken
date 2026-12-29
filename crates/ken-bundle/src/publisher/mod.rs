@@ -68,6 +68,7 @@ pub mod classifier;
 pub mod inventory;
 mod linkage;
 pub mod policy;
+pub mod unit_resolution;
 
 pub use authority::{
     AuthReason, HistoryAvailability, OverlapResolution, PolicyRegistryError, PreStagingOutcome,
@@ -91,4 +92,10 @@ pub use policy::{
     GrantEffect, IntervalStatus, PolicyError, RELEASE_POLICY_DOMAIN, RELEASE_POLICY_VERSION,
     RELEASE_SUBJECT_DOMAIN, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
     RestrictedAggregateRules, parse_release_policy_bytes, parse_release_policy_json,
+};
+pub use unit_resolution::{
+    CONTRIBUTION_MAP_DOMAIN, CellResolutionRequest, CheckedCellContributions, ContributionRecord,
+    ExactContributionBounds, PreaggregationCertificate, PreaggregationMode, ProtectedUnitKey,
+    ProtectionUnitSpec, SourceFanout, UnitKeyValue, UnitMapping, UnitResolutionError,
+    UnitResolutionOutcome, UnitResolutionReason, resolve_cell_contributions,
 };
