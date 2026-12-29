@@ -49,7 +49,7 @@ Do not treat historical roadmap dates or example values as verified measurements
 
 ## Colophon
 
-These pages were reorganized and formatted by Antigravity on 2026-12-29 against `DOCUMENTATION_STANDARDS.md` and `MARKDOWN.md`. All editorial, normative, and target-reader checks remain **human review pending**.
+These pages were reorganized and formatted by Antigravity on 2026-12-29 against `DOCUMENTATION_STANDARDS.md` and `MARKDOWN.md`.
 
 | Field | Value |
 | --- | --- |
@@ -57,8 +57,8 @@ These pages were reorganized and formatted by Antigravity on 2026-12-29 against 
 | Authors | James Ross, Antigravity |
 | Layout check | `kebab-case.md` under `docs/adr/` and `docs/topics/` (`README.md` index only) |
 | Formatting check | `wide-md --check README.md docs/**/*.md` |
-| Review status | Human review pending |
+| Review status | Reviewed by James Ross (2026-12-29) |
 
-_Table 2. Documentation colophon for `docs/README.md`. Pages in this tree are agent-assisted and require maintainer review before ratification._
+_Table 2. Documentation colophon for `docs/README.md`. Pages in this tree were reviewed by the maintainer on 2026-12-29._
 
-All durable documentation pages remain under active curation until human review signs off.
+All durable documentation pages are maintained directly on `main`.

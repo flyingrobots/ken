@@ -29,4 +29,4 @@ Recorded reports cover only the stated fixture cuts and probes; live database pa
 
 ## Colophon
 
-This index page is agent-written (Antigravity, 2026-12-29) and is **human review pending**.
+This index page was created on 2026-12-29 and reviewed by James Ross.
