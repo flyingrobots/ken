@@ -39,6 +39,7 @@ pub mod admit;
 pub mod evidence;
 pub mod ir;
 pub mod sql;
+pub mod trust;
 pub mod typecheck;
 
 pub use admit::{
