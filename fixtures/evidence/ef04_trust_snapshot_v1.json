@@ -1,0 +1,88 @@
+{
+  "format": "ken.trust-snapshot/v1",
+  "snapshotId": "ef04-pinned-offline-trust-2026-v1",
+  "validFrom": "2026-01-01T00:00:00Z",
+  "validUntil": "2027-01-01T00:00:00Z",
+  "freshnessPolicy": "offlinePinned",
+  "requirePinnedSnapshotDigest": true,
+  "requireWitnessExpiry": true,
+  "authorities": [
+    {
+      "issuerId": "ken.local-adapter/v1",
+      "scope": {
+        "allowedAuthorityKinds": ["reconstructed"],
+        "allowedVerifierProfiles": ["ken.verifier/v1"],
+        "allowedProviders": ["parley-vous"],
+        "allowedNamespaces": ["flyingrobots/ken"],
+        "allowedAudiences": ["audience:internal-analytics"],
+        "allowedLayers": ["silver"],
+        "allowedRelations": ["gh_profile_repo_daily"],
+        "allowedClaimKinds": ["CompleteRange", "EmptyCompleteRange"],
+        "allowedScopeDigests": []
+      },
+      "pinnedKeys": [],
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validUntil": "2027-01-01T00:00:00Z",
+      "revoked": false
+    },
+    {
+      "issuerId": "ken.revoked-attester/v1",
+      "scope": {
+        "allowedAuthorityKinds": ["attested"],
+        "allowedVerifierProfiles": ["ken.verifier/v1"],
+        "allowedProviders": ["parley-vous"],
+        "allowedNamespaces": ["flyingrobots/ken"],
+        "allowedAudiences": ["audience:internal-analytics"],
+        "allowedLayers": ["silver"],
+        "allowedRelations": ["gh_profile_repo_daily"],
+        "allowedClaimKinds": ["CompleteRange"],
+        "allowedScopeDigests": []
+      },
+      "pinnedKeys": [
+        {
+          "keyId": "key-secondary-2026-01",
+          "algorithm": "ken-hmac-sha256/v1",
+          "keyDigest": "c2fa88d7d5ad4b6d47453ca5b3e05a4035ef1dc20bd1e8250f5cecdf53534bad",
+          "status": "active"
+        }
+      ],
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validUntil": "2027-01-01T00:00:00Z",
+      "revoked": true
+    },
+    {
+      "issuerId": "ken.trusted-attester/v1",
+      "scope": {
+        "allowedAuthorityKinds": ["attested"],
+        "allowedVerifierProfiles": ["ken.verifier/v1"],
+        "allowedProviders": ["parley-vous"],
+        "allowedNamespaces": ["flyingrobots/ken"],
+        "allowedAudiences": ["audience:internal-analytics"],
+        "allowedLayers": ["silver"],
+        "allowedRelations": ["gh_profile_repo_daily"],
+        "allowedClaimKinds": ["CompleteRange", "EmptyCompleteRange"],
+        "allowedScopeDigests": []
+      },
+      "pinnedKeys": [
+        {
+          "keyId": "key-attester-ed-2026-01",
+          "algorithm": "ken-hmac-sha256/v1",
+          "keyDigest": "1ec915b9c7fb5c64744c56fde78f8f9f89eba6a8e953cea6a109016697b1527e",
+          "status": "active"
+        },
+        {
+          "keyId": "key-attester-revoked-2025-12",
+          "algorithm": "ken-hmac-sha256/v1",
+          "keyDigest": "270dd31441a2aa95eb34b0b347d52491118a95c982807b09c0a67865bff86233",
+          "status": "revoked"
+        }
+      ],
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validUntil": "2027-01-01T00:00:00Z",
+      "revoked": false
+    }
+  ],
+  "revokedIssuers": ["ken.revoked-attester/v1"],
+  "revokedKeyIds": ["key-attester-revoked-2025-12"],
+  "snapshotDigest": "282bbdd5de02967dabe562b19b71017d8042780e9688636dc43791e7bf969801"
+}

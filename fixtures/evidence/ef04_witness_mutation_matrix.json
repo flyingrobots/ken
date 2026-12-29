@@ -1,0 +1,238 @@
+{
+  "probe": "EF04",
+  "issue": "flyingrobots/ken#87",
+  "description": "Independent binding and authority mutation matrix for F05 coverage witness verification",
+  "cases": [
+    {
+      "id": "EF04-M01",
+      "mutation": "baseline_attested_valid",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "established",
+      "expectedReasonCode": "OK_ATTESTED"
+    },
+    {
+      "id": "EF04-M02",
+      "mutation": "baseline_reconstructed_valid",
+      "authorityStatus": "trusted-reconstructed",
+      "expectedStatus": "established",
+      "expectedReasonCode": "OK_RECONSTRUCTED"
+    },
+    {
+      "id": "EF04-M03",
+      "mutation": "mutate_cut_digest",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M04",
+      "mutation": "mutate_provider_kind",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M05",
+      "mutation": "mutate_namespace",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M06",
+      "mutation": "mutate_resolver_version",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M07",
+      "mutation": "mutate_base_catalog_digest",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "CATALOG_PAIR_MISMATCH"
+    },
+    {
+      "id": "EF04-M08",
+      "mutation": "mutate_evidence_catalog_digest",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "CATALOG_PAIR_MISMATCH"
+    },
+    {
+      "id": "EF04-M09",
+      "mutation": "mutate_numeric_profile_id",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M10",
+      "mutation": "mutate_numeric_profile_digest",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M11",
+      "mutation": "mutate_execution_profile",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M12",
+      "mutation": "mutate_scope_digest",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SUBJECT_BINDING_MISMATCH"
+    },
+    {
+      "id": "EF04-M13",
+      "mutation": "mutate_audience",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "AUDIENCE_OR_SCOPE_MISMATCH"
+    },
+    {
+      "id": "EF04-M14",
+      "mutation": "mutate_temporal_axis_role",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "TEMPORAL_AXIS_MISMATCH"
+    },
+    {
+      "id": "EF04-M15",
+      "mutation": "mutate_temporal_axis_field",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "TEMPORAL_AXIS_MISMATCH"
+    },
+    {
+      "id": "EF04-M16",
+      "mutation": "mutate_verifier_profile",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "VERIFIER_PROFILE_MISMATCH"
+    },
+    {
+      "id": "EF04-M17",
+      "mutation": "mutate_layer",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "LAYER_MISMATCH"
+    },
+    {
+      "id": "EF04-M18",
+      "mutation": "mutate_relation",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "RELATION_MISMATCH"
+    },
+    {
+      "id": "EF04-M19",
+      "mutation": "mutate_claim_kind",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "CLAIM_KIND_MISMATCH"
+    },
+    {
+      "id": "EF04-M20",
+      "mutation": "mutate_covered_content",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "COVERAGE_CONTENT_MISMATCH"
+    },
+    {
+      "id": "EF04-M21",
+      "mutation": "mutate_trust_snapshot",
+      "authorityStatus": "trusted-attested",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "TRUST_SNAPSHOT_MISMATCH"
+    },
+    {
+      "id": "EF04-M22",
+      "mutation": "unknown_authority",
+      "authorityStatus": "unknown",
+      "expectedStatus": "requiresEvidence",
+      "expectedReasonCode": "UNKNOWN_AUTHORITY"
+    },
+    {
+      "id": "EF04-M23",
+      "mutation": "revoked_authority",
+      "authorityStatus": "revoked",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "AUTHORITY_REVOKED"
+    },
+    {
+      "id": "EF04-M24",
+      "mutation": "revoked_key",
+      "authorityStatus": "trusted-revoked-key",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "KEY_REVOKED"
+    },
+    {
+      "id": "EF04-M25",
+      "mutation": "embedded_self_signed_key",
+      "authorityStatus": "self-signed-embedded",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "SELF_AUTHORIZED_KEY_FORBIDDEN"
+    },
+    {
+      "id": "EF04-M26",
+      "mutation": "tampered_signature",
+      "authorityStatus": "trusted-invalid-sig",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "INVALID_ATTESTATION"
+    },
+    {
+      "id": "EF04-M27",
+      "mutation": "nonempty_verifier_name_only",
+      "authorityStatus": "unverified-declaration",
+      "expectedStatus": "requiresEvidence",
+      "expectedReasonCode": "MISSING_VERIFICATION_EVIDENCE"
+    },
+    {
+      "id": "EF04-M28",
+      "mutation": "witness_check_failed",
+      "authorityStatus": "trusted-failed-check",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "WITNESS_CHECK_FAILED"
+    },
+    {
+      "id": "EF04-M29",
+      "mutation": "witness_check_indeterminate",
+      "authorityStatus": "trusted-indeterminate",
+      "expectedStatus": "requiresEvidence",
+      "expectedReasonCode": "WITNESS_CHECK_INDETERMINATE"
+    },
+    {
+      "id": "EF04-M30",
+      "mutation": "witness_expired",
+      "authorityStatus": "trusted-expired-witness",
+      "expectedStatus": "requiresEvidence",
+      "expectedReasonCode": "WITNESS_EXPIRED"
+    },
+    {
+      "id": "EF04-M31",
+      "mutation": "trust_snapshot_stale",
+      "authorityStatus": "stale-snapshot",
+      "expectedStatus": "requiresEvidence",
+      "expectedReasonCode": "STALE_TRUST_SNAPSHOT"
+    },
+    {
+      "id": "EF04-M32",
+      "mutation": "live_revocation_unavailable",
+      "authorityStatus": "freshness-required-offline",
+      "expectedStatus": "requiresEvidence",
+      "expectedReasonCode": "FRESHNESS_UNAVAILABLE"
+    },
+    {
+      "id": "EF04-M33",
+      "mutation": "issuer_scope_namespace_exceeded",
+      "authorityStatus": "trusted-out-of-scope",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "ISSUER_SCOPE_VIOLATION"
+    }
+  ]
+}
