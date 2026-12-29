@@ -1,0 +1,683 @@
+{
+  "format": "ken.wesley-m03-vectors/v1",
+  "pinnedProducer": {
+    "crate": "wesley-ir@0.4.0",
+    "irVersion": "1.2.0",
+    "wesleyM02RegistryHash": "fa1cdc3ec20baeaf67464084b17082163af1f4e1a38729976a5966f594614f71",
+    "customerOrderIrSha256": "0d503449e77fcbedef62c072571c6983d3347f9ab390760482df99c27478736f",
+    "customerOrderSemanticIrSha256": "ccc20b77dc0f2899532c77cc8684a266d2c96499df56943918fb085ea90ed941"
+  },
+  "compositeKeyCase": {
+    "baseCatalog": {
+      "format": "wesley-data-catalog/v2",
+      "semanticProfile": "ken.semantic/v1",
+      "numericProfiles": [
+        "bunny.exact/v1",
+        "ken.binary64.finite/v1"
+      ],
+      "lawIds": [
+        "D01",
+        "D02",
+        "D03",
+        "D04",
+        "D05",
+        "D06",
+        "S01"
+      ],
+      "relations": [
+        {
+          "name": "Customer",
+          "layer": "silver",
+          "grain": [
+            "tenant_id",
+            "id"
+          ],
+          "fields": [
+            {
+              "id": "tenant_id",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "TenantId",
+                "unit": "id",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "id",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "CustomerId",
+                "unit": "id",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "region",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "RegionCode",
+                "unit": "code",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            }
+          ]
+        },
+        {
+          "name": "Order",
+          "layer": "silver",
+          "grain": [
+            "tenant_id",
+            "id"
+          ],
+          "fields": [
+            {
+              "id": "tenant_id",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "TenantId",
+                "unit": "id",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "id",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "OrderId",
+                "unit": "id",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "buyer_id",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "CustomerId",
+                "unit": "id",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "recipient_id",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "CustomerId",
+                "unit": "id",
+                "currency": null,
+                "temporalRole": null,
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "day",
+              "physicalType": "String",
+              "semanticType": {
+                "quantityKind": "CalendarDay",
+                "unit": "day",
+                "currency": null,
+                "temporalRole": "EVENT_TIME",
+                "law": "NON_ADDITIVE",
+                "additiveAcross": [],
+                "zeroDenominator": null
+              }
+            },
+            {
+              "id": "cents",
+              "physicalType": "Int64",
+              "semanticType": {
+                "quantityKind": "OrderAmountCents",
+                "unit": "cent",
+                "currency": "USD",
+                "temporalRole": null,
+                "law": "SUM",
+                "additiveAcross": [
+                  "tenant_id",
+                  "id"
+                ],
+                "zeroDenominator": null
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "baseCatalogDigest": "70e8dcac8dccec1af0f18fc812ab0669bacea53e783deef915fbb35d64926b67",
+    "wesleyIr": {
+      "version": "1.2.0",
+      "types": [
+        {
+          "name": "Customer",
+          "kind": "OBJECT",
+          "directives": {
+            "kenUnit": {
+              "domain": "multi.customer/v1",
+              "key": [
+                "tenant_id",
+                "id"
+              ]
+            }
+          },
+          "fields": [
+            {
+              "name": "tenant_id",
+              "type": {
+                "base": "ID",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "multi.tenant/v1",
+                  "roles": [
+                    "QUASI"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "base": "ID",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "multi.customer/v1",
+                  "roles": [
+                    "PSEUDONYMOUS"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "region",
+              "type": {
+                "base": "String",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "roles": [
+                    "QUASI"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "Order",
+          "kind": "OBJECT",
+          "directives": {
+            "kenUnit": {
+              "domain": "multi.customer/v1",
+              "key": [
+                "tenant_id",
+                "buyer_id"
+              ]
+            },
+            "kenLink": [
+              {
+                "name": "purchase",
+                "key": [
+                  "tenant_id",
+                  "buyer_id"
+                ],
+                "to": "Customer",
+                "target": [
+                  "tenant_id",
+                  "id"
+                ],
+                "cardinality": "MANY_TO_ONE",
+                "alignment": "SAME_CUT",
+                "roles": [
+                  "SENSITIVE"
+                ]
+              },
+              {
+                "name": "gift",
+                "key": [
+                  "tenant_id",
+                  "recipient_id"
+                ],
+                "to": "Customer",
+                "target": [
+                  "tenant_id",
+                  "id"
+                ],
+                "cardinality": "MANY_TO_ONE",
+                "alignment": "SAME_CUT",
+                "roles": [
+                  "SENSITIVE",
+                  "QUASI"
+                ]
+              }
+            ]
+          },
+          "fields": [
+            {
+              "name": "tenant_id",
+              "type": {
+                "base": "ID",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "multi.tenant/v1",
+                  "roles": [
+                    "QUASI"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "base": "ID",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "multi.order/v1",
+                  "roles": [
+                    "PSEUDONYMOUS"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "buyer_id",
+              "type": {
+                "base": "ID",
+                "nullable": true,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "multi.customer/v1",
+                  "roles": [
+                    "PSEUDONYMOUS"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "recipient_id",
+              "type": {
+                "base": "ID",
+                "nullable": true,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "multi.customer/v1",
+                  "roles": [
+                    "PSEUDONYMOUS"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "day",
+              "type": {
+                "base": "String",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "temporal": {
+                  "role": "EVENT_TIME"
+                },
+                "kenField": {
+                  "roles": [
+                    "QUASI"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "cents",
+              "type": {
+                "base": "Int",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "measure": {
+                  "kind": "OrderAmountCents",
+                  "unit": "cent",
+                  "additiveAcross": [
+                    "tenant_id",
+                    "id"
+                  ],
+                  "law": "SUM"
+                },
+                "kenField": {
+                  "roles": [
+                    "SENSITIVE"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "operationRoots": {}
+    },
+    "expectedCompanion": {
+      "format": "ken.evidence-catalog/v1",
+      "baseCatalogDigest": "70e8dcac8dccec1af0f18fc812ab0669bacea53e783deef915fbb35d64926b67",
+      "relations": {
+        "Customer": {
+          "privacyUnit": {
+            "domain": "multi.customer/v1",
+            "key": [
+              "tenant_id",
+              "id"
+            ]
+          },
+          "fields": {
+            "id": {
+              "nullable": false,
+              "domain": "multi.customer/v1",
+              "roles": [
+                "pseudonymous"
+              ]
+            },
+            "region": {
+              "nullable": false,
+              "domain": null,
+              "roles": [
+                "quasi"
+              ]
+            },
+            "tenant_id": {
+              "nullable": false,
+              "domain": "multi.tenant/v1",
+              "roles": [
+                "quasi"
+              ]
+            }
+          }
+        },
+        "Order": {
+          "privacyUnit": {
+            "domain": "multi.customer/v1",
+            "key": [
+              "tenant_id",
+              "buyer_id"
+            ]
+          },
+          "fields": {
+            "buyer_id": {
+              "nullable": true,
+              "domain": "multi.customer/v1",
+              "roles": [
+                "pseudonymous"
+              ]
+            },
+            "cents": {
+              "nullable": false,
+              "domain": null,
+              "roles": [
+                "sensitive"
+              ]
+            },
+            "day": {
+              "nullable": false,
+              "domain": null,
+              "roles": [
+                "quasi"
+              ]
+            },
+            "id": {
+              "nullable": false,
+              "domain": "multi.order/v1",
+              "roles": [
+                "pseudonymous"
+              ]
+            },
+            "recipient_id": {
+              "nullable": true,
+              "domain": "multi.customer/v1",
+              "roles": [
+                "pseudonymous"
+              ]
+            },
+            "tenant_id": {
+              "nullable": false,
+              "domain": "multi.tenant/v1",
+              "roles": [
+                "quasi"
+              ]
+            }
+          }
+        }
+      },
+      "relationships": {
+        "gift": {
+          "from": {
+            "relation": "Order",
+            "key": [
+              "tenant_id",
+              "recipient_id"
+            ]
+          },
+          "to": {
+            "relation": "Customer",
+            "key": [
+              "tenant_id",
+              "id"
+            ]
+          },
+          "cardinality": "MANY_TO_ONE",
+          "alignment": "SAME_CUT",
+          "roles": [
+            "quasi",
+            "sensitive"
+          ]
+        },
+        "purchase": {
+          "from": {
+            "relation": "Order",
+            "key": [
+              "tenant_id",
+              "buyer_id"
+            ]
+          },
+          "to": {
+            "relation": "Customer",
+            "key": [
+              "tenant_id",
+              "id"
+            ]
+          },
+          "cardinality": "MANY_TO_ONE",
+          "alignment": "SAME_CUT",
+          "roles": [
+            "sensitive"
+          ]
+        }
+      }
+    },
+    "expectedCompanionDigest": "0b9aa6e06fa205f20eba60e5ff27ae5ab2f18511e81a1d1270811d8a4e05e98a"
+  },
+  "omittedAnnotationsCase": {
+    "baseCatalogDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+    "wesleyIr": {
+      "version": "1.2.0",
+      "types": [
+        {
+          "name": "Customer",
+          "kind": "OBJECT",
+          "directives": {},
+          "fields": [
+            {
+              "name": "id",
+              "type": {
+                "base": "ID",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "storeA.customer/v1",
+                  "roles": [
+                    "PSEUDONYMOUS"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "region",
+              "type": {
+                "base": "String",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {}
+            }
+          ]
+        },
+        {
+          "name": "Order",
+          "kind": "OBJECT",
+          "directives": {
+            "kenUnit": {
+              "domain": "storeA.customer/v1",
+              "key": [
+                "buyer"
+              ]
+            }
+          },
+          "fields": [
+            {
+              "name": "id",
+              "type": {
+                "base": "ID",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {}
+            },
+            {
+              "name": "buyer",
+              "type": {
+                "base": "ID",
+                "nullable": true,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "domain": "storeA.customer/v1"
+                }
+              }
+            },
+            {
+              "name": "cents",
+              "type": {
+                "base": "Int",
+                "nullable": false,
+                "isList": false
+              },
+              "directives": {
+                "kenField": {
+                  "roles": null
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "operationRoots": {}
+    },
+    "expectedCompanion": {
+      "format": "ken.evidence-catalog/v1",
+      "baseCatalogDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+      "relations": {
+        "Customer": {
+          "privacyUnit": null,
+          "fields": {
+            "id": {
+              "nullable": false,
+              "domain": "storeA.customer/v1",
+              "roles": [
+                "pseudonymous"
+              ]
+            },
+            "region": {
+              "nullable": false,
+              "domain": null,
+              "roles": [
+                "unknown"
+              ]
+            }
+          }
+        },
+        "Order": {
+          "privacyUnit": {
+            "domain": "storeA.customer/v1",
+            "key": [
+              "buyer"
+            ]
+          },
+          "fields": {
+            "buyer": {
+              "nullable": true,
+              "domain": "storeA.customer/v1",
+              "roles": [
+                "unknown"
+              ]
+            },
+            "cents": {
+              "nullable": false,
+              "domain": null,
+              "roles": [
+                "unknown"
+              ]
+            },
+            "id": {
+              "nullable": false,
+              "domain": null,
+              "roles": [
+                "unknown"
+              ]
+            }
+          }
+        }
+      },
+      "relationships": {}
+    },
+    "expectedCompanionDigest": "5b61652d335508d7faba54655a6d2e722eb24c4bd3e11ffbef7e7bc3bcc48c37"
+  }
+}
