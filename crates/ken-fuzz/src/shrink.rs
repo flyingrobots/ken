@@ -63,6 +63,12 @@ pub enum ShrinkError {
     /// Exact integer helper failed.
     #[error("exact arithmetic error: {0}")]
     Exact(#[from] ExactError),
+    /// Seeded fixture unexpectedly failed to trigger its target mutation.
+    #[error("seeded fixture for mutation {mutation:?} did not trigger a divergence")]
+    UncaughtFixture {
+        /// Mutation whose seeded fixture did not diverge.
+        mutation: ExecutorMutation,
+    },
 }
 
 /// Outcome of comparing the reference executor against a seeded faulty mutation.
@@ -229,11 +235,8 @@ pub fn reproduce_counterexample(evidence: &ShrinkEvidence) -> Result<bool, Shrin
 ///
 /// # Errors
 ///
-/// Returns [`ShrinkError`] on execution failure.
-///
-/// # Panics
-///
-/// Panics if a seeded fixture unexpectedly fails to trigger its corresponding mutation.
+/// Returns [`ShrinkError`] on execution failure or [`ShrinkError::UncaughtFixture`] if a
+/// seeded fixture fails to trigger its corresponding mutation.
 pub fn run_f2b_mutation_suite(
     seed: u64,
     max_iterations: usize,
@@ -244,7 +247,7 @@ pub fn run_f2b_mutation_suite(
         let rows = fixture_for_mutation(seed, mutation)?;
         let evidence =
             shrink_counterexample(seed, &rows, mutation, max_iterations, candidate_digest)?
-                .expect("seeded fixture must trigger its target mutation");
+                .ok_or(ShrinkError::UncaughtFixture { mutation })?;
         results.push(evidence);
     }
     Ok(results)
