@@ -1,0 +1,352 @@
+{
+  "description": "Synthetic DC04 / U04 residual membership class cases using invented identifiers only.",
+  "cases": [
+    {
+      "id": "lower_bound_forced_zeros_denied",
+      "description": "RFC 12 section 4 and issue #109 golden: k=5, bounds [0, 50], totals of 100 over 10 units and 100 over first 5 force the remaining 5 units to 0.",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "order_amount_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 5,
+      "minMinorUnits": "0",
+      "maxMinorUnits": "50",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.dc04.all10",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" },
+            { "unit": "buyer.syn-06", "contribution": "0" },
+            { "unit": "buyer.syn-07", "contribution": "0" },
+            { "unit": "buyer.syn-08", "contribution": "0" },
+            { "unit": "buyer.syn-09", "contribution": "0" },
+            { "unit": "buyer.syn-10", "contribution": "0" }
+          ]
+        },
+        {
+          "cellId": "cell.dc04.first5",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" }
+          ]
+        }
+      ],
+      "expectedOutcome": "deny",
+      "expectedReasonKind": "class_at_lower_bound"
+    },
+    {
+      "id": "upper_bound_mirror_forced_max_denied",
+      "description": "Issue #109 upper-bound mirror: k=5, bounds [0, 50], totals of 350 over 10 units and 100 over first 5 force the remaining 5 units to 50.",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "order_amount_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 5,
+      "minMinorUnits": "0",
+      "maxMinorUnits": "50",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.dc04.all10",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" },
+            { "unit": "buyer.syn-06", "contribution": "50" },
+            { "unit": "buyer.syn-07", "contribution": "50" },
+            { "unit": "buyer.syn-08", "contribution": "50" },
+            { "unit": "buyer.syn-09", "contribution": "50" },
+            { "unit": "buyer.syn-10", "contribution": "50" }
+          ]
+        },
+        {
+          "cellId": "cell.dc04.first5",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" }
+          ]
+        }
+      ],
+      "expectedOutcome": "deny",
+      "expectedReasonKind": "class_at_upper_bound"
+    },
+    {
+      "id": "interior_replacement_with_30_passes",
+      "description": "Issue #109 interior replacement: replacing the last five values with 30 gives two 5-unit classes with totals 100 and 150, strictly inside (0, 250).",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "order_amount_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 5,
+      "minMinorUnits": "0",
+      "maxMinorUnits": "50",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.dc04.all10",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" },
+            { "unit": "buyer.syn-06", "contribution": "30" },
+            { "unit": "buyer.syn-07", "contribution": "30" },
+            { "unit": "buyer.syn-08", "contribution": "30" },
+            { "unit": "buyer.syn-09", "contribution": "30" },
+            { "unit": "buyer.syn-10", "contribution": "30" }
+          ]
+        },
+        {
+          "cellId": "cell.dc04.first5",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" }
+          ]
+        }
+      ],
+      "expectedOutcome": "passed",
+      "expectedClassCount": 2,
+      "expectedResidualUnits": 10
+    },
+    {
+      "id": "rfc12_worked_trace_abc_singleton_denied",
+      "description": "RFC 12 section 4 worked trace: A=267 (11 units), B=100 (1..5), C=150 (6..10) isolate unit 11 in a singleton class.",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "order_amount_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 5,
+      "minMinorUnits": "0",
+      "maxMinorUnits": "50",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.trace.a",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" },
+            { "unit": "buyer.syn-06", "contribution": "30" },
+            { "unit": "buyer.syn-07", "contribution": "30" },
+            { "unit": "buyer.syn-08", "contribution": "30" },
+            { "unit": "buyer.syn-09", "contribution": "30" },
+            { "unit": "buyer.syn-10", "contribution": "30" },
+            { "unit": "buyer.syn-11", "contribution": "17" }
+          ]
+        },
+        {
+          "cellId": "cell.trace.b",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" }
+          ]
+        },
+        {
+          "cellId": "cell.trace.c",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-06", "contribution": "30" },
+            { "unit": "buyer.syn-07", "contribution": "30" },
+            { "unit": "buyer.syn-08", "contribution": "30" },
+            { "unit": "buyer.syn-09", "contribution": "30" },
+            { "unit": "buyer.syn-10", "contribution": "30" }
+          ]
+        }
+      ],
+      "expectedOutcome": "deny",
+      "expectedReasonKind": "class_below_minimum_units"
+    },
+    {
+      "id": "known_unit_removal_shrinks_output_cell_and_class_denied",
+      "description": "Removing one already-known unit from a 5-unit candidate cell leaves 4 residual units (< k=5).",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "order_amount_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 5,
+      "minMinorUnits": "0",
+      "maxMinorUnits": "50",
+      "knownUnits": [
+        { "unit": "buyer.syn-01", "contribution": "20" }
+      ],
+      "cells": [
+        {
+          "cellId": "cell.dc04.all10",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" },
+            { "unit": "buyer.syn-06", "contribution": "30" },
+            { "unit": "buyer.syn-07", "contribution": "30" },
+            { "unit": "buyer.syn-08", "contribution": "30" },
+            { "unit": "buyer.syn-09", "contribution": "30" },
+            { "unit": "buyer.syn-10", "contribution": "30" }
+          ]
+        },
+        {
+          "cellId": "cell.dc04.first5",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "20" },
+            { "unit": "buyer.syn-02", "contribution": "20" },
+            { "unit": "buyer.syn-03", "contribution": "20" },
+            { "unit": "buyer.syn-04", "contribution": "20" },
+            { "unit": "buyer.syn-05", "contribution": "20" }
+          ]
+        }
+      ],
+      "expectedOutcome": "deny",
+      "expectedReasonKind": "undersized_output_cell"
+    },
+    {
+      "id": "negative_bounds_lower_extremum_denied",
+      "description": "Negative common bounds [-50, -10], k=3: both displayed totals (-225 and -75) are strictly interior, yet the residual class of 3 units totals -150 = 3 * -50.",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "net_adjustment_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 3,
+      "minMinorUnits": "-50",
+      "maxMinorUnits": "-10",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.neg.all6",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "-25" },
+            { "unit": "buyer.syn-02", "contribution": "-25" },
+            { "unit": "buyer.syn-03", "contribution": "-25" },
+            { "unit": "buyer.syn-04", "contribution": "-50" },
+            { "unit": "buyer.syn-05", "contribution": "-50" },
+            { "unit": "buyer.syn-06", "contribution": "-50" }
+          ]
+        },
+        {
+          "cellId": "cell.neg.first3",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "-25" },
+            { "unit": "buyer.syn-02", "contribution": "-25" },
+            { "unit": "buyer.syn-03", "contribution": "-25" }
+          ]
+        }
+      ],
+      "expectedOutcome": "deny",
+      "expectedReasonKind": "class_at_lower_bound"
+    },
+    {
+      "id": "negative_bounds_interior_passes",
+      "description": "Negative common bounds [-50, -10], k=3: both residual classes are strictly interior (-75 and -90 inside (-150, -30)).",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "net_adjustment_cents",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 3,
+      "minMinorUnits": "-50",
+      "maxMinorUnits": "-10",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.neg.all6",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "-25" },
+            { "unit": "buyer.syn-02", "contribution": "-25" },
+            { "unit": "buyer.syn-03", "contribution": "-25" },
+            { "unit": "buyer.syn-04", "contribution": "-30" },
+            { "unit": "buyer.syn-05", "contribution": "-30" },
+            { "unit": "buyer.syn-06", "contribution": "-30" }
+          ]
+        },
+        {
+          "cellId": "cell.neg.first3",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "-25" },
+            { "unit": "buyer.syn-02", "contribution": "-25" },
+            { "unit": "buyer.syn-03", "contribution": "-25" }
+          ]
+        }
+      ],
+      "expectedOutcome": "passed",
+      "expectedClassCount": 2,
+      "expectedResidualUnits": 6
+    },
+    {
+      "id": "above_js_safe_int_bounds_upper_extremum_denied",
+      "description": "Exact i128 bounds above 2^53 - 1: k=2, [9007199254740993, 9007199254741003], both displayed totals are interior while the residual pair is forced to the upper bound.",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "measureName": "ledger_minor_units",
+      "timeBasis": "EVENT_TIME",
+      "unitDomain": "domain.buyer.synthetic",
+      "unitKeyFields": ["buyer_id"],
+      "minDistinctUnits": 2,
+      "minMinorUnits": "9007199254740993",
+      "maxMinorUnits": "9007199254741003",
+      "knownUnits": [],
+      "cells": [
+        {
+          "cellId": "cell.big.all4",
+          "role": "prior_release",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "9007199254740998" },
+            { "unit": "buyer.syn-02", "contribution": "9007199254740998" },
+            { "unit": "buyer.syn-03", "contribution": "9007199254741003" },
+            { "unit": "buyer.syn-04", "contribution": "9007199254741003" }
+          ]
+        },
+        {
+          "cellId": "cell.big.first2",
+          "role": "candidate",
+          "units": [
+            { "unit": "buyer.syn-01", "contribution": "9007199254740998" },
+            { "unit": "buyer.syn-02", "contribution": "9007199254740998" }
+          ]
+        }
+      ],
+      "expectedOutcome": "deny",
+      "expectedReasonKind": "class_at_upper_bound"
+    }
+  ]
+}
