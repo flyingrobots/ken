@@ -36,6 +36,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod admit;
+pub mod domain;
 pub mod evidence;
 pub mod footprint;
 pub mod ir;
@@ -47,6 +48,12 @@ pub mod typecheck;
 pub use admit::{
     AdmissionError, AdmissionOutcome, AdmittedPlan, Obligation, ObligationEvidence, ObligationKind,
     ObligationStatus, admit_query, run_if_admitted,
+};
+pub use domain::{
+    AxisDomain, AxisSpec, DemandCell, DemandSatisfiability, DischargeRefusal, DischargeVerdict,
+    DomainBudget, DomainError, DomainNormalization, ResidualPredicate, ScanDemand, SliceSpec,
+    WideningEvent, WideningReason, check_slice_discharge, solve_demand_from_json,
+    solve_query_demand,
 };
 pub use footprint::{
     FootprintAnalysis, FootprintError, FootprintLimits, FootprintRequest, LocatedPredicate,
