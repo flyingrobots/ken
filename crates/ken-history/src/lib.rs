@@ -1,5 +1,6 @@
 //! Committed Parley-vous cut manifest capture, verification, deterministic scanning,
-//! conflict detection, and relocation-invariant cut hashing (`G2B-1`, `G2B-2`: `L01`–`L06`).
+//! conflict detection, relocation-invariant cut hashing, and cut-bound resolution replay
+//! (`G2B-1`–`G2B-3`: `L01`–`L06`, `E01`–`E07`).
 //!
 //! Uses the published `parley-vous-core` crate from crates.io (no sibling path/git
 //! dependencies) for path normalisation, location discovery, line splitting, line
@@ -8,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod manifest;
+pub mod resolve;
 pub mod scan;
 
 pub use manifest::{
@@ -15,6 +17,11 @@ pub use manifest::{
     CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, VerifiedCut, VerifiedCutEntry,
     capture_manifest, capture_manifest_from_located, parse_manifest_json, serialize_manifest_jcs,
     verify_manifest,
+};
+pub use resolve::{
+    Assertion, AssertionId, AssertionKind, ResolutionDisposition, ResolutionEvidence,
+    ResolveError, ResolvedCut, SilverRow, parse_assertion, resolve_assertions,
+    resolve_verified_cut,
 };
 pub use scan::{
     CUT_IDENTITY_DOMAIN, ScanError, ScannedCut, ScannedRecord, compute_cut_identity,
