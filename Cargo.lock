@@ -133,6 +133,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ken-cli"
+version = "0.1.0"
+dependencies = [
+ "ken-canon",
+ "ken-delta",
+ "ken-exec",
+ "ken-numeric",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ken-compiler"
 version = "0.1.0"
 dependencies = [
