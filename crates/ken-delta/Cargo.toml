@@ -13,8 +13,6 @@ workspace = true
 [dependencies]
 ken-canon = { path = "../ken-canon" }
 ken-exec = { path = "../ken-exec" }
+ken-numeric = { path = "../ken-numeric" }
 serde_json = "1.0"
 thiserror = "2.0"
-
-[dev-dependencies]
-ken-numeric = { path = "../ken-numeric" }

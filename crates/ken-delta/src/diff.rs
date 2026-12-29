@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::{CanonError, domain_digest_hex};
 use ken_exec::{DerivationReceipt, Row, Value};
+use ken_numeric::ExactError;
 use serde_json::json;
 use thiserror::Error;
 
@@ -71,6 +72,29 @@ pub enum DeltaError {
         side: &'static str,
         /// Canonical grain key string.
         grain_key: String,
+    },
+    /// Exact arithmetic or budget error during reconciliation.
+    #[error("exact arithmetic error: {0}")]
+    Exact(#[from] ExactError),
+    /// A required group or measure field was absent from a row.
+    #[error("missing field {field_id:?} on {side} side")]
+    MissingField {
+        /// Side where the field was missing.
+        side: &'static str,
+        /// Missing field identifier.
+        field_id: String,
+    },
+    /// Unexpected runtime type encountered during additive reconciliation.
+    #[error("additive reconciliation type mismatch: {detail}")]
+    TypeMismatch {
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Sum of signed contributions failed to equal `after - before`.
+    #[error("reconciliation mismatch for group {group_key:?}")]
+    ReconciliationFailed {
+        /// Group whose contributions failed to reconcile.
+        group_key: String,
     },
     /// Canonical JCS digesting failed.
     #[error("canonical delta encoding failed: {0}")]
@@ -290,7 +314,7 @@ pub fn explain_silver_delta(
     })
 }
 
-fn index_by_grain<'a>(
+pub(crate) fn index_by_grain<'a>(
     side: &'static str,
     rows: &'a [Row],
     grain_fields: &[&str],
@@ -326,7 +350,7 @@ fn index_by_grain<'a>(
     Ok(map)
 }
 
-fn format_grain_value(val: &Value) -> String {
+pub(crate) fn format_grain_value(val: &Value) -> String {
     match val {
         Value::Null => "null".to_owned(),
         Value::Bool(b) => b.to_string(),
