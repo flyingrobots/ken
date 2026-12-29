@@ -5,20 +5,21 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Check, lint, test, and docs
+  fmt:
+    name: Format
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -28,24 +29,142 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
-          components: clippy, rustfmt
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
+  clippy:
+    name: Clippy (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (all targets)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      - name: Run Clippy panic-free hygiene (libs and bins)
+        run: >-
+          cargo clippy --workspace --lib --bins --all-features --locked --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+          -D clippy::todo
+          -D clippy::unimplemented
+
+  test-debug:
+    name: Tests (debug, Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Run tests (debug)
-        run: cargo test --workspace --all-features --locked
+        run: >-
+          .github/scripts/cargo-test-summary.sh
+          "Tests (debug, Linux)"
+          cargo test --workspace --all-features --locked
+
+  test-release:
+    name: Tests (release, Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Run tests (release)
-        run: cargo test --workspace --all-features --release --locked
+        run: >-
+          .github/scripts/cargo-test-summary.sh
+          "Tests (release, Linux)"
+          cargo test --workspace --all-features --release --locked
 
-      - name: Build documentation
+  features-msrv:
+    name: Features & MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Install effective workspace MSRV toolchain (1.100.0)
+        # Cargo.toml declares rust-version = "1.88", but locked dependency
+        # parley-vous-core@0.4.0 requires rustc 1.100. Verify the lowest
+        # toolchain supported by the full workspace dependency graph.
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: features-msrv
+
+      - name: Check workspace with --no-default-features (pinned 1.100.1)
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: |
+          rustc --version
+          cargo check --workspace --no-default-features --locked
+
+      - name: Check workspace on effective MSRV (1.100.0)
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+        run: |
+          rustc --version
+          cargo check --workspace --all-targets --locked
+
+  docs:
+    name: Docs (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build public documentation
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
+
+      - name: Build documentation with private items
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --document-private-items --locked
