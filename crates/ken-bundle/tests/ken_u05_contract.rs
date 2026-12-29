@@ -1,0 +1,1646 @@
+//! Contract tests for `U05` — publisher overlap index, prior release history query,
+//! and versioned protected snapshot descriptor (`RFC 12` §5, `DC06`).
+//!
+//! Structured into `ken_u05_contract::golden` and `ken_u05_contract::boundary` so
+//! `cargo test --test ken_u05_contract`, `cargo test ken_u05_contract::golden`, and
+//! `cargo test ken_u05_contract::boundary` execute the exact acceptance probes.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_u05_contract {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::fs;
+    use std::path::PathBuf;
+
+    use ken_bundle::publisher::{
+        AnalysisLimits, AudienceRecord, DomainWatermark, ExposureKind, ExternalImportApproval,
+        ExternalImportScope, HistoryAvailability, HistoryQueryRequest, HistoryResolutionOutcome,
+        HistoryResolutionReason, HistoryWatermarkCheck, LedgerPartition, OverlapEdge, OverlapIndex,
+        OverlapIndexSpec, OverlapResolution, PartitionRestoreState, PriorExposureRecord,
+        PriorReleaseSummary, ProtectedHistoryLedger, PublicReleaseStatus, RELEASE_BLOCKED_CODE,
+        ReleaseMode, ReleaseVerdict, SeparationEvidence, SnapshotFreshness, StalenessReason,
+        WitnessAvailability, parse_release_policy_json, resolve_history_snapshot,
+    };
+    use serde::Deserialize;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("repo root")
+            .to_path_buf()
+    }
+
+    fn default_limits() -> AnalysisLimits {
+        AnalysisLimits {
+            max_units: 10_000,
+            max_cells: 1_024,
+            max_bytes: 16_777_216,
+            max_work_steps: 100_000,
+        }
+    }
+
+    fn verified(id: &str) -> SeparationEvidence {
+        SeparationEvidence::VerifiedDisjoint {
+            attestation_id: format!("att.{id}"),
+            attested_by: "ken.policy-owner.synthetic/v1".to_owned(),
+        }
+    }
+
+    fn make_audience(
+        id: &str,
+        aliases: &[&str],
+        domains: &[&str],
+        collusion_groups: &[&str],
+        separation: SeparationEvidence,
+    ) -> AudienceRecord {
+        AudienceRecord {
+            audience_id: id.to_owned(),
+            aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+            composition_domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+            collusion_groups: collusion_groups.iter().map(|s| (*s).to_owned()).collect(),
+            policy_namespaces: BTreeSet::from([format!("ns.{id}")]),
+            separation,
+        }
+    }
+
+    struct ExposureSpec<'a> {
+        id: &'a str,
+        domain: &'a str,
+        sequence: u64,
+        audience: &'a str,
+        policy_id: &'a str,
+        policy_revision: u64,
+        mode: ReleaseMode,
+        kind: ExposureKind,
+    }
+
+    fn build_exposure(spec: ExposureSpec<'_>) -> PriorExposureRecord {
+        let witness = match &spec.kind {
+            ExposureKind::RestrictedAggregate { .. } => WitnessAvailability::Present {
+                witness_digest: format!("{:064x}", spec.sequence),
+            },
+            _ => WitnessAvailability::NotRequired,
+        };
+        PriorExposureRecord {
+            exposure_id: spec.id.to_owned(),
+            domain_id: spec.domain.to_owned(),
+            sequence: spec.sequence,
+            decision_id: format!("dec.{}", spec.id),
+            audience_id: spec.audience.to_owned(),
+            policy_id: spec.policy_id.to_owned(),
+            policy_revision: spec.policy_revision,
+            mode: spec.mode,
+            kind: spec.kind,
+            artifact_name: format!("{}.html", spec.id),
+            byte_digest: format!("{:064x}", spec.sequence + 100),
+            witness,
+            release_summary: None,
+        }
+    }
+
+    fn restricted_exposure(
+        id: &str,
+        domain: &str,
+        sequence: u64,
+        audience: &str,
+    ) -> PriorExposureRecord {
+        build_exposure(ExposureSpec {
+            id,
+            domain,
+            sequence,
+            audience,
+            policy_id: "pol.synthetic",
+            policy_revision: 1,
+            mode: ReleaseMode::RestrictedAggregate,
+            kind: ExposureKind::RestrictedAggregate {
+                membership_witness_id: format!("wit.{id}"),
+            },
+        })
+    }
+
+    fn public_exposure(
+        id: &str,
+        domain: &str,
+        sequence: u64,
+        audience: &str,
+    ) -> PriorExposureRecord {
+        build_exposure(ExposureSpec {
+            id,
+            domain,
+            sequence,
+            audience,
+            policy_id: "pol.synthetic",
+            policy_revision: 1,
+            mode: ReleaseMode::PublicMaterial,
+            kind: ExposureKind::PublicDisclosure,
+        })
+    }
+
+    fn query_for(target: &str, domain: &str) -> HistoryQueryRequest {
+        HistoryQueryRequest {
+            target_audience: target.to_owned(),
+            policy_id: "pol.synthetic".to_owned(),
+            policy_revision: 2,
+            candidate_composition_domain: domain.to_owned(),
+            candidate_artifact_name: "candidate-new.html".to_owned(),
+            limits: default_limits(),
+            watermark_check: HistoryWatermarkCheck::LedgerOnly,
+        }
+    }
+
+    fn reason_kind(reason: &HistoryResolutionReason) -> &'static str {
+        match reason {
+            HistoryResolutionReason::UnknownAudience { .. } => "unknown_audience",
+            HistoryResolutionReason::InsufficientSeparationEvidence { .. } => {
+                "insufficient_separation_evidence"
+            }
+            HistoryResolutionReason::AmbiguousAudienceOverlap { .. } => {
+                "ambiguous_audience_overlap"
+            }
+            HistoryResolutionReason::AmbiguousOverlapEdge { .. } => "ambiguous_overlap_edge",
+            HistoryResolutionReason::UnindexedExposureAudience { .. } => {
+                "unindexed_exposure_audience"
+            }
+            HistoryResolutionReason::MissingLedgerPartition { .. } => "missing_ledger_partition",
+            HistoryResolutionReason::IncompleteRestore { .. } => "incomplete_restore",
+            HistoryResolutionReason::HistoryUnavailable { .. } => "history_unavailable",
+            HistoryResolutionReason::UnexplainedHistoryDrop { .. } => "unexplained_history_drop",
+            HistoryResolutionReason::WatermarkHistoryDivergence { .. } => {
+                "watermark_history_divergence"
+            }
+            HistoryResolutionReason::ExposureSequenceGap { .. } => "exposure_sequence_gap",
+            HistoryResolutionReason::CorruptedDomainHead { .. } => "corrupted_domain_head",
+            HistoryResolutionReason::MissingExposureWitness { .. } => "missing_exposure_witness",
+            HistoryResolutionReason::UnverifiedExternalImport { .. } => {
+                "unverified_external_import"
+            }
+            HistoryResolutionReason::OverlapGenerationRegression { .. } => {
+                "overlap_generation_regression"
+            }
+            HistoryResolutionReason::AnalysisBudgetExhausted { .. } => "analysis_budget_exhausted",
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureFile {
+        cases: Vec<FixtureCase>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureCase {
+        id: String,
+        overlap_generation: u64,
+        public_domains: BTreeSet<String>,
+        audiences: Vec<AudienceRecord>,
+        edges: Vec<OverlapEdge>,
+        partitions: Vec<FixturePartition>,
+        query: FixtureQuery,
+        expected_outcome: String,
+        expected_reason_kind: Option<String>,
+        expected_resolved_audiences: Option<BTreeSet<String>>,
+        expected_exposure_ids: Option<BTreeSet<String>>,
+        expected_excluded_exposure_ids: Option<BTreeSet<String>>,
+        expected_applicable_domains: Option<BTreeSet<String>>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixturePartition {
+        domain_id: String,
+        restore_state: PartitionRestoreState,
+        exposures: Vec<FixtureExposure>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureExposure {
+        exposure_id: String,
+        sequence: u64,
+        decision_id: String,
+        audience_id: String,
+        policy_id: String,
+        policy_revision: u64,
+        mode: ReleaseMode,
+        kind: ExposureKind,
+        artifact_name: String,
+        byte_digest: String,
+        witness: WitnessAvailability,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureQuery {
+        target_audience: String,
+        policy_id: String,
+        policy_revision: u64,
+        candidate_composition_domain: String,
+        candidate_artifact_name: String,
+    }
+
+    fn load_fixture_cases() -> Vec<FixtureCase> {
+        let path = repo_root().join("fixtures/publisher/dc06_overlap_history_cases.json");
+        let raw = fs::read_to_string(&path).expect("read dc06 fixture");
+        let parsed: FixtureFile = serde_json::from_str(&raw).expect("parse dc06 fixture");
+        parsed.cases
+    }
+
+    fn build_from_fixture(
+        case: &FixtureCase,
+    ) -> (OverlapIndex, ProtectedHistoryLedger, HistoryQueryRequest) {
+        let index = OverlapIndex::from_spec(OverlapIndexSpec {
+            generation: case.overlap_generation,
+            public_domains: case.public_domains.clone(),
+            audiences: case.audiences.clone(),
+            edges: case.edges.clone(),
+        })
+        .expect("valid fixture overlap index");
+
+        let mut ledger = ProtectedHistoryLedger::new();
+        for fp in &case.partitions {
+            let mut partition =
+                LedgerPartition::empty(&fp.domain_id).expect("valid empty partition");
+            for fe in &fp.exposures {
+                let record = PriorExposureRecord {
+                    exposure_id: fe.exposure_id.clone(),
+                    domain_id: fp.domain_id.clone(),
+                    sequence: fe.sequence,
+                    decision_id: fe.decision_id.clone(),
+                    audience_id: fe.audience_id.clone(),
+                    policy_id: fe.policy_id.clone(),
+                    policy_revision: fe.policy_revision,
+                    mode: fe.mode,
+                    kind: fe.kind.clone(),
+                    artifact_name: fe.artifact_name.clone(),
+                    byte_digest: fe.byte_digest.clone(),
+                    witness: fe.witness.clone(),
+                    release_summary: None,
+                };
+                partition.append(record).expect("append fixture exposure");
+            }
+            if fp.restore_state != PartitionRestoreState::Complete {
+                partition.set_restore_state(fp.restore_state.clone());
+            }
+            ledger
+                .insert_partition(partition)
+                .expect("insert partition");
+        }
+
+        let req = HistoryQueryRequest {
+            target_audience: case.query.target_audience.clone(),
+            policy_id: case.query.policy_id.clone(),
+            policy_revision: case.query.policy_revision,
+            candidate_composition_domain: case.query.candidate_composition_domain.clone(),
+            candidate_artifact_name: case.query.candidate_artifact_name.clone(),
+            limits: default_limits(),
+            watermark_check: HistoryWatermarkCheck::LedgerOnly,
+        };
+        (index, ledger, req)
+    }
+
+    fn build_oracle_adjacency(
+        public_domains: &BTreeSet<String>,
+        audiences: &[AudienceRecord],
+        edges: &[OverlapEdge],
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for rec in audiences {
+            adj.entry(rec.audience_id.clone()).or_default();
+            for alias in &rec.aliases {
+                adj.entry(rec.audience_id.clone())
+                    .or_default()
+                    .insert(alias.clone());
+                adj.entry(alias.clone())
+                    .or_default()
+                    .insert(rec.audience_id.clone());
+            }
+        }
+        for a in audiences {
+            let a_priv: BTreeSet<&String> = a
+                .composition_domains
+                .iter()
+                .filter(|d| !public_domains.contains(*d))
+                .collect();
+            for b in audiences {
+                if a.audience_id == b.audience_id {
+                    continue;
+                }
+                let shared_collusion = !a.collusion_groups.is_disjoint(&b.collusion_groups);
+                let shared_domain = b
+                    .composition_domains
+                    .iter()
+                    .any(|d| !public_domains.contains(d) && a_priv.contains(d));
+                if shared_collusion || shared_domain {
+                    adj.entry(a.audience_id.clone())
+                        .or_default()
+                        .insert(b.audience_id.clone());
+                    adj.entry(b.audience_id.clone())
+                        .or_default()
+                        .insert(a.audience_id.clone());
+                }
+            }
+        }
+        for edge in edges {
+            match edge {
+                OverlapEdge::Alias {
+                    from_audience,
+                    to_audience,
+                } => {
+                    adj.entry(from_audience.clone())
+                        .or_default()
+                        .insert(to_audience.clone());
+                    adj.entry(to_audience.clone())
+                        .or_default()
+                        .insert(from_audience.clone());
+                }
+                OverlapEdge::Collusion {
+                    audience_a,
+                    audience_b,
+                    ..
+                } => {
+                    adj.entry(audience_a.clone())
+                        .or_default()
+                        .insert(audience_b.clone());
+                    adj.entry(audience_b.clone())
+                        .or_default()
+                        .insert(audience_a.clone());
+                }
+                OverlapEdge::Forwarding {
+                    from_audience,
+                    to_audience,
+                } => {
+                    adj.entry(to_audience.clone())
+                        .or_default()
+                        .insert(from_audience.clone());
+                }
+                OverlapEdge::Ambiguous { .. } => {}
+            }
+        }
+        adj
+    }
+
+    /// Independent direct-scan reference oracle for verifying overlap closure and
+    /// exposure inclusion over synthetic histories.
+    fn independent_direct_scan(
+        public_domains: &BTreeSet<String>,
+        audiences: &[AudienceRecord],
+        edges: &[OverlapEdge],
+        all_exposures: &[PriorExposureRecord],
+        target_audience: &str,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let adj = build_oracle_adjacency(public_domains, audiences, edges);
+        let mut closure = BTreeSet::from([target_audience.to_owned()]);
+        let mut queue = VecDeque::from([target_audience.to_owned()]);
+        while let Some(curr) = queue.pop_front() {
+            if let Some(neighbors) = adj.get(&curr) {
+                for next in neighbors {
+                    if closure.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        let visible_ids = all_exposures
+            .iter()
+            .filter(|exp| match &exp.kind {
+                ExposureKind::PublicDisclosure => true,
+                ExposureKind::FullDisclosure | ExposureKind::RestrictedAggregate { .. } => {
+                    closure.contains(&exp.audience_id)
+                }
+                ExposureKind::ExternalImport { scope, .. } => match scope {
+                    ExternalImportScope::GlobalPublic => true,
+                    ExternalImportScope::Audiences { audiences } => {
+                        closure.contains(&exp.audience_id) || !audiences.is_disjoint(&closure)
+                    }
+                },
+            })
+            .map(|e| e.exposure_id.clone())
+            .collect();
+        (closure, visible_ids)
+    }
+
+    fn hr_baseline_fixture() -> (OverlapIndex, ProtectedHistoryLedger, HistoryQueryRequest) {
+        let index = OverlapIndex::from_spec(OverlapIndexSpec {
+            generation: 3,
+            public_domains: BTreeSet::from(["domain.public".to_owned()]),
+            audiences: vec![make_audience(
+                "aud.hr.v2",
+                &["aud.hr.v1"],
+                &["comp.hr.v1", "comp.hr.v2"],
+                &[],
+                verified("hr"),
+            )],
+            edges: vec![],
+        })
+        .unwrap();
+
+        let mut ledger = ProtectedHistoryLedger::new();
+        ledger
+            .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+            .unwrap();
+        let mut p_v1 = LedgerPartition::empty("comp.hr.v1").unwrap();
+        p_v1.append(restricted_exposure(
+            "exp.hr.1",
+            "comp.hr.v1",
+            1,
+            "aud.hr.v1",
+        ))
+        .unwrap();
+        p_v1.append(restricted_exposure(
+            "exp.hr.2",
+            "comp.hr.v1",
+            2,
+            "aud.hr.v1",
+        ))
+        .unwrap();
+        ledger.insert_partition(p_v1).unwrap();
+        ledger
+            .insert_partition(LedgerPartition::empty("comp.hr.v2").unwrap())
+            .unwrap();
+
+        (index, ledger, query_for("aud.hr.v2", "comp.hr.v2"))
+    }
+
+    mod golden {
+        use super::*;
+
+        /// Acceptance (`ken_u05_contract::golden`): A renamed audience still sees its prior
+        /// public and restricted releases in the private analysis set.
+        #[test]
+        fn renamed_audience_sees_prior_public_and_restricted_releases() {
+            let cases = load_fixture_cases();
+            let case = cases
+                .iter()
+                .find(|c| {
+                    c.id == "renamed_audience_sees_prior_public_and_restricted_and_new_policy_revision"
+                })
+                .expect("golden renamed audience fixture");
+            let (index, ledger, req) = build_from_fixture(case);
+
+            let outcome =
+                resolve_history_snapshot(&index, &ledger, &req).expect("history query succeeds");
+            assert_eq!(outcome.overlap_resolution(), OverlapResolution::Resolved);
+            assert_eq!(
+                outcome.history_availability(),
+                HistoryAvailability::Available
+            );
+
+            let HistoryResolutionOutcome::Resolved(snapshot) = outcome else {
+                panic!("expected resolved snapshot, got {outcome:?}");
+            };
+            let desc = snapshot.descriptor();
+            assert_eq!(desc.overlap_index_generation(), 2);
+            assert_eq!(desc.overlap_index_digest(), index.index_digest());
+            assert_eq!(
+                desc.resolved_audiences(),
+                case.expected_resolved_audiences.as_ref().unwrap()
+            );
+            assert_eq!(
+                desc.included_exposure_ids(),
+                case.expected_exposure_ids.as_ref().unwrap()
+            );
+            let actual_domains: BTreeSet<String> =
+                desc.applicable_domain_heads().keys().cloned().collect();
+            assert_eq!(
+                &actual_domains,
+                case.expected_applicable_domains.as_ref().unwrap()
+            );
+            for excluded in case.expected_excluded_exposure_ids.as_ref().unwrap() {
+                assert!(!desc.included_exposure_ids().contains(excluded));
+            }
+            assert_eq!(snapshot.public_exposures().len(), 1);
+            assert_eq!(snapshot.restricted_exposures().len(), 1);
+            assert_eq!(snapshot.external_import_exposures().len(), 1);
+
+            let matrix = snapshot.redacted_domain_matrix();
+            assert_eq!(matrix.snapshot_digest, desc.snapshot_digest());
+            assert_eq!(matrix.overlap_index_generation, 2);
+            assert_eq!(matrix.resolved_audience_count, 3);
+            assert_eq!(matrix.excluded_disjoint_audience_count, 1);
+            assert_eq!(matrix.domain_rows.len(), 3);
+        }
+
+        /// Test plan Golden: Compare multi-hop alias closure, collusion, and directed
+        /// forwarding against an independent direct history scan.
+        #[test]
+        fn alias_collusion_and_forwarding_closure_matches_direct_history_scan() {
+            let public_domains = BTreeSet::from(["domain.public".to_owned()]);
+            let audiences = vec![
+                make_audience(
+                    "aud.a",
+                    &["aud.a.old"],
+                    &["comp.a"],
+                    &["grp.exec"],
+                    verified("a"),
+                ),
+                make_audience(
+                    "aud.b",
+                    &["aud.b.legacy"],
+                    &["comp.b"],
+                    &["grp.exec"],
+                    verified("b"),
+                ),
+                make_audience("aud.ops", &[], &["comp.ops"], &["grp.ops"], verified("ops")),
+                make_audience(
+                    "aud.disjoint",
+                    &[],
+                    &["comp.disjoint"],
+                    &["grp.disjoint"],
+                    verified("disjoint"),
+                ),
+            ];
+            let edges = vec![
+                OverlapEdge::Alias {
+                    from_audience: "aud.a.ancient".to_owned(),
+                    to_audience: "aud.a.old".to_owned(),
+                },
+                OverlapEdge::Forwarding {
+                    from_audience: "aud.ops".to_owned(),
+                    to_audience: "aud.b.legacy".to_owned(),
+                },
+            ];
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 4,
+                public_domains: public_domains.clone(),
+                audiences: audiences.clone(),
+                edges: edges.clone(),
+            })
+            .unwrap();
+
+            let all_exposures = vec![
+                public_exposure("exp.pub", "domain.public", 1, "aud.disjoint"),
+                restricted_exposure("exp.a.ancient", "comp.a", 1, "aud.a.ancient"),
+                build_exposure(ExposureSpec {
+                    id: "exp.b.full",
+                    domain: "comp.b",
+                    sequence: 1,
+                    audience: "aud.b",
+                    policy_id: "pol.b",
+                    policy_revision: 1,
+                    mode: ReleaseMode::FullDisclosure,
+                    kind: ExposureKind::FullDisclosure,
+                }),
+                restricted_exposure("exp.ops.forwarded", "comp.ops", 1, "aud.ops"),
+                restricted_exposure("exp.disjoint.priv", "comp.disjoint", 1, "aud.disjoint"),
+            ];
+
+            let mut ledger = ProtectedHistoryLedger::new();
+            for domain in [
+                "domain.public",
+                "comp.a",
+                "comp.b",
+                "comp.ops",
+                "comp.disjoint",
+            ] {
+                let mut part = LedgerPartition::empty(domain).unwrap();
+                for exp in all_exposures.iter().filter(|e| e.domain_id == domain) {
+                    part.append(exp.clone()).unwrap();
+                }
+                ledger.insert_partition(part).unwrap();
+            }
+
+            for (target, dom) in [("aud.a", "comp.a"), ("aud.ops", "comp.ops")] {
+                let HistoryResolutionOutcome::Resolved(snap) =
+                    resolve_history_snapshot(&index, &ledger, &query_for(target, dom)).unwrap()
+                else {
+                    panic!("expected resolved snapshot for {target}");
+                };
+                let (oracle_aud, oracle_exp) = independent_direct_scan(
+                    &public_domains,
+                    &audiences,
+                    &edges,
+                    &all_exposures,
+                    target,
+                );
+                assert_eq!(snap.descriptor().resolved_audiences(), &oracle_aud);
+                assert_eq!(snap.descriptor().included_exposure_ids(), &oracle_exp);
+            }
+        }
+
+        /// Known failure mode: A new policy revision preserves prior history and bridges
+        /// directly with `U01` `ReleasePolicy` and `U02` `PriorReleaseSummary`.
+        #[test]
+        fn new_policy_revision_preserves_history_and_bridges_u01_and_u02() {
+            let raw = fs::read_to_string(
+                repo_root().join("fixtures/publisher/dc01_release_policy_v1.json"),
+            )
+            .expect("read dc01 policy");
+            let policy_v1 = parse_release_policy_json(&raw).expect("parse policy");
+            let mut spec_v2 = policy_v1.to_spec();
+            spec_v2.revision = policy_v1.revision() + 1;
+            spec_v2.composition_domain = "comp.public-web.rev2".to_owned();
+            let policy_v2 = ken_bundle::publisher::ReleasePolicy::from_spec(spec_v2).unwrap();
+
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public.global".to_owned()]),
+                audiences: vec![make_audience(
+                    "audience.public-web",
+                    &[],
+                    &[
+                        policy_v1.composition_domain(),
+                        policy_v2.composition_domain(),
+                    ],
+                    &["group.public-web"],
+                    verified("public-web"),
+                )],
+                edges: vec![],
+            })
+            .unwrap();
+
+            let mut ledger = ProtectedHistoryLedger::new();
+            ledger
+                .insert_partition(LedgerPartition::empty("domain.public.global").unwrap())
+                .unwrap();
+            let mut p1 = LedgerPartition::empty(policy_v1.composition_domain()).unwrap();
+            let mut exp = restricted_exposure(
+                "exp.rev1.001",
+                policy_v1.composition_domain(),
+                1,
+                "audience.public-web",
+            );
+            exp.release_summary = Some(PriorReleaseSummary {
+                release_id: "exp.rev1.001".to_owned(),
+                dataset_id: "dataset.rev1".to_owned(),
+                exposed_fields: BTreeSet::new(),
+                exposed_quasi_fields: BTreeSet::new(),
+                exposed_domains: BTreeSet::from(["domain.worker".to_owned()]),
+                stable_references: BTreeSet::new(),
+            });
+            p1.append(exp).unwrap();
+            ledger.insert_partition(p1).unwrap();
+            ledger
+                .insert_partition(LedgerPartition::empty(policy_v2.composition_domain()).unwrap())
+                .unwrap();
+
+            let req = HistoryQueryRequest::from_policy(
+                &policy_v2,
+                "audience.public-web",
+                "completely-new-file.html",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let HistoryResolutionOutcome::Resolved(snap) =
+                resolve_history_snapshot(&index, &ledger, &req).unwrap()
+            else {
+                panic!("expected resolved snapshot");
+            };
+            assert!(
+                snap.descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.rev1.001")
+            );
+            assert_eq!(snap.prior_release_summaries().len(), 1);
+            assert_eq!(snap.prior_release_summaries()[0].release_id, "exp.rev1.001");
+            assert_eq!(
+                snap.check_freshness(&index, &ledger).unwrap(),
+                SnapshotFreshness::Fresh
+            );
+        }
+
+        /// Permutation of `OverlapIndexSpec` audiences and edges produces identical canonical digests.
+        #[test]
+        fn overlap_index_digest_is_permutation_invariant() {
+            let aud_a = make_audience(
+                "aud.a",
+                &["aud.a.v1"],
+                &["comp.a"],
+                &["grp.x"],
+                verified("a"),
+            );
+            let aud_b = make_audience("aud.b", &[], &["comp.b"], &["grp.x"], verified("b"));
+            let edge1 = OverlapEdge::Alias {
+                from_audience: "aud.a.v0".to_owned(),
+                to_audience: "aud.a.v1".to_owned(),
+            };
+            let edge2 = OverlapEdge::Forwarding {
+                from_audience: "aud.b".to_owned(),
+                to_audience: "aud.a".to_owned(),
+            };
+            let idx1 = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 2,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![aud_a.clone(), aud_b.clone()],
+                edges: vec![edge1.clone(), edge2.clone()],
+            })
+            .unwrap();
+            let idx2 = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 2,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![aud_b, aud_a],
+                edges: vec![edge2, edge1],
+            })
+            .unwrap();
+            assert_eq!(idx1.index_digest(), idx2.index_digest());
+        }
+
+        /// Fixture runner verifying every case in `fixtures/publisher/dc06_overlap_history_cases.json`.
+        #[test]
+        fn dc06_fixture_suite_matches_expected_outcomes() {
+            let cases = load_fixture_cases();
+            assert!(cases.len() >= 5);
+
+            for case in &cases {
+                let (index, ledger, req) = build_from_fixture(case);
+                let outcome = resolve_history_snapshot(&index, &ledger, &req)
+                    .unwrap_or_else(|e| panic!("case {} errored: {e}", case.id));
+                match case.expected_outcome.as_str() {
+                    "resolved" => {
+                        let HistoryResolutionOutcome::Resolved(snap) = outcome else {
+                            panic!("case {}: expected resolved, got {outcome:?}", case.id);
+                        };
+                        if let Some(expected_aud) = &case.expected_resolved_audiences {
+                            assert_eq!(snap.descriptor().resolved_audiences(), expected_aud);
+                        }
+                        if let Some(expected_exp) = &case.expected_exposure_ids {
+                            assert_eq!(snap.descriptor().included_exposure_ids(), expected_exp);
+                        }
+                    }
+                    "review" => {
+                        let HistoryResolutionOutcome::Blocked {
+                            verdict,
+                            reasons,
+                            public_status,
+                        } = outcome
+                        else {
+                            panic!("case {}: expected review, got {outcome:?}", case.id);
+                        };
+                        assert_eq!(verdict, ReleaseVerdict::Review);
+                        assert_eq!(
+                            public_status,
+                            PublicReleaseStatus::Blocked {
+                                code: RELEASE_BLOCKED_CODE
+                            }
+                        );
+                        if let Some(expected_kind) = &case.expected_reason_kind {
+                            let kinds: Vec<&str> = reasons.iter().map(reason_kind).collect();
+                            assert!(kinds.contains(&expected_kind.as_str()), "case {}", case.id);
+                        }
+                    }
+                    other => panic!("unexpected expectedOutcome {other:?} in case {}", case.id),
+                }
+            }
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        /// Acceptance (`ken_u05_contract::boundary`): A verified disjoint audience excludes
+        /// unrelated private facts while still including global public disclosures.
+        #[test]
+        fn verified_disjoint_audience_excludes_unrelated_private_facts() {
+            let cases = load_fixture_cases();
+            let case = cases
+                .iter()
+                .find(|c| {
+                    c.id == "verified_disjoint_audience_excludes_unrelated_private_keeps_public"
+                })
+                .expect("disjoint fixture");
+            let (index, ledger, req) = build_from_fixture(case);
+
+            let HistoryResolutionOutcome::Resolved(snap) =
+                resolve_history_snapshot(&index, &ledger, &req).unwrap()
+            else {
+                panic!("expected resolved snapshot");
+            };
+            assert!(
+                snap.descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.alpha.priv.001")
+            );
+            assert!(
+                snap.descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.global.pub.001")
+            );
+            assert!(
+                !snap
+                    .descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.beta.priv.001")
+            );
+            assert!(
+                snap.descriptor()
+                    .excluded_disjoint_audiences()
+                    .contains("audience.beta")
+            );
+            assert!(
+                !snap
+                    .descriptor()
+                    .applicable_domain_heads()
+                    .contains_key("comp.beta")
+            );
+        }
+
+        /// Policy namespace alone is insufficient evidence of audience separation (`Review`).
+        #[test]
+        fn policy_namespace_only_separation_yields_review() {
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![
+                    make_audience("aud.alpha", &[], &["comp.alpha"], &[], verified("alpha")),
+                    make_audience(
+                        "aud.other_ns",
+                        &[],
+                        &["comp.other_ns"],
+                        &[],
+                        SeparationEvidence::PolicyNamespaceOnly {
+                            namespace: "ns.separate".to_owned(),
+                        },
+                    ),
+                ],
+                edges: vec![],
+            })
+            .unwrap();
+            let mut ledger = ProtectedHistoryLedger::new();
+            for d in ["domain.public", "comp.alpha", "comp.other_ns"] {
+                ledger
+                    .insert_partition(LedgerPartition::empty(d).unwrap())
+                    .unwrap();
+            }
+            let outcome =
+                resolve_history_snapshot(&index, &ledger, &query_for("aud.alpha", "comp.alpha"))
+                    .unwrap();
+            assert_eq!(outcome.overlap_resolution(), OverlapResolution::Unresolved);
+            assert!(matches!(
+                outcome,
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    public_status: PublicReleaseStatus::Blocked { code: RELEASE_BLOCKED_CODE },
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::InsufficientSeparationEvidence { audience_id, .. }
+                        if audience_id == "aud.other_ns"
+                ))
+            ));
+        }
+
+        /// Explicit ambiguous overlap edge and unknown target audience both yield `Review`.
+        #[test]
+        fn ambiguous_overlap_edge_and_unknown_audience_yield_review() {
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![
+                    make_audience("aud.alpha", &[], &["comp.alpha"], &[], verified("alpha")),
+                    make_audience(
+                        "aud.partner",
+                        &[],
+                        &["comp.partner"],
+                        &[],
+                        verified("partner"),
+                    ),
+                ],
+                edges: vec![OverlapEdge::Ambiguous {
+                    audience_a: "aud.alpha".to_owned(),
+                    audience_b: "aud.partner".to_owned(),
+                    detail: "contractor roster overlap unverified".to_owned(),
+                }],
+            })
+            .unwrap();
+            let mut ledger = ProtectedHistoryLedger::new();
+            for d in ["domain.public", "comp.alpha", "comp.partner"] {
+                ledger
+                    .insert_partition(LedgerPartition::empty(d).unwrap())
+                    .unwrap();
+            }
+            let outcome_edge =
+                resolve_history_snapshot(&index, &ledger, &query_for("aud.alpha", "comp.alpha"))
+                    .unwrap();
+            assert!(matches!(
+                outcome_edge,
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    public_status: PublicReleaseStatus::Blocked { code: RELEASE_BLOCKED_CODE },
+                } if reasons.iter().any(|r| matches!(r, HistoryResolutionReason::AmbiguousOverlapEdge { .. }))
+            ));
+
+            let outcome_unknown = resolve_history_snapshot(
+                &index,
+                &ledger,
+                &query_for("aud.unregistered", "comp.alpha"),
+            )
+            .unwrap();
+            assert!(matches!(
+                outcome_unknown,
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(r, HistoryResolutionReason::UnknownAudience { .. }))
+            ));
+        }
+
+        /// Safe intermediate state: Removing a ledger partition blocks release with `Review`
+        /// even for a brand-new file name and new domain.
+        #[test]
+        fn removed_ledger_partition_blocks_even_for_new_filename() {
+            let (index, mut ledger, req) = hr_baseline_fixture();
+            ledger.remove_partition("comp.hr.v1");
+            let outcome = resolve_history_snapshot(&index, &ledger, &req).unwrap();
+            assert_eq!(outcome.history_availability(), HistoryAvailability::Missing);
+            assert!(matches!(
+                outcome,
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    public_status: PublicReleaseStatus::Blocked { code: RELEASE_BLOCKED_CODE },
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::MissingLedgerPartition { domain_id }
+                        if domain_id == "comp.hr.v1"
+                ))
+            ));
+        }
+
+        /// Risks: Unexplained drop in exposure history or rewritten watermark history yields `Review`.
+        #[test]
+        fn unexplained_history_drop_and_watermark_divergence_yield_review() {
+            let (index, ledger, req) = hr_baseline_fixture();
+            let HistoryResolutionOutcome::Resolved(baseline) =
+                resolve_history_snapshot(&index, &ledger, &req).unwrap()
+            else {
+                panic!("baseline must resolve");
+            };
+            let wm_req = HistoryQueryRequest {
+                watermark_check: HistoryWatermarkCheck::AtLeastSnapshot(Box::new(
+                    baseline.descriptor().clone(),
+                )),
+                ..req
+            };
+
+            // Stale backup truncated back to sequence 1.
+            let mut ledger_dropped = ProtectedHistoryLedger::new();
+            ledger_dropped
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let mut p1_stale = LedgerPartition::empty("comp.hr.v1").unwrap();
+            p1_stale
+                .append(restricted_exposure(
+                    "exp.hr.1",
+                    "comp.hr.v1",
+                    1,
+                    "aud.hr.v1",
+                ))
+                .unwrap();
+            ledger_dropped.insert_partition(p1_stale).unwrap();
+            ledger_dropped
+                .insert_partition(LedgerPartition::empty("comp.hr.v2").unwrap())
+                .unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_dropped, &wm_req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::UnexplainedHistoryDrop {
+                        expected_min_sequence: 2,
+                        observed_sequence: 1,
+                        ..
+                    }
+                ))
+            ));
+
+            // Rewritten history at sequence 2 diverges from watermark digest.
+            let mut ledger_forged = ProtectedHistoryLedger::new();
+            ledger_forged
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let mut p1_forged = LedgerPartition::empty("comp.hr.v1").unwrap();
+            p1_forged
+                .append(restricted_exposure(
+                    "exp.forged.1",
+                    "comp.hr.v1",
+                    1,
+                    "aud.hr.v1",
+                ))
+                .unwrap();
+            p1_forged
+                .append(restricted_exposure(
+                    "exp.forged.2",
+                    "comp.hr.v1",
+                    2,
+                    "aud.hr.v1",
+                ))
+                .unwrap();
+            ledger_forged.insert_partition(p1_forged).unwrap();
+            ledger_forged
+                .insert_partition(LedgerPartition::empty("comp.hr.v2").unwrap())
+                .unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_forged, &wm_req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::WatermarkHistoryDivergence { domain_id, .. }
+                        if domain_id == "comp.hr.v1"
+                ))
+            ));
+        }
+
+        /// Deleting a protected membership witness does not erase past disclosure (`Review`).
+        #[test]
+        fn missing_exposure_witness_yields_review() {
+            let (index, _, req) = hr_baseline_fixture();
+            let mut ledger = ProtectedHistoryLedger::new();
+            ledger
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let mut p1 = LedgerPartition::empty("comp.hr.v1").unwrap();
+            let mut exp = restricted_exposure("exp.hr.1", "comp.hr.v1", 1, "aud.hr.v1");
+            exp.witness = WitnessAvailability::Missing {
+                detail: "witness file purged".to_owned(),
+            };
+            p1.append(exp).unwrap();
+            ledger.insert_partition(p1).unwrap();
+            ledger
+                .insert_partition(LedgerPartition::empty("comp.hr.v2").unwrap())
+                .unwrap();
+
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger, &req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::MissingExposureWitness { exposure_id, .. }
+                        if exposure_id == "exp.hr.1"
+                ))
+            ));
+        }
+
+        /// U05 / U09 handoff invariant: A changed overlap index or mutated domain head
+        /// invalidates the snapshot even when old domain heads still match.
+        #[test]
+        fn changed_overlap_index_and_domain_head_changes_invalidate_snapshot() {
+            let index_g1 = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![
+                    make_audience("aud.a", &[], &["comp.a"], &[], verified("a")),
+                    make_audience("aud.b", &[], &["comp.b"], &[], verified("b")),
+                ],
+                edges: vec![],
+            })
+            .unwrap();
+            let mut ledger = ProtectedHistoryLedger::new();
+            for d in ["domain.public", "comp.a", "comp.b"] {
+                ledger
+                    .insert_partition(LedgerPartition::empty(d).unwrap())
+                    .unwrap();
+            }
+            let HistoryResolutionOutcome::Resolved(snap) =
+                resolve_history_snapshot(&index_g1, &ledger, &query_for("aud.a", "comp.a"))
+                    .unwrap()
+            else {
+                panic!("expected resolved snapshot");
+            };
+            assert_eq!(
+                snap.check_freshness(&index_g1, &ledger).unwrap(),
+                SnapshotFreshness::Fresh
+            );
+
+            let index_g2 = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 2,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![
+                    make_audience("aud.a", &[], &["comp.a"], &[], verified("a")),
+                    make_audience("aud.b", &[], &["comp.b"], &[], verified("b")),
+                ],
+                edges: vec![OverlapEdge::Collusion {
+                    audience_a: "aud.a".to_owned(),
+                    audience_b: "aud.b".to_owned(),
+                    basis: "newly discovered shared analysts".to_owned(),
+                }],
+            })
+            .unwrap();
+            let SnapshotFreshness::Stale { reasons } =
+                snap.check_freshness(&index_g2, &ledger).unwrap()
+            else {
+                panic!("changed overlap index MUST invalidate snapshot");
+            };
+            assert!(
+                reasons.contains(&StalenessReason::OverlapIndexGenerationChanged {
+                    snapshot_generation: 1,
+                    current_generation: 2,
+                })
+            );
+
+            let mut ledger_adv = ledger.clone();
+            ledger_adv
+                .partition_mut("comp.a")
+                .unwrap()
+                .append(public_exposure("exp.a.1", "comp.a", 1, "aud.a"))
+                .unwrap();
+            assert!(matches!(
+                snap.check_freshness(&index_g1, &ledger_adv).unwrap(),
+                SnapshotFreshness::Stale { ref reasons }
+                    if reasons.iter().any(|r| matches!(r, StalenessReason::DomainHeadChanged { .. }))
+            ));
+
+            let mut ledger_missing = ledger.clone();
+            ledger_missing.remove_partition("comp.a");
+            assert!(matches!(
+                snap.check_freshness(&index_g1, &ledger_missing).unwrap(),
+                SnapshotFreshness::Stale { ref reasons }
+                    if reasons.iter().any(|r| matches!(r, StalenessReason::DomainPartitionMissing { .. }))
+            ));
+
+            let mut ledger_unhealthy = ledger;
+            ledger_unhealthy
+                .partition_mut("comp.a")
+                .unwrap()
+                .set_restore_state(PartitionRestoreState::Unavailable {
+                    detail: "offline".to_owned(),
+                });
+            assert!(matches!(
+                snap.check_freshness(&index_g1, &ledger_unhealthy).unwrap(),
+                SnapshotFreshness::Stale { ref reasons }
+                    if reasons.iter().any(|r| matches!(r, StalenessReason::DomainPartitionUnhealthy { .. }))
+            ));
+        }
+
+        /// Unverified external imports, sequence gaps, and corrupted domain heads yield `Review`.
+        #[test]
+        fn unverified_import_sequence_gap_and_corrupted_head_yield_review() {
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![make_audience("aud.a", &[], &["comp.a"], &[], verified("a"))],
+                edges: vec![],
+            })
+            .unwrap();
+            let req = query_for("aud.a", "comp.a");
+
+            let mut ledger_imp = ProtectedHistoryLedger::new();
+            ledger_imp
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let mut p_imp = LedgerPartition::empty("comp.a").unwrap();
+            p_imp
+                .append(build_exposure(ExposureSpec {
+                    id: "exp.imp.unverified",
+                    domain: "comp.a",
+                    sequence: 1,
+                    audience: "aud.a",
+                    policy_id: "pol.a",
+                    policy_revision: 1,
+                    mode: ReleaseMode::RestrictedAggregate,
+                    kind: ExposureKind::ExternalImport {
+                        source_publisher: "ext.unknown/v1".to_owned(),
+                        approval: ExternalImportApproval::Unverified {
+                            detail: "awaiting approval".to_owned(),
+                        },
+                        scope: ExternalImportScope::Audiences {
+                            audiences: BTreeSet::from(["aud.a".to_owned()]),
+                        },
+                    },
+                }))
+                .unwrap();
+            ledger_imp.insert_partition(p_imp).unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_imp, &req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(r, HistoryResolutionReason::UnverifiedExternalImport { .. }))
+            ));
+
+            let mut ledger_gap = ProtectedHistoryLedger::new();
+            ledger_gap
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let p_gap = LedgerPartition::from_restored_state(
+                "comp.a",
+                vec![
+                    public_exposure("exp.1", "comp.a", 1, "aud.a"),
+                    public_exposure("exp.3", "comp.a", 3, "aud.a"),
+                ],
+                3,
+                "0".repeat(64),
+                PartitionRestoreState::Complete,
+            )
+            .unwrap();
+            ledger_gap.insert_partition(p_gap).unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_gap, &req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::ExposureSequenceGap {
+                        expected_sequence: 2,
+                        observed_sequence: 3,
+                        ..
+                    }
+                ))
+            ));
+
+            let mut ledger_corrupt = ProtectedHistoryLedger::new();
+            ledger_corrupt
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let p_corrupt = LedgerPartition::from_restored_state(
+                "comp.a",
+                vec![public_exposure("exp.ok.1", "comp.a", 1, "aud.a")],
+                1,
+                "f".repeat(64),
+                PartitionRestoreState::Complete,
+            )
+            .unwrap();
+            ledger_corrupt.insert_partition(p_corrupt).unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_corrupt, &req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(r, HistoryResolutionReason::CorruptedDomainHead { .. }))
+            ));
+        }
+
+        /// Budget exhaustion (`maxCells`, `maxWorkSteps`, `maxBytes`) and ledger watermark
+        /// regressions yield `Review` without truncating history.
+        #[test]
+        fn budget_exhaustion_and_ledger_watermark_regression_yield_review() {
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 2,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![make_audience("aud.a", &[], &["comp.a"], &[], verified("a"))],
+                edges: vec![],
+            })
+            .unwrap();
+            let mut ledger = ProtectedHistoryLedger::new();
+            ledger
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            let mut part = LedgerPartition::empty("comp.a").unwrap();
+            for seq in 1..=5 {
+                part.append(public_exposure(
+                    &format!("exp.{seq}"),
+                    "comp.a",
+                    seq,
+                    "aud.a",
+                ))
+                .unwrap();
+            }
+            ledger.insert_partition(part).unwrap();
+
+            for (limit_name, limits) in [
+                (
+                    "maxCells",
+                    AnalysisLimits {
+                        max_units: 100,
+                        max_cells: 2,
+                        max_bytes: 1_048_576,
+                        max_work_steps: 100_000,
+                    },
+                ),
+                (
+                    "maxWorkSteps",
+                    AnalysisLimits {
+                        max_units: 100,
+                        max_cells: 100,
+                        max_bytes: 1_048_576,
+                        max_work_steps: 2,
+                    },
+                ),
+                (
+                    "maxBytes",
+                    AnalysisLimits {
+                        max_units: 100,
+                        max_cells: 100,
+                        max_bytes: 16,
+                        max_work_steps: 100_000,
+                    },
+                ),
+            ] {
+                let mut req = query_for("aud.a", "comp.a");
+                req.limits = limits;
+                assert!(matches!(
+                    resolve_history_snapshot(&index, &ledger, &req).unwrap(),
+                    HistoryResolutionOutcome::Blocked {
+                        verdict: ReleaseVerdict::Review,
+                        ref reasons,
+                        ..
+                    } if reasons.iter().any(|r| matches!(
+                        r,
+                        HistoryResolutionReason::AnalysisBudgetExhausted { limit, .. }
+                            if *limit == limit_name
+                    ))
+                ));
+            }
+
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 10,
+                    expected_head_digest: None,
+                })
+                .unwrap();
+            ledger.set_min_expected_overlap_generation(5).unwrap();
+            let outcome =
+                resolve_history_snapshot(&index, &ledger, &query_for("aud.a", "comp.a")).unwrap();
+            assert!(matches!(
+                outcome,
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(r, HistoryResolutionReason::UnexplainedHistoryDrop { .. }))
+                    && reasons.iter().any(|r| matches!(r, HistoryResolutionReason::OverlapGenerationRegression { .. }))
+            ));
+        }
+
+        /// Public disclosure inside a disjoint domain is visible while private records stay
+        /// excluded, and any unindexed audience in the ledger blocks with `Review`.
+        #[test]
+        fn mixed_disjoint_domain_and_unindexed_ledger_audience() {
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 2,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![
+                    make_audience("aud.alpha", &[], &["comp.alpha"], &[], verified("alpha")),
+                    make_audience("aud.beta", &[], &["comp.beta"], &[], verified("beta")),
+                ],
+                edges: vec![],
+            })
+            .unwrap();
+            let mut ledger = ProtectedHistoryLedger::new();
+            ledger
+                .insert_partition(LedgerPartition::empty("domain.public").unwrap())
+                .unwrap();
+            ledger
+                .insert_partition(LedgerPartition::empty("comp.alpha").unwrap())
+                .unwrap();
+            let mut p_beta = LedgerPartition::empty("comp.beta").unwrap();
+            p_beta
+                .append(public_exposure("exp.beta.pub", "comp.beta", 1, "aud.beta"))
+                .unwrap();
+            p_beta
+                .append(restricted_exposure(
+                    "exp.beta.priv",
+                    "comp.beta",
+                    2,
+                    "aud.beta",
+                ))
+                .unwrap();
+            ledger.insert_partition(p_beta).unwrap();
+
+            let req = query_for("aud.alpha", "comp.alpha");
+            let HistoryResolutionOutcome::Resolved(snap) =
+                resolve_history_snapshot(&index, &ledger, &req).unwrap()
+            else {
+                panic!("expected resolved snapshot");
+            };
+            assert!(
+                snap.descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.beta.pub")
+            );
+            assert!(
+                !snap
+                    .descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.beta.priv")
+            );
+            assert!(
+                snap.descriptor()
+                    .applicable_domain_heads()
+                    .contains_key("comp.beta")
+            );
+
+            ledger
+                .partition_mut("comp.alpha")
+                .unwrap()
+                .append(restricted_exposure(
+                    "exp.mystery",
+                    "comp.alpha",
+                    1,
+                    "aud.forgotten_legacy",
+                ))
+                .unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger, &req).unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::UnindexedExposureAudience { audience_id, .. }
+                        if audience_id == "aud.forgotten_legacy"
+                ))
+            ));
+        }
+
+        fn run_seeded_trial(
+            trial: usize,
+            next_u64: &mut impl FnMut() -> u64,
+        ) -> (usize, usize, usize) {
+            let public_domains = BTreeSet::from(["domain.public".to_owned()]);
+            let audience_count = 6usize;
+            let audiences: Vec<AudienceRecord> = (0..audience_count)
+                .map(|i| {
+                    let mut aliases = BTreeSet::new();
+                    if next_u64().is_multiple_of(2) {
+                        aliases.insert(format!("aud.t{trial}.n{i}.alias"));
+                    }
+                    let mut collusion = BTreeSet::new();
+                    if next_u64().is_multiple_of(3) {
+                        collusion.insert(format!("grp.t{trial}.{}", next_u64() % 3));
+                    }
+                    AudienceRecord {
+                        audience_id: format!("aud.t{trial}.n{i}"),
+                        aliases,
+                        composition_domains: BTreeSet::from([format!("comp.t{trial}.n{i}")]),
+                        collusion_groups: collusion,
+                        policy_namespaces: BTreeSet::from([format!("ns.t{trial}.{i}")]),
+                        separation: verified(&format!("t{trial}.n{i}")),
+                    }
+                })
+                .collect();
+
+            let mut edges = Vec::new();
+            for _ in 0..4 {
+                let a = usize::try_from(next_u64() % 6).unwrap();
+                let b = usize::try_from(next_u64() % 6).unwrap();
+                if a == b {
+                    continue;
+                }
+                match next_u64() % 3 {
+                    0 => edges.push(OverlapEdge::Alias {
+                        from_audience: format!("aud.t{trial}.n{a}"),
+                        to_audience: format!("aud.t{trial}.n{b}"),
+                    }),
+                    1 => edges.push(OverlapEdge::Collusion {
+                        audience_a: format!("aud.t{trial}.n{a}"),
+                        audience_b: format!("aud.t{trial}.n{b}"),
+                        basis: format!("synthetic.collusion.{trial}"),
+                    }),
+                    _ => edges.push(OverlapEdge::Forwarding {
+                        from_audience: format!("aud.t{trial}.n{a}"),
+                        to_audience: format!("aud.t{trial}.n{b}"),
+                    }),
+                }
+            }
+
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: u64::try_from(trial + 1).unwrap(),
+                public_domains: public_domains.clone(),
+                audiences: audiences.clone(),
+                edges: edges.clone(),
+            })
+            .unwrap();
+
+            let (ledger, all_exposures) = build_seeded_ledger(trial, &audiences, next_u64);
+
+            let mut checked = 0usize;
+            let mut disjoint_hits = 0usize;
+            let mut overlap_hits = 0usize;
+            for (i, aud) in audiences.iter().enumerate() {
+                let target = if !aud.aliases.is_empty() && next_u64().is_multiple_of(2) {
+                    aud.aliases.iter().next().unwrap().clone()
+                } else {
+                    aud.audience_id.clone()
+                };
+                let req = query_for(&target, &format!("comp.t{trial}.n{i}"));
+                let HistoryResolutionOutcome::Resolved(snap) =
+                    resolve_history_snapshot(&index, &ledger, &req).unwrap()
+                else {
+                    panic!("trial {trial} aud {i}: expected resolved snapshot");
+                };
+                let (exp_closure, exp_ids) = independent_direct_scan(
+                    &public_domains,
+                    &audiences,
+                    &edges,
+                    &all_exposures,
+                    &target,
+                );
+                assert_eq!(snap.descriptor().resolved_audiences(), &exp_closure);
+                assert_eq!(snap.descriptor().included_exposure_ids(), &exp_ids);
+                checked += 1;
+                if !snap.descriptor().excluded_disjoint_audiences().is_empty() {
+                    disjoint_hits += 1;
+                }
+                if exp_closure.len() > 1 {
+                    overlap_hits += 1;
+                }
+            }
+            (checked, disjoint_hits, overlap_hits)
+        }
+
+        fn build_seeded_ledger(
+            trial: usize,
+            audiences: &[AudienceRecord],
+            next_u64: &mut impl FnMut() -> u64,
+        ) -> (ProtectedHistoryLedger, Vec<PriorExposureRecord>) {
+            let mut ledger = ProtectedHistoryLedger::new();
+            let mut pub_part = LedgerPartition::empty("domain.public").unwrap();
+            let pub_exp = public_exposure(
+                &format!("exp.t{trial}.pub"),
+                "domain.public",
+                1,
+                &audiences[0].audience_id,
+            );
+            pub_part.append(pub_exp.clone()).unwrap();
+            ledger.insert_partition(pub_part).unwrap();
+            let mut all_exposures = vec![pub_exp];
+
+            for (i, aud) in audiences.iter().enumerate() {
+                let dom = format!("comp.t{trial}.n{i}");
+                let mut part = LedgerPartition::empty(&dom).unwrap();
+                let count = 1 + (next_u64() % 3);
+                for seq in 1..=count {
+                    let speaker = if !aud.aliases.is_empty() && seq == 1 {
+                        aud.aliases.iter().next().unwrap().clone()
+                    } else {
+                        aud.audience_id.clone()
+                    };
+                    let (mode, kind) = match next_u64() % 3 {
+                        0 => (
+                            ReleaseMode::RestrictedAggregate,
+                            ExposureKind::RestrictedAggregate {
+                                membership_witness_id: format!("wit.t{trial}.n{i}.s{seq}"),
+                            },
+                        ),
+                        1 => (ReleaseMode::FullDisclosure, ExposureKind::FullDisclosure),
+                        _ => (
+                            ReleaseMode::RestrictedAggregate,
+                            ExposureKind::ExternalImport {
+                                source_publisher: "ext.partner/v1".to_owned(),
+                                approval: ExternalImportApproval::Approved {
+                                    approval_id: format!("appr.t{trial}.{i}.{seq}"),
+                                    approved_by: "ken.policy-owner.synthetic/v1".to_owned(),
+                                },
+                                scope: ExternalImportScope::Audiences {
+                                    audiences: BTreeSet::from([speaker.clone()]),
+                                },
+                            },
+                        ),
+                    };
+                    let exp = build_exposure(ExposureSpec {
+                        id: &format!("exp.t{trial}.n{i}.s{seq}"),
+                        domain: &dom,
+                        sequence: seq,
+                        audience: &speaker,
+                        policy_id: &format!("pol.t{trial}"),
+                        policy_revision: seq,
+                        mode,
+                        kind,
+                    });
+                    part.append(exp.clone()).unwrap();
+                    all_exposures.push(exp);
+                }
+                ledger.insert_partition(part).unwrap();
+            }
+            (ledger, all_exposures)
+        }
+
+        /// Test plan Fuzz and stress: Generate intersecting audience sets across 40 deterministic
+        /// seeds and compare `resolve_history_snapshot` with an independent direct scan.
+        #[test]
+        fn seeded_intersecting_audience_sets_match_independent_direct_scan() {
+            let mut rng: u64 = 0x5EED_0005_DC06_1100;
+            let mut next_u64 = || -> u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let mut total_checked = 0usize;
+            let mut total_disjoint = 0usize;
+            let mut total_overlap = 0usize;
+            for trial in 0..40usize {
+                let (c, d, o) = run_seeded_trial(trial, &mut next_u64);
+                total_checked += c;
+                total_disjoint += d;
+                total_overlap += o;
+            }
+            assert_eq!(total_checked, 240);
+            assert!(total_disjoint > 0);
+            assert!(total_overlap > 0);
+        }
+    }
+}

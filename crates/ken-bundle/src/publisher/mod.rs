@@ -65,6 +65,7 @@
 
 pub mod authority;
 pub mod classifier;
+pub mod history;
 pub mod inventory;
 mod linkage;
 pub mod policy;
@@ -80,6 +81,16 @@ pub use classifier::{
     AuxiliaryAssociation, CandidateQuerySpec, DisclosureClassifier, DisclosureContext,
     DisclosureDecision, DisclosurePreStagingOutcome, DisclosureReason, HiddenJoinDependency,
     PriorReleaseSummary, SurfaceAttachment, evaluate_disclosure_before_staging,
+};
+pub use history::{
+    AudienceRecord, DOMAIN_HEAD_DOMAIN, DomainHeadBinding, DomainWatermark, EXPOSURE_RECORD_DOMAIN,
+    ExposureKind, ExternalImportApproval, ExternalImportScope, HISTORY_SNAPSHOT_DOMAIN,
+    HistoryError, HistoryQueryRequest, HistoryResolutionOutcome, HistoryResolutionReason,
+    HistoryWatermarkCheck, LedgerPartition, OVERLAP_INDEX_DOMAIN, OverlapEdge, OverlapIndex,
+    OverlapIndexSpec, PartitionRestoreState, PriorExposureRecord, ProtectedHistoryLedger,
+    ProtectedHistorySnapshot, ProtectedSnapshotDescriptor, RedactedDomainMatrix, RedactedDomainRow,
+    SeparationEvidence, SnapshotFreshness, StalenessReason, WitnessAvailability,
+    resolve_history_snapshot,
 };
 pub use inventory::{
     AssociationKind, AssociationRecord, DISCLOSURE_INVENTORY_DOMAIN, DISCLOSURE_INVENTORY_VERSION,
