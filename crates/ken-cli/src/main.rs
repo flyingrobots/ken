@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod cross_policy_cli;
-
+mod rehearsal_cmd;
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::ExitCode;
@@ -73,15 +73,18 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy]".to_owned(),
+            "usage: ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken rehearse --cut <CUT> --overlay <OVERLAY>".to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy]",
-            "commands": ["explain-delta"]
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken rehearse --cut <CUT> --overlay <OVERLAY>",
+            "commands": ["explain-delta", "rehearse"]
         })
         .to_string());
+    }
+    if cmd == "rehearse" {
+        return rehearsal_cmd::run_rehearse(&args[1..]);
     }
     if cmd != "explain-delta" {
         return Err(("UNKNOWN_COMMAND", format!("unknown command {cmd:?}")));
