@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 ken-canon = { path = "../ken-canon" }
+ken-compiler = { path = "../ken-compiler" }
 ken-delta = { path = "../ken-delta" }
 ken-exec = { path = "../ken-exec" }
 ken-numeric = { path = "../ken-numeric" }

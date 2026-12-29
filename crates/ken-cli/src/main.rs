@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod sql_cmd;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::ExitCode;
@@ -76,10 +78,13 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY>",
-            "commands": ["explain-delta"]
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>]",
+            "commands": ["explain-delta", "check-sql"]
         })
         .to_string());
+    }
+    if cmd == "check-sql" {
+        return sql_cmd::run_check_sql(&args[1..]);
     }
     if cmd != "explain-delta" {
         return Err(("UNKNOWN_COMMAND", format!("unknown command {cmd:?}")));
