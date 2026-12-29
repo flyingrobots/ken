@@ -54,32 +54,55 @@ FROM daily_traffic
 
 _Listing 1. Example SQL aggregation of daily unique visitors. A naive sum violates additivity across days even when the column is stored as an integer._
 
-—failed to compile, with an error like this?
+—failed to compile before reading history? Today, `ken-compiler::typecheck_query_ir` enforces this on `data-query-ir/v1` (raw SQL parsing is tracked in [flyingrobots/ken#68](https://github.com/flyingrobots/ken/issues/68)) and rejects the rollup with this error format from `crates/ken-compiler/src/typecheck.rs`:
 
 ```text
-error: unlawful aggregation
-
-`unique_visitors` is non-additive across the `day` dimension.
-
-The same visitor may participate in multiple daily populations.
-
-A lawful rollup requires compatible distinct-count evidence
-or an independently observed window-level count.
+E042: cannot SUM "unique_visitors" (law=NonAdditive); disallowed collapsed dimensions: ["day"]
 ```
 
-_Listing 2. Illustrative compilation error for an unlawful aggregation. KEN rejects non-additive rollups before reading historical evidence._
+_Listing 2. Actual `ERR_NON_ADDITIVE_SUM` (`E042`) diagnostic format emitted by `ken-compiler`. Non-additive rollups are rejected before reading historical evidence (`cargo test -p ken-compiler --test s02_s04_typecheck`)._
 
-What if any result could be opened and inspected to show the observations, corrections, exclusions, and intermediate computations that produced it?
+What if any result could be opened and inspected to show the observations, corrections, exclusions, and intermediate computations that produced it? Today, `ken-history::resolve_verified_cut` retains `ResolutionEvidence` for corrections, tombstones, and retractions, `ken-exec::emit_derivation_receipt` records lineage, and `ken-workbench::inspect_lineage` serves authorized/redacted lineage views (`cargo test -p ken-history --test e01_e07_resolve` and `cargo test -p ken-workbench --test g6c_exam`).
 
-What if historical cuts bound each computation to the evidence available at the time, so earlier conclusions could be reconstructed without contamination by later information?
+What if historical cuts bound each computation to the evidence available at the time, so earlier conclusions could be reconstructed without contamination by later information? Today, `ken-history` (`capture_manifest`, `verify_manifest`, `compute_cut_identity`) binds cuts by digest, ignores bytes appended after the committed prefix (`E06`), and preserves relocation-invariant `cut_id` across mount paths (`E07`, `cargo test -p ken-history --test l04_l06_scan`).
 
-What if you could diff two results and attribute the change between them to specific observations, retracted evidence, a revised definition, or a shift in numerical policy?
+What if you could diff two results and attribute the change between them to specific observations, retracted evidence, a revised definition, or a shift in numerical policy? Today, `ken explain-delta` attributes observation, evidence, and group-move changes within a contract (observed output below; cross-contract and cross-policy diff attribution is tracked in [flyingrobots/ken#69](https://github.com/flyingrobots/ken/issues/69)):
 
-What if alternative policies and counterfactual histories could be explored without rewriting the original record?
+```json
+{
+  "allReconciled": true,
+  "contributionCount": 4,
+  "fromDerivationDigest": "drv-cut-a-cat-1",
+  "groups": [
+    {
+      "afterTotal": "15",
+      "beforeTotal": "30",
+      "expectedDelta": "-15",
+      "groupKey": "g1",
+      "reconciled": true,
+      "sumOfContributions": "-15"
+    },
+    {
+      "afterTotal": "20",
+      "beforeTotal": null,
+      "expectedDelta": "20",
+      "groupKey": "g2",
+      "reconciled": true,
+      "sumOfContributions": "20"
+    }
+  ],
+  "mode": "additive_sum",
+  "toDerivationDigest": "drv-cut-b-cat-1"
+}
+```
 
-What if an entire investigation could travel with its evidence, contracts, computations, and verification receipts, so another party could reproduce it without access to your infrastructure?
+_Listing 3. Observed output of `ken explain-delta --from cut_a.json --to cut_b.json --query q_sum.json` (`cargo run -q -p ken-cli -- explain-delta`). Row `r1` changed from `10` to `15` in `g1` while `r2` (`20`) moved from `g1` to `g2`; both groups reconcile exactly._
 
-What if verifiable evidence accompanied every analytical claim?
+What if alternative policies and counterfactual histories could be explored without rewriting the original record? Bronze testimony and committed cuts are already immutable, and non-mutating counterfactual branching/rehearsal is planned in [flyingrobots/ken#67](https://github.com/flyingrobots/ken/issues/67).
+
+What if an entire investigation could travel with its evidence, contracts, computations, and verification receipts, so another party could reproduce it without access to your infrastructure? Today, `ken-bundle` exports, verifies, extracts, relocates, and reloads offline bundles (`cargo test -p ken-bundle --test g6a_bundle`), rejecting tampered content or unsafe paths (`E24`) and flagging external references with `offline_complete: false`.
+
+What if verifiable evidence accompanied every analytical claim? Today, `ken-exec::emit_derivation_receipt` attaches canonical RFC 8785 JCS domain-framed SHA-256 receipts (`cargo test -p ken-exec --test g4c_receipts`), `ken-numeric` binds versioned profile digests (`bunny.binary64.finite/v1` via `bunny-num` `0.8.0` and `bunny.exact/v1`), and `ken-workbench` marks capped previews `PreviewStatus::Incomplete` (`E22`).
 
 ---
 
@@ -133,7 +156,7 @@ An independently verified derivation shows that a conclusion follows from a stat
 
 ## Documentation
 
-See the [engineering canon index](docs/README.md) for the RFC bundle (`docs/adr/`), verification ledgers (`docs/topics/verification/`), and delivery plan (`docs/topics/delivery/`). Documentation pages are agent-assisted and marked **human review pending** until maintainer sign-off.
+See the [engineering canon index](docs/README.md) for the RFC bundle (`docs/adr/`), verification ledgers (`docs/topics/verification/`), and delivery plan (`docs/topics/delivery/`).
 
 ---
 

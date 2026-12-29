@@ -28,4 +28,4 @@ Acceptance dependencies govern unlock order; speculative work may proceed in iso
 
 ## Colophon
 
-This index page is agent-written (Antigravity, 2026-12-29) and is **human review pending**.
+This index page was created on 2026-12-29 and reviewed by James Ross.
