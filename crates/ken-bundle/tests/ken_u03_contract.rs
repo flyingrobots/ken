@@ -1025,5 +1025,133 @@ mod ken_u03_contract {
                     .any(|r| matches!(r, UnitResolutionReason::DuplicateGrainFanout { .. }))
             ));
         }
+
+        fn assert_blind4_budget_early_stop(base: &CellResolutionRequest, cut: &str) {
+            match resolve_cell_contributions(base).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        UnitResolutionReason::DuplicateUnitContribution { duplicate_count: 1 }
+                    )));
+                    assert!(
+                        reasons
+                            .iter()
+                            .any(|r| matches!(r, UnitResolutionReason::WorkBudgetExceeded { .. }))
+                    );
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+
+            let grain_dup_then_budget = CellResolutionRequest {
+                cell_id: "cell.blind4.grain_dup_then_max_units".to_owned(),
+                preaggregation: certified_buyer_preagg(cut, "amount"),
+                records: vec![
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g1", "u2", 10),
+                    buyer_record("g2", "u2", 20),
+                    buyer_record("g3", "u3", 30),
+                ],
+                ..base.clone()
+            };
+            match resolve_cell_contributions(&grain_dup_then_budget).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        UnitResolutionReason::DuplicateGrainFanout { duplicate_count: 1 }
+                    )));
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+        }
+
+        #[test]
+        fn blind4_budget_early_stop_and_unresolved_duplicate_grains_preserve_deny_precedence() {
+            // Regression (BLIND-4):
+            // (A) Hitting `max_units` after observing duplicate unit/grain must still flush
+            //     `DuplicateUnitContribution` / `DuplicateGrainFanout` and return `Deny`.
+            // (B) Duplicate `grain_id` involving `Unresolved` mappings must still trigger
+            //     `Deny(DuplicateGrainFanout)` and never inflate `unresolved_count`.
+            let cut = sample_cut();
+            let dup_then_budget = CellResolutionRequest {
+                cell_id: "cell.blind4.dup_then_max_units".to_owned(),
+                cut_digest: cut.clone(),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_unit_spec(),
+                min_distinct_units: 2,
+                bounds: ExactContributionBounds::new(0, 50).unwrap(),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: AnalysisLimits {
+                    max_units: 2,
+                    ..default_limits()
+                },
+                records: vec![
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g2", "u1", 10),
+                    buyer_record("g3", "u2", 20),
+                    buyer_record("g4", "u3", 30),
+                ],
+            };
+            assert_blind4_budget_early_stop(&dup_then_budget, &cut);
+
+            let unresolved_dup = |grain: &str| ContributionRecord {
+                grain_id: grain.to_owned(),
+                mapping: UnitMapping::Unresolved {
+                    detail: "missing upstream mapping".to_owned(),
+                },
+                contribution_minor_units: 10,
+                source_fanout: SourceFanout::None,
+            };
+            let resolved_then_unresolved_dup = CellResolutionRequest {
+                cell_id: "cell.blind4.resolved_then_unresolved_dup".to_owned(),
+                limits: default_limits(),
+                records: vec![buyer_record("g1", "u1", 10), unresolved_dup("g1")],
+                ..dup_then_budget.clone()
+            };
+            match resolve_cell_contributions(&resolved_then_unresolved_dup).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::DuplicateGrainFanout { .. }
+                        ))
+                    );
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        UnitResolutionReason::InsufficientDistinctUnits {
+                            observed_distinct_units: 1,
+                            min_required_units: 2,
+                        }
+                    )));
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+
+            let two_unresolved_same_grain = CellResolutionRequest {
+                cell_id: "cell.blind4.two_unresolved_same_grain".to_owned(),
+                limits: default_limits(),
+                records: vec![unresolved_dup("g1"), unresolved_dup("g1")],
+                ..dup_then_budget
+            };
+            assert!(matches!(
+                resolve_cell_contributions(&two_unresolved_same_grain).unwrap(),
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Deny,
+                    ref reasons,
+                    ..
+                } if reasons
+                    .iter()
+                    .any(|r| matches!(r, UnitResolutionReason::DuplicateGrainFanout { .. }))
+            ));
+        }
     }
 }

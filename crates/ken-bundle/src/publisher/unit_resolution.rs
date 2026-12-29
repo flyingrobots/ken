@@ -799,7 +799,7 @@ struct UnitAccumulator {
 
 struct ResolutionAccumulator {
     units: BTreeMap<ProtectedUnitKey, UnitAccumulator>,
-    seen_grains: BTreeMap<String, ProtectedUnitKey>,
+    seen_grains: BTreeMap<String, Option<ProtectedUnitKey>>,
     reasons: BTreeSet<UnitResolutionReason>,
     unresolved_count: usize,
     duplicate_unit_count: usize,
@@ -889,24 +889,29 @@ impl ResolutionAccumulator {
 
         for record in &request.records {
             if !self.charge_work(1) {
-                return Ok(());
+                break;
             }
             if let SourceFanout::KnownFanout { detail } = &record.source_fanout {
                 self.reasons.insert(UnitResolutionReason::KnownFanout {
                     detail: detail.clone(),
                 });
             }
-            let Some(unit_key) = self.extract_unit_key(record, &request.unit_spec)? else {
-                self.unresolved_count = self.unresolved_count.saturating_add(1);
-                continue;
-            };
-            if let Some(prev_unit) = self.seen_grains.get(&record.grain_id) {
+            if let Some(prev_unit) = self.seen_grains.get(&record.grain_id).cloned() {
                 self.duplicate_grain_count = self.duplicate_grain_count.saturating_add(1);
-                if prev_unit == &unit_key && !self.preagg_allowed {
+                if let Some(prev_key) = prev_unit
+                    && !self.preagg_allowed
+                    && let Some(curr_key) = self.extract_unit_key(record, &request.unit_spec)?
+                    && curr_key == prev_key
+                {
                     self.duplicate_unit_count = self.duplicate_unit_count.saturating_add(1);
                 }
                 continue;
             }
+            let Some(unit_key) = self.extract_unit_key(record, &request.unit_spec)? else {
+                self.seen_grains.insert(record.grain_id.clone(), None);
+                self.unresolved_count = self.unresolved_count.saturating_add(1);
+                continue;
+            };
             if !self.units.contains_key(&unit_key) && self.units.len() >= self.max_units {
                 let observed =
                     u64::try_from(self.units.len().saturating_add(1)).unwrap_or(u64::MAX);
@@ -917,7 +922,7 @@ impl ResolutionAccumulator {
                         observed,
                         max,
                     });
-                return Ok(());
+                break;
             }
             self.record_unit_contribution(unit_key, record);
         }
@@ -977,7 +982,7 @@ impl ResolutionAccumulator {
         record: &ContributionRecord,
     ) {
         self.seen_grains
-            .insert(record.grain_id.clone(), unit_key.clone());
+            .insert(record.grain_id.clone(), Some(unit_key.clone()));
         if let Some(entry) = self.units.get_mut(&unit_key) {
             if !self.preagg_allowed {
                 self.duplicate_unit_count = self.duplicate_unit_count.saturating_add(1);

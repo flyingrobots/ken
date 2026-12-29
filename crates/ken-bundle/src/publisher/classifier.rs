@@ -435,6 +435,7 @@ struct HiddenContext {
     extra_domains: BTreeSet<String>,
     join_associations: Vec<AssociationRecord>,
     query_literals: Vec<QueryLiteralWitness>,
+    has_deterministic_order: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -806,6 +807,7 @@ fn classify_single_parts(
             .insert(join_assoc.association_id.clone(), join_assoc.clone());
     }
     builder.add_row_entries(&final_env, run.budget);
+    builder.add_presence_context_if_empty_schema(&final_env, &hidden_ctx, run.budget);
     builder.add_query_literals(&hidden_ctx.query_literals);
     builder.add_explicit_refs_and_surfaces(candidate, run.budget)?;
     detect_intra_quasi_and_parent_refs(
@@ -863,6 +865,81 @@ impl<'a> InventoryBuilder<'a> {
             }
             self.add_single_row_entry(alias, col);
         }
+    }
+
+    fn add_presence_context_if_empty_schema(
+        &mut self,
+        final_env: &BTreeMap<String, ColumnState>,
+        hidden_ctx: &HiddenContext,
+        budget: &mut WorkBudget,
+    ) {
+        if !final_env.is_empty()
+            || (hidden_ctx.deps.is_empty()
+                && hidden_ctx.extra_roles.is_empty()
+                && hidden_ctx.extra_domains.is_empty())
+        {
+            return;
+        }
+        if !budget.tick() {
+            return;
+        }
+        let location = "rows.presence_context".to_owned();
+        let mut propagated_roles = hidden_ctx.extra_roles.clone();
+        let mut identity_domains = hidden_ctx.extra_domains.clone();
+        let mut effective = classify_extra_roles(&hidden_ctx.extra_roles);
+        let mut channels = BTreeSet::new();
+
+        for (hidden_src, dep_channels) in &hidden_ctx.deps {
+            let (roles, domain, class) =
+                classify_source_field(self.catalog_pair, self.policy, hidden_src);
+            propagated_roles.extend(roles.iter().copied());
+            effective = merge_classification(effective, class);
+            if let Some(d) = &domain {
+                identity_domains.insert(d.clone());
+            }
+            channels.extend(dep_channels.iter().copied());
+            self.hidden_channel_index
+                .entry((location.clone(), hidden_src.clone()))
+                .or_default()
+                .extend(dep_channels.iter().copied());
+
+            let non_join_channels: BTreeSet<DependencyChannel> = dep_channels
+                .iter()
+                .copied()
+                .filter(|ch| *ch != DependencyChannel::JoinMembership)
+                .collect();
+            let is_pure_public = domain.is_none()
+                && class == FieldClassification::Public
+                && roles.iter().all(|r| *r == EvidenceRole::Public);
+            if !is_pure_public && !non_join_channels.is_empty() {
+                self.record_hidden_assoc(
+                    "presence_context",
+                    &BTreeSet::new(),
+                    hidden_src,
+                    &non_join_channels,
+                );
+            }
+        }
+
+        let hidden_dependencies: BTreeSet<SourceFieldRef> =
+            hidden_ctx.deps.keys().cloned().collect();
+        self.entries.insert(
+            location.clone(),
+            FieldProvenance {
+                output_alias: "presence_context".to_owned(),
+                logical_location: location,
+                surface_kind: SurfaceKind::RowField,
+                transformations: BTreeSet::new(),
+                value_dependencies: BTreeSet::new(),
+                hidden_dependencies,
+                channels,
+                own_roles: BTreeSet::new(),
+                propagated_roles,
+                identity_domains,
+                effective_classification: effective,
+                stable_references: BTreeSet::new(),
+            },
+        );
     }
 
     fn add_single_row_entry(&mut self, alias: &str, col: &ColumnState) {
@@ -1034,9 +1111,16 @@ impl<'a> InventoryBuilder<'a> {
         };
         let unclassified = effective_roles.contains(&EvidenceRole::Unknown)
             || class == FieldClassification::Unknown;
-        self.associations.insert(
-            assoc_id.clone(),
-            AssociationRecord {
+        self.associations
+            .entry(assoc_id.clone())
+            .and_modify(|existing| {
+                existing.source_fields.extend(source_fields.iter().cloned());
+                existing.roles.extend(effective_roles.iter().copied());
+                existing.effective_classification =
+                    merge_classification(existing.effective_classification, class);
+                existing.unclassified |= unclassified;
+            })
+            .or_insert(AssociationRecord {
                 association_id: assoc_id,
                 policy_relationship_label: policy_label,
                 kind: AssociationKind::StableReferenceExposure,
@@ -1047,8 +1131,7 @@ impl<'a> InventoryBuilder<'a> {
                 roles: effective_roles,
                 effective_classification: class,
                 unclassified,
-            },
-        );
+            });
     }
 
     fn add_query_literals(&mut self, literals: &[QueryLiteralWitness]) {
@@ -1108,7 +1191,7 @@ impl<'a> InventoryBuilder<'a> {
         candidate: &CandidateQuerySpec,
         budget: &mut WorkBudget,
     ) -> Result<(), InventoryError> {
-        for sref in &candidate.stable_references {
+        for (idx, sref) in candidate.stable_references.iter().enumerate() {
             if !budget.tick() {
                 return Ok(());
             }
@@ -1116,6 +1199,8 @@ impl<'a> InventoryBuilder<'a> {
             for src in &sref.source_fields {
                 validate_catalog_field(self.catalog_pair, src)?;
             }
+            let (sref_roles, sref_domains, sref_class) =
+                classify_stable_ref_sources(self.catalog_pair, self.policy, sref);
             if sref.kind == StableReferenceKind::ParentReference {
                 self.all_parent_refs.push(sref.clone());
             }
@@ -1124,8 +1209,36 @@ impl<'a> InventoryBuilder<'a> {
                 sref.kind,
                 &sref.domain,
                 &sref.source_fields,
-                &BTreeSet::from([EvidenceRole::Pseudonymous]),
-                FieldClassification::Protected,
+                &sref_roles,
+                sref_class,
+            );
+            let loc = format!(
+                "lineage.stable_ref.{}.{}.{idx}",
+                sref.kind.as_str(),
+                sref.domain
+            );
+            for src in &sref.source_fields {
+                self.hidden_channel_index
+                    .entry((loc.clone(), src.clone()))
+                    .or_default()
+                    .insert(DependencyChannel::StableReference);
+            }
+            self.entries.insert(
+                loc.clone(),
+                FieldProvenance {
+                    output_alias: sref.label.clone(),
+                    logical_location: loc,
+                    surface_kind: SurfaceKind::LineageCommitment,
+                    transformations: BTreeSet::new(),
+                    value_dependencies: BTreeSet::new(),
+                    hidden_dependencies: sref.source_fields.clone(),
+                    channels: BTreeSet::from([DependencyChannel::StableReference]),
+                    own_roles: BTreeSet::from([EvidenceRole::Pseudonymous]),
+                    propagated_roles: sref_roles,
+                    identity_domains: sref_domains,
+                    effective_classification: sref_class,
+                    stable_references: BTreeSet::from([sref.clone()]),
+                },
             );
         }
 
@@ -1156,6 +1269,7 @@ impl<'a> InventoryBuilder<'a> {
             classify_extra_roles(&roles)
         };
         let mut channels = BTreeSet::from([DependencyChannel::Lineage]);
+        let mut hidden_deps = surface.source_fields.clone();
 
         for src in &surface.source_fields {
             validate_catalog_field(self.catalog_pair, src)?;
@@ -1176,9 +1290,18 @@ impl<'a> InventoryBuilder<'a> {
             validate_inventory_id("surface.stableReference.domain", &sref.domain)?;
             for src in &sref.source_fields {
                 validate_catalog_field(self.catalog_pair, src)?;
+                hidden_deps.insert(src.clone());
+                self.hidden_channel_index
+                    .entry((surface.logical_location.clone(), src.clone()))
+                    .or_default()
+                    .insert(DependencyChannel::StableReference);
             }
+            let (sref_roles, sref_domains, sref_class) =
+                classify_stable_ref_sources(self.catalog_pair, self.policy, sref);
             channels.insert(DependencyChannel::StableReference);
-            domains.insert(sref.domain.clone());
+            roles.extend(sref_roles.iter().copied());
+            domains.extend(sref_domains);
+            effective = merge_classification(effective, sref_class);
             if sref.kind == StableReferenceKind::ParentReference {
                 self.all_parent_refs.push(sref.clone());
             }
@@ -1187,8 +1310,8 @@ impl<'a> InventoryBuilder<'a> {
                 sref.kind,
                 &sref.domain,
                 &sref.source_fields,
-                &BTreeSet::from([EvidenceRole::Pseudonymous]),
-                FieldClassification::Protected,
+                &sref_roles,
+                sref_class,
             );
         }
 
@@ -1200,7 +1323,7 @@ impl<'a> InventoryBuilder<'a> {
                 surface_kind: surface.surface_kind,
                 transformations: BTreeSet::from(["surface_attachment".to_owned()]),
                 value_dependencies: BTreeSet::new(),
-                hidden_dependencies: surface.source_fields.clone(),
+                hidden_dependencies: hidden_deps.clone(),
                 channels: channels.clone(),
                 own_roles: surface.explicit_roles.clone(),
                 propagated_roles: roles.clone(),
@@ -1210,7 +1333,23 @@ impl<'a> InventoryBuilder<'a> {
             },
         );
 
-        if surface.unclassified || roles.contains(&EvidenceRole::Unknown) {
+        self.record_surface_association(surface, channels, hidden_deps, domains, roles, effective);
+        Ok(())
+    }
+
+    fn record_surface_association(
+        &mut self,
+        surface: &SurfaceAttachment,
+        channels: BTreeSet<DependencyChannel>,
+        source_fields: BTreeSet<SourceFieldRef>,
+        identity_domains: BTreeSet<String>,
+        roles: BTreeSet<EvidenceRole>,
+        effective: FieldClassification,
+    ) {
+        if surface.unclassified
+            || roles.contains(&EvidenceRole::Unknown)
+            || effective == FieldClassification::Unknown
+        {
             let assoc_id = format!("assoc.unclassified.{}", surface.logical_location);
             self.associations.insert(
                 assoc_id.clone(),
@@ -1219,9 +1358,9 @@ impl<'a> InventoryBuilder<'a> {
                     policy_relationship_label: surface.association_label.clone(),
                     kind: AssociationKind::Unclassified,
                     channels,
-                    source_fields: surface.source_fields.clone(),
+                    source_fields,
                     linked_datasets: BTreeSet::from([self.dataset_id.to_owned()]),
-                    identity_domains: domains,
+                    identity_domains,
                     roles,
                     effective_classification: FieldClassification::Unknown,
                     unclassified: true,
@@ -1236,16 +1375,15 @@ impl<'a> InventoryBuilder<'a> {
                     policy_relationship_label: Some(label.clone()),
                     kind: AssociationKind::CatalogRelationship,
                     channels,
-                    source_fields: surface.source_fields.clone(),
+                    source_fields,
                     linked_datasets: BTreeSet::from([self.dataset_id.to_owned()]),
-                    identity_domains: domains,
+                    identity_domains,
                     roles,
                     effective_classification: effective,
                     unclassified: false,
                 },
             );
         }
-        Ok(())
     }
 }
 
@@ -1416,6 +1554,12 @@ impl PropagationRun<'_> {
             let key_state = self.resolve_expr(&key.expr, &env, "sort")?;
             merge_expr_into_hidden_ctx(key_state, DependencyChannel::Ordering, &mut hidden_ctx);
         }
+        // `ken-exec` breaks Sort ties via `Row::canonical_tie_key()`, reading every column
+        // present in Sort's input row. Propagate all current input columns under Ordering.
+        for col in env.values() {
+            merge_expr_into_hidden_ctx(col.clone(), DependencyChannel::Ordering, &mut hidden_ctx);
+        }
+        hidden_ctx.has_deterministic_order = true;
         Ok((env, hidden_ctx))
     }
 
@@ -1424,6 +1568,18 @@ impl PropagationRun<'_> {
         input: &QueryNode,
     ) -> Result<(BTreeMap<String, ColumnState>, HiddenContext), InventoryError> {
         let (env, mut hidden_ctx) = self.walk_node(input)?;
+        if self.budget.exhausted {
+            return Ok((env, hidden_ctx));
+        }
+        if !hidden_ctx.has_deterministic_order {
+            for col in env.values() {
+                merge_expr_into_hidden_ctx(
+                    col.clone(),
+                    DependencyChannel::Ranking,
+                    &mut hidden_ctx,
+                );
+            }
+        }
         for channels in hidden_ctx.deps.values_mut() {
             channels.insert(DependencyChannel::Ranking);
         }
@@ -1493,6 +1649,7 @@ impl PropagationRun<'_> {
         for col in new_env.values_mut() {
             merge_hidden_context_into_column(col, &hidden_ctx);
         }
+        hidden_ctx.has_deterministic_order = true;
 
         let dropped: BTreeSet<String> = env
             .keys()
@@ -1795,10 +1952,24 @@ fn build_effective_auth_request(
     for entry in inventory.entries().values() {
         discovered_sources.extend(entry.value_dependencies.iter().cloned());
         discovered_sources.extend(entry.hidden_dependencies.iter().cloned());
+        if entry.surface_kind == SurfaceKind::RowField {
+            for transform in &entry.transformations {
+                effective
+                    .requested_transformations
+                    .insert(canonical_policy_transformation(transform, resolved_policy));
+            }
+        }
     }
     for sref in inventory.stable_references() {
         discovered_sources.extend(sref.source_fields.iter().cloned());
     }
+    discovered_sources.extend(
+        inventory
+            .after_projection_graph()
+            .hidden_context_dependencies
+            .iter()
+            .cloned(),
+    );
 
     for src in &discovered_sources {
         collect_effective_field_names(
@@ -1819,6 +1990,51 @@ fn build_effective_auth_request(
     }
 
     effective
+}
+
+fn canonical_policy_transformation(raw: &str, policy: Option<&ReleasePolicy>) -> String {
+    let permitted = policy.map(|p| &p.spec().permitted_transformations);
+    match raw {
+        "agg_sum" => {
+            if permitted.is_some_and(|set| set.contains("agg_sum")) {
+                "agg_sum".to_owned()
+            } else {
+                "sum_exact".to_owned()
+            }
+        }
+        "agg_count" => {
+            if permitted.is_some_and(|set| set.contains("agg_count")) {
+                "agg_count".to_owned()
+            } else {
+                "count_exact".to_owned()
+            }
+        }
+        other => other.to_owned(),
+    }
+}
+
+fn classify_stable_ref_sources(
+    catalog_pair: &CheckedCatalogPair,
+    policy: Option<&ReleasePolicy>,
+    sref: &StableReference,
+) -> (
+    BTreeSet<EvidenceRole>,
+    BTreeSet<String>,
+    FieldClassification,
+) {
+    let mut roles = BTreeSet::from([EvidenceRole::Pseudonymous]);
+    let mut domains = BTreeSet::from([sref.domain.clone()]);
+    let mut effective = FieldClassification::Protected;
+
+    for src in &sref.source_fields {
+        let (froles, domain, fclass) = classify_source_field(catalog_pair, policy, src);
+        roles.extend(froles);
+        if let Some(d) = domain {
+            domains.insert(d);
+        }
+        effective = merge_classification(effective, fclass);
+    }
+    (roles, domains, effective)
 }
 
 fn is_active_deny_grant_for_request(grant: &ReleaseGrant, req: &ReleaseAuthRequest) -> bool {

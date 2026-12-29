@@ -2643,3 +2643,407 @@ fn bs11_undeclared_denied_and_split_grant_relationships_cannot_bypass_authorizat
     assert_bs11_unclassified_denied_vs_review(classifier, &pair, &base_policy);
     assert_bs11_split_grant_relationship_union_blocked(classifier, &pair, &base_policy);
 }
+
+fn plain_clinic_query_candidate(dataset_id: &str, root: QueryNode) -> CandidateQuerySpec {
+    CandidateQuerySpec {
+        dataset_id: dataset_id.to_owned(),
+        query: wrap_query(root),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    }
+}
+
+/// Regression (BLIND-1): `Sort` breaks ties across all input columns via canonical tie keys,
+/// and unordered `Limit` depends on all input columns; projecting away protected columns AFTER
+/// `Sort` or unordered `Limit` must Deny in `PublicMaterial`, whereas projecting them away
+/// BEFORE `Sort` / `Limit` still Allows.
+#[test]
+fn blind1_sort_tiebreaker_and_unordered_limit_propagate_hidden_input_columns() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let empty_ctx = DisclosureContext::default();
+    let pub_req = clinic_public_auth_request(&pair, &["display_name"]);
+    let sort_by_name = |input: QueryNode| QueryNode::Sort {
+        input: Box::new(input),
+        keys: vec![SortKey {
+            expr: field_expr("display_name", SemanticType::String),
+            direction: SortDirection::Asc,
+            nulls: NullsOrder::Last,
+        }],
+    };
+    let proj_name = |input: QueryNode| QueryNode::Project {
+        input: Box::new(input),
+        fields: vec![projected(
+            "display_name",
+            "display_name",
+            SemanticType::String,
+        )],
+    };
+
+    // 1. Project([display_name]) -> Sort([display_name ASC]) -> Scan(ClinicRoster):
+    let sort_over_full_scan = plain_clinic_query_candidate(
+        "ClinicSortTieLeak",
+        proj_name(sort_by_name(scan_node("ClinicRoster"))),
+    );
+    let sort_dec = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &pub_req,
+            &sort_over_full_scan,
+            &empty_ctx,
+        )
+        .expect("sort classifies");
+    assert_eq!(sort_dec.verdict(), ReleaseVerdict::Deny);
+    assert!(
+        sort_dec
+            .inventory()
+            .entry_by_alias("display_name")
+            .expect("display_name entry")
+            .hidden_dependencies
+            .contains(&SourceFieldRef::new("ClinicRoster", "diagnosis_code"))
+    );
+
+    // 2. Project([display_name]) -> Limit(1) -> Scan(ClinicRoster) (unordered Limit):
+    let unordered_limit = plain_clinic_query_candidate(
+        "ClinicUnorderedLimitLeak",
+        proj_name(QueryNode::Limit {
+            input: Box::new(scan_node("ClinicRoster")),
+            count: 1,
+        }),
+    );
+    let limit_dec = classifier
+        .evaluate(&pair, &authorizer, &pub_req, &unordered_limit, &empty_ctx)
+        .expect("unordered limit classifies");
+    assert_eq!(limit_dec.verdict(), ReleaseVerdict::Deny);
+
+    // 3. Control: Sort([display_name ASC]) -> Project([display_name]) -> Scan(ClinicRoster):
+    let sort_after_public_project = plain_clinic_query_candidate(
+        "ClinicPublicOnlySort",
+        sort_by_name(proj_name(scan_node("ClinicRoster"))),
+    );
+    let control_dec = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &pub_req,
+            &sort_after_public_project,
+            &empty_ctx,
+        )
+        .expect("public sort classifies");
+    assert_eq!(
+        control_dec.verdict(),
+        ReleaseVerdict::Allow,
+        "Sort after projecting away protected columns must Allow: deny={:?}, review={:?}",
+        control_dec.deny_reasons(),
+        control_dec.review_reasons()
+    );
+}
+
+/// Regression (BLIND-2): Empty-schema `Project([])` and `Group([], [])` must retain hidden
+/// filter and ordering dependencies (row-presence / row-count leakage) and never fail open.
+#[test]
+fn blind2_empty_project_and_empty_group_retain_hidden_filter_and_ordering_dependencies() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let empty_ctx = DisclosureContext::default();
+    let pub_req = clinic_public_auth_request(&pair, &["display_name"]);
+    let full_req = hr_auth_request(
+        &pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name"],
+        &[],
+    );
+
+    let diag_filter = || QueryNode::Filter {
+        input: Box::new(scan_node("ClinicRoster")),
+        predicate: Expr::IsNull {
+            input: Box::new(field_expr("diagnosis_code", SemanticType::String)),
+            negated: true,
+        },
+    };
+
+    let empty_project = CandidateQuerySpec {
+        dataset_id: "ClinicEmptyProjectFilter".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(diag_filter()),
+            fields: Vec::new(),
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let empty_group = CandidateQuerySpec {
+        dataset_id: "ClinicEmptyGroupFilter".to_owned(),
+        query: wrap_query(QueryNode::Group {
+            input: Box::new(diag_filter()),
+            keys: Vec::new(),
+            measures: Vec::new(),
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let empty_project_sort = CandidateQuerySpec {
+        dataset_id: "ClinicEmptyProjectSort".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(QueryNode::Sort {
+                input: Box::new(scan_node("ClinicRoster")),
+                keys: vec![SortKey {
+                    expr: field_expr("severity_rank", SemanticType::ExactInt),
+                    direction: SortDirection::Desc,
+                    nulls: NullsOrder::Last,
+                }],
+            }),
+            fields: Vec::new(),
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+
+    for (label, cand, req) in [
+        ("empty_project_public", &empty_project, &pub_req),
+        ("empty_project_full", &empty_project, &full_req),
+        ("empty_group_public", &empty_group, &pub_req),
+        ("empty_group_full", &empty_group, &full_req),
+        ("empty_project_sort_public", &empty_project_sort, &pub_req),
+    ] {
+        let dec = classifier
+            .evaluate(&pair, &authorizer, req, cand, &empty_ctx)
+            .expect("empty schema classifies");
+        assert_eq!(
+            dec.verdict(),
+            ReleaseVerdict::Deny,
+            "{label} must Deny, not fail open: deny={:?}, review={:?}",
+            dec.deny_reasons(),
+            dec.review_reasons()
+        );
+        assert!(
+            !dec.inventory().entries().is_empty(),
+            "{label} must retain a presence_context entry"
+        );
+        assert!(
+            !dec.inventory().associations().is_empty(),
+            "{label} must emit hidden association records"
+        );
+    }
+}
+
+fn stable_ref_clinic_candidate(dataset_id: &str, sref: StableReference) -> CandidateQuerySpec {
+    CandidateQuerySpec {
+        dataset_id: dataset_id.to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: vec![sref],
+    }
+}
+
+/// Regression (BLIND-3): `StableReference` must classify `source_fields` (never masking
+/// `EvidenceRole::Unknown`) and enforce `PublicMaterial` protection even with empty `source_fields`
+/// and a grant naming the stable-reference association.
+#[test]
+fn blind3_stable_reference_enforces_unknown_role_and_public_material_protection() {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let empty_ctx = DisclosureContext::default();
+
+    let unknown_sref_assoc = "assoc.stable_ref.row_hash.clinic.unknown_hash/v1.ClinicUnknownSref";
+    let empty_pub_sref_assoc =
+        "assoc.stable_ref.row_hash.clinic.empty_hash/v1.ClinicEmptySrefPublic";
+    let mut spec = base_policy.to_spec();
+    spec.exportable_relationships.extend([
+        unknown_sref_assoc.to_owned(),
+        empty_pub_sref_assoc.to_owned(),
+    ]);
+    for grant in &mut spec.grants {
+        if grant.grant_id == "grant-clinic-full-no-pred" {
+            grant
+                .allowed_relationships
+                .insert(unknown_sref_assoc.to_owned());
+        }
+        if grant.grant_id == "grant-public-clinic" {
+            grant
+                .allowed_relationships
+                .insert(empty_pub_sref_assoc.to_owned());
+        }
+    }
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(spec).expect("valid policy"))
+        .expect("registers");
+    let authorizer = ReleaseAuthorizer::new(registry);
+
+    let unknown_sref_cand = stable_ref_clinic_candidate(
+        "ClinicUnknownSref",
+        StableReference {
+            kind: StableReferenceKind::RowHash,
+            domain: "clinic.unknown_hash/v1".to_owned(),
+            label: "hash_mystery".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "mystery_flag")]),
+        },
+    );
+    let full_req = hr_auth_request(
+        &pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name", "mystery_flag"],
+        &[unknown_sref_assoc],
+    );
+    let dec_unknown = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &full_req,
+            &unknown_sref_cand,
+            &empty_ctx,
+        )
+        .expect("unknown sref classifies");
+    assert_eq!(dec_unknown.verdict(), ReleaseVerdict::Review);
+    assert!(
+        dec_unknown
+            .inventory()
+            .associations()
+            .get(unknown_sref_assoc)
+            .is_some_and(
+                |a| a.unclassified && a.effective_classification == FieldClassification::Unknown
+            )
+    );
+
+    let empty_sref_pub_cand = stable_ref_clinic_candidate(
+        "ClinicEmptySrefPublic",
+        StableReference {
+            kind: StableReferenceKind::RowHash,
+            domain: "clinic.empty_hash/v1".to_owned(),
+            label: "opaque_row_hash".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::new(),
+        },
+    );
+    let mut pub_req = clinic_public_auth_request(&pair, &["display_name"]);
+    pub_req
+        .requested_relationships
+        .insert(empty_pub_sref_assoc.to_owned());
+    let dec_pub = classifier
+        .evaluate(
+            &pair,
+            &authorizer,
+            &pub_req,
+            &empty_sref_pub_cand,
+            &empty_ctx,
+        )
+        .expect("empty sref public classifies");
+    assert_eq!(dec_pub.verdict(), ReleaseVerdict::Deny);
+    assert!(dec_pub.deny_reasons().iter().any(|r| matches!(
+        r,
+        DisclosureReason::ProtectedDependencyInPublicMode {
+            channel: DependencyChannel::StableReference,
+            ..
+        }
+    )));
+}
+
+/// Regression (BLIND-6): Undeclared IR transformations (`rename`, `expression`, `agg_avg`, etc.)
+/// must be propagated into `effective.requested_transformations` so callers cannot bypass
+/// `ReleasePolicy.permitted_transformations` by declaring only `["identity"]`.
+#[test]
+fn blind6_undeclared_ir_transformation_cannot_bypass_permitted_transformations() {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let empty_ctx = DisclosureContext::default();
+
+    // Policy permits ONLY "identity" (not "rename", "expression", or "agg_avg").
+    let mut strict_spec = base_policy.to_spec();
+    strict_spec.permitted_transformations = BTreeSet::from(["identity".to_owned()]);
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(strict_spec).expect("valid strict policy"))
+        .expect("registers");
+    let strict_authorizer = ReleaseAuthorizer::new(registry);
+
+    // 1. Query performs a `rename` (`display_name` -> `public_label`), while caller only declares ["identity"].
+    let rename_cand = CandidateQuerySpec {
+        dataset_id: "ClinicUndeclaredRename".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "public_label",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let mut identity_only_req = clinic_public_auth_request(&pair, &["display_name"]);
+    identity_only_req.requested_transformations = BTreeSet::from(["identity".to_owned()]);
+    let rename_dec = classifier
+        .evaluate(
+            &pair,
+            &strict_authorizer,
+            &identity_only_req,
+            &rename_cand,
+            &empty_ctx,
+        )
+        .expect("rename classifies");
+    assert_eq!(rename_dec.verdict(), ReleaseVerdict::Deny);
+    assert!(
+        rename_dec.deny_reasons().iter().any(|r| matches!(
+            r,
+            DisclosureReason::AuthorityReason(AuthReason::TransformationNotPermitted {
+                transformation
+            }) if transformation == "rename"
+        )),
+        "undeclared rename must trigger TransformationNotPermitted: {:?}",
+        rename_dec.deny_reasons()
+    );
+
+    // 2. Query computes an unpermitted `Avg` aggregate over public `visit_count` while caller declares ["identity"].
+    let avg_cand = CandidateQuerySpec {
+        dataset_id: "ClinicUndeclaredAvg".to_owned(),
+        query: wrap_query(QueryNode::Group {
+            input: Box::new(scan_node("ClinicRoster")),
+            keys: vec![GroupKey {
+                alias: "public_ward".to_owned(),
+                expr: field_expr("public_ward", SemanticType::String),
+            }],
+            measures: vec![Measure {
+                alias: "avg_visits".to_owned(),
+                op: AggregateOp::Avg,
+                expr: Some(field_expr("visit_count", SemanticType::ExactInt)),
+                semantic_type: SemanticType::ExactRational,
+            }],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let mut avg_req = clinic_public_auth_request(&pair, &["public_ward", "visit_count"]);
+    avg_req.requested_transformations = BTreeSet::from(["identity".to_owned()]);
+    let avg_dec = classifier
+        .evaluate(&pair, &strict_authorizer, &avg_req, &avg_cand, &empty_ctx)
+        .expect("avg classifies");
+    assert_eq!(avg_dec.verdict(), ReleaseVerdict::Deny);
+    assert!(
+        avg_dec.deny_reasons().iter().any(|r| matches!(
+            r,
+            DisclosureReason::AuthorityReason(AuthReason::TransformationNotPermitted {
+                transformation
+            }) if transformation == "agg_avg"
+        )),
+        "undeclared agg_avg must trigger TransformationNotPermitted: {:?}",
+        avg_dec.deny_reasons()
+    );
+}

@@ -1681,5 +1681,78 @@ mod ken_f05_contract {
             );
             assert_eq!(invalid_att_out.status(), CoverageDecisionStatus::Rejected);
         }
+
+        /// Regression (BLIND-5): An `Unestablished` manifest claim must STILL validate the
+        /// supplied witness so known-invalid witnesses (`Failed`, tampered digest, revoked
+        /// authority, embedded key) return `Rejected` instead of downgrading to `RequiresEvidence`.
+        #[test]
+        fn blind5_unestablished_manifest_claim_still_rejects_invalid_witness() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = build_offline_verifier();
+            let expected = build_expected_binding();
+
+            let (mut failed_witness, proof) = build_attested_witness(&snapshot_digest);
+            let mut unestablished_manifest =
+                build_manifest_for_witness(&failed_witness, EstablishmentKind::Attested);
+            unestablished_manifest.coverage_claims[0].establishment_kind =
+                EstablishmentKind::Unestablished;
+            unestablished_manifest.coverage_claims[0].witness_digest = None;
+
+            // 1. Tampered witness self-digest + Unestablished claim -> Rejected (not RequiresEvidence).
+            failed_witness.witness_digest = Some("0".repeat(64));
+            let tampered_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &unestablished_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &failed_witness,
+                        expected: &expected,
+                        proof: &proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(
+                tampered_out.status(),
+                CoverageDecisionStatus::Rejected,
+                "tampered witness under Unestablished manifest claim must be Rejected: {tampered_out:?}"
+            );
+
+            // 2. Embedded self-authorized key + Unestablished claim -> Rejected.
+            let (clean_witness, mut embedded_proof) = build_attested_witness(&snapshot_digest);
+            if let WitnessProof::Attestation(ref mut att) = embedded_proof {
+                att.embedded_key_material = Some(ACTIVE_ATTESTER_SECRET_HEX.to_owned());
+            }
+            let embedded_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &unestablished_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &clean_witness,
+                        expected: &expected,
+                        proof: &embedded_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(
+                embedded_out.status(),
+                CoverageDecisionStatus::Rejected,
+                "embedded key under Unestablished manifest claim must be Rejected: {embedded_out:?}"
+            );
+            assert!(matches!(
+                embedded_out,
+                WitnessVerificationOutcome::Rejected { ref reasons }
+                    if reasons.contains(&WitnessRejectionReason::SelfAuthorizedKeyForbidden)
+            ));
+        }
     }
 }

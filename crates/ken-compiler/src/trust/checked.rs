@@ -748,19 +748,12 @@ pub fn verify_manifest_witness(
     );
 
     if claim.establishment_kind == EstablishmentKind::Unestablished {
-        if !rejections.is_empty() {
-            return WitnessVerificationOutcome::Rejected {
-                reasons: rejections,
-            };
-        }
-        let mut all_gaps = vec![WitnessGapReason::UnestablishedManifestClaim {
+        gaps.push(WitnessGapReason::UnestablishedManifestClaim {
             claim_id: claim.claim_id.clone(),
-        }];
-        all_gaps.extend(gaps);
-        return WitnessVerificationOutcome::RequiresEvidence { reasons: all_gaps };
+        });
+    } else {
+        check_manifest_claim_binding(claim, witness, &mut rejections);
     }
-
-    check_manifest_claim_binding(claim, witness, &mut rejections);
 
     if !rejections.is_empty() {
         return WitnessVerificationOutcome::Rejected {
@@ -782,7 +775,7 @@ fn check_manifest_claim_binding(
     let expected_auth_kind = match claim.establishment_kind {
         EstablishmentKind::Reconstructed => AuthorityKind::Reconstructed,
         EstablishmentKind::Attested => AuthorityKind::Attested,
-        EstablishmentKind::Unestablished => unreachable_guard_handled_above(),
+        EstablishmentKind::Unestablished => return,
     };
     if witness.authority_ref.authority_kind != expected_auth_kind {
         rejections.push(WitnessRejectionReason::ManifestClaimMismatch {
@@ -825,11 +818,6 @@ fn apply_manifest_gaps(
             }
         }
     }
-}
-
-const fn unreachable_guard_handled_above() -> AuthorityKind {
-    // Unestablished is handled above; returned value is never observed.
-    AuthorityKind::Attested
 }
 
 fn check_segment_matches_witness(
