@@ -5,6 +5,47 @@
 //! deterministic tie-breaking across permuted input orders, exact and finite
 //! binary64 `Group` aggregations, enforced resource budgets, and canonical
 //! derivation receipts with lineage.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//! use ken_compiler::{
+//!     AdmittedPlan, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Layer, QueryIr, QueryNode,
+//!     RelationRef,
+//! };
+//! use ken_exec::{ExecContext, InMemoryCutProvider, Row, Value, execute_linear};
+//!
+//! let mut provider = InMemoryCutProvider::new();
+//! provider.insert(
+//!     "cut-1",
+//!     "repos",
+//!     vec![Row::new(BTreeMap::from([("repo".to_owned(), Value::String("ken".to_owned()))]))],
+//! );
+//! let ir = QueryIr {
+//!     version: DATA_QUERY_IR_VERSION.to_owned(),
+//!     numeric_profile: "bunny.exact/v1".to_owned(),
+//!     execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+//!     parameters: BTreeMap::new(),
+//!     root: QueryNode::Scan {
+//!         relation: RelationRef {
+//!             layer: Layer::Silver,
+//!             name: "repos".to_owned(),
+//!             schema_digest: None,
+//!         },
+//!     },
+//! };
+//! let plan = AdmittedPlan {
+//!     query_ir_digest: "ir-digest".to_owned(),
+//!     cut_digest: "cut-1".to_owned(),
+//!     catalog_digest: "cat-digest".to_owned(),
+//!     obligations: Vec::new(),
+//! };
+//! let ctx = ExecContext::with_scopes(["repos"]);
+//! let rows = execute_linear(&plan, &ir, &provider, &ctx)?;
+//! assert_eq!(rows.len(), 1);
+//! # Ok::<(), ken_exec::ExecError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]

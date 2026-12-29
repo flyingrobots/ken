@@ -9,6 +9,20 @@
 //! - Domain-separated SHA-256 framing:
 //!   `SHA256(UTF8(domain) || 0x00 || JCS(payload))`.
 //! - Tagged exact integer and reduced rational canonical wire encoding.
+//!
+//! # Examples
+//!
+//! ```
+//! use ken_canon::{canonicalize_value_jcs, decode_strict_json, domain_digest_hex};
+//!
+//! let value = decode_strict_json(br#"{"b":1,"a":2}"#)?;
+//! let canonical = canonicalize_value_jcs(&value)?;
+//! assert_eq!(canonical, br#"{"a":2,"b":1}"#);
+//!
+//! let digest = domain_digest_hex("ken.example/v1", &value)?;
+//! assert_eq!(digest.len(), 64);
+//! # Ok::<(), ken_canon::CanonError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]

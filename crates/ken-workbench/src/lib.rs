@@ -10,6 +10,19 @@
 //!   complete derivations.
 //! - Independent reauthorization for lineage inspection and export (`E23`).
 //! - Rejection of `OFFSET` in v1 (`RFC-06`).
+//!
+//! # Examples
+//!
+//! ```
+//! use ken_catalog::load_catalog_v2_json;
+//! use ken_workbench::{SuggestionKind, autocomplete_catalog};
+//!
+//! let raw = include_str!("../../../vectors/catalog_v2_valid.json");
+//! let catalog = load_catalog_v2_json(raw)?;
+//! let suggestions = autocomplete_catalog(&catalog, "repo_");
+//! assert!(suggestions.iter().any(|s| s.kind == SuggestionKind::Relation));
+//! # Ok::<(), ken_catalog::CatalogError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]

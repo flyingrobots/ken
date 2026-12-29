@@ -10,6 +10,20 @@
 //!   `law`, and `additiveAcross` dimensions validated against the enclosing grain).
 //! - Unknown fields anywhere in the JSON document (`#[serde(deny_unknown_fields)]`).
 //! - Duplicate keys, invalid UTF-8, NULs, and unsafe untagged integers via [`ken_canon::decode_strict_json`].
+//!
+//! # Examples
+//!
+//! ```
+//! use ken_catalog::{CATALOG_V2_FORMAT, catalog_digest_hex, load_catalog_v2_json};
+//!
+//! let raw = include_str!("../../../vectors/catalog_v2_valid.json");
+//! let catalog = load_catalog_v2_json(raw)?;
+//! assert_eq!(catalog.format, CATALOG_V2_FORMAT);
+//!
+//! let digest = catalog_digest_hex(&catalog)?;
+//! assert_eq!(digest.len(), 64);
+//! # Ok::<(), ken_catalog::CatalogError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
