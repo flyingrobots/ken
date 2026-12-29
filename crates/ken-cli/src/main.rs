@@ -1,9 +1,11 @@
-//! `ken` CLI exposing `explain-delta --from CUT_A --to CUT_B --query QUERY` (`X4`, `X01`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `rehearse`, and `why` (`P4`, `W01`, `E23`).
 
 #![forbid(unsafe_code)]
 
 mod cross_policy_cli;
 mod rehearsal_cmd;
+mod why;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::ExitCode;
@@ -28,10 +30,10 @@ struct CutFile {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RowInput {
-    fields: BTreeMap<String, JsonValue>,
+pub(crate) struct RowInput {
+    pub(crate) fields: BTreeMap<String, JsonValue>,
     #[serde(default)]
-    evidence_refs: Vec<String>,
+    pub(crate) evidence_refs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,18 +75,22 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken rehearse --cut <CUT> --overlay <OVERLAY>".to_owned(),
+            "usage: ken <explain-delta|rehearse|why> ... (run `ken --help` for commands)"
+                .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken rehearse --cut <CUT> --overlay <OVERLAY>",
-            "commands": ["explain-delta", "rehearse"]
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ...",
+            "commands": ["explain-delta", "rehearse", "why"]
         })
         .to_string());
     }
     if cmd == "rehearse" {
         return rehearsal_cmd::run_rehearse(&args[1..]);
+    }
+    if cmd == "why" {
+        return why::run_why(&args[1..]);
     }
     if cmd != "explain-delta" {
         return Err(("UNKNOWN_COMMAND", format!("unknown command {cmd:?}")));
@@ -300,7 +306,9 @@ fn parse_explain_delta_args(
     Ok((from, to, query, allow_cross_policy))
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T, (&'static str, String)> {
+pub(crate) fn load_json<T: for<'de> Deserialize<'de>>(
+    path: &str,
+) -> Result<T, (&'static str, String)> {
     let raw = fs::read_to_string(path).map_err(|e| ("IO_ERROR", format!("{path}: {e}")))?;
     serde_json::from_str(&raw).map_err(|e| ("INVALID_JSON", format!("{path}: {e}")))
 }
@@ -309,7 +317,7 @@ fn req_field<'a>(opt: Option<&'a str>, name: &str) -> Result<&'a str, (&'static 
     opt.ok_or_else(|| ("INVALID_QUERY", format!("missing required field {name:?}")))
 }
 
-fn decode_rows(
+pub(crate) fn decode_rows(
     inputs: &[RowInput],
     tracker: &ExactTracker,
 ) -> Result<Vec<Row>, (&'static str, String)> {
