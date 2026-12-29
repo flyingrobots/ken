@@ -1,0 +1,136 @@
+{
+  "format": "ken.evidence-catalog/v1",
+  "baseCatalogDigest": "c014da36fcca2c681551b04c2e8df8cfb7b7e486d438340b1af2772b79e7cabe",
+  "relations": {
+    "Customer": {
+      "privacyUnit": {
+        "domain": "tenantA.customer/v1",
+        "key": ["tenant_id", "id"]
+      },
+      "fields": {
+        "balance": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        },
+        "id": {
+          "nullable": false,
+          "domain": "tenantA.customer/v1",
+          "roles": ["pseudonymous"]
+        },
+        "region": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        },
+        "tenant_id": {
+          "nullable": false,
+          "domain": "tenantA.scope/v1",
+          "roles": ["pseudonymous"]
+        }
+      }
+    },
+    "MetricCustomer": {
+      "privacyUnit": {
+        "domain": "tenantA.score/v1",
+        "key": ["score_id"]
+      },
+      "fields": {
+        "score_id": {
+          "nullable": false,
+          "domain": "tenantA.score/v1",
+          "roles": ["pseudonymous"]
+        },
+        "tier": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        }
+      }
+    },
+    "MetricOrder": {
+      "privacyUnit": {
+        "domain": "tenantA.score/v1",
+        "key": ["buyer_score"]
+      },
+      "fields": {
+        "buyer_score": {
+          "nullable": true,
+          "domain": "tenantA.score/v1",
+          "roles": ["pseudonymous"]
+        },
+        "id": {
+          "nullable": false,
+          "domain": "tenantA.order/v1",
+          "roles": ["pseudonymous"]
+        }
+      }
+    },
+    "Order": {
+      "privacyUnit": {
+        "domain": "tenantA.customer/v1",
+        "key": ["tenant_id", "buyer"]
+      },
+      "fields": {
+        "buyer": {
+          "nullable": true,
+          "domain": "tenantA.customer/v1",
+          "roles": ["pseudonymous"]
+        },
+        "cents": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        },
+        "id": {
+          "nullable": false,
+          "domain": "tenantA.order/v1",
+          "roles": ["pseudonymous"]
+        },
+        "other_tenant_id": {
+          "nullable": false,
+          "domain": "tenantB.scope/v1",
+          "roles": ["pseudonymous"]
+        },
+        "tenant_id": {
+          "nullable": false,
+          "domain": "tenantA.scope/v1",
+          "roles": ["pseudonymous"]
+        },
+        "unique_visitors": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        }
+      }
+    }
+  },
+  "relationships": {
+    "score_link": {
+      "from": {
+        "relation": "MetricOrder",
+        "key": ["buyer_score"]
+      },
+      "to": {
+        "relation": "MetricCustomer",
+        "key": ["score_id"]
+      },
+      "cardinality": "MANY_TO_ONE",
+      "alignment": "SAME_CUT",
+      "roles": ["sensitive"]
+    },
+    "tenant_purchase": {
+      "from": {
+        "relation": "Order",
+        "key": ["tenant_id", "buyer"]
+      },
+      "to": {
+        "relation": "Customer",
+        "key": ["tenant_id", "id"]
+      },
+      "cardinality": "MANY_TO_ONE",
+      "alignment": "SAME_CUT",
+      "roles": ["sensitive"]
+    }
+  }
+}
