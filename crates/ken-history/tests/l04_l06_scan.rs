@@ -95,7 +95,8 @@ fn e05_conflicting_same_run_seq_within_slice_and_across_files() {
 
 #[test]
 fn e07_relocated_verified_cut_produces_identical_cut_id_and_ignores_appended_tail() {
-    let r1 = b"{\"run\":\"r1\",\"seq\":0,\"type\":\"start\"}\n{\"run\":\"r1\",\"seq\":1,\"v\":1200}\n";
+    let r1 =
+        b"{\"run\":\"r1\",\"seq\":0,\"type\":\"start\"}\n{\"run\":\"r1\",\"seq\":1,\"v\":1200}\n";
     let h0 = b"{\"run\":\"r1\",\"seq\":0,\"type\":\"start\"}\n"; // idempotent duplicate of (r1, 0)
 
     let mut fs = fs_with_files(&[
@@ -158,7 +159,10 @@ fn l04_fail_closed_on_malformed_lines_unterminated_tail_and_empty_cut() {
         Err(ScanError::InvalidLine { line: 1, .. })
     ));
     assert!(matches!(
-        scan_jsonl_slice("repo/dup.jsonl", b"{\"run\":\"r\",\"seq\":0,\"k\":1,\"k\":2}\n"),
+        scan_jsonl_slice(
+            "repo/dup.jsonl",
+            b"{\"run\":\"r\",\"seq\":0,\"k\":1,\"k\":2}\n"
+        ),
         Err(ScanError::InvalidLine { line: 1, .. })
     ));
     assert!(matches!(

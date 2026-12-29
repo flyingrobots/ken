@@ -25,10 +25,6 @@ pub use differential::{
     verify_cut_relocation, verify_exact_outside_sqlite_range, verify_input_permutation,
     verify_sqlite_parity_detects_mutations, verify_sqlite_shared_subset,
 };
-pub use shrink::{
-    ExecutorMutation, MutationDetectionReport, SHRINK_TOOL_VERSION, ShrinkError, ShrinkEvidence,
-    detect_mutation, reproduce_counterexample, run_f2b_mutation_suite, shrink_counterexample,
-};
 pub use r#gen::{
     FIXTURE_DOMAIN, FIXTURE_FORMAT, FixtureBundle, FixtureConfig, GENERATOR_NAME,
     GENERATOR_VERSION, GenError, LEDGER_SCHEMA_ID, LedgerRecord, MAX_GRAIN_DIMS_LIMIT,
@@ -36,4 +32,8 @@ pub use r#gen::{
     SchemaIdentities, fixture_digest_hex, generate_valid_catalog, generate_valid_catalog_json,
     generate_valid_catalog_with_config, generate_valid_fixture, generate_valid_fixture_for_catalog,
     serialize_catalog_canonical, serialize_fixture_canonical,
+};
+pub use shrink::{
+    ExecutorMutation, MutationDetectionReport, SHRINK_TOOL_VERSION, ShrinkError, ShrinkEvidence,
+    detect_mutation, reproduce_counterexample, run_f2b_mutation_suite, shrink_counterexample,
 };

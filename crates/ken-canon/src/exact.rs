@@ -143,16 +143,19 @@ pub fn decode_exact_int(value: &Value) -> Result<ExactInt, CanonError> {
             detail: format!("expected $type {EXACT_INT_TAG:?}"),
         });
     }
-    let raw = obj
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CanonError::InvalidExactValue {
-            detail: "exact integer value must be a decimal string".to_owned(),
-        })?;
+    let raw =
+        obj.get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CanonError::InvalidExactValue {
+                detail: "exact integer value must be a decimal string".to_owned(),
+            })?;
     let parsed = ExactInt::parse(raw)?;
     if parsed.as_str() != raw {
         return Err(CanonError::InvalidExactValue {
-            detail: format!("non-canonical exact integer {raw:?}; expected {:?}", parsed.as_str()),
+            detail: format!(
+                "non-canonical exact integer {raw:?}; expected {:?}",
+                parsed.as_str()
+            ),
         });
     }
     Ok(parsed)
@@ -193,18 +196,18 @@ pub fn decode_exact_rational(value: &Value) -> Result<ExactRational, CanonError>
             detail: format!("expected $type {EXACT_RATIONAL_TAG:?}"),
         });
     }
-    let raw_num = obj
-        .get("num")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CanonError::InvalidExactValue {
-            detail: "exact rational num must be a decimal string".to_owned(),
-        })?;
-    let raw_den = obj
-        .get("den")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CanonError::InvalidExactValue {
-            detail: "exact rational den must be a decimal string".to_owned(),
-        })?;
+    let raw_num =
+        obj.get("num")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CanonError::InvalidExactValue {
+                detail: "exact rational num must be a decimal string".to_owned(),
+            })?;
+    let raw_den =
+        obj.get("den")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CanonError::InvalidExactValue {
+                detail: "exact rational den must be a decimal string".to_owned(),
+            })?;
     let num_int = ExactInt::parse(raw_num)?;
     let den_int = ExactInt::parse(raw_den)?;
     if num_int.as_str() != raw_num || den_int.as_str() != raw_den {

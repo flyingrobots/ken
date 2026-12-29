@@ -87,7 +87,10 @@ fn budgets_reject_excessive_bits_ops_and_retained_values() {
     });
     assert!(matches!(
         ExactBigInt::parse_str("100000", &mut int_t),
-        Err(ExactError::BudgetExceeded { kind: "int_bits", .. })
+        Err(ExactError::BudgetExceeded {
+            kind: "int_bits",
+            ..
+        })
     ));
 
     let mut op_t = ExactTracker::new(ExactBudget {
@@ -108,7 +111,10 @@ fn budgets_reject_excessive_bits_ops_and_retained_values() {
     ret_t.charge_retained().expect("first retained");
     assert!(matches!(
         ret_t.charge_retained(),
-        Err(ExactError::BudgetExceeded { kind: "retained_values", .. })
+        Err(ExactError::BudgetExceeded {
+            kind: "retained_values",
+            ..
+        })
     ));
 
     let rational_tracker = ExactTracker::new(ExactBudget {
@@ -122,6 +128,9 @@ fn budgets_reject_excessive_bits_ops_and_retained_values() {
             &ExactBigInt::from_i128(3, &rational_tracker).expect("3"),
             &rational_tracker
         ),
-        Err(ExactError::BudgetExceeded { kind: "rational_bits", .. })
+        Err(ExactError::BudgetExceeded {
+            kind: "rational_bits",
+            ..
+        })
     ));
 }

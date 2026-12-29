@@ -2,8 +2,8 @@
 
 use ken_numeric::{
     BINARY64_FINITE_PROFILE_ID, BackendCapabilities, Binary64Error, Binary64Finite,
-    ConversionError, ConversionPolicy, KEN_BINARY64_PROFILE_ID, add, div, from_f64_normalized,
-    mul, normalize_zero, parse_literal, require_strict_backend, sub, sum_canonical,
+    ConversionError, ConversionPolicy, KEN_BINARY64_PROFILE_ID, add, div, from_f64_normalized, mul,
+    normalize_zero, parse_literal, require_strict_backend, sub, sum_canonical,
 };
 
 #[test]

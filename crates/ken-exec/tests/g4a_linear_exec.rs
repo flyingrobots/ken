@@ -154,7 +154,12 @@ fn r03_denied_scope_unavailable_history_and_cancellation() {
     // Unavailable history.
     let ok_scope = ExecContext::with_scopes(["repos"]);
     assert_eq!(
-        execute_linear(&plan("missing-cut"), &top_repos_query(), &provider, &ok_scope),
+        execute_linear(
+            &plan("missing-cut"),
+            &top_repos_query(),
+            &provider,
+            &ok_scope
+        ),
         Err(ExecError::HistoryUnavailable {
             cut_digest: "missing-cut".to_owned(),
             relation: "repos".to_owned()

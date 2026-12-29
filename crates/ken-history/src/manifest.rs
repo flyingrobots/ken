@@ -195,7 +195,9 @@ pub enum CutManifestError {
     },
 
     /// A file is shorter than its committed prefix length.
-    #[error("truncated committed prefix `{logical_name}`: expected at least {expected_bytes} bytes, found {actual_bytes}")]
+    #[error(
+        "truncated committed prefix `{logical_name}`: expected at least {expected_bytes} bytes, found {actual_bytes}"
+    )]
     TruncatedPrefix {
         /// Truncated entry name.
         logical_name: String,
@@ -206,7 +208,9 @@ pub enum CutManifestError {
     },
 
     /// A file's committed prefix bytes do not match the committed SHA-256 digest.
-    #[error("tampered committed prefix `{logical_name}`: expected sha256 `{expected_sha256}`, got `{actual_sha256}`")]
+    #[error(
+        "tampered committed prefix `{logical_name}`: expected sha256 `{expected_sha256}`, got `{actual_sha256}`"
+    )]
     TamperedPrefix {
         /// Tampered entry name.
         logical_name: String,
@@ -217,7 +221,9 @@ pub enum CutManifestError {
     },
 
     /// A committed prefix's complete line count did not match the manifest.
-    #[error("line count mismatch for `{logical_name}`: expected {expected_lines}, got {actual_lines}")]
+    #[error(
+        "line count mismatch for `{logical_name}`: expected {expected_lines}, got {actual_lines}"
+    )]
     LineCountMismatch {
         /// Entry name with mismatched line count.
         logical_name: String,
@@ -228,7 +234,9 @@ pub enum CutManifestError {
     },
 
     /// A file ended with an unterminated trailing fragment (spec §5.4).
-    #[error("unterminated trailing fragment in `{logical_name}` ({trailing_bytes} bytes without newline)")]
+    #[error(
+        "unterminated trailing fragment in `{logical_name}` ({trailing_bytes} bytes without newline)"
+    )]
     UnterminatedPrefix {
         /// Entry name containing the unterminated tail.
         logical_name: String,
@@ -339,7 +347,12 @@ pub fn capture_manifest(
 
     entries.sort_by(|a, b| a.logical_name.cmp(&b.logical_name));
 
-    let digest = compute_manifest_digest(CUT_MANIFEST_FORMAT, PARLEY_PROVIDER_KIND, namespace, &entries)?;
+    let digest = compute_manifest_digest(
+        CUT_MANIFEST_FORMAT,
+        PARLEY_PROVIDER_KIND,
+        namespace,
+        &entries,
+    )?;
 
     Ok(CutManifest {
         format: CUT_MANIFEST_FORMAT.to_owned(),
@@ -557,7 +570,10 @@ fn validate_logical_name(name: &str) -> Result<String, CutManifestError> {
         });
     }
     let segments: Vec<&str> = name.split('/').collect();
-    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
         return Err(CutManifestError::InvalidLogicalName {
             name: name.to_owned(),
         });

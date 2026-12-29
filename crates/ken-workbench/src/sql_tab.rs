@@ -253,7 +253,9 @@ impl SqlTabSession {
         }
 
         let mut identities = self.identities.clone();
-        identities.numeric_profile.clone_from(&req.ir.numeric_profile);
+        identities
+            .numeric_profile
+            .clone_from(&req.ir.numeric_profile);
         identities
             .execution_profile
             .clone_from(&req.ir.execution_profile);
@@ -305,7 +307,9 @@ impl SqlTabSession {
             }) => {
                 return Ok(SqlTabOutcome::Unavailable {
                     identities,
-                    detail: format!("history unavailable for cut `{cut_digest}`, relation `{relation}`"),
+                    detail: format!(
+                        "history unavailable for cut `{cut_digest}`, relation `{relation}`"
+                    ),
                 });
             }
             Err(ExecError::Exact(err)) => {
@@ -321,8 +325,8 @@ impl SqlTabSession {
             serde_json::to_value(&req.ir).map_err(|e| SqlTabError::Serialize(e.to_string()))?;
         let typed_ir_bytes = canonicalize_value_jcs(&typed_ir_val)
             .map_err(|e| SqlTabError::Serialize(e.to_string()))?;
-        let typed_ir_jcs = String::from_utf8(typed_ir_bytes)
-            .map_err(|e| SqlTabError::Serialize(e.to_string()))?;
+        let typed_ir_jcs =
+            String::from_utf8(typed_ir_bytes).map_err(|e| SqlTabError::Serialize(e.to_string()))?;
 
         let total_rows = rows.len();
         let preview = if total_rows > req.preview_cap {
@@ -419,7 +423,10 @@ pub fn autocomplete_catalog(catalog: &CatalogV2, prefix: &str) -> Vec<CatalogSug
                 label: relation.name.clone(),
                 kind: SuggestionKind::Relation,
                 layer: Some(layer_label.to_owned()),
-                detail: format!("{layer_label} relation (grain: {})", relation.grain.join(", ")),
+                detail: format!(
+                    "{layer_label} relation (grain: {})",
+                    relation.grain.join(", ")
+                ),
             });
         }
 

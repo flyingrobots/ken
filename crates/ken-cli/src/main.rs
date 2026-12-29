@@ -8,9 +8,9 @@ use std::process::ExitCode;
 
 use ken_canon::canonicalize_value_jcs;
 use ken_delta::{
-    DeltaReport, OrderStatKind, explain_avg_delta, explain_order_stat_delta,
-    explain_silver_delta, reconcile_additive_count, reconcile_additive_sum,
-    refuse_unsupported_decomposition, validate_delta_contract,
+    DeltaReport, OrderStatKind, explain_avg_delta, explain_order_stat_delta, explain_silver_delta,
+    reconcile_additive_count, reconcile_additive_sum, refuse_unsupported_decomposition,
+    validate_delta_contract,
 };
 use ken_exec::{DerivationReceipt, Row, Value};
 use ken_numeric::{ExactBigInt, ExactBudget, ExactTracker};
@@ -240,7 +240,9 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     String::from_utf8(bytes).map_err(|e| ("CANON_ERROR", e.to_string()))
 }
 
-fn parse_explain_delta_args(args: &[String]) -> Result<(String, String, String), (&'static str, String)> {
+fn parse_explain_delta_args(
+    args: &[String],
+) -> Result<(String, String, String), (&'static str, String)> {
     let mut from = None;
     let mut to = None;
     let mut query = None;
@@ -273,7 +275,10 @@ fn req_field<'a>(opt: Option<&'a str>, name: &str) -> Result<&'a str, (&'static 
     opt.ok_or_else(|| ("INVALID_QUERY", format!("missing required field {name:?}")))
 }
 
-fn decode_rows(inputs: &[RowInput], tracker: &ExactTracker) -> Result<Vec<Row>, (&'static str, String)> {
+fn decode_rows(
+    inputs: &[RowInput],
+    tracker: &ExactTracker,
+) -> Result<Vec<Row>, (&'static str, String)> {
     let mut out = Vec::with_capacity(inputs.len());
     for item in inputs {
         let mut fields = BTreeMap::new();

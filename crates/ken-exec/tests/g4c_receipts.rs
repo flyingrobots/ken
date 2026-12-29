@@ -11,7 +11,9 @@ use ken_exec::{
     Row, Value, canonical_result_digest_hex, emit_derivation_receipt, execute_query,
     verify_derivation_receipt,
 };
-use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID};
+use ken_numeric::{
+    EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID,
+};
 
 fn plan(ir_digest: &str, cut: &str, catalog: &str) -> AdmittedPlan {
     AdmittedPlan {
@@ -139,8 +141,8 @@ fn r02_changed_cut_catalog_profile_scope_or_exec_profile_alters_derivation_diges
         elapsed_ms: 5,
         cache_hit: false,
     };
-    let base = emit_derivation_receipt(&base_plan, &base_ir, &base_ctx, &rows, meta.clone())
-        .unwrap();
+    let base =
+        emit_derivation_receipt(&base_plan, &base_ir, &base_ctx, &rows, meta.clone()).unwrap();
 
     // Changed cut.
     let diff_cut = emit_derivation_receipt(

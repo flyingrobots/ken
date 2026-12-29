@@ -297,13 +297,13 @@ impl Parser<'_> {
     }
 
     fn parse_hex4(&mut self, path: &str) -> Result<u16, CanonError> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| CanonError::InvalidJson {
-                path: path.to_owned(),
-                detail: "truncated \\u escape".to_owned(),
-            })?;
+        let slice =
+            self.bytes
+                .get(self.pos..self.pos + 4)
+                .ok_or_else(|| CanonError::InvalidJson {
+                    path: path.to_owned(),
+                    detail: "truncated \\u escape".to_owned(),
+                })?;
         let text = std::str::from_utf8(slice).map_err(|_| CanonError::InvalidJson {
             path: path.to_owned(),
             detail: "invalid \\u escape bytes".to_owned(),

@@ -192,11 +192,15 @@ fn reconcile_additive(
         };
 
         if let Some((ref grp, Some(ref val), _)) = before_entry {
-            let entry = before_totals.entry(grp.clone()).or_insert_with(ExactBigInt::zero);
+            let entry = before_totals
+                .entry(grp.clone())
+                .or_insert_with(ExactBigInt::zero);
             *entry = entry.add(val, tracker)?;
         }
         if let Some((ref grp, Some(ref val), _)) = after_entry {
-            let entry = after_totals.entry(grp.clone()).or_insert_with(ExactBigInt::zero);
+            let entry = after_totals
+                .entry(grp.clone())
+                .or_insert_with(ExactBigInt::zero);
             *entry = entry.add(val, tracker)?;
         }
 

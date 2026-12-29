@@ -90,10 +90,7 @@ fn e03_and_e04_winning_tombstone_and_retracting_tombstone() {
         resolved.evidence[0].disposition,
         ResolutionDisposition::Tombstoned
     );
-    assert_eq!(
-        resolved.evidence[0].winner,
-        Some(AssertionId::new("r1", 2))
-    );
+    assert_eq!(resolved.evidence[0].winner, Some(AssertionId::new("r1", 2)));
     assert!(resolved.evidence[0].winning_evidence_sha256.is_some());
 
     // E04: retracting the winning tombstone restores the prior eligible assertion.

@@ -61,7 +61,10 @@ impl Row {
 
     /// Creates a row carrying native evidence references.
     #[must_use]
-    pub const fn with_evidence(fields: BTreeMap<String, Value>, evidence_refs: Vec<String>) -> Self {
+    pub const fn with_evidence(
+        fields: BTreeMap<String, Value>,
+        evidence_refs: Vec<String>,
+    ) -> Self {
         Self {
             fields,
             evidence_refs,
@@ -420,13 +423,14 @@ pub(crate) fn eval_expr(
     allow_agg_ref: bool,
 ) -> Result<Value, ExecError> {
     match expr {
-        Expr::Field { field_id, .. } => row
-            .fields
-            .get(field_id)
-            .cloned()
-            .ok_or_else(|| ExecError::MissingField {
-                field_id: field_id.clone(),
-            }),
+        Expr::Field { field_id, .. } => {
+            row.fields
+                .get(field_id)
+                .cloned()
+                .ok_or_else(|| ExecError::MissingField {
+                    field_id: field_id.clone(),
+                })
+        }
         Expr::Literal { value } => eval_literal(value, tracker),
         Expr::Compare { cmp, left, right } => {
             let l = eval_expr(left, row, tracker, allow_agg_ref)?;

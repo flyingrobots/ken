@@ -51,7 +51,7 @@ fn f2b_shrinking_is_deterministic_and_respects_iteration_bound() {
     }
 
     // Passing input (no mutation trigger) returns Ok(None).
-    let none = shrink_counterexample(7, &[], ExecutorMutation::NullCount, 10, "cand-empty")
-        .unwrap();
+    let none =
+        shrink_counterexample(7, &[], ExecutorMutation::NullCount, 10, "cand-empty").unwrap();
     assert!(none.is_none());
 }

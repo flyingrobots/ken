@@ -14,7 +14,14 @@ fn int_val(n: i128) -> Value {
     Value::ExactInt(ExactBigInt::from_i128(n, &tracker).unwrap())
 }
 
-fn receipt(cut: &str, ir: &str, cat: &str, profile: &str, exec_p: &str, scope: &[&str]) -> DerivationReceipt {
+fn receipt(
+    cut: &str,
+    ir: &str,
+    cat: &str,
+    profile: &str,
+    exec_p: &str,
+    scope: &[&str],
+) -> DerivationReceipt {
     DerivationReceipt {
         version: "ken.derivation-receipt/v1".to_owned(),
         derivation_digest: format!("drv-{cut}-{ir}-{cat}-{profile}"),
@@ -50,7 +57,14 @@ fn row(day: &str, repo: &str, views: i128, evidence: &[&str]) -> Row {
 
 #[test]
 fn x01_same_cut_yields_zero_delta_and_incompatible_inputs_refuse() {
-    let r_a = receipt("cut-1", "ir-1", "cat-1", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
+    let r_a = receipt(
+        "cut-1",
+        "ir-1",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
     let rows = vec![row("2026-01-01", "ken", 10, &["ev-1"])];
 
     let report = explain_silver_delta(&r_a, &rows, &r_a, &rows, &["day", "repo"]).unwrap();
@@ -59,14 +73,28 @@ fn x01_same_cut_yields_zero_delta_and_incompatible_inputs_refuse() {
     assert_eq!(report.transitions, []);
 
     // Incompatible query IR.
-    let diff_ir = receipt("cut-2", "ir-2", "cat-1", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
+    let diff_ir = receipt(
+        "cut-2",
+        "ir-2",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
     assert!(matches!(
         validate_delta_contract(&r_a, &diff_ir),
         Err(DeltaError::IncompatibleQuery { .. })
     ));
 
     // Incompatible catalog.
-    let diff_cat = receipt("cut-2", "ir-1", "cat-2", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
+    let diff_cat = receipt(
+        "cut-2",
+        "ir-1",
+        "cat-2",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
     assert!(matches!(
         validate_delta_contract(&r_a, &diff_cat),
         Err(DeltaError::IncompatibleCatalog { .. })
@@ -87,7 +115,14 @@ fn x01_same_cut_yields_zero_delta_and_incompatible_inputs_refuse() {
     ));
 
     // Incompatible execution profile.
-    let diff_exec = receipt("cut-2", "ir-1", "cat-1", EXACT_PROFILE_ID, "ken.exec/v2", &["repos"]);
+    let diff_exec = receipt(
+        "cut-2",
+        "ir-1",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v2",
+        &["repos"],
+    );
     assert!(matches!(
         validate_delta_contract(&r_a, &diff_exec),
         Err(DeltaError::IncompatibleExecutionProfile { .. })
@@ -110,8 +145,22 @@ fn x01_same_cut_yields_zero_delta_and_incompatible_inputs_refuse() {
 
 #[test]
 fn x02_e19_classifies_absent_present_value_and_evidence_transitions() {
-    let from = receipt("cut-1", "ir-1", "cat-1", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
-    let to = receipt("cut-2", "ir-1", "cat-1", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
+    let from = receipt(
+        "cut-1",
+        "ir-1",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
+    let to = receipt(
+        "cut-2",
+        "ir-1",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
 
     let before = vec![
         // Unchanged row (value + evidence identical).
@@ -148,19 +197,39 @@ fn x02_e19_classifies_absent_present_value_and_evidence_transitions() {
                 "day=2026-01-01|repo=re_evidenced",
                 TransitionKind::ChangedEvidenceOnly
             ),
-            ("day=2026-01-01|repo=removed", TransitionKind::PresentToAbsent),
+            (
+                "day=2026-01-01|repo=removed",
+                TransitionKind::PresentToAbsent
+            ),
             ("day=2026-01-01|repo=updated", TransitionKind::ChangedValue),
         ]
     );
     assert_eq!(report.transitions[1].before_evidence, vec!["ev-old"]);
     assert_eq!(report.transitions[1].after_evidence, vec!["ev-new"]);
-    assert_eq!(report.transitions[1].before_fields, report.transitions[1].after_fields);
+    assert_eq!(
+        report.transitions[1].before_fields,
+        report.transitions[1].after_fields
+    );
 }
 
 #[test]
 fn x02_rejects_duplicate_and_missing_grain_fields() {
-    let from = receipt("cut-1", "ir-1", "cat-1", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
-    let to = receipt("cut-2", "ir-1", "cat-1", EXACT_PROFILE_ID, "ken.exec/v1", &["repos"]);
+    let from = receipt(
+        "cut-1",
+        "ir-1",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
+    let to = receipt(
+        "cut-2",
+        "ir-1",
+        "cat-1",
+        EXACT_PROFILE_ID,
+        "ken.exec/v1",
+        &["repos"],
+    );
 
     let dup = vec![
         row("2026-01-01", "ken", 10, &["ev-1"]),

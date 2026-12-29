@@ -20,10 +20,13 @@ fn golden_vectors_match_canonical_bytes_and_domain_digest() {
 
         let parsed = decode_strict_json(input.as_bytes())
             .unwrap_or_else(|err| panic!("{id}: decode failed: {err}"));
-        let actual_bytes = canonicalize_value_jcs(&parsed)
-            .unwrap_or_else(|err| panic!("{id}: JCS failed: {err}"));
+        let actual_bytes =
+            canonicalize_value_jcs(&parsed).unwrap_or_else(|err| panic!("{id}: JCS failed: {err}"));
         let actual_canonical = String::from_utf8(actual_bytes.clone()).expect("utf8");
-        assert_eq!(actual_canonical, expected_canonical, "{id}: canonical mismatch");
+        assert_eq!(
+            actual_canonical, expected_canonical,
+            "{id}: canonical mismatch"
+        );
 
         // Independent digest computation from domain || 0x00 || expected_canonical.
         let mut hasher = Sha256::new();
@@ -37,7 +40,10 @@ fn golden_vectors_match_canonical_bytes_and_domain_digest() {
         assert_eq!(actual_digest, expected_digest, "{id}: digest mismatch");
     }
 
-    for bad in doc["reject_inputs"].as_array().expect("reject_inputs array") {
+    for bad in doc["reject_inputs"]
+        .as_array()
+        .expect("reject_inputs array")
+    {
         let id = bad["id"].as_str().expect("id");
         let input = bad["input"].as_str().expect("input");
         assert!(
@@ -52,7 +58,10 @@ fn exact_int_and_rational_roundtrip_and_reject_invalid() {
     let big = ExactInt::parse("9007199254740995").expect("big int");
     assert_eq!(big.as_str(), "9007199254740995");
     assert_eq!(ExactInt::parse("-000").expect("neg zero").as_str(), "0");
-    assert_eq!(ExactInt::parse("00042").expect("leading zeros").as_str(), "42");
+    assert_eq!(
+        ExactInt::parse("00042").expect("leading zeros").as_str(),
+        "42"
+    );
     assert!(ExactInt::parse("").is_err());
     assert!(ExactInt::parse("+1").is_err());
 
@@ -66,7 +75,10 @@ fn exact_int_and_rational_roundtrip_and_reject_invalid() {
     assert_eq!(rat.num(), "5");
     assert_eq!(rat.den(), "6");
     assert_eq!(ExactRational::from_i128(0, -7).expect("zero").den(), "1");
-    assert_eq!(ExactRational::from_i128(3, -2).expect("neg den").num(), "-3");
+    assert_eq!(
+        ExactRational::from_i128(3, -2).expect("neg den").num(),
+        "-3"
+    );
     assert_eq!(ExactRational::from_i128(3, -2).expect("neg den").den(), "2");
     assert!(ExactRational::from_i128(1, 0).is_err());
 

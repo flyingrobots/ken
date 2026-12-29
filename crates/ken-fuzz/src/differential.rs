@@ -26,8 +26,7 @@ use ken_compiler::{
 };
 use ken_exec::{
     ExecContext, ExecError, ExecutionMetadata, InMemoryCutProvider, Row, Value,
-    canonical_result_digest_hex, emit_derivation_receipt, execute_query,
-    verify_derivation_receipt,
+    canonical_result_digest_hex, emit_derivation_receipt, execute_query, verify_derivation_receipt,
 };
 use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBigRational, ExactBudget, ExactTracker};
 use serde_json::Value as JsonValue;
@@ -123,7 +122,12 @@ pub fn verify_input_permutation(
                 cache_hit: false,
             },
         )?;
-        assert_receipts_semantically_equal("input_permutation", label, &base_receipt, &got_receipt)?;
+        assert_receipts_semantically_equal(
+            "input_permutation",
+            label,
+            &base_receipt,
+            &got_receipt,
+        )?;
     }
     Ok(())
 }
@@ -221,7 +225,12 @@ pub fn verify_append_after_cut(
             cache_hit: false,
         },
     )?;
-    assert_receipts_semantically_equal("append_after_cut", "frozen", &before_receipt, &after_receipt)
+    assert_receipts_semantically_equal(
+        "append_after_cut",
+        "frozen",
+        &before_receipt,
+        &after_receipt,
+    )
 }
 
 /// Verifies exact parity between `ken-exec` and the local `sqlite3` oracle CLI
@@ -261,7 +270,10 @@ pub fn verify_sqlite_shared_subset(
                 )));
             }
         };
-        let _ = writeln!(script, "INSERT INTO items (grp, val) VALUES ({grp}, {val});");
+        let _ = writeln!(
+            script,
+            "INSERT INTO items (grp, val) VALUES ({grp}, {val});"
+        );
     }
     script.push_str(sql_query);
     script.push('\n');
@@ -373,7 +385,10 @@ pub fn verify_exact_outside_sqlite_range() -> Result<usize, DiffError> {
     if out2[0].fields.get("total") != Some(&expected_2) {
         return Err(DiffError::Mismatch {
             check: "exact_outside_sqlite",
-            detail: format!("i64 overflow exact mismatch: got {:?}", out2[0].fields.get("total")),
+            detail: format!(
+                "i64 overflow exact mismatch: got {:?}",
+                out2[0].fields.get("total")
+            ),
         });
     }
 
@@ -502,12 +517,10 @@ pub fn run_f2a_differential_corpus() -> Result<DifferentialReport, DiffError> {
     passed_cases += 1;
 
     // SQLite check 4: All-NULL group value handling.
-    let null_rows = vec![
-        Row::new(BTreeMap::from([
-            ("grp".to_owned(), Value::String("only_null".to_owned())),
-            ("val".to_owned(), Value::Null),
-        ])),
-    ];
+    let null_rows = vec![Row::new(BTreeMap::from([
+        ("grp".to_owned(), Value::String("only_null".to_owned())),
+        ("val".to_owned(), Value::Null),
+    ]))];
     verify_sqlite_shared_subset(
         &null_rows,
         &ir_grouped,
@@ -602,10 +615,9 @@ fn compare_ken_and_sqlite_value(
     let matches = match (kval, sval) {
         (Value::Null, JsonValue::Null) => true,
         (Value::String(ks), JsonValue::String(ss)) => ks == ss,
-        (Value::ExactInt(ki), JsonValue::Number(sn)) => {
-            sn.as_i64()
-                .is_some_and(|n| ki.to_canonical_string() == n.to_string())
-        }
+        (Value::ExactInt(ki), JsonValue::Number(sn)) => sn
+            .as_i64()
+            .is_some_and(|n| ki.to_canonical_string() == n.to_string()),
         _ => false,
     };
     if matches {

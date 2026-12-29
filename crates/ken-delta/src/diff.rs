@@ -191,7 +191,10 @@ pub fn validate_delta_contract(
         || from.numeric_profile_digest != to.numeric_profile_digest
     {
         return Err(DeltaError::IncompatibleNumericProfile {
-            from: format!("{}:{}", from.numeric_profile_id, from.numeric_profile_digest),
+            from: format!(
+                "{}:{}",
+                from.numeric_profile_id, from.numeric_profile_digest
+            ),
             to: format!("{}:{}", to.numeric_profile_id, to.numeric_profile_digest),
         });
     }

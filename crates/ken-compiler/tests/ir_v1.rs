@@ -286,10 +286,7 @@ fn rejects_unratified_statistics_bad_versions_and_malformed_literals() {
         version: DATA_QUERY_IR_VERSION.to_owned(),
         numeric_profile: KEN_BINARY64_PROFILE_ID.to_owned(),
         execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
-        parameters: BTreeMap::from([(
-            "bad".to_owned(),
-            LiteralValue::Binary64Finite(f64::NAN),
-        )]),
+        parameters: BTreeMap::from([("bad".to_owned(), LiteralValue::Binary64Finite(f64::NAN))]),
         root: QueryNode::Scan {
             relation: RelationRef {
                 layer: Layer::Bronze,
@@ -301,17 +298,11 @@ fn rejects_unratified_statistics_bad_versions_and_malformed_literals() {
     assert_eq!(query_ir_digest_hex(&nan_ir), Err(IrError::NonFiniteLiteral));
 
     let neg_zero_ir = QueryIr {
-        parameters: BTreeMap::from([(
-            "z".to_owned(),
-            LiteralValue::Binary64Finite(-0.0),
-        )]),
+        parameters: BTreeMap::from([("z".to_owned(), LiteralValue::Binary64Finite(-0.0))]),
         ..nan_ir.clone()
     };
     let pos_zero_ir = QueryIr {
-        parameters: BTreeMap::from([(
-            "z".to_owned(),
-            LiteralValue::Binary64Finite(0.0),
-        )]),
+        parameters: BTreeMap::from([("z".to_owned(), LiteralValue::Binary64Finite(0.0))]),
         ..nan_ir
     };
     assert_eq!(
