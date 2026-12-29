@@ -1,0 +1,485 @@
+//! Cut-bound resolution replay from Bronze testimony to resolved Silver rows
+//! (`G2B-3`: `E01`–`E07`).
+//!
+//! Given a verified, scanned Parley-vous cut, [`resolve_verified_cut`] parses each
+//! Bronze assertion (`assert`, `tombstone`, `retract`), validates retraction targets
+//! and `(run, seq)` uniqueness, applies retractions, and picks the deterministic
+//! winner per `fact_id` ordered by `(observed_at, effective_at, run, seq)`.
+//!
+//! Resolution evidence is retained for every `fact_id` seen in the cut, including
+//! tombstoned (`E03`) and fully retracted facts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use parley_vous_core::port::Filesystem;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::manifest::CutManifest;
+use crate::scan::{ScanError, ScannedRecord, scan_verified_cut};
+
+/// Unique immutable identity of a Bronze assertion record.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AssertionId {
+    /// Run identifier from the Parley-vous envelope.
+    pub run: String,
+    /// Sequence number within the run.
+    pub seq: u64,
+}
+
+impl AssertionId {
+    /// Constructs a new [`AssertionId`].
+    #[must_use]
+    pub fn new(run: impl Into<String>, seq: u64) -> Self {
+        Self {
+            run: run.into(),
+            seq,
+        }
+    }
+}
+
+/// Kind of Bronze testimony event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssertionKind {
+    /// Asserts a fact payload.
+    Assert {
+        /// The asserted fact payload.
+        payload: Value,
+    },
+    /// Tombstones (logically deletes) the fact if this assertion wins.
+    Tombstone,
+    /// Retracts a prior assertion or tombstone for the same `fact_id`.
+    Retract {
+        /// The `(run, seq)` identity of the retracted assertion or tombstone.
+        target: AssertionId,
+    },
+}
+
+/// One typed Bronze assertion parsed from a scanned Parley-vous record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assertion {
+    /// Unique `(run, seq)` identity.
+    pub id: AssertionId,
+    /// Logical fact identifier whose history this assertion belongs to.
+    pub fact_id: String,
+    /// Assertion kind (`assert`, `tombstone`, or `retract`).
+    pub kind: AssertionKind,
+    /// Event/effective timestamp or logical coordinate.
+    pub effective_at: i64,
+    /// Observation timestamp (primary ordering key for corrections).
+    pub observed_at: i64,
+    /// Canonical SHA-256 of the source Bronze record.
+    pub evidence_sha256: String,
+}
+
+/// Resolution outcome for a single `fact_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionDisposition {
+    /// A winning `Assert` produced an active [`SilverRow`].
+    Asserted,
+    /// A winning `Tombstone` suppressed the active row while retaining evidence (`E03`).
+    Tombstoned,
+    /// All assertions for this fact were retracted; no active row remains.
+    Empty,
+}
+
+/// Retained resolution evidence for one `fact_id` in a resolved cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolutionEvidence {
+    /// Logical fact identifier.
+    pub fact_id: String,
+    /// Final disposition (`Asserted`, `Tombstoned`, or `Empty`).
+    pub disposition: ResolutionDisposition,
+    /// Winning assertion ID, if any non-retracted assertion or tombstone remained.
+    pub winner: Option<AssertionId>,
+    /// Canonical SHA-256 of the winning assertion, if any.
+    pub winning_evidence_sha256: Option<String>,
+    /// Eligible (non-retracted) assertions ordered from lowest to highest precedence.
+    pub considered: Vec<AssertionId>,
+    /// Assertions/tombstones excluded by active retractions, sorted by [`AssertionId`].
+    pub retracted: Vec<AssertionId>,
+}
+
+/// An active resolved Silver row emitted from a cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilverRow {
+    /// Logical fact identifier.
+    pub fact_id: String,
+    /// Winning payload value.
+    pub payload: Value,
+    /// Winning Bronze assertion ID.
+    pub winner: AssertionId,
+    /// Canonical SHA-256 of the winning Bronze assertion.
+    pub evidence_sha256: String,
+    /// Effective timestamp of the winning assertion.
+    pub effective_at: i64,
+    /// Observation timestamp of the winning assertion.
+    pub observed_at: i64,
+}
+
+/// Complete deterministic resolution output bound to a verified cut identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCut {
+    /// Relocation-invariant cut identity digest.
+    pub cut_id: String,
+    /// Active Silver rows strictly sorted by `fact_id`.
+    pub rows: Vec<SilverRow>,
+    /// Resolution evidence for every `fact_id` seen in the cut (including tombstoned and empty).
+    pub evidence: Vec<ResolutionEvidence>,
+}
+
+/// Typed errors emitted during Bronze-to-Silver resolution replay.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ResolveError {
+    /// Duplicate `(run, seq)` assertion identity with conflicting contents (`E05`).
+    #[error("conflicting assertion identity ({}, {})", id.run, id.seq)]
+    ConflictingAssertion {
+        /// Conflicting assertion ID.
+        id: AssertionId,
+    },
+
+    /// A retraction references a target `(run, seq)` that does not exist in the cut.
+    #[error(
+        "retraction ({}, {}) references unknown target ({}, {})",
+        retraction.run,
+        retraction.seq,
+        target.run,
+        target.seq
+    )]
+    UnknownRetractionTarget {
+        /// The retraction assertion ID.
+        retraction: AssertionId,
+        /// The missing target assertion ID.
+        target: AssertionId,
+    },
+
+    /// A retraction attempts to retract an assertion for a different `fact_id`.
+    #[error(
+        "retraction ({}, {}) for fact `{fact_id}` targets ({}, {}) belonging to fact `{target_fact_id}`",
+        retraction.run,
+        retraction.seq,
+        target.run,
+        target.seq
+    )]
+    MismatchedFactRetraction {
+        /// The retraction assertion ID.
+        retraction: AssertionId,
+        /// The retraction's `fact_id`.
+        fact_id: String,
+        /// The target assertion ID.
+        target: AssertionId,
+        /// The target assertion's `fact_id`.
+        target_fact_id: String,
+    },
+
+    /// A retraction targets itself.
+    #[error("retraction ({}, {}) cannot target itself", id.run, id.seq)]
+    SelfRetraction {
+        /// The self-referential retraction ID.
+        id: AssertionId,
+    },
+
+    /// A Bronze record could not be parsed into a valid [`Assertion`].
+    #[error("invalid assertion ({run}, {seq}): {reason}")]
+    InvalidAssertion {
+        /// Run identifier.
+        run: String,
+        /// Sequence number.
+        seq: u64,
+        /// Failure explanation.
+        reason: String,
+    },
+
+    /// Cut verification or JSONL scanning failed before resolution.
+    #[error(transparent)]
+    Scan(#[from] ScanError),
+}
+
+/// Parses a [`ScannedRecord`] into a typed Bronze [`Assertion`].
+///
+/// Expected JSON fields on the record object:
+/// - `fact_id`: non-empty string
+/// - `kind`: `"assert"` | `"tombstone"` | `"retract"`
+/// - `effective_at`: optional signed integer (defaults to `0`)
+/// - `observed_at`: optional signed integer (defaults to `effective_at`)
+/// - `payload`: required when `kind == "assert"`
+/// - `target`: required `{ "run": string, "seq": u64 }` when `kind == "retract"`
+///
+/// # Errors
+///
+/// Returns [`ResolveError::InvalidAssertion`] if the record does not conform to this shape.
+pub fn parse_assertion(record: &ScannedRecord) -> Result<Assertion, ResolveError> {
+    let err = |reason: &str| ResolveError::InvalidAssertion {
+        run: record.run.clone(),
+        seq: record.seq,
+        reason: reason.to_owned(),
+    };
+
+    let obj = record
+        .value
+        .as_object()
+        .ok_or_else(|| err("record must be a JSON object"))?;
+
+    let fact_id = obj
+        .get("fact_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("missing or empty string `fact_id`"))?
+        .to_owned();
+
+    let effective_at = match obj.get("effective_at") {
+        None => 0,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| err("`effective_at` must be an integer"))?,
+    };
+
+    let observed_at = match obj.get("observed_at") {
+        None => effective_at,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| err("`observed_at` must be an integer"))?,
+    };
+
+    let kind_str = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("missing string `kind`"))?;
+
+    let kind = match kind_str {
+        "assert" => {
+            let payload = obj
+                .get("payload")
+                .cloned()
+                .ok_or_else(|| err("`assert` record missing `payload`"))?;
+            AssertionKind::Assert { payload }
+        }
+        "tombstone" => AssertionKind::Tombstone,
+        "retract" => {
+            let target_obj = obj
+                .get("target")
+                .and_then(Value::as_object)
+                .ok_or_else(|| err("`retract` record missing object `target`"))?;
+            let target_run = target_obj
+                .get("run")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| err("`target.run` must be a non-empty string"))?
+                .to_owned();
+            let target_seq = target_obj
+                .get("seq")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err("`target.seq` must be an unsigned integer"))?;
+            AssertionKind::Retract {
+                target: AssertionId::new(target_run, target_seq),
+            }
+        }
+        other => {
+            return Err(ResolveError::InvalidAssertion {
+                run: record.run.clone(),
+                seq: record.seq,
+                reason: format!("unsupported assertion kind `{other}`"),
+            });
+        }
+    };
+
+    Ok(Assertion {
+        id: AssertionId::new(record.run.clone(), record.seq),
+        fact_id,
+        kind,
+        effective_at,
+        observed_at,
+        evidence_sha256: record.canonical_sha256.clone(),
+    })
+}
+
+/// Deterministically replays a slice of Bronze [`Assertion`]s into resolved Silver rows
+/// and retained [`ResolutionEvidence`] bound to `cut_id`.
+///
+/// Precedence among eligible (non-retracted) assertions for a `fact_id` is:
+/// `(observed_at, effective_at, id.run, id.seq)` — highest wins.
+///
+/// # Errors
+///
+/// Returns [`ResolveError`] on conflicting `(run, seq)` identities, self-retractions,
+/// unknown retraction targets, or cross-fact retractions.
+pub fn resolve_assertions(
+    cut_id: &str,
+    assertions: &[Assertion],
+) -> Result<ResolvedCut, ResolveError> {
+    let mut by_id: BTreeMap<AssertionId, &Assertion> = BTreeMap::new();
+    for assertion in assertions {
+        if let Some(existing) = by_id.get(&assertion.id) {
+            if *existing != assertion {
+                return Err(ResolveError::ConflictingAssertion {
+                    id: assertion.id.clone(),
+                });
+            }
+            continue;
+        }
+        by_id.insert(assertion.id.clone(), assertion);
+    }
+
+    // Validate all retraction edges and collect retracted assertion IDs.
+    let mut retracted_ids: BTreeSet<AssertionId> = BTreeSet::new();
+    for assertion in by_id.values() {
+        if let AssertionKind::Retract { target } = &assertion.kind {
+            if target == &assertion.id {
+                return Err(ResolveError::SelfRetraction {
+                    id: assertion.id.clone(),
+                });
+            }
+            let Some(target_assertion) = by_id.get(target) else {
+                return Err(ResolveError::UnknownRetractionTarget {
+                    retraction: assertion.id.clone(),
+                    target: target.clone(),
+                });
+            };
+            if target_assertion.fact_id != assertion.fact_id {
+                return Err(ResolveError::MismatchedFactRetraction {
+                    retraction: assertion.id.clone(),
+                    fact_id: assertion.fact_id.clone(),
+                    target: target.clone(),
+                    target_fact_id: target_assertion.fact_id.clone(),
+                });
+            }
+            retracted_ids.insert(target.clone());
+        }
+    }
+
+    // Group non-retraction assertions by fact_id.
+    let mut by_fact: BTreeMap<String, Vec<&Assertion>> = BTreeMap::new();
+    for assertion in by_id.values() {
+        if matches!(assertion.kind, AssertionKind::Retract { .. }) {
+            by_fact.entry(assertion.fact_id.clone()).or_default();
+        } else {
+            by_fact
+                .entry(assertion.fact_id.clone())
+                .or_default()
+                .push(assertion);
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut evidence = Vec::with_capacity(by_fact.len());
+
+    for (fact_id, group) in by_fact {
+        let (row, ev) = resolve_fact_group(fact_id, group, &retracted_ids);
+        if let Some(silver_row) = row {
+            rows.push(silver_row);
+        }
+        evidence.push(ev);
+    }
+
+    Ok(ResolvedCut {
+        cut_id: cut_id.to_owned(),
+        rows,
+        evidence,
+    })
+}
+
+fn resolve_fact_group(
+    fact_id: String,
+    group: Vec<&Assertion>,
+    retracted_ids: &BTreeSet<AssertionId>,
+) -> (Option<SilverRow>, ResolutionEvidence) {
+    let mut eligible: Vec<&Assertion> = Vec::new();
+    let mut retracted: Vec<AssertionId> = Vec::new();
+
+    for assertion in group {
+        if retracted_ids.contains(&assertion.id) {
+            retracted.push(assertion.id.clone());
+        } else {
+            eligible.push(assertion);
+        }
+    }
+
+    retracted.sort();
+    eligible.sort_by(|a, b| {
+        (a.observed_at, a.effective_at, &a.id.run, a.id.seq).cmp(&(
+            b.observed_at,
+            b.effective_at,
+            &b.id.run,
+            b.id.seq,
+        ))
+    });
+
+    let considered: Vec<AssertionId> = eligible.iter().map(|a| a.id.clone()).collect();
+    let winner = eligible.last().copied();
+
+    match winner {
+        Some(win) => match &win.kind {
+            AssertionKind::Assert { payload } => (
+                Some(SilverRow {
+                    fact_id: fact_id.clone(),
+                    payload: payload.clone(),
+                    winner: win.id.clone(),
+                    evidence_sha256: win.evidence_sha256.clone(),
+                    effective_at: win.effective_at,
+                    observed_at: win.observed_at,
+                }),
+                ResolutionEvidence {
+                    fact_id,
+                    disposition: ResolutionDisposition::Asserted,
+                    winner: Some(win.id.clone()),
+                    winning_evidence_sha256: Some(win.evidence_sha256.clone()),
+                    considered,
+                    retracted,
+                },
+            ),
+            AssertionKind::Tombstone => (
+                None,
+                ResolutionEvidence {
+                    fact_id,
+                    disposition: ResolutionDisposition::Tombstoned,
+                    winner: Some(win.id.clone()),
+                    winning_evidence_sha256: Some(win.evidence_sha256.clone()),
+                    considered,
+                    retracted,
+                },
+            ),
+            AssertionKind::Retract { .. } => (
+                None,
+                ResolutionEvidence {
+                    fact_id,
+                    disposition: ResolutionDisposition::Empty,
+                    winner: None,
+                    winning_evidence_sha256: None,
+                    considered,
+                    retracted,
+                },
+            ),
+        },
+        None => (
+            None,
+            ResolutionEvidence {
+                fact_id,
+                disposition: ResolutionDisposition::Empty,
+                winner: None,
+                winning_evidence_sha256: None,
+                considered,
+                retracted,
+            },
+        ),
+    }
+}
+
+/// Verifies a [`CutManifest`] against `root`, scans its committed prefix deterministically,
+/// and replays Bronze testimony into resolved Silver rows bound to the cut identity.
+///
+/// # Errors
+///
+/// Returns [`ResolveError`] if cut verification, scanning, assertion parsing, or
+/// resolution validation fails.
+pub fn resolve_verified_cut(
+    fs: &impl Filesystem,
+    root: &str,
+    manifest: &CutManifest,
+) -> Result<ResolvedCut, ResolveError> {
+    let scanned = scan_verified_cut(fs, root, manifest)?;
+    let mut assertions = Vec::with_capacity(scanned.records.len());
+    for record in &scanned.records {
+        assertions.push(parse_assertion(record)?);
+    }
+    resolve_assertions(&scanned.cut_id, &assertions)
+}
