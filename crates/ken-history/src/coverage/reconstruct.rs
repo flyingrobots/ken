@@ -213,6 +213,16 @@ pub fn reconstruct_segment_coverage(
     if spec.layer != Layer::Silver {
         return Err(CoverageError::UnsupportedLayer { layer: spec.layer });
     }
+    let limits = &EvidenceLimits::DEFAULT;
+    if spec.segment_id.trim().is_empty()
+        || spec.segment_id.as_bytes().contains(&0)
+        || spec.segment_id.len() > limits.max_identifier_bytes
+    {
+        return Err(CoverageError::InvalidSegmentSpec {
+            reason: "segment_id must be non-empty, NUL-free, and within maxIdentifierBytes"
+                .to_owned(),
+        });
+    }
     if request.subject_binding.resolver_version != PARLEY_RESOLVER_VERSION {
         return Err(CoverageError::InvalidSegmentSpec {
             reason: format!(

@@ -1802,5 +1802,89 @@ mod ken_f04_contract {
                 reconstructed.rows
             );
         }
+
+        #[test]
+        fn f9_rejects_invalid_segment_id_and_empty_non_unrestricted_domain() {
+            // Regression (Blind Baker Street F-9): `reconstruct_segment_coverage` must validate
+            // `segment_id` (non-empty, NUL-free, within `max_identifier_bytes`) and reject a
+            // non-unrestricted `PopulationDomain` with zero predicates instead of silently
+            // matching all rows.
+            let fixture = load_fixture();
+            let root = "/cut1";
+            let (fs, inputs) = mount_cut1(&fixture, root);
+            let inventory = pin_authoritative_inventory(
+                &fs,
+                &fixture.namespace,
+                &fixture.authority_id,
+                &inputs,
+            )
+            .expect("pin inventory");
+            let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture");
+
+            let max_len = EvidenceLimits::DEFAULT.max_identifier_bytes;
+            let oversized_id = "s".repeat(max_len + 1);
+            for (label, bad_segment_id) in [
+                ("empty", String::new()),
+                ("whitespace_only", "   ".to_owned()),
+                ("nul_byte", "seg\0f9".to_owned()),
+                ("oversized", oversized_id),
+            ] {
+                let mut bad_seg_req = ken_day_slice_request(
+                    &bad_segment_id,
+                    "wit-f9-seg",
+                    "2026-01-01",
+                    "2026-01-02",
+                );
+                bad_seg_req.segment_spec.segment_id = bad_segment_id;
+                assert!(
+                    matches!(
+                        reconstruct_segment_coverage(
+                            &fs,
+                            root,
+                            &inventory,
+                            &manifest,
+                            &bad_seg_req,
+                        ),
+                        Err(CoverageError::InvalidSegmentSpec { .. })
+                    ),
+                    "invalid segment_id ({label}) must be rejected with InvalidSegmentSpec"
+                );
+            }
+
+            // Exact max_identifier_bytes length remains valid.
+            let max_valid_id = "s".repeat(max_len);
+            let max_valid_req =
+                ken_day_slice_request(&max_valid_id, "wit-f9-max", "2026-01-01", "2026-01-02");
+            let reconstructed_max =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &max_valid_req)
+                    .expect("segment_id at exact max_identifier_bytes must be accepted");
+            assert_eq!(reconstructed_max.segment.segment_id, max_valid_id);
+
+            // Non-unrestricted domain with zero predicates must be rejected.
+            let mut empty_domain_req =
+                ken_day_slice_request("seg-f9-empty", "wit-f9-empty", "2026-01-01", "2026-01-02");
+            empty_domain_req.segment_spec.temporal_axis = None;
+            empty_domain_req.segment_spec.domain = PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+                unrestricted: false,
+            };
+            assert!(
+                matches!(
+                    reconstruct_segment_coverage(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &empty_domain_req,
+                    ),
+                    Err(CoverageError::InvalidSegmentSpec { .. })
+                ),
+                "unrestricted: false with empty predicate lists must be rejected"
+            );
+        }
     }
 }
