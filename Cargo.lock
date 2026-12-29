@@ -144,6 +144,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ken-delta"
+version = "0.1.0"
+dependencies = [
+ "ken-canon",
+ "ken-exec",
+ "ken-numeric",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ken-exec"
 version = "0.1.0"
 dependencies = [
