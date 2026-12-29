@@ -20,6 +20,7 @@ Use Table 1 to navigate between proposed acceptance probes and executed gate rec
 | Page | Type | Status |
 | --- | --- | --- |
 | [test-plan.md](test-plan.md) | Reference | Proposed test designs (`E01`–`E32`), not executed results |
+| [evidence-exam.md](evidence-exam.md) | Reference | Acceptance families for RFCs 10–13 (`EF01`–`EF10`, `J01`–`J08`, `DC01`–`DC08`, `PR01`–`PR08`), not yet executed |
 | [g5-reconciliation.md](g5-reconciliation.md) | Report | Recorded synthetic frozen-cut parity for `gh-profile-cut-2026-01-03` |
 | [g6-exam-receipt.md](g6-exam-receipt.md) | Report | Recorded PASS receipt for `W01`–`W02`, `Q10`, and `E21`–`E24` |
 
