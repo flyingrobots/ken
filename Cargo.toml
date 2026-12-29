@@ -15,3 +15,6 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 pedantic = "warn"
+
+[workspace.dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
