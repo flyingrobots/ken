@@ -1,0 +1,49 @@
+{
+  "format": "ken.f04-fixture/v1",
+  "description": "Synthetic Parley-vous Bronze namespace fixture for RFC 10 EF02 / EF04 coverage reconstruction: two-day KEN slice (240 + 90 = 330 views), empty complete day 2026-01-03, and a later correction moving a 70-view KEN fact into 2026-01-03 (400 views total).",
+  "namespace": "gh-profile",
+  "authorityId": "parley-vous.inventory/v1",
+  "relation": "gh_profile_repo_daily",
+  "grain": ["day", "repo"],
+  "temporalAxis": {
+    "fieldId": "day",
+    "temporalRole": "EVENT_TIME"
+  },
+  "cut1Files": [
+    {
+      "logicalName": "repo/day-2026-01-01.jsonl",
+      "source": "receipt",
+      "lines": [
+        "{\"run\":\"r-day1\",\"seq\":1,\"fact_id\":\"f-bunny-2026-01-01\",\"kind\":\"assert\",\"effective_at\":1767225600,\"observed_at\":1767268800,\"payload\":{\"day\":\"2026-01-01\",\"repo\":\"flyingrobots/bunny\",\"observed_at\":\"2026-01-01T12:00:00Z\",\"commits\":4,\"views\":120,\"clones\":30,\"unique_visitors\":85,\"unique_cloners\":22}}",
+        "{\"run\":\"r-day1\",\"seq\":2,\"fact_id\":\"f-ken-2026-01-01\",\"kind\":\"assert\",\"effective_at\":1767225600,\"observed_at\":1767269100,\"payload\":{\"day\":\"2026-01-01\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-01T12:05:00Z\",\"commits\":9,\"views\":240,\"clones\":60,\"unique_visitors\":150,\"unique_cloners\":40}}"
+      ]
+    },
+    {
+      "logicalName": "repo/day-2026-01-02.jsonl",
+      "source": "receipt",
+      "lines": [
+        "{\"run\":\"r-day2\",\"seq\":1,\"fact_id\":\"f-bunny-2026-01-02\",\"kind\":\"assert\",\"effective_at\":1767312000,\"observed_at\":1767355200,\"payload\":{\"day\":\"2026-01-02\",\"repo\":\"flyingrobots/bunny\",\"observed_at\":\"2026-01-02T12:00:00Z\",\"commits\":6,\"views\":180,\"clones\":null,\"unique_visitors\":110,\"unique_cloners\":0}}",
+        "{\"run\":\"r-day2\",\"seq\":2,\"fact_id\":\"f-ken-2026-01-02\",\"kind\":\"assert\",\"effective_at\":1767312000,\"observed_at\":1767355500,\"payload\":{\"day\":\"2026-01-02\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-02T12:05:00Z\",\"commits\":5,\"views\":90,\"clones\":15,\"unique_visitors\":62,\"unique_cloners\":11}}"
+      ]
+    },
+    {
+      "logicalName": "repo/day-2026-01-03.jsonl",
+      "source": "receipt",
+      "lines": [
+        "{\"run\":\"r-day3\",\"seq\":1,\"fact_id\":\"f-wesley-2026-01-03\",\"kind\":\"assert\",\"effective_at\":1767398400,\"observed_at\":1767442200,\"payload\":{\"day\":\"2026-01-03\",\"repo\":\"flyingrobots/wesley\",\"observed_at\":\"2026-01-03T12:10:00Z\",\"commits\":3,\"views\":70,\"clones\":10,\"unique_visitors\":44,\"unique_cloners\":8}}",
+        "{\"run\":\"r-day3\",\"seq\":2,\"fact_id\":\"f-parley-2026-01-03\",\"kind\":\"assert\",\"effective_at\":1767398400,\"observed_at\":1767442500,\"payload\":{\"day\":\"2026-01-03\",\"repo\":\"flyingrobots/parley\",\"observed_at\":\"2026-01-03T12:15:00Z\",\"commits\":7,\"views\":100,\"clones\":25,\"unique_visitors\":75,\"unique_cloners\":19}}"
+      ]
+    },
+    {
+      "logicalName": "history/corrections.jsonl",
+      "source": "history",
+      "lines": [
+        "{\"run\":\"r-corr\",\"seq\":1,\"fact_id\":\"f-ken-shifted\",\"kind\":\"assert\",\"effective_at\":1767484800,\"observed_at\":1767528000,\"payload\":{\"day\":\"2026-01-04\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-04T12:00:00Z\",\"commits\":2,\"views\":70,\"clones\":12,\"unique_visitors\":50,\"unique_cloners\":9}}"
+      ]
+    }
+  ],
+  "cut2CorrectionAppend": {
+    "logicalName": "history/corrections.jsonl",
+    "line": "{\"run\":\"r-corr\",\"seq\":2,\"fact_id\":\"f-ken-shifted\",\"kind\":\"assert\",\"effective_at\":1767398400,\"observed_at\":1767614400,\"payload\":{\"day\":\"2026-01-03\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-05T12:00:00Z\",\"commits\":2,\"views\":70,\"clones\":12,\"unique_visitors\":50,\"unique_cloners\":9}}"
+  }
+}
