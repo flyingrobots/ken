@@ -135,6 +135,11 @@ fn serde_roundtrip_enforces_invariants_and_preserves_digest() {
 
     let bad_unknown = jcs.replace("\"version\":", "\"extra\":1,\"version\":");
     assert!(serde_json::from_str::<AssertionOverlay>(&bad_unknown).is_err());
+
+    // Serde Deserialize must reject positional JSON arrays just like parse_assertion_overlay_json.
+    assert!(serde_json::from_str::<AssertionOverlayTarget>(r#"["r1","run-a","2"]"#).is_err());
+    let positional_overlay = r#"["ken.assertion-overlay/v1","s1","157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b","parley-vous","pr01","items","a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc",[{"factId":"r1","run":"run-a","seq":"2"}]]"#;
+    assert!(serde_json::from_str::<AssertionOverlay>(positional_overlay).is_err());
 }
 
 #[test]

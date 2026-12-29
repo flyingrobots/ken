@@ -933,7 +933,19 @@ fn deny_grant_matches(grant: &ReleaseGrant, req: &ReleaseAuthRequest) -> bool {
     if !grant_matches_core_subject(grant, req) {
         return false;
     }
-    grant.allowed_fields.is_empty() || !grant.allowed_fields.is_disjoint(&req.requested_fields)
+    let has_scope_filter = !grant.allowed_fields.is_empty()
+        || !grant.allowed_relationships.is_empty()
+        || !grant.allowed_output_shapes.is_empty()
+        || !grant.allowed_templates.is_empty();
+    if !has_scope_filter {
+        return true;
+    }
+    !grant.allowed_fields.is_disjoint(&req.requested_fields)
+        || !grant
+            .allowed_relationships
+            .is_disjoint(&req.requested_relationships)
+        || grant.allowed_output_shapes.contains(&req.output_shape)
+        || grant.allowed_templates.contains(&req.template)
 }
 
 fn compute_subject_digest(req: &ReleaseAuthRequest) -> Option<String> {

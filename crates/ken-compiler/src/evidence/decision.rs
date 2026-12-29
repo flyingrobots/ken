@@ -190,6 +190,12 @@ fn normalize_and_validate_decision(
         _ => {}
     }
 
+    if decision.status == CoverageDecisionStatus::Established && decision.obligations.is_empty() {
+        return Err(EvidenceError::InconsistentDecision {
+            reason: "Established decision must discharge at least one obligation",
+        });
+    }
+
     let obligations =
         canonicalize_obligations(&decision.obligations, decision.status, limits, &mut budget)?;
     validate_signatures(&decision.signatures, "$.signatures", limits)?;
@@ -232,6 +238,7 @@ fn canonicalize_obligations(
         limits.max_proof_steps,
     )?;
     let mut seen = BTreeSet::new();
+    let mut total_steps = 0usize;
     let mut out = Vec::with_capacity(obligations.len());
     for (idx, obl) in obligations.iter().enumerate() {
         let path = format!("$.obligations[{idx}]");
@@ -252,6 +259,20 @@ fn canonicalize_obligations(
                 reason: "Established decision cannot contain unresolved or rejected obligations",
             });
         }
+        if obl.status == CoverageDecisionStatus::Established
+            && obl.accepted_witness_digests.is_empty()
+        {
+            return Err(EvidenceError::InconsistentDecision {
+                reason: "Established obligation must list at least one accepted witness digest",
+            });
+        }
+        total_steps = total_steps.saturating_add(obl.accepted_witness_digests.len().max(1));
+        check_count_limit(
+            "maxProofSteps",
+            "$.obligations",
+            total_steps,
+            limits.max_proof_steps,
+        )?;
         let accepted_witness_digests = canonicalize_digest_set(
             &obl.accepted_witness_digests,
             "witnessDigest",

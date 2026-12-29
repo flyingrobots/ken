@@ -39,7 +39,7 @@ struct RowInput {
 /// Returns `(&'static str, String)` on CLI usage, I/O, JSON decoding, baseline
 /// verification, or rehearsal failures.
 pub fn run_rehearse(args: &[String]) -> Result<String, (&'static str, String)> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if is_help_requested(args) {
         let help = json!({
             "command": "rehearse",
             "operationKind": RESULT_FILTER_OPERATION_LABEL,
@@ -77,6 +77,18 @@ pub fn run_rehearse(args: &[String]) -> Result<String, (&'static str, String)> {
         serde_json::to_value(&outcome.receipt).map_err(|e| ("CANON_ERROR", e.to_string()))?;
     let bytes = canonicalize_value_jcs(&payload).map_err(|e| ("CANON_ERROR", e.to_string()))?;
     String::from_utf8(bytes).map_err(|e| ("CANON_ERROR", e.to_string()))
+}
+
+fn is_help_requested(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => return true,
+            "--cut" | "--overlay" => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn parse_rehearse_args(args: &[String]) -> Result<(String, String), (&'static str, String)> {
@@ -140,4 +152,21 @@ fn decode_rows(
         out.push(Row::with_evidence(fields, item.evidence_refs.clone()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_flag_is_not_matched_in_filename_value_position() {
+        let args = vec![
+            "--cut".to_owned(),
+            "nonexistent_cut.json".to_owned(),
+            "--overlay".to_owned(),
+            "-h".to_owned(),
+        ];
+        let err = run_rehearse(&args).expect_err("must treat -h as overlay path, not --help");
+        assert_eq!(err.0, "IO_ERROR");
+    }
 }

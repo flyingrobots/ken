@@ -1128,6 +1128,18 @@ fn validate_key_pair_base_types(
             ),
         });
     }
+    if from_sem.temporal_role != to_sem.temporal_role {
+        return Err(EvidenceCatalogError::IncompatibleRelationshipKey {
+            relationship: relationship.to_owned(),
+            component_index,
+            from_field: from_qual,
+            to_field: to_qual,
+            reason: format!(
+                "temporalRole mismatch: {:?} vs {:?}",
+                from_sem.temporal_role, to_sem.temporal_role
+            ),
+        });
+    }
 
     Ok(())
 }

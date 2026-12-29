@@ -310,7 +310,30 @@ mod ken_f01_contract {
         });
     }
 
+    fn materialize_null(obj: &mut Map<String, Value>, keys: &[&str]) {
+        for &key in keys {
+            obj.entry(key.to_owned()).or_insert(Value::Null);
+        }
+    }
+
+    fn materialize_subject(val: &mut Value) {
+        if let Some(obj) = val.as_object_mut() {
+            materialize_null(obj, &["evidenceCatalogDigest"]);
+        }
+    }
+
+    fn materialize_typed_fields(obj: &mut Map<String, Value>, key: &str) {
+        if let Some(Value::Array(items)) = obj.get_mut(key) {
+            for item in items.iter_mut() {
+                if let Some(f_obj) = item.as_object_mut() {
+                    materialize_null(f_obj, &["unit", "currency", "temporalRole"]);
+                }
+            }
+        }
+    }
+
     fn independent_canonicalize_domain(domain_obj: &mut Map<String, Value>) {
+        materialize_null(domain_obj, &["temporalRole"]);
         if let Some(Value::Array(eqs)) = domain_obj.get_mut("equalities") {
             sort_named_array_utf8(eqs, "fieldId");
         }
@@ -327,6 +350,11 @@ mod ken_f01_contract {
             sort_named_array_utf8(kss, "fieldId");
         }
         if let Some(Value::Array(ivs)) = domain_obj.get_mut("intervals") {
+            for iv in ivs.iter_mut() {
+                if let Some(iv_obj) = iv.as_object_mut() {
+                    materialize_null(iv_obj, &["lowerInclusive", "upperExclusive"]);
+                }
+            }
             sort_named_array_utf8(ivs, "fieldId");
         }
         if let Some(Value::Array(ncs)) = domain_obj.get_mut("nullConstraints") {
@@ -334,9 +362,72 @@ mod ken_f01_contract {
         }
     }
 
+    fn independent_canonicalize_fields_and_domain(obj: &mut Map<String, Value>) {
+        materialize_typed_fields(obj, "fields");
+        if let Some(Value::Array(fields)) = obj.get_mut("fields") {
+            sort_named_array_utf8(fields, "fieldId");
+        }
+        if let Some(Value::Object(dom)) = obj.get_mut("domain") {
+            independent_canonicalize_domain(dom);
+        }
+    }
+
+    fn independent_canonicalize_footprint_obj(obj: &mut Map<String, Value>) {
+        obj.remove("footprintDigest");
+        materialize_null(obj, &["scenarioDigest"]);
+        if let Some(Value::Array(subjects)) = obj.get_mut("subjects") {
+            for s in subjects.iter_mut() {
+                materialize_subject(s);
+            }
+        }
+        if let Some(Value::Array(obs)) = obj.get_mut("requestedObservations") {
+            sort_string_array_utf8(obs);
+        }
+        if let Some(Value::Array(reqs)) = obj.get_mut("requirements") {
+            for req in reqs.iter_mut() {
+                let req_obj = req.as_object_mut().expect("req object");
+                req_obj.remove("signatures");
+                req_obj.remove("metadata");
+                independent_canonicalize_fields_and_domain(req_obj);
+            }
+            sort_named_array_utf8(reqs, "id");
+        }
+        if let Some(Value::Array(alts)) = obj.get_mut("alternatives") {
+            for alt in alts.iter_mut() {
+                if let Some(Value::Array(ids)) = alt.get_mut("requirementIds") {
+                    sort_string_array_utf8(ids);
+                }
+            }
+        }
+    }
+
+    fn independent_canonicalize_manifest_obj(obj: &mut Map<String, Value>) {
+        obj.remove("manifestDigest");
+        if let Some(s) = obj.get_mut("subject") {
+            materialize_subject(s);
+        }
+        if let Some(Value::Array(segs)) = obj.get_mut("segments") {
+            for seg in segs.iter_mut() {
+                let seg_obj = seg.as_object_mut().expect("seg object");
+                materialize_null(seg_obj, &["temporalAxis"]);
+                independent_canonicalize_fields_and_domain(seg_obj);
+            }
+            sort_named_array_utf8(segs, "segmentId");
+        }
+        if let Some(Value::Array(claims)) = obj.get_mut("coverageClaims") {
+            for claim in claims.iter_mut() {
+                if let Some(c_obj) = claim.as_object_mut() {
+                    materialize_null(c_obj, &["witnessDigest"]);
+                }
+            }
+            sort_named_array_utf8(claims, "claimId");
+        }
+    }
+
     /// Independent canonicalization of raw JSON for any of the 6 RFC 10 record domains.
-    /// Strips self-digest, `signatures`, and `metadata`, sorts canonical named sets by
-    /// UTF-8 identifier (then canonical bytes), and preserves ordered collections.
+    /// Strips self-digest, `signatures`, and `metadata`, materializes absent schema-defined
+    /// optional fields as `null`, sorts canonical named sets by UTF-8 identifier (then
+    /// canonical bytes), and preserves ordered collections.
     fn independent_canonical_record(domain: &str, raw: &Value) -> (String, String) {
         let mut val = raw.clone();
         let obj = val.as_object_mut().expect("record object");
@@ -345,60 +436,19 @@ mod ken_f01_contract {
         match domain {
             EVIDENCE_REQUIREMENT_DOMAIN => {
                 obj.remove("id");
-                if let Some(Value::Array(fields)) = obj.get_mut("fields") {
-                    sort_named_array_utf8(fields, "fieldId");
-                }
-                if let Some(Value::Object(dom)) = obj.get_mut("domain") {
-                    independent_canonicalize_domain(dom);
-                }
+                independent_canonicalize_fields_and_domain(obj);
             }
-            EVIDENCE_FOOTPRINT_DOMAIN => {
-                obj.remove("footprintDigest");
-                if let Some(Value::Array(obs)) = obj.get_mut("requestedObservations") {
-                    sort_string_array_utf8(obs);
-                }
-                if let Some(Value::Array(reqs)) = obj.get_mut("requirements") {
-                    for req in reqs.iter_mut() {
-                        let req_obj = req.as_object_mut().expect("req object");
-                        req_obj.remove("signatures");
-                        req_obj.remove("metadata");
-                        if let Some(Value::Array(fields)) = req_obj.get_mut("fields") {
-                            sort_named_array_utf8(fields, "fieldId");
-                        }
-                        if let Some(Value::Object(dom)) = req_obj.get_mut("domain") {
-                            independent_canonicalize_domain(dom);
-                        }
-                    }
-                    sort_named_array_utf8(reqs, "id");
-                }
-                if let Some(Value::Array(alts)) = obj.get_mut("alternatives") {
-                    for alt in alts.iter_mut() {
-                        if let Some(Value::Array(ids)) = alt.get_mut("requirementIds") {
-                            sort_string_array_utf8(ids);
-                        }
-                    }
-                }
-            }
-            COVERAGE_MANIFEST_DOMAIN => {
-                obj.remove("manifestDigest");
-                if let Some(Value::Array(segs)) = obj.get_mut("segments") {
-                    for seg in segs.iter_mut() {
-                        let seg_obj = seg.as_object_mut().expect("seg object");
-                        if let Some(Value::Array(fields)) = seg_obj.get_mut("fields") {
-                            sort_named_array_utf8(fields, "fieldId");
-                        }
-                        if let Some(Value::Object(dom)) = seg_obj.get_mut("domain") {
-                            independent_canonicalize_domain(dom);
-                        }
-                    }
-                    sort_named_array_utf8(segs, "segmentId");
-                }
-                if let Some(Value::Array(claims)) = obj.get_mut("coverageClaims") {
-                    sort_named_array_utf8(claims, "claimId");
-                }
-            }
+            EVIDENCE_FOOTPRINT_DOMAIN => independent_canonicalize_footprint_obj(obj),
+            COVERAGE_MANIFEST_DOMAIN => independent_canonicalize_manifest_obj(obj),
             COVERAGE_WITNESS_DOMAIN => {
                 obj.remove("witnessDigest");
+                materialize_null(obj, &["instantiatedRequirementDigest", "derivationDigest"]);
+                if let Some(s) = obj.get_mut("subject") {
+                    materialize_subject(s);
+                }
+                if let Some(Value::Object(auth)) = obj.get_mut("authorityRef") {
+                    materialize_null(auth, &["trustSnapshotDigest", "validFrom", "validUntil"]);
+                }
                 if let Some(Value::Object(dom)) = obj.get_mut("domain") {
                     independent_canonicalize_domain(dom);
                 }
@@ -408,6 +458,7 @@ mod ken_f01_contract {
             }
             COVERAGE_DECISION_DOMAIN => {
                 obj.remove("decisionDigest");
+                materialize_null(obj, &["selectedAlternativeId"]);
                 if let Some(Value::Array(obls)) = obj.get_mut("obligations") {
                     for obl in obls.iter_mut() {
                         if let Some(Value::Array(wds)) = obl.get_mut("acceptedWitnessDigests") {
@@ -418,6 +469,7 @@ mod ken_f01_contract {
             }
             OBSERVED_VALUES_DOMAIN => {
                 obj.remove("observedValuesDigest");
+                materialize_typed_fields(obj, "schema");
                 let unordered =
                     obj.get("orderSemantics").and_then(Value::as_str) == Some("unorderedBag");
                 if unordered && let Some(Value::Array(rows)) = obj.get_mut("rows") {
@@ -1540,6 +1592,279 @@ mod ken_f01_contract {
                     "seed={seed:#x} iter={iter}: single semantic field mutation failed to change digest"
                 );
             }
+        }
+
+        #[test]
+        fn rejects_established_decision_with_empty_obligations_or_missing_witnesses() {
+            // Oracle: F-2 Baker Street finding — An Established decision cannot have zero
+            // obligations, and an Established obligation must list at least one accepted witness.
+            let mut empty_obls = sample_decision();
+            empty_obls.obligations.clear();
+            assert!(matches!(
+                decision_digest_hex(&empty_obls),
+                Err(EvidenceError::InconsistentDecision { .. })
+            ));
+            let empty_obls_json = serde_json::to_string(&empty_obls).unwrap();
+            assert!(matches!(
+                decode_coverage_decision_json(&empty_obls_json),
+                Err(EvidenceError::InconsistentDecision { .. })
+            ));
+
+            // Established obligation with zero accepted witness digests inside an Established decision.
+            let mut empty_witnesses = sample_decision();
+            empty_witnesses.obligations[0]
+                .accepted_witness_digests
+                .clear();
+            assert!(matches!(
+                decision_digest_hex(&empty_witnesses),
+                Err(EvidenceError::InconsistentDecision { .. })
+            ));
+            let empty_witnesses_json = serde_json::to_string(&empty_witnesses).unwrap();
+            assert!(matches!(
+                decode_coverage_decision_json(&empty_witnesses_json),
+                Err(EvidenceError::InconsistentDecision { .. })
+            ));
+
+            // Established obligation with zero accepted witness digests inside a RequiresEvidence decision.
+            let mut partial_missing_witness = sample_decision();
+            partial_missing_witness.status = CoverageDecisionStatus::RequiresEvidence;
+            partial_missing_witness.selected_alternative_id = None;
+            partial_missing_witness.obligations[0]
+                .accepted_witness_digests
+                .clear();
+            assert!(matches!(
+                decision_digest_hex(&partial_missing_witness),
+                Err(EvidenceError::InconsistentDecision { .. })
+            ));
+
+            // Positive control: RequiresEvidence obligation MAY have empty acceptedWitnessDigests.
+            let mut unresolved = sample_decision();
+            unresolved.status = CoverageDecisionStatus::RequiresEvidence;
+            unresolved.selected_alternative_id = None;
+            unresolved.obligations[0].status = CoverageDecisionStatus::RequiresEvidence;
+            unresolved.obligations[0].reason_code = "MISSING_RANGE_COVERAGE".to_owned();
+            unresolved.obligations[0].accepted_witness_digests.clear();
+            assert!(decision_digest_hex(&unresolved).is_ok());
+        }
+
+        #[test]
+        fn rejects_duplicate_row_values_in_unordered_bag_observed_values() {
+            // Oracle: F-4 Baker Street finding — UnorderedBag must reject duplicate row.values
+            // entries so split multiplicities cannot yield distinct canonical digests.
+            let mut split_bag = sample_observed_values(OrderSemantics::UnorderedBag);
+            let dup_row = ObservedRow {
+                values: split_bag.rows[0].values.clone(),
+                multiplicity: 3,
+            };
+            split_bag.rows.push(dup_row);
+            assert!(matches!(
+                observed_values_digest_hex(&split_bag),
+                Err(EvidenceError::DuplicateId {
+                    kind: "observedRowValues",
+                    ..
+                })
+            ));
+            let split_json = serde_json::to_string(&split_bag).unwrap();
+            assert!(matches!(
+                decode_observed_values_json(&split_json),
+                Err(EvidenceError::DuplicateId {
+                    kind: "observedRowValues",
+                    ..
+                })
+            ));
+
+            // Duplicate after -0.0 -> 0.0 normalization in UnorderedBag is also rejected.
+            let dup_zero_bag = ObservedValues {
+                format: OBSERVED_VALUES_DOMAIN.to_owned(),
+                schema: vec![ObservedColumn {
+                    name: "score".to_owned(),
+                    semantic_type: SemanticType::Binary64Finite,
+                    nullable: false,
+                    unit: Some("score".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                }],
+                order_semantics: OrderSemantics::UnorderedBag,
+                numeric_profile_id: KEN_BINARY64_PROFILE_ID.to_owned(),
+                numeric_profile_digest: hex64('4'),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                rows: vec![
+                    ObservedRow {
+                        values: vec![CanonicalValue::Binary64Finite(-0.0)],
+                        multiplicity: 1,
+                    },
+                    ObservedRow {
+                        values: vec![CanonicalValue::Binary64Finite(0.0)],
+                        multiplicity: 1,
+                    },
+                ],
+                observed_values_digest: None,
+                signatures: vec![],
+                metadata: None,
+            };
+            assert!(matches!(
+                observed_values_digest_hex(&dup_zero_bag),
+                Err(EvidenceError::DuplicateId {
+                    kind: "observedRowValues",
+                    ..
+                })
+            ));
+
+            // Positive control: duplicate row.values in Ordered semantics remains valid.
+            let mut ordered_dup = split_bag;
+            ordered_dup.order_semantics = OrderSemantics::Ordered;
+            assert!(observed_values_digest_hex(&ordered_dup).is_ok());
+        }
+
+        #[test]
+        fn direct_canonical_value_deserialize_rejects_u64_above_max_safe_int() {
+            // Oracle: F-5 Baker Street finding — Direct serde::Deserialize of CanonicalValue
+            // must reject u64 > MAX_SAFE_INT (including u64 > i64::MAX) rather than rounding.
+            let above_i64_max = (i64::MAX as u64 + 1).to_string();
+            assert!(
+                serde_json::from_str::<CanonicalValue>(&above_i64_max).is_err(),
+                "i64::MAX + 1 must not round into Binary64Finite"
+            );
+            let u64_max_str = u64::MAX.to_string();
+            assert!(
+                serde_json::from_str::<CanonicalValue>(&u64_max_str).is_err(),
+                "u64::MAX must not round into Binary64Finite"
+            );
+            let above_safe = (MAX_SAFE_INT + 1).to_string();
+            assert!(serde_json::from_str::<CanonicalValue>(&above_safe).is_err());
+
+            // Positive control: MAX_SAFE_INT deserializes cleanly.
+            let safe_str = MAX_SAFE_INT.to_string();
+            let parsed: CanonicalValue = serde_json::from_str(&safe_str).unwrap();
+            assert_eq!(
+                parsed,
+                CanonicalValue::Binary64Finite(9_007_199_254_740_991.0)
+            );
+        }
+
+        #[test]
+        fn enforces_max_proof_steps_cumulatively_across_decision_obligations() {
+            // Oracle: F-5 Baker Street finding — maxProofSteps must be enforced cumulatively
+            // across all decision obligations rather than per obligation.
+            let mut dec = sample_decision();
+            dec.obligations[0].accepted_witness_digests = vec![hex64('1'), hex64('2')];
+            dec.obligations.push(DecisionObligation {
+                obligation_id: "obl-002".to_owned(),
+                requirement_id: hex64('7'),
+                status: CoverageDecisionStatus::Established,
+                reason_code: "OK_ATTESTED".to_owned(),
+                accepted_witness_digests: vec![hex64('3'), hex64('4')],
+            });
+            let wire = serde_json::to_string(&dec).unwrap();
+
+            // 2 obligations with 2 witnesses each = 4 cumulative proof steps.
+            let tight = EvidenceLimits {
+                max_proof_steps: 3,
+                ..EvidenceLimits::DEFAULT
+            };
+            assert!(matches!(
+                decode_coverage_decision_json_with_limits(&wire, &tight),
+                Err(EvidenceError::LimitExceeded {
+                    limit: "maxProofSteps",
+                    ..
+                })
+            ));
+
+            // Positive control: limit of 4 admits all 4 cumulative steps.
+            let exact = EvidenceLimits {
+                max_proof_steps: 4,
+                ..EvidenceLimits::DEFAULT
+            };
+            assert!(decode_coverage_decision_json_with_limits(&wire, &exact).is_ok());
+        }
+
+        #[test]
+        fn validates_footprint_subject_count_against_operation() {
+            // Oracle: CR-4 / RFC 10 — single-input operations require 1 subject;
+            // ExplainDelta and Join require at least 2 subjects.
+            let mut delta_one = sample_footprint();
+            delta_one.operation = OperationKind::ExplainDelta;
+            assert!(matches!(
+                footprint_digest_hex(&delta_one),
+                Err(EvidenceError::InvalidValue { .. })
+            ));
+
+            let mut join_one = sample_footprint();
+            join_one.operation = OperationKind::Join;
+            assert!(matches!(
+                footprint_digest_hex(&join_one),
+                Err(EvidenceError::InvalidValue { .. })
+            ));
+
+            let mut query_two = sample_footprint();
+            let mut second = sample_subject();
+            second.native_cut_digest = hex64('9');
+            query_two.subjects.push(second);
+            assert!(matches!(
+                footprint_digest_hex(&query_two),
+                Err(EvidenceError::InvalidValue { .. })
+            ));
+
+            // Positive control: ExplainDelta with 2 subjects succeeds.
+            query_two.operation = OperationKind::ExplainDelta;
+            assert!(footprint_digest_hex(&query_two).is_ok());
+        }
+
+        #[test]
+        fn rejects_malformed_witness_authority_timestamps() {
+            // Oracle: CR-7 — authorityRef.validFrom and validUntil must be canonical ISO-8601 UTC.
+            for bad in [
+                "not-a-date",
+                "2026-02-30T00:00:00Z",
+                "2026-01-01T00:00:00+02:00",
+                "2026-01-01 00:00:00Z",
+                "2026-13-01T00:00:00Z",
+                "2026-01-01T24:00:00Z",
+                "2026-01-01T00:00:00.Z",
+            ] {
+                let mut w_from = sample_witness();
+                w_from.authority_ref.valid_from = Some(bad.to_owned());
+                assert!(
+                    matches!(
+                        witness_digest_hex(&w_from),
+                        Err(EvidenceError::InvalidValue { .. })
+                    ),
+                    "expected InvalidValue for validFrom={bad:?}"
+                );
+
+                let mut w_until = sample_witness();
+                w_until.authority_ref.valid_until = Some(bad.to_owned());
+                assert!(
+                    matches!(
+                        witness_digest_hex(&w_until),
+                        Err(EvidenceError::InvalidValue { .. })
+                    ),
+                    "expected InvalidValue for validUntil={bad:?}"
+                );
+            }
+
+            // Positive control: fractional UTC timestamp and leap-day 2024-02-29 succeed.
+            let mut valid = sample_witness();
+            valid.authority_ref.valid_from = Some("2024-02-29T12:34:56.789Z".to_owned());
+            valid.authority_ref.valid_until = Some("2026-12-31T23:59:59Z".to_owned());
+            assert!(witness_digest_hex(&valid).is_ok());
+        }
+
+        #[test]
+        fn omitted_optional_footprint_fields_materialize_to_null_in_both_readers() {
+            // Oracle: CR-10 — Rust decoder accepts omitted optional fields and serializes them
+            // as null; independent reader must agree with Rust on canonical bytes and digest.
+            let fp = sample_footprint();
+            let mut raw_val = serde_json::to_value(&fp).unwrap();
+            raw_val.as_object_mut().unwrap().remove("scenarioDigest");
+            let wire = serde_json::to_string(&raw_val).unwrap();
+
+            let (compiler_canon, compiler_digest) =
+                decode_and_canonicalize_by_domain(EVIDENCE_FOOTPRINT_DOMAIN, &wire).unwrap();
+            let (indep_canon, indep_digest) =
+                independent_canonical_record(EVIDENCE_FOOTPRINT_DOMAIN, &raw_val);
+            assert_eq!(compiler_canon, indep_canon);
+            assert_eq!(compiler_digest, indep_digest);
         }
     }
 }

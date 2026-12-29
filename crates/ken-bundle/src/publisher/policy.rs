@@ -32,7 +32,7 @@ pub enum IntervalStatus {
 
 /// Validated half-open UTC epoch-second validity interval `[not_before, not_after)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", try_from = "RawEffectiveInterval")]
 pub struct EffectiveInterval {
     /// Inclusive lower bound in UTC epoch seconds.
     not_before_epoch_secs: i64,
@@ -95,7 +95,7 @@ impl EffectiveInterval {
 
 /// Binding to a specific base `wesley-data-catalog/v2` digest and its companion sidecar digest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", try_from = "RawCatalogPairBinding")]
 pub struct CatalogPairBinding {
     /// Canonical SHA-256 hex digest of the base catalog.
     base_catalog_digest: String,
@@ -175,7 +175,7 @@ pub enum GrantEffect {
 /// Common inclusive integer minor-unit contribution bounds `[min_minor_units, max_minor_units]`
 /// required for [`ReleaseMode::RestrictedAggregate`] (`RFC 12` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", try_from = "RawContributionBounds")]
 pub struct ContributionBounds {
     /// Inclusive minimum contribution in integer minor units.
     min_minor_units: i64,
@@ -222,7 +222,7 @@ impl ContributionBounds {
 
 /// Approved parameters for [`ReleaseMode::RestrictedAggregate`] (`RFC 12` §2, §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", try_from = "RawRestrictedAggregateRules")]
 pub struct RestrictedAggregateRules {
     /// Minimum distinct protected units per nonzero residual class (`k >= 2`).
     min_distinct_units: u64,
@@ -309,15 +309,20 @@ pub struct ReleaseGrant {
     pub catalog_pair: CatalogPairBinding,
     /// Permitted cut/relation scopes bound to this grant.
     pub scopes: BTreeSet<String>,
-    /// Positive allowlist of fields covered by this grant (for `Deny`, empty denies all fields).
+    /// Positive allowlist of fields for `Allow` grants, or prohibited fields for `Deny` grants.
+    ///
+    /// On a `Deny` grant, when any of `allowed_fields`, `allowed_relationships`,
+    /// `allowed_output_shapes`, or `allowed_templates` is non-empty, the denial matches any
+    /// request touching at least one prohibited item on those specified dimensions; when all
+    /// four are empty, the denial blocks the entire bound subject.
     pub allowed_fields: BTreeSet<String>,
-    /// Positive allowlist of relationships covered by this grant.
+    /// Positive allowlist of relationships for `Allow` grants, or prohibited relationships for `Deny` grants.
     pub allowed_relationships: BTreeSet<String>,
-    /// Permitted output shapes bound to this grant.
+    /// Permitted output shapes for `Allow` grants, or prohibited output shapes for `Deny` grants.
     pub allowed_output_shapes: BTreeSet<String>,
-    /// Permitted templates bound to this grant.
+    /// Permitted templates for `Allow` grants, or prohibited templates for `Deny` grants.
     pub allowed_templates: BTreeSet<String>,
-    /// Distribution conditions required by this grant.
+    /// Distribution conditions required by `Allow` grants (must be empty on `Deny` grants).
     pub distribution_conditions: BTreeSet<String>,
 }
 
@@ -612,6 +617,39 @@ struct RawRestrictedAggregateRules {
     contribution_bounds: RawContributionBounds,
 }
 
+impl TryFrom<RawEffectiveInterval> for EffectiveInterval {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawEffectiveInterval) -> Result<Self, Self::Error> {
+        Self::new(raw.not_before_epoch_secs, raw.not_after_epoch_secs)
+    }
+}
+
+impl TryFrom<RawCatalogPairBinding> for CatalogPairBinding {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawCatalogPairBinding) -> Result<Self, Self::Error> {
+        Self::new(raw.base_catalog_digest, raw.sidecar_digest)
+    }
+}
+
+impl TryFrom<RawContributionBounds> for ContributionBounds {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawContributionBounds) -> Result<Self, Self::Error> {
+        Self::new(raw.min_minor_units, raw.max_minor_units)
+    }
+}
+
+impl TryFrom<RawRestrictedAggregateRules> for RestrictedAggregateRules {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawRestrictedAggregateRules) -> Result<Self, Self::Error> {
+        let bounds = ContributionBounds::try_from(raw.contribution_bounds)?;
+        Self::new(raw.min_distinct_units, bounds)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawReleaseGrant {
@@ -860,6 +898,14 @@ fn validate_policy_header(spec: &ReleasePolicySpec) -> Result<(), PolicyError> {
         });
     }
     validate_identifier("issuer", &spec.issuer)?;
+    let _ = EffectiveInterval::new(
+        spec.effective_interval.not_before_epoch_secs(),
+        spec.effective_interval.not_after_epoch_secs(),
+    )?;
+    let _ = CatalogPairBinding::new(
+        spec.catalog_pair.base_catalog_digest(),
+        spec.catalog_pair.sidecar_digest(),
+    )?;
     validate_identifier("compositionDomain", &spec.composition_domain)?;
     if let Some(unit) = &spec.unit_of_protection {
         validate_identifier("unitOfProtection", unit)?;
@@ -914,10 +960,17 @@ fn validate_analysis_limits(limits: AnalysisLimits) -> Result<(), PolicyError> {
 }
 
 fn validate_restricted_aggregate_binding(spec: &ReleasePolicySpec) -> Result<(), PolicyError> {
-    if spec.restricted_aggregate.is_some() && spec.unit_of_protection.is_none() {
-        return Err(PolicyError::InvalidRestrictedAggregate {
-            detail: "restrictedAggregate requires unitOfProtection to be set".to_owned(),
-        });
+    if let Some(rules) = spec.restricted_aggregate {
+        if spec.unit_of_protection.is_none() {
+            return Err(PolicyError::InvalidRestrictedAggregate {
+                detail: "restrictedAggregate requires unitOfProtection to be set".to_owned(),
+            });
+        }
+        let bounds = ContributionBounds::new(
+            rules.contribution_bounds().min_minor_units(),
+            rules.contribution_bounds().max_minor_units(),
+        )?;
+        let _ = RestrictedAggregateRules::new(rules.min_distinct_units(), bounds)?;
     }
     Ok(())
 }
@@ -940,6 +993,14 @@ fn validate_single_grant(
     spec: &ReleasePolicySpec,
     grant: &ReleaseGrant,
 ) -> Result<(), PolicyError> {
+    let _ = EffectiveInterval::new(
+        grant.effective_interval.not_before_epoch_secs(),
+        grant.effective_interval.not_after_epoch_secs(),
+    )?;
+    let _ = CatalogPairBinding::new(
+        grant.catalog_pair.base_catalog_digest(),
+        grant.catalog_pair.sidecar_digest(),
+    )?;
     validate_non_empty_set("grants.principals", &grant.principals)?;
     validate_identifier("grants.audience", &grant.audience)?;
     validate_identifier("grants.purpose", &grant.purpose)?;
@@ -954,6 +1015,13 @@ fn validate_single_grant(
         "grants.distributionConditions",
         &grant.distribution_conditions,
     )?;
+
+    if grant.effect == GrantEffect::Deny && !grant.distribution_conditions.is_empty() {
+        return Err(PolicyError::GrantOutOfPolicyScope {
+            grant_id: grant.grant_id.clone(),
+            detail: "deny grant must not specify distributionConditions; distribution conditions apply only to allow grants".to_owned(),
+        });
+    }
 
     if grant.catalog_pair != spec.catalog_pair {
         return Err(PolicyError::GrantOutOfPolicyScope {
@@ -1042,4 +1110,143 @@ fn compute_policy_digest(spec: &ReleasePolicySpec) -> Result<String, PolicyError
         "version": spec.version,
     });
     Ok(domain_digest_hex(RELEASE_POLICY_DOMAIN, &payload)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_valid_spec() -> ReleasePolicySpec {
+        let interval = EffectiveInterval {
+            not_before_epoch_secs: 100,
+            not_after_epoch_secs: 200,
+        };
+        let pair = CatalogPairBinding {
+            base_catalog_digest: "1111".to_owned(),
+            sidecar_digest: "2222".to_owned(),
+        };
+        ReleasePolicySpec {
+            version: RELEASE_POLICY_VERSION.to_owned(),
+            policy_id: "policy.test".to_owned(),
+            revision: 1,
+            issuer: "issuer.test".to_owned(),
+            effective_interval: interval,
+            permitted_principals: BTreeSet::from(["alice".to_owned()]),
+            permitted_audiences: BTreeSet::from(["public".to_owned()]),
+            permitted_purposes: BTreeSet::from(["report".to_owned()]),
+            permitted_destinations: BTreeSet::from(["cdn".to_owned()]),
+            distribution_conditions: BTreeSet::new(),
+            catalog_pair: pair.clone(),
+            provider_namespaces: BTreeSet::from(["ns".to_owned()]),
+            permitted_cut_scopes: BTreeSet::from(["scope".to_owned()]),
+            unit_of_protection: Some("emp_id".to_owned()),
+            identity_domains: BTreeSet::new(),
+            exportable_fields: BTreeSet::from(["day".to_owned()]),
+            exportable_relationships: BTreeSet::new(),
+            permitted_transformations: BTreeSet::new(),
+            permitted_operations: BTreeSet::from(["export".to_owned()]),
+            permitted_output_shapes: BTreeSet::from(["shape".to_owned()]),
+            permitted_templates: BTreeSet::from(["tmpl".to_owned()]),
+            auxiliary_knowledge_assumptions: BTreeSet::new(),
+            composition_domain: "comp.test".to_owned(),
+            restricted_aggregate: Some(RestrictedAggregateRules {
+                min_distinct_units: 2,
+                contribution_bounds: ContributionBounds {
+                    min_minor_units: 0,
+                    max_minor_units: 10,
+                },
+            }),
+            protected_facts: BTreeSet::new(),
+            review_triggers: BTreeSet::new(),
+            analysis_limits: AnalysisLimits {
+                max_units: 10,
+                max_cells: 10,
+                max_bytes: 1024,
+                max_work_steps: 100,
+            },
+            field_classifications: BTreeMap::from([(
+                "day".to_owned(),
+                FieldClassification::Public,
+            )]),
+            grants: vec![ReleaseGrant {
+                grant_id: "g1".to_owned(),
+                effect: GrantEffect::Allow,
+                effective_interval: interval,
+                mode: ReleaseMode::PublicMaterial,
+                principals: BTreeSet::from(["alice".to_owned()]),
+                audience: "public".to_owned(),
+                purpose: "report".to_owned(),
+                destination: "cdn".to_owned(),
+                operations: BTreeSet::from(["export".to_owned()]),
+                catalog_pair: pair,
+                scopes: BTreeSet::from(["scope".to_owned()]),
+                allowed_fields: BTreeSet::from(["day".to_owned()]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["shape".to_owned()]),
+                allowed_templates: BTreeSet::from(["tmpl".to_owned()]),
+                distribution_conditions: BTreeSet::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn from_spec_revalidates_nested_value_type_invariants() {
+        assert!(ReleasePolicy::from_spec(minimal_valid_spec()).is_ok());
+
+        let mut bad_policy_interval = minimal_valid_spec();
+        bad_policy_interval.effective_interval = EffectiveInterval {
+            not_before_epoch_secs: 200,
+            not_after_epoch_secs: 200,
+        };
+        assert!(matches!(
+            ReleasePolicy::from_spec(bad_policy_interval),
+            Err(PolicyError::InvalidEffectiveInterval { .. })
+        ));
+
+        let mut bad_catalog_pair = minimal_valid_spec();
+        bad_catalog_pair.catalog_pair = CatalogPairBinding {
+            base_catalog_digest: "   ".to_owned(),
+            sidecar_digest: "2222".to_owned(),
+        };
+        assert!(matches!(
+            ReleasePolicy::from_spec(bad_catalog_pair),
+            Err(PolicyError::InvalidField { .. })
+        ));
+
+        let mut bad_k = minimal_valid_spec();
+        bad_k.restricted_aggregate = Some(RestrictedAggregateRules {
+            min_distinct_units: 1,
+            contribution_bounds: ContributionBounds {
+                min_minor_units: 0,
+                max_minor_units: 10,
+            },
+        });
+        assert!(matches!(
+            ReleasePolicy::from_spec(bad_k),
+            Err(PolicyError::InvalidRestrictedAggregate { .. })
+        ));
+
+        let mut bad_bounds = minimal_valid_spec();
+        bad_bounds.restricted_aggregate = Some(RestrictedAggregateRules {
+            min_distinct_units: 2,
+            contribution_bounds: ContributionBounds {
+                min_minor_units: 10,
+                max_minor_units: 10,
+            },
+        });
+        assert!(matches!(
+            ReleasePolicy::from_spec(bad_bounds),
+            Err(PolicyError::InvalidRestrictedAggregate { .. })
+        ));
+
+        let mut bad_grant_interval = minimal_valid_spec();
+        bad_grant_interval.grants[0].effective_interval = EffectiveInterval {
+            not_before_epoch_secs: 300,
+            not_after_epoch_secs: 200,
+        };
+        assert!(matches!(
+            ReleasePolicy::from_spec(bad_grant_interval),
+            Err(PolicyError::InvalidEffectiveInterval { .. })
+        ));
+    }
 }

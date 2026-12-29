@@ -294,8 +294,21 @@ fn canonicalize_rows(
 
     if order_semantics == OrderSemantics::UnorderedBag {
         budget.charge(normalized_rows.len(), "$.rows")?;
+        let mut seen_values: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut keyed: Vec<(Vec<u8>, ObservedRow)> = Vec::with_capacity(normalized_rows.len());
         for row in normalized_rows {
+            let values_val = serde_json::to_value(&row.values)
+                .map_err(|err| EvidenceError::InvalidShape(err.to_string()))?;
+            let values_jcs = canonicalize_value_jcs(&values_val)?;
+            if !seen_values.insert(values_jcs.clone()) {
+                let id = String::from_utf8(values_jcs)
+                    .map_err(|err| EvidenceError::InvalidShape(err.to_string()))?;
+                return Err(EvidenceError::DuplicateId {
+                    kind: "observedRowValues",
+                    id,
+                    context: "$.rows".to_owned(),
+                });
+            }
             let val = serde_json::to_value(&row)
                 .map_err(|err| EvidenceError::InvalidShape(err.to_string()))?;
             let bytes = canonicalize_value_jcs(&val)?;

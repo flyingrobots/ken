@@ -565,9 +565,8 @@ impl Serialize for AssertionOverlayTarget {
 
 impl<'de> Deserialize<'de> for AssertionOverlayTarget {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = WireOverlayTarget::deserialize(deserializer)?;
-        let seq = parse_canonical_seq(&raw.seq).map_err(serde::de::Error::custom)?;
-        Self::new(raw.fact_id, raw.run, seq).map_err(serde::de::Error::custom)
+        let value = Value::deserialize(deserializer)?;
+        decode_target_value(&value, "$.targets[]").map_err(serde::de::Error::custom)
     }
 }
 
@@ -589,33 +588,21 @@ impl Serialize for AssertionOverlay {
 
 impl<'de> Deserialize<'de> for AssertionOverlay {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = WireAssertionOverlay::deserialize(deserializer)?;
-        if raw.version != ASSERTION_OVERLAY_VERSION {
-            return Err(serde::de::Error::custom(OverlayError::UnsupportedVersion {
-                found: raw.version,
-            }));
-        }
-        let binding = OverlayBinding {
-            base_cut_digest: raw.base_cut_digest,
-            provider: raw.provider,
-            namespace: raw.namespace,
-            relation: raw.relation,
-            scope_digest: raw.scope_digest,
-        };
-        Self::new(raw.scenario_id, binding, raw.targets).map_err(serde::de::Error::custom)
+        let value = Value::deserialize(deserializer)?;
+        decode_overlay_value(&value).map_err(serde::de::Error::custom)
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WireOverlayTarget {
     fact_id: String,
     run: String,
     seq: String,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WireAssertionOverlay {
     version: String,
     scenario_id: String,

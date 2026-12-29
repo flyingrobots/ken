@@ -178,7 +178,7 @@ fn normalize_and_validate_footprint(
 
     let requested_observations =
         canonicalize_observations(&fp.requested_observations, &mut budget)?;
-    validate_subjects(&fp.subjects, limits)?;
+    validate_subjects(fp.operation, &fp.subjects, limits)?;
     validate_digest_hex(&fp.query_ir_digest, "$.queryIrDigest")?;
     validate_identifier(&fp.rule_set_version, "$.ruleSetVersion", limits)?;
     validate_optional_digest_hex(fp.scenario_digest.as_deref(), "$.scenarioDigest")?;
@@ -243,6 +243,7 @@ fn canonicalize_observations(
 }
 
 fn validate_subjects(
+    operation: OperationKind,
     subjects: &[EvidenceSubject],
     limits: &EvidenceLimits,
 ) -> Result<(), EvidenceError> {
@@ -257,6 +258,30 @@ fn validate_subjects(
         subjects.len(),
         limits.max_subjects,
     )?;
+    match operation {
+        OperationKind::Query | OperationKind::Why | OperationKind::SourceRehearsal => {
+            if subjects.len() != 1 {
+                return Err(EvidenceError::InvalidValue {
+                    context: "$.subjects".to_owned(),
+                    reason: format!(
+                        "single-input operation {operation:?} requires exactly 1 subject, found {}",
+                        subjects.len()
+                    ),
+                });
+            }
+        }
+        OperationKind::ExplainDelta | OperationKind::Join => {
+            if subjects.len() < 2 {
+                return Err(EvidenceError::InvalidValue {
+                    context: "$.subjects".to_owned(),
+                    reason: format!(
+                        "multi-input operation {operation:?} requires at least 2 subjects, found {}",
+                        subjects.len()
+                    ),
+                });
+            }
+        }
+    }
     for (idx, subject) in subjects.iter().enumerate() {
         validate_subject(subject, &format!("$.subjects[{idx}]"), limits)?;
     }
