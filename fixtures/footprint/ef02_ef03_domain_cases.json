@@ -1,0 +1,105 @@
+{
+  "format": "ken.test-fixture.f03-domain/v1",
+  "description": "EF02 / EF03 typed population constraint normalization and safe widening cases over gh_profile_repo_daily.",
+  "catalog": "fixtures/gh-profile/catalog_v2.json",
+  "cases": [
+    {
+      "id": "ef02_two_day_ken_half_open",
+      "description": "Canonical RFC 10 two-day KEN query requires exactly repo='flyingrobots/ken' and day in [2026-01-01, 2026-01-03) on EVENT_TIME.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+      "expected": {
+        "satisfiable": true,
+        "unrestricted": false,
+        "widened": false,
+        "firstWideningReason": null,
+        "temporalRole": "EVENT_TIME",
+        "cellCount": 1,
+        "completenessKind": "CompleteRange",
+        "equalities": {
+          "repo": "flyingrobots/ken"
+        },
+        "dayInterval": {
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03"
+        },
+        "enumeratedDays": ["2026-01-01", "2026-01-02"]
+      }
+    },
+    {
+      "id": "ef02_two_day_ken_closed_upper",
+      "description": "Closed calendar day upper bound day <= '2026-01-02' normalizes identically to day < '2026-01-03'.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day <= '2026-01-02' GROUP BY repo",
+      "expected": {
+        "satisfiable": true,
+        "unrestricted": false,
+        "widened": false,
+        "firstWideningReason": null,
+        "temporalRole": "EVENT_TIME",
+        "cellCount": 1,
+        "completenessKind": "CompleteRange",
+        "equalities": {
+          "repo": "flyingrobots/ken"
+        },
+        "dayInterval": {
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03"
+        },
+        "enumeratedDays": ["2026-01-01", "2026-01-02"]
+      }
+    },
+    {
+      "id": "ef03_finite_repo_key_set_split",
+      "description": "Bounded finite key set on repo intersected with two-day range splits into two mutually disjoint cells.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo IN ('flyingrobots/wesley', 'flyingrobots/ken') AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+      "expected": {
+        "satisfiable": true,
+        "unrestricted": false,
+        "widened": false,
+        "firstWideningReason": null,
+        "temporalRole": "EVENT_TIME",
+        "cellCount": 2,
+        "completenessKind": "CompleteRange",
+        "equalities": {},
+        "dayInterval": {
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03"
+        },
+        "enumeratedDays": ["2026-01-01", "2026-01-02"]
+      }
+    },
+    {
+      "id": "ef03_like_widens_to_full_relation",
+      "description": "Unsupported narrowing of LIKE widens to full relation while retaining the original predicate as residual.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo LIKE 'flyingrobots/%' GROUP BY repo",
+      "expected": {
+        "satisfiable": true,
+        "unrestricted": true,
+        "widened": true,
+        "firstWideningReason": "unsupported_like",
+        "temporalRole": null,
+        "cellCount": 1,
+        "completenessKind": "CompleteRelation",
+        "equalities": {},
+        "dayInterval": null,
+        "enumeratedDays": null
+      }
+    },
+    {
+      "id": "ef03_mixed_temporal_basis_widens_temporal_axes",
+      "description": "Mixing EVENT_TIME (day) and OBSERVATION_TIME (observed_at) widens temporal constraints so no single-basis slice can discharge it.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE day >= '2026-01-01' AND day < '2026-01-03' AND observed_at >= '2026-01-01T00:00:00Z' AND observed_at < '2026-01-03T00:00:00Z' GROUP BY repo",
+      "expected": {
+        "satisfiable": true,
+        "unrestricted": true,
+        "widened": true,
+        "firstWideningReason": "mixed_temporal_basis",
+        "temporalRole": null,
+        "cellCount": 1,
+        "completenessKind": "CompleteRelation",
+        "equalities": {},
+        "dayInterval": null,
+        "enumeratedDays": null
+      }
+    }
+  ]
+}
