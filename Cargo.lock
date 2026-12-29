@@ -196,7 +196,9 @@ dependencies = [
  "ken-canon",
  "ken-delta",
  "ken-exec",
+ "ken-history",
  "ken-numeric",
+ "ken-workbench",
  "serde",
  "serde_json",
 ]
