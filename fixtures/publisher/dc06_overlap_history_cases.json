@@ -1,0 +1,411 @@
+{
+  "description": "Synthetic DC06 / U05 overlapping-audience and prior-release-history cases using invented identifiers only.",
+  "cases": [
+    {
+      "id": "renamed_audience_sees_prior_public_and_restricted_and_new_policy_revision",
+      "description": "A renamed audience under a new policy revision, new composition domain, and new file name still sees its prior public, restricted, and approved external import releases.",
+      "overlapGeneration": 2,
+      "publicDomains": ["domain.public.global"],
+      "audiences": [
+        {
+          "audienceId": "audience.finance.v2",
+          "aliases": ["audience.finance.v1", "audience.finance.legacy"],
+          "compositionDomains": ["comp.finance.v1", "comp.finance.v2"],
+          "collusionGroups": ["group.finance.core"],
+          "policyNamespaces": ["ns.finance.2025", "ns.finance.2026"],
+          "separation": {
+            "kind": "verified_disjoint",
+            "attestationId": "att.fin.001",
+            "attestedBy": "ken.policy-owner.synthetic/v1"
+          }
+        },
+        {
+          "audienceId": "audience.engineering.v1",
+          "aliases": [],
+          "compositionDomains": ["comp.engineering.v1"],
+          "collusionGroups": ["group.engineering.core"],
+          "policyNamespaces": ["ns.engineering.2026"],
+          "separation": {
+            "kind": "verified_disjoint",
+            "attestationId": "att.eng.001",
+            "attestedBy": "ken.policy-owner.synthetic/v1"
+          }
+        }
+      ],
+      "edges": [
+        {
+          "kind": "alias",
+          "from_audience": "audience.finance.legacy",
+          "to_audience": "audience.finance.v1"
+        }
+      ],
+      "partitions": [
+        {
+          "domainId": "domain.public.global",
+          "restoreState": { "state": "complete" },
+          "exposures": [
+            {
+              "exposureId": "exp.pub.001",
+              "sequence": 1,
+              "decisionId": "dec.pub.001",
+              "audienceId": "audience.finance.legacy",
+              "policyId": "policy.finance.synthetic",
+              "policyRevision": 1,
+              "mode": "public_material",
+              "kind": { "kind": "public_disclosure" },
+              "artifactName": "q1-public-summary.html",
+              "byteDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+              "witness": { "state": "not_required" }
+            }
+          ]
+        },
+        {
+          "domainId": "comp.finance.v1",
+          "restoreState": { "state": "complete" },
+          "exposures": [
+            {
+              "exposureId": "exp.fin.rest.001",
+              "sequence": 1,
+              "decisionId": "dec.fin.001",
+              "audienceId": "audience.finance.v1",
+              "policyId": "policy.finance.synthetic",
+              "policyRevision": 1,
+              "mode": "restricted_aggregate",
+              "kind": {
+                "kind": "restricted_aggregate",
+                "membership_witness_id": "wit.fin.001"
+              },
+              "artifactName": "q1-payroll-summary.html",
+              "byteDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+              "witness": {
+                "state": "present",
+                "witness_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            },
+            {
+              "exposureId": "exp.fin.import.001",
+              "sequence": 2,
+              "decisionId": "dec.fin.imp.001",
+              "audienceId": "audience.finance.v1",
+              "policyId": "policy.finance.synthetic",
+              "policyRevision": 1,
+              "mode": "restricted_aggregate",
+              "kind": {
+                "kind": "external_import",
+                "source_publisher": "ext.payroll-partner.synthetic/v1",
+                "approval": {
+                  "status": "approved",
+                  "approval_id": "appr.imp.001",
+                  "approved_by": "ken.policy-owner.synthetic/v1"
+                },
+                "scope": {
+                  "scope": "audiences",
+                  "audiences": ["audience.finance.legacy"]
+                }
+              },
+              "artifactName": "partner-q1-totals.json",
+              "byteDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+              "witness": {
+                "state": "present",
+                "witness_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              }
+            }
+          ]
+        },
+        {
+          "domainId": "comp.finance.v2",
+          "restoreState": { "state": "complete" },
+          "exposures": []
+        },
+        {
+          "domainId": "comp.engineering.v1",
+          "restoreState": { "state": "complete" },
+          "exposures": [
+            {
+              "exposureId": "exp.eng.priv.001",
+              "sequence": 1,
+              "decisionId": "dec.eng.001",
+              "audienceId": "audience.engineering.v1",
+              "policyId": "policy.engineering.synthetic",
+              "policyRevision": 1,
+              "mode": "restricted_aggregate",
+              "kind": {
+                "kind": "restricted_aggregate",
+                "membership_witness_id": "wit.eng.001"
+              },
+              "artifactName": "eng-capacity.html",
+              "byteDigest": "4444444444444444444444444444444444444444444444444444444444444444",
+              "witness": {
+                "state": "present",
+                "witness_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              }
+            }
+          ]
+        }
+      ],
+      "query": {
+        "targetAudience": "audience.finance.v2",
+        "policyId": "policy.finance.synthetic",
+        "policyRevision": 2,
+        "candidateCompositionDomain": "comp.finance.v2",
+        "candidateArtifactName": "q2-brand-new-filename.html"
+      },
+      "expectedOutcome": "resolved",
+      "expectedResolvedAudiences": [
+        "audience.finance.legacy",
+        "audience.finance.v1",
+        "audience.finance.v2"
+      ],
+      "expectedExposureIds": [
+        "exp.fin.import.001",
+        "exp.fin.rest.001",
+        "exp.pub.001"
+      ],
+      "expectedExcludedExposureIds": ["exp.eng.priv.001"],
+      "expectedApplicableDomains": [
+        "comp.finance.v1",
+        "comp.finance.v2",
+        "domain.public.global"
+      ]
+    },
+    {
+      "id": "verified_disjoint_audience_excludes_unrelated_private_keeps_public",
+      "description": "A verified disjoint audience sees global public releases but excludes unrelated private releases.",
+      "overlapGeneration": 1,
+      "publicDomains": ["domain.public.global"],
+      "audiences": [
+        {
+          "audienceId": "audience.alpha",
+          "aliases": [],
+          "compositionDomains": ["comp.alpha"],
+          "collusionGroups": ["group.alpha"],
+          "policyNamespaces": ["ns.alpha"],
+          "separation": {
+            "kind": "verified_disjoint",
+            "attestationId": "att.alpha.001",
+            "attestedBy": "ken.policy-owner.synthetic/v1"
+          }
+        },
+        {
+          "audienceId": "audience.beta",
+          "aliases": [],
+          "compositionDomains": ["comp.beta"],
+          "collusionGroups": ["group.beta"],
+          "policyNamespaces": ["ns.beta"],
+          "separation": {
+            "kind": "verified_disjoint",
+            "attestationId": "att.beta.001",
+            "attestedBy": "ken.policy-owner.synthetic/v1"
+          }
+        }
+      ],
+      "edges": [],
+      "partitions": [
+        {
+          "domainId": "domain.public.global",
+          "restoreState": { "state": "complete" },
+          "exposures": [
+            {
+              "exposureId": "exp.global.pub.001",
+              "sequence": 1,
+              "decisionId": "dec.global.pub.001",
+              "audienceId": "audience.beta",
+              "policyId": "policy.beta.synthetic",
+              "policyRevision": 1,
+              "mode": "public_material",
+              "kind": { "kind": "public_disclosure" },
+              "artifactName": "public-index.html",
+              "byteDigest": "5555555555555555555555555555555555555555555555555555555555555555",
+              "witness": { "state": "not_required" }
+            }
+          ]
+        },
+        {
+          "domainId": "comp.alpha",
+          "restoreState": { "state": "complete" },
+          "exposures": [
+            {
+              "exposureId": "exp.alpha.priv.001",
+              "sequence": 1,
+              "decisionId": "dec.alpha.001",
+              "audienceId": "audience.alpha",
+              "policyId": "policy.alpha.synthetic",
+              "policyRevision": 1,
+              "mode": "restricted_aggregate",
+              "kind": {
+                "kind": "restricted_aggregate",
+                "membership_witness_id": "wit.alpha.001"
+              },
+              "artifactName": "alpha-q1.html",
+              "byteDigest": "6666666666666666666666666666666666666666666666666666666666666666",
+              "witness": {
+                "state": "present",
+                "witness_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            }
+          ]
+        },
+        {
+          "domainId": "comp.beta",
+          "restoreState": { "state": "complete" },
+          "exposures": [
+            {
+              "exposureId": "exp.beta.priv.001",
+              "sequence": 1,
+              "decisionId": "dec.beta.001",
+              "audienceId": "audience.beta",
+              "policyId": "policy.beta.synthetic",
+              "policyRevision": 1,
+              "mode": "full_disclosure",
+              "kind": { "kind": "full_disclosure" },
+              "artifactName": "beta-private.html",
+              "byteDigest": "7777777777777777777777777777777777777777777777777777777777777777",
+              "witness": { "state": "not_required" }
+            }
+          ]
+        }
+      ],
+      "query": {
+        "targetAudience": "audience.alpha",
+        "policyId": "policy.alpha.synthetic",
+        "policyRevision": 1,
+        "candidateCompositionDomain": "comp.alpha",
+        "candidateArtifactName": "alpha-q2.html"
+      },
+      "expectedOutcome": "resolved",
+      "expectedResolvedAudiences": ["audience.alpha"],
+      "expectedExposureIds": ["exp.alpha.priv.001", "exp.global.pub.001"],
+      "expectedExcludedExposureIds": ["exp.beta.priv.001"],
+      "expectedApplicableDomains": ["comp.alpha", "domain.public.global"]
+    },
+    {
+      "id": "policy_namespace_only_separation_yields_review",
+      "description": "Distinct policy namespaces alone are insufficient evidence of audience separation and yield Review.",
+      "overlapGeneration": 1,
+      "publicDomains": ["domain.public.global"],
+      "audiences": [
+        {
+          "audienceId": "audience.ns_a",
+          "aliases": [],
+          "compositionDomains": ["comp.ns_a"],
+          "collusionGroups": [],
+          "policyNamespaces": ["ns.division-a"],
+          "separation": {
+            "kind": "policy_namespace_only",
+            "namespace": "ns.division-a"
+          }
+        }
+      ],
+      "edges": [],
+      "partitions": [
+        {
+          "domainId": "domain.public.global",
+          "restoreState": { "state": "complete" },
+          "exposures": []
+        },
+        {
+          "domainId": "comp.ns_a",
+          "restoreState": { "state": "complete" },
+          "exposures": []
+        }
+      ],
+      "query": {
+        "targetAudience": "audience.ns_a",
+        "policyId": "policy.ns_a.synthetic",
+        "policyRevision": 1,
+        "candidateCompositionDomain": "comp.ns_a",
+        "candidateArtifactName": "report.html"
+      },
+      "expectedOutcome": "review",
+      "expectedReasonKind": "insufficient_separation_evidence"
+    },
+    {
+      "id": "incomplete_restore_yields_review",
+      "description": "An incompletely restored applicable ledger partition blocks release with Review.",
+      "overlapGeneration": 1,
+      "publicDomains": ["domain.public.global"],
+      "audiences": [
+        {
+          "audienceId": "audience.ops",
+          "aliases": [],
+          "compositionDomains": ["comp.ops"],
+          "collusionGroups": ["group.ops"],
+          "policyNamespaces": ["ns.ops"],
+          "separation": {
+            "kind": "verified_disjoint",
+            "attestationId": "att.ops.001",
+            "attestedBy": "ken.policy-owner.synthetic/v1"
+          }
+        }
+      ],
+      "edges": [],
+      "partitions": [
+        {
+          "domainId": "domain.public.global",
+          "restoreState": { "state": "complete" },
+          "exposures": []
+        },
+        {
+          "domainId": "comp.ops",
+          "restoreState": {
+            "state": "incomplete_restore",
+            "expected_sequence": 4,
+            "restored_sequence": 2
+          },
+          "exposures": []
+        }
+      ],
+      "query": {
+        "targetAudience": "audience.ops",
+        "policyId": "policy.ops.synthetic",
+        "policyRevision": 1,
+        "candidateCompositionDomain": "comp.ops",
+        "candidateArtifactName": "fresh-filename.html"
+      },
+      "expectedOutcome": "review",
+      "expectedReasonKind": "incomplete_restore"
+    },
+    {
+      "id": "removed_ledger_partition_blocks_even_for_new_filename",
+      "description": "Removing a historical ledger partition blocks release with Review even when querying with a new file name and new domain.",
+      "overlapGeneration": 2,
+      "publicDomains": ["domain.public.global"],
+      "audiences": [
+        {
+          "audienceId": "audience.hr.renamed",
+          "aliases": ["audience.hr.original"],
+          "compositionDomains": ["comp.hr.v1", "comp.hr.v2"],
+          "collusionGroups": ["group.hr"],
+          "policyNamespaces": ["ns.hr"],
+          "separation": {
+            "kind": "verified_disjoint",
+            "attestationId": "att.hr.001",
+            "attestedBy": "ken.policy-owner.synthetic/v1"
+          }
+        }
+      ],
+      "edges": [],
+      "partitions": [
+        {
+          "domainId": "domain.public.global",
+          "restoreState": { "state": "complete" },
+          "exposures": []
+        },
+        {
+          "domainId": "comp.hr.v2",
+          "restoreState": { "state": "complete" },
+          "exposures": []
+        }
+      ],
+      "query": {
+        "targetAudience": "audience.hr.renamed",
+        "policyId": "policy.hr.synthetic",
+        "policyRevision": 2,
+        "candidateCompositionDomain": "comp.hr.v2",
+        "candidateArtifactName": "brand-new-hr-export.html"
+      },
+      "expectedOutcome": "review",
+      "expectedReasonKind": "missing_ledger_partition"
+    }
+  ]
+}
