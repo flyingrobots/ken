@@ -161,7 +161,20 @@ version = "0.1.0"
 dependencies = [
  "ken-canon",
  "ken-catalog",
+ "ken-compiler",
+ "ken-exec",
  "ken-numeric",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ken-history"
+version = "0.1.0"
+dependencies = [
+ "ken-canon",
+ "parley-vous-core",
  "serde",
  "serde_json",
  "thiserror",
@@ -218,6 +231,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "parley-vous-core"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed80db2fcb4ed7bbf4015ffa2bc2ecabc25370e1c80a9bcf4efb4d42a4f333c1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

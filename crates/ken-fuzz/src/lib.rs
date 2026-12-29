@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adversarial;
+pub mod differential;
 pub mod r#gen;
 
 pub use adversarial::{
@@ -17,6 +18,11 @@ pub use adversarial::{
     AdversarialTargetKind, CanonErrorKind, CatalogErrorKind, CompatErrorKind, ExpectedRejection,
     LedgerObligationKind, adversarial_fixture_digest_hex, generate_adversarial_fixture,
     generate_adversarial_suite, serialize_adversarial_fixture_canonical,
+};
+pub use differential::{
+    DiffError, DifferentialReport, run_f2a_differential_corpus, verify_append_after_cut,
+    verify_cut_relocation, verify_exact_outside_sqlite_range, verify_input_permutation,
+    verify_sqlite_parity_detects_mutations, verify_sqlite_shared_subset,
 };
 pub use r#gen::{
     FIXTURE_DOMAIN, FIXTURE_FORMAT, FixtureBundle, FixtureConfig, GENERATOR_NAME,

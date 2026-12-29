@@ -12,11 +12,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use ken_canon::CanonError;
 use ken_compiler::{
     AdmittedPlan, BooleanOp, CompareOp, Expr, LiteralValue, NullsOrder, QueryIr, QueryNode,
     RelationRef, SortDirection, SortKey,
 };
-use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget, ExactError, ExactTracker};
+use ken_numeric::{
+    Binary64Error, ExactBigInt, ExactBigRational, ExactBudget, ExactError, ExactTracker,
+    ProfileError,
+};
 use thiserror::Error;
 
 /// Runtime typed cell value produced by a [`CutProvider`] or expression.
@@ -176,6 +180,27 @@ pub enum ExecError {
     /// Exact literal parsing failed under budget.
     #[error("exact literal error: {0}")]
     Exact(#[from] ExactError),
+    /// Finite binary64 arithmetic failed (overflow, division by zero, or backend refusal).
+    #[error("binary64 error: {0}")]
+    Binary64(#[from] Binary64Error),
+    /// Unratified statistic or profile validation failed.
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
+    /// Numeric profile identifier is not supported by the executor.
+    #[error("unsupported numeric profile {found:?}")]
+    UnsupportedNumericProfile {
+        /// Unrecognized profile identifier.
+        found: String,
+    },
+    /// Canonical JSON / JCS digesting failed.
+    #[error("canonical encoding error: {0}")]
+    Canon(#[from] CanonError),
+    /// Derivation receipt failed integrity verification.
+    #[error("derivation receipt mismatch: {reason}")]
+    ReceiptMismatch {
+        /// Diagnostic reason describing the mismatch.
+        reason: String,
+    },
     /// Non-finite binary64 literal encountered.
     #[error("non-finite binary64 value")]
     NonFinite,
@@ -248,38 +273,65 @@ pub fn execute_linear(
     ctx: &ExecContext,
 ) -> Result<Vec<Row>, ExecError> {
     let mut tracker = ExactTracker::new(ExactBudget::default());
-    eval_node(&ir.root, &plan.cut_digest, provider, ctx, &mut tracker)
+    eval_node(
+        &ir.root,
+        &plan.cut_digest,
+        &ir.numeric_profile,
+        provider,
+        ctx,
+        &mut tracker,
+        false,
+    )
 }
 
-fn eval_node(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn eval_node(
     node: &QueryNode,
     cut_digest: &str,
+    numeric_profile: &str,
     provider: &dyn CutProvider,
     ctx: &ExecContext,
     tracker: &mut ExactTracker,
+    allow_group: bool,
 ) -> Result<Vec<Row>, ExecError> {
     ctx.check_cancelled()?;
     match node {
         QueryNode::Scan { relation } => provider.scan(relation, cut_digest, ctx),
         QueryNode::Filter { input, predicate } => {
-            let rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let rows = eval_node(
+                input,
+                cut_digest,
+                numeric_profile,
+                provider,
+                ctx,
+                tracker,
+                allow_group,
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 ctx.check_cancelled()?;
-                if eval_predicate(predicate, &row, tracker)? {
+                if eval_predicate(predicate, &row, tracker, allow_group)? {
                     out.push(row);
                 }
             }
             Ok(out)
         }
         QueryNode::Project { input, fields } => {
-            let rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let rows = eval_node(
+                input,
+                cut_digest,
+                numeric_profile,
+                provider,
+                ctx,
+                tracker,
+                allow_group,
+            )?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 ctx.check_cancelled()?;
                 let mut projected = BTreeMap::new();
                 for field in fields {
-                    let val = eval_expr(&field.expr, &row, tracker)?;
+                    let val = eval_expr(&field.expr, &row, tracker, allow_group)?;
                     projected.insert(field.alias.clone(), val);
                 }
                 out.push(Row::with_evidence(projected, row.evidence_refs));
@@ -287,13 +339,21 @@ fn eval_node(
             Ok(out)
         }
         QueryNode::Sort { input, keys } => {
-            let mut rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let mut rows = eval_node(
+                input,
+                cut_digest,
+                numeric_profile,
+                provider,
+                ctx,
+                tracker,
+                allow_group,
+            )?;
             let mut keyed = Vec::with_capacity(rows.len());
             for row in rows.drain(..) {
                 ctx.check_cancelled()?;
                 let mut sort_vals = Vec::with_capacity(keys.len());
                 for key in keys {
-                    sort_vals.push(eval_expr(&key.expr, &row, tracker)?);
+                    sort_vals.push(eval_expr(&key.expr, &row, tracker, allow_group)?);
                 }
                 let tie = row.canonical_tie_key();
                 keyed.push((sort_vals, tie, row));
@@ -304,11 +364,37 @@ fn eval_node(
             Ok(keyed.into_iter().map(|(_, _, r)| r).collect())
         }
         QueryNode::Limit { input, count } => {
-            let rows = eval_node(input, cut_digest, provider, ctx, tracker)?;
+            let rows = eval_node(
+                input,
+                cut_digest,
+                numeric_profile,
+                provider,
+                ctx,
+                tracker,
+                allow_group,
+            )?;
             let limit = usize::try_from(*count).unwrap_or(usize::MAX);
             Ok(rows.into_iter().take(limit).collect())
         }
-        QueryNode::Group { .. } => Err(ExecError::UnsupportedOperator { op: "group" }),
+        QueryNode::Group {
+            input,
+            keys,
+            measures,
+        } => {
+            if !allow_group {
+                return Err(ExecError::UnsupportedOperator { op: "group" });
+            }
+            let rows = eval_node(
+                input,
+                cut_digest,
+                numeric_profile,
+                provider,
+                ctx,
+                tracker,
+                true,
+            )?;
+            crate::aggregate::eval_group(rows, keys, measures, numeric_profile, tracker, ctx)
+        }
     }
 }
 
@@ -316,8 +402,9 @@ fn eval_predicate(
     expr: &Expr,
     row: &Row,
     tracker: &mut ExactTracker,
+    allow_agg_ref: bool,
 ) -> Result<bool, ExecError> {
-    match eval_expr(expr, row, tracker)? {
+    match eval_expr(expr, row, tracker, allow_agg_ref)? {
         Value::Bool(b) => Ok(b),
         Value::Null => Ok(false),
         other => Err(ExecError::TypeMismatch {
@@ -326,7 +413,12 @@ fn eval_predicate(
     }
 }
 
-fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value, ExecError> {
+pub(crate) fn eval_expr(
+    expr: &Expr,
+    row: &Row,
+    tracker: &mut ExactTracker,
+    allow_agg_ref: bool,
+) -> Result<Value, ExecError> {
     match expr {
         Expr::Field { field_id, .. } => row
             .fields
@@ -337,8 +429,8 @@ fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value
             }),
         Expr::Literal { value } => eval_literal(value, tracker),
         Expr::Compare { cmp, left, right } => {
-            let l = eval_expr(left, row, tracker)?;
-            let r = eval_expr(right, row, tracker)?;
+            let l = eval_expr(left, row, tracker, allow_agg_ref)?;
+            let r = eval_expr(right, row, tracker, allow_agg_ref)?;
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 return Ok(Value::Null);
             }
@@ -353,9 +445,11 @@ fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value
             };
             Ok(Value::Bool(matched))
         }
-        Expr::Boolean { bool_op, args } => eval_boolean(*bool_op, args, row, tracker),
+        Expr::Boolean { bool_op, args } => {
+            eval_boolean(*bool_op, args, row, tracker, allow_agg_ref)
+        }
         Expr::IsNull { input, negated } => {
-            let is_null = matches!(eval_expr(input, row, tracker)?, Value::Null);
+            let is_null = matches!(eval_expr(input, row, tracker, allow_agg_ref)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::In {
@@ -363,14 +457,15 @@ fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value
             values,
             negated,
         } => {
-            let candidate = eval_expr(input, row, tracker)?;
+            let candidate = eval_expr(input, row, tracker, allow_agg_ref)?;
             if matches!(candidate, Value::Null) {
                 return Ok(Value::Null);
             }
             let mut found = false;
             for v in values {
-                let item = eval_expr(v, row, tracker)?;
-                if !matches!(item, Value::Null) && cmp_non_null(&candidate, &item)? == Ordering::Equal
+                let item = eval_expr(v, row, tracker, allow_agg_ref)?;
+                if !matches!(item, Value::Null)
+                    && cmp_non_null(&candidate, &item)? == Ordering::Equal
                 {
                     found = true;
                     break;
@@ -384,7 +479,7 @@ fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value
             case_insensitive,
             negated,
         } => {
-            let val = eval_expr(input, row, tracker)?;
+            let val = eval_expr(input, row, tracker, allow_agg_ref)?;
             let Value::String(text) = val else {
                 return if matches!(val, Value::Null) {
                     Ok(Value::Null)
@@ -397,9 +492,19 @@ fn eval_expr(expr: &Expr, row: &Row, tracker: &mut ExactTracker) -> Result<Value
             let matched = simple_like(&text, pattern, *case_insensitive);
             Ok(Value::Bool(if *negated { !matched } else { matched }))
         }
-        Expr::AggregateRef { .. } => Err(ExecError::UnsupportedOperator {
-            op: "aggregate_ref",
-        }),
+        Expr::AggregateRef { alias, .. } => {
+            if !allow_agg_ref {
+                return Err(ExecError::UnsupportedOperator {
+                    op: "aggregate_ref",
+                });
+            }
+            row.fields
+                .get(alias)
+                .cloned()
+                .ok_or_else(|| ExecError::MissingField {
+                    field_id: alias.clone(),
+                })
+        }
     }
 }
 
@@ -434,10 +539,11 @@ fn eval_boolean(
     args: &[Expr],
     row: &Row,
     tracker: &mut ExactTracker,
+    allow_agg_ref: bool,
 ) -> Result<Value, ExecError> {
     match op {
         BooleanOp::Not => {
-            let val = eval_expr(&args[0], row, tracker)?;
+            let val = eval_expr(&args[0], row, tracker, allow_agg_ref)?;
             match val {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Null => Ok(Value::Null),
@@ -449,7 +555,7 @@ fn eval_boolean(
         BooleanOp::And => {
             let mut saw_null = false;
             for arg in args {
-                match eval_expr(arg, row, tracker)? {
+                match eval_expr(arg, row, tracker, allow_agg_ref)? {
                     Value::Bool(false) => return Ok(Value::Bool(false)),
                     Value::Bool(true) => {}
                     Value::Null => saw_null = true,
@@ -469,7 +575,7 @@ fn eval_boolean(
         BooleanOp::Or => {
             let mut saw_null = false;
             for arg in args {
-                match eval_expr(arg, row, tracker)? {
+                match eval_expr(arg, row, tracker, allow_agg_ref)? {
                     Value::Bool(true) => return Ok(Value::Bool(true)),
                     Value::Bool(false) => {}
                     Value::Null => saw_null = true,
@@ -517,7 +623,7 @@ fn compare_sort_tuples(a: &[Value], b: &[Value], keys: &[SortKey]) -> Ordering {
     Ordering::Equal
 }
 
-fn cmp_non_null(a: &Value, b: &Value) -> Result<Ordering, ExecError> {
+pub(crate) fn cmp_non_null(a: &Value, b: &Value) -> Result<Ordering, ExecError> {
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
         (Value::String(x), Value::String(y)) => Ok(x.cmp(y)),
@@ -532,7 +638,7 @@ fn cmp_non_null(a: &Value, b: &Value) -> Result<Ordering, ExecError> {
     }
 }
 
-fn value_debug_key(v: &Value) -> String {
+pub(crate) fn value_debug_key(v: &Value) -> String {
     match v {
         Value::Null => "null".to_owned(),
         Value::Bool(b) => format!("bool:{b}"),
