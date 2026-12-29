@@ -12,18 +12,20 @@
 )]
 
 mod ken_u03_contract {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::PathBuf;
 
     use ken_bundle::publisher::{
-        AnalysisLimits, CellResolutionRequest, ContributionRecord, ExactContributionBounds,
-        PreaggregationCertificate, PreaggregationMode, ProtectedUnitKey, ProtectionUnitSpec,
-        PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseVerdict, SourceFanout, UnitKeyValue,
-        UnitMapping, UnitResolutionError, UnitResolutionOutcome, UnitResolutionReason,
-        parse_release_policy_json, resolve_cell_contributions,
+        AnalysisLimits, CatalogPairBinding, CellResolutionRequest, ContributionRecord,
+        ExactContributionBounds, PreaggregationCertificate, PreaggregationMode, ProtectedUnitKey,
+        ProtectionUnitSpec, PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleasePolicy,
+        ReleaseVerdict, SourceFanout, UnitKeyValue, UnitMapping, UnitResolutionError,
+        UnitResolutionOutcome, UnitResolutionReason, parse_release_policy_json,
+        resolve_cell_contributions,
     };
     use ken_canon::MAX_SAFE_INT;
+    use ken_catalog::load_checked_catalog_pair_json;
     use serde::Deserialize;
 
     fn repo_root() -> PathBuf {
@@ -408,17 +410,20 @@ mod ken_u03_contract {
                 make_rec("row-4", "c", "a", 25),
                 make_rec("row-5", "b", "c", 30),
             ];
-            let req = CellResolutionRequest::from_policy(
-                &policy,
-                "cell.payroll.2026",
-                sample_cut(),
-                "payroll_total",
-                "EVENT_TIME",
-                spec,
-                PreaggregationMode::OneRecordPerUnit,
+            let req = CellResolutionRequest {
+                cell_id: "cell.payroll.2026".to_owned(),
+                cut_digest: sample_cut(),
+                measure_name: "payroll_total".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: spec,
+                min_distinct_units: policy.restricted_aggregate().unwrap().min_distinct_units(),
+                bounds: ExactContributionBounds::from(
+                    policy.restricted_aggregate().unwrap().contribution_bounds(),
+                ),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: policy.analysis_limits(),
                 records,
-            )
-            .expect("from_policy");
+            };
 
             let UnitResolutionOutcome::Checked(checked) =
                 resolve_cell_contributions(&req).expect("resolve")
@@ -428,6 +433,37 @@ mod ken_u03_contract {
             assert_eq!(checked.distinct_unit_count(), 5);
             assert_eq!(checked.cell_total_minor_units(), 100);
             assert_eq!(checked.min_distinct_units(), 5);
+
+            // Also verify `from_policy` wires U01 cleanly for exact single-field `employee_id`.
+            let single_spec =
+                ProtectionUnitSpec::new("domain.employee", vec!["employee_id".to_owned()])
+                    .expect("single spec");
+            let single_records: Vec<ContributionRecord> = (1..=5)
+                .map(|i| ContributionRecord {
+                    grain_id: format!("emp-row-{i}"),
+                    mapping: UnitMapping::Resolved(BTreeMap::from([(
+                        "employee_id".to_owned(),
+                        Some(UnitKeyValue::String(format!("emp-{i}"))),
+                    )])),
+                    contribution_minor_units: 10,
+                    source_fanout: SourceFanout::None,
+                })
+                .collect();
+            let single_req = CellResolutionRequest::from_policy(
+                &policy,
+                "cell.payroll.single",
+                sample_cut(),
+                "payroll_total",
+                "EVENT_TIME",
+                single_spec,
+                PreaggregationMode::OneRecordPerUnit,
+                single_records,
+            )
+            .expect("from_policy accepts exact single-field unitOfProtection");
+            assert!(matches!(
+                resolve_cell_contributions(&single_req).expect("resolve"),
+                UnitResolutionOutcome::Checked(c) if c.distinct_unit_count() == 5
+            ));
 
             let ab = ProtectedUnitKey::new(
                 "domain.employee",
@@ -918,6 +954,466 @@ mod ken_u03_contract {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn bs5_duplicate_grain_across_different_or_same_units_denies_without_inflating_counts() {
+            // Regression (BS-5): Repeated `grain_id` across different units OR same unit must
+            // trigger `Deny(DuplicateGrainFanout)` and never inflate distinct unit count or
+            // double-count contributions in either `OneRecordPerUnit` or `CertifiedPerUnitSum`.
+            let cut = sample_cut();
+
+            // 1. OneRecordPerUnit: repeated grain_id mapped to DIFFERENT units (u1, u2) with k=2.
+            let one_rec_cross_unit = CellResolutionRequest {
+                cell_id: "cell.bs5.one_rec.cross_unit".to_owned(),
+                cut_digest: cut.clone(),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_unit_spec(),
+                min_distinct_units: 2,
+                bounds: ExactContributionBounds::new(0, 50).unwrap(),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: default_limits(),
+                records: vec![buyer_record("g1", "u1", 10), buyer_record("g1", "u2", 10)],
+            };
+            match resolve_cell_contributions(&one_rec_cross_unit).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::DuplicateGrainFanout { .. }
+                        )),
+                        "expected DuplicateGrainFanout, got {reasons:?}"
+                    );
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::InsufficientDistinctUnits {
+                                observed_distinct_units: 1,
+                                min_required_units: 2,
+                            }
+                        )),
+                        "duplicate grain must not inflate distinct_unit_count: {reasons:?}"
+                    );
+                }
+                UnitResolutionOutcome::Checked(c) => {
+                    panic!("duplicate grain across units must never pass OneRecordPerUnit: {c:?}")
+                }
+            }
+
+            // 2. CertifiedPerUnitSum: repeated grain_id mapped to DIFFERENT units (u1, u2) with k=2.
+            let cert_cross_unit = CellResolutionRequest {
+                cell_id: "cell.bs5.certified.cross_unit".to_owned(),
+                preaggregation: certified_buyer_preagg(&cut, "amount"),
+                ..one_rec_cross_unit.clone()
+            };
+            match resolve_cell_contributions(&cert_cross_unit).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::DuplicateGrainFanout { .. }
+                        )),
+                        "expected DuplicateGrainFanout in CertifiedPerUnitSum, got {reasons:?}"
+                    );
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::InsufficientDistinctUnits {
+                                observed_distinct_units: 1,
+                                min_required_units: 2,
+                            }
+                        )),
+                        "duplicate grain must not inflate distinct_unit_count in CertifiedPerUnitSum: {reasons:?}"
+                    );
+                }
+                UnitResolutionOutcome::Checked(c) => {
+                    panic!(
+                        "duplicate grain across units must never pass CertifiedPerUnitSum: {c:?}"
+                    )
+                }
+            }
+
+            // 3. OneRecordPerUnit: repeated grain_id mapped to the SAME unit must emit DuplicateGrainFanout.
+            let one_rec_same_unit = CellResolutionRequest {
+                cell_id: "cell.bs5.one_rec.same_unit".to_owned(),
+                records: vec![
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g2", "u2", 20),
+                ],
+                ..one_rec_cross_unit
+            };
+            assert!(matches!(
+                resolve_cell_contributions(&one_rec_same_unit).unwrap(),
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Deny,
+                    ref reasons,
+                    ..
+                } if reasons
+                    .iter()
+                    .any(|r| matches!(r, UnitResolutionReason::DuplicateGrainFanout { .. }))
+            ));
+        }
+
+        fn assert_blind4_budget_early_stop(base: &CellResolutionRequest, cut: &str) {
+            match resolve_cell_contributions(base).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        UnitResolutionReason::DuplicateUnitContribution { duplicate_count: 1 }
+                    )));
+                    assert!(
+                        reasons
+                            .iter()
+                            .any(|r| matches!(r, UnitResolutionReason::WorkBudgetExceeded { .. }))
+                    );
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+
+            let grain_dup_then_budget = CellResolutionRequest {
+                cell_id: "cell.blind4.grain_dup_then_max_units".to_owned(),
+                preaggregation: certified_buyer_preagg(cut, "amount"),
+                records: vec![
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g1", "u2", 10),
+                    buyer_record("g2", "u2", 20),
+                    buyer_record("g3", "u3", 30),
+                ],
+                ..base.clone()
+            };
+            match resolve_cell_contributions(&grain_dup_then_budget).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        UnitResolutionReason::DuplicateGrainFanout { duplicate_count: 1 }
+                    )));
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+        }
+
+        #[test]
+        fn blind4_budget_early_stop_and_unresolved_duplicate_grains_preserve_deny_precedence() {
+            // Regression (BLIND-4):
+            // (A) Hitting `max_units` after observing duplicate unit/grain must still flush
+            //     `DuplicateUnitContribution` / `DuplicateGrainFanout` and return `Deny`.
+            // (B) Duplicate `grain_id` involving `Unresolved` mappings must still trigger
+            //     `Deny(DuplicateGrainFanout)` and never inflate `unresolved_count`.
+            let cut = sample_cut();
+            let dup_then_budget = CellResolutionRequest {
+                cell_id: "cell.blind4.dup_then_max_units".to_owned(),
+                cut_digest: cut.clone(),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_unit_spec(),
+                min_distinct_units: 2,
+                bounds: ExactContributionBounds::new(0, 50).unwrap(),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: AnalysisLimits {
+                    max_units: 2,
+                    ..default_limits()
+                },
+                records: vec![
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g2", "u1", 10),
+                    buyer_record("g3", "u2", 20),
+                    buyer_record("g4", "u3", 30),
+                ],
+            };
+            assert_blind4_budget_early_stop(&dup_then_budget, &cut);
+
+            let unresolved_dup = |grain: &str| ContributionRecord {
+                grain_id: grain.to_owned(),
+                mapping: UnitMapping::Unresolved {
+                    detail: "missing upstream mapping".to_owned(),
+                },
+                contribution_minor_units: 10,
+                source_fanout: SourceFanout::None,
+            };
+            let resolved_then_unresolved_dup = CellResolutionRequest {
+                cell_id: "cell.blind4.resolved_then_unresolved_dup".to_owned(),
+                limits: default_limits(),
+                records: vec![buyer_record("g1", "u1", 10), unresolved_dup("g1")],
+                ..dup_then_budget.clone()
+            };
+            match resolve_cell_contributions(&resolved_then_unresolved_dup).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::DuplicateGrainFanout { .. }
+                        ))
+                    );
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        UnitResolutionReason::InsufficientDistinctUnits {
+                            observed_distinct_units: 1,
+                            min_required_units: 2,
+                        }
+                    )));
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+
+            let two_unresolved_same_grain = CellResolutionRequest {
+                cell_id: "cell.blind4.two_unresolved_same_grain".to_owned(),
+                limits: default_limits(),
+                records: vec![unresolved_dup("g1"), unresolved_dup("g1")],
+                ..dup_then_budget
+            };
+            assert!(matches!(
+                resolve_cell_contributions(&two_unresolved_same_grain).unwrap(),
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Deny,
+                    ref reasons,
+                    ..
+                } if reasons
+                    .iter()
+                    .any(|r| matches!(r, UnitResolutionReason::DuplicateGrainFanout { .. }))
+            ));
+        }
+
+        #[test]
+        fn cr09_policy_unit_binding_rejects_extra_key_fields_under_single_field_policy() {
+            // Regression (CR-09): With policy `unitOfProtection = "employee_id"`,
+            // `from_policy` must reject `["employee_id", "order_id"]` which would split
+            // one employee's 5 orders into 5 distinct units.
+            let policy_raw =
+                include_str!("../../../fixtures/publisher/dc01_release_policy_v1.json");
+            let policy = parse_release_policy_json(policy_raw).expect("parse dc01 policy");
+            let extra_key_spec = ProtectionUnitSpec::new(
+                "domain.employee",
+                vec!["employee_id".to_owned(), "order_id".to_owned()],
+            )
+            .expect("syntactically valid spec");
+            let res = CellResolutionRequest::from_policy(
+                &policy,
+                "cell.cr09",
+                sample_cut(),
+                "payroll_total",
+                "EVENT_TIME",
+                extra_key_spec,
+                PreaggregationMode::OneRecordPerUnit,
+                Vec::new(),
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(UnitResolutionError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject unapproved extra key fields: {res:?}"
+            );
+
+            // And verify `from_policy_and_catalog` binds the complete `(domain, ordered key)` tuple
+            // to the catalog's `privacyUnit` (accepting exact match, rejecting altered tuple).
+            let pair = load_checked_catalog_pair_json(
+                include_str!("../../../fixtures/publisher/dc03_catalog_base_v2.json"),
+                include_str!("../../../fixtures/publisher/dc03_evidence_companion_v1.json"),
+            )
+            .expect("valid catalog pair");
+            let mut cat_spec = policy.to_spec();
+            cat_spec.catalog_pair =
+                CatalogPairBinding::new(pair.base_digest(), pair.companion_digest()).unwrap();
+            for grant in &mut cat_spec.grants {
+                grant.catalog_pair = cat_spec.catalog_pair.clone();
+            }
+            cat_spec.unit_of_protection = Some("clinic.record/v1".to_owned());
+            cat_spec.identity_domains = BTreeSet::from(["clinic.record/v1".to_owned()]);
+            let cat_policy = ReleasePolicy::from_spec(cat_spec).expect("valid policy");
+            let exact_spec =
+                ProtectionUnitSpec::from_catalog_relation(&pair, "ClinicRoster").unwrap();
+            assert!(
+                CellResolutionRequest::from_policy_and_catalog(
+                    &cat_policy,
+                    &pair,
+                    "ClinicRoster",
+                    "cell.cr09.cat.ok",
+                    sample_cut(),
+                    "visit_count",
+                    "EVENT_TIME",
+                    exact_spec,
+                    PreaggregationMode::OneRecordPerUnit,
+                    Vec::new(),
+                )
+                .is_ok()
+            );
+            let tampered_spec = ProtectionUnitSpec::new(
+                "clinic.record/v1",
+                vec!["record_id".to_owned(), "extra_key".to_owned()],
+            )
+            .unwrap();
+            assert!(matches!(
+                CellResolutionRequest::from_policy_and_catalog(
+                    &cat_policy,
+                    &pair,
+                    "ClinicRoster",
+                    "cell.cr09.cat.bad",
+                    sample_cut(),
+                    "visit_count",
+                    "EVENT_TIME",
+                    tampered_spec,
+                    PreaggregationMode::OneRecordPerUnit,
+                    Vec::new(),
+                ),
+                Err(UnitResolutionError::RestrictedAggregateNotConfigured { .. })
+            ));
+        }
+
+        #[test]
+        fn cr10_max_bytes_budget_enforced_before_copying_record_data() {
+            // Regression (CR-10): Two valid records with 4,096-byte string keys must yield
+            // `Blocked { verdict: Review, reasons: [WorkBudgetExceeded { limit: "maxBytes", .. }] }`
+            // when `max_bytes = 1024`.
+            let req = CellResolutionRequest {
+                cell_id: "cell.cr10.bytes".to_owned(),
+                cut_digest: sample_cut(),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_unit_spec(),
+                min_distinct_units: 2,
+                bounds: ExactContributionBounds::new(0, 50).unwrap(),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: AnalysisLimits {
+                    max_units: 2,
+                    max_cells: 8,
+                    max_bytes: 1024,
+                    max_work_steps: 2,
+                },
+                records: vec![
+                    buyer_record("g1", &"a".repeat(4096), 10),
+                    buyer_record("g2", &"b".repeat(4096), 20),
+                ],
+            };
+            assert!(matches!(
+                resolve_cell_contributions(&req).unwrap(),
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    UnitResolutionReason::WorkBudgetExceeded { limit: "maxBytes", .. }
+                ))
+            ));
+        }
+
+        #[test]
+        fn cr11_incomplete_certified_sum_with_unresolved_record_yields_review_not_deny() {
+            // Regression (CR-11): Under CertifiedPerUnitSum with bounds [0, 50], k=2,
+            // u1:+60, u2:+10, and an unresolved record contributing -20, u1's sum is incomplete
+            // (could become 40), so verdict must be Review (not unsupported Deny(ContributionOutOfRange)).
+            let cut = sample_cut();
+            let req = CellResolutionRequest {
+                cell_id: "cell.cr11.incomplete_sum".to_owned(),
+                cut_digest: cut.clone(),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_unit_spec(),
+                min_distinct_units: 2,
+                bounds: ExactContributionBounds::new(0, 50).unwrap(),
+                preaggregation: certified_buyer_preagg(&cut, "amount"),
+                limits: default_limits(),
+                records: vec![
+                    buyer_record("g1", "u1", 60),
+                    buyer_record("g2", "u2", 10),
+                    ContributionRecord {
+                        grain_id: "g3".to_owned(),
+                        mapping: UnitMapping::Unresolved {
+                            detail: "missing unit mapping".to_owned(),
+                        },
+                        contribution_minor_units: -20,
+                        source_fanout: SourceFanout::None,
+                    },
+                ],
+            };
+            match resolve_cell_contributions(&req).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(
+                        verdict,
+                        ReleaseVerdict::Review,
+                        "incomplete certified sum must Review, not emit unsupported ContributionOutOfRange: {reasons:?}"
+                    );
+                    assert!(
+                        !reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::ContributionOutOfRange { .. }
+                        ))
+                    );
+                }
+                UnitResolutionOutcome::Checked(_) => panic!("must block"),
+            }
+        }
+
+        #[test]
+        fn f7_deserialized_invalid_protection_unit_spec_rejected_with_duplicate_keys_or_empty_domain()
+         {
+            // Regression (F-7): Deserializing `ProtectionUnitSpec` must route through
+            // `ProtectionUnitSpec::new` validation so invalid specs cannot bypass invariants.
+            let invalid_cases = [
+                (
+                    "duplicate_keys",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer_id","buyer_id"]}"#,
+                ),
+                ("empty_domain", r#"{"domain":"","keyFields":["buyer_id"]}"#),
+                (
+                    "whitespace_domain",
+                    r#"{"domain":"   ","keyFields":["buyer_id"]}"#,
+                ),
+                (
+                    "nul_in_domain",
+                    r#"{"domain":"domain\u0000buyer","keyFields":["buyer_id"]}"#,
+                ),
+                (
+                    "empty_key_fields",
+                    r#"{"domain":"domain.buyer","keyFields":[]}"#,
+                ),
+                (
+                    "empty_key_component",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer_id","  "]}"#,
+                ),
+                (
+                    "nul_in_key_component",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer\u0000id"]}"#,
+                ),
+                (
+                    "unknown_field",
+                    r#"{"domain":"domain.buyer","keyFields":["buyer_id"],"extra":true}"#,
+                ),
+            ];
+            for (label, raw) in invalid_cases {
+                let parsed: Result<ProtectionUnitSpec, _> = serde_json::from_str(raw);
+                assert!(
+                    parsed.is_err(),
+                    "invalid ProtectionUnitSpec ({label}) must fail deserialization: {parsed:?}"
+                );
+            }
+
+            let valid_raw = r#"{"domain":"domain.buyer","keyFields":["dept_id","buyer_id"]}"#;
+            let parsed: ProtectionUnitSpec =
+                serde_json::from_str(valid_raw).expect("valid ProtectionUnitSpec deserializes");
+            assert_eq!(parsed.domain(), "domain.buyer");
+            assert_eq!(parsed.key_fields(), &["dept_id", "buyer_id"]);
+            let round_trip = serde_json::to_string(&parsed).expect("serializes cleanly");
+            assert_eq!(round_trip, valid_raw);
         }
     }
 }

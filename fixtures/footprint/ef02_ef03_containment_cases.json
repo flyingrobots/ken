@@ -1,0 +1,228 @@
+{
+  "format": "ken.test-fixture.f06-containment/v1",
+  "description": "EF02 / EF03 population containment cases over gh_profile_repo_daily: two-day KEN = 330, wider three-day gap, empty complete day-3 extension = 330, hypothetical Cut-2 70-view day-3 = 400, adjacent partitions, duplicate compatible overlap, conflicting overlap, interior hole, and projection stitching refusal.",
+  "catalog": "fixtures/gh-profile/catalog_v2.json",
+  "frozenCut": "fixtures/gh-profile/frozen_cut.json",
+  "authoritativeInventory": "fixtures/gh-profile/f04_authoritative_inventory.json",
+  "cases": [
+    {
+      "id": "ef02_two_day_ken_establishes_330",
+      "description": "Two-day KEN slice [2026-01-01, 2026-01-03) covered by verified Silver segment establishes exact sum 330.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+      "cut": "cut1",
+      "segments": [
+        {
+          "segmentId": "seg-ken-days-01-02",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        }
+      ],
+      "expectedStatus": "established",
+      "expectedViewsSum": 330,
+      "expectedSuppliers": ["seg-ken-days-01-02"]
+    },
+    {
+      "id": "ef02_three_day_ken_missing_day_three_blocks",
+      "description": "Extending the query to [2026-01-01, 2026-01-04) without a day-3 witness requires evidence even though visible rows still sum to 330.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' GROUP BY repo",
+      "cut": "cut1",
+      "segments": [
+        {
+          "segmentId": "seg-ken-days-01-02",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        }
+      ],
+      "expectedStatus": "requiresEvidence",
+      "expectedGapLower": "2026-01-03",
+      "expectedGapUpper": "2026-01-04"
+    },
+    {
+      "id": "ef02_three_day_ken_with_empty_day_three_witness_establishes_330",
+      "description": "Adding a verified EmptyCompleteRange witness for 2026-01-03 establishes 330 across all three days.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' GROUP BY repo",
+      "cut": "cut1",
+      "segments": [
+        {
+          "segmentId": "seg-ken-days-01-02",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        },
+        {
+          "segmentId": "seg-ken-day-03-empty",
+          "completenessKind": "EmptyCompleteRange",
+          "lowerInclusive": "2026-01-03",
+          "upperExclusive": "2026-01-04",
+          "rows": []
+        }
+      ],
+      "expectedStatus": "established",
+      "expectedViewsSum": 330,
+      "expectedSuppliers": ["seg-ken-day-03-empty", "seg-ken-days-01-02"]
+    },
+    {
+      "id": "ef02_three_day_ken_hypothetical_cut2_establishes_400",
+      "description": "Hypothetical Cut 2 with a 70-view KEN row on 2026-01-03 establishes 400.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' GROUP BY repo",
+      "cut": "cut2",
+      "segments": [
+        {
+          "segmentId": "seg-ken-days-01-02",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        },
+        {
+          "segmentId": "seg-ken-day-03-shifted",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-03",
+          "upperExclusive": "2026-01-04",
+          "rows": [
+            { "day": "2026-01-03", "repo": "flyingrobots/ken", "views": 70 }
+          ]
+        }
+      ],
+      "expectedStatus": "established",
+      "expectedViewsSum": 400,
+      "expectedSuppliers": ["seg-ken-day-03-shifted", "seg-ken-days-01-02"]
+    },
+    {
+      "id": "ef03_adjacent_single_day_partitions_combine",
+      "description": "Adjacent single-day segments [01-01, 01-02) and [01-02, 01-03) combine to establish 330.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+      "cut": "cut1",
+      "segments": [
+        {
+          "segmentId": "seg-day-01",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-02",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 }
+          ]
+        },
+        {
+          "segmentId": "seg-day-02",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-02",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        }
+      ],
+      "expectedStatus": "established",
+      "expectedViewsSum": 330,
+      "expectedSuppliers": ["seg-day-01", "seg-day-02"]
+    },
+    {
+      "id": "ef03_duplicate_compatible_interval_contributes_once",
+      "description": "Duplicate compatible coverage segments over [01-01, 01-03) select the canonical lowest segment ID once and yield 330.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+      "cut": "cut1",
+      "segments": [
+        {
+          "segmentId": "seg-beta",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        },
+        {
+          "segmentId": "seg-alpha",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        }
+      ],
+      "expectedStatus": "established",
+      "expectedViewsSum": 330,
+      "expectedSuppliers": ["seg-alpha"]
+    },
+    {
+      "id": "ef03_conflicting_overlap_rejects",
+      "description": "Overlapping segments disagreeing on day 2026-01-02 (90 vs 95 views) reject cleanly.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' GROUP BY repo",
+      "cut": "cut2",
+      "segments": [
+        {
+          "segmentId": "seg-left",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-03",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 },
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 90 }
+          ]
+        },
+        {
+          "segmentId": "seg-right",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-02",
+          "upperExclusive": "2026-01-04",
+          "rows": [
+            { "day": "2026-01-02", "repo": "flyingrobots/ken", "views": 95 },
+            { "day": "2026-01-03", "repo": "flyingrobots/ken", "views": 70 }
+          ]
+        }
+      ],
+      "expectedStatus": "rejected",
+      "expectedRejectionCode": "CONFLICTING_OVERLAP"
+    },
+    {
+      "id": "ef03_missing_interior_day_blocks",
+      "description": "Missing interior day [2026-01-02, 2026-01-03) inside [2026-01-01, 2026-01-04) blocks with explicit interior gap.",
+      "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' GROUP BY repo",
+      "cut": "cut2",
+      "segments": [
+        {
+          "segmentId": "seg-day-01",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-01",
+          "upperExclusive": "2026-01-02",
+          "rows": [
+            { "day": "2026-01-01", "repo": "flyingrobots/ken", "views": 240 }
+          ]
+        },
+        {
+          "segmentId": "seg-day-03",
+          "completenessKind": "CompleteRange",
+          "lowerInclusive": "2026-01-03",
+          "upperExclusive": "2026-01-04",
+          "rows": [
+            { "day": "2026-01-03", "repo": "flyingrobots/ken", "views": 70 }
+          ]
+        }
+      ],
+      "expectedStatus": "requiresEvidence",
+      "expectedGapLower": "2026-01-02",
+      "expectedGapUpper": "2026-01-03"
+    }
+  ]
+}

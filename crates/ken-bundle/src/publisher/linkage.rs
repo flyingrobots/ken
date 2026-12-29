@@ -7,8 +7,8 @@ use ken_catalog::{CheckedCatalogPair, EvidenceRole};
 
 use super::classifier::{AuxiliaryAssociation, DisclosureContext, PriorReleaseSummary, WorkBudget};
 use super::inventory::{
-    AssociationKind, AssociationRecord, DependencyChannel, FieldProvenance, SourceFieldRef,
-    StableReference, StableReferenceKind,
+    AssociationKind, AssociationRecord, DependencyChannel, DependencyEdge, FieldProvenance,
+    SourceFieldRef, StableReference, StableReferenceKind, SurfaceKind,
 };
 use super::policy::{FieldClassification, ReleasePolicy};
 
@@ -22,10 +22,18 @@ impl LinkagePass<'_> {
     pub(crate) fn detect_cross_release(
         &mut self,
         dataset_id: &str,
+        catalog_pair: &CheckedCatalogPair,
+        graph_edges: &BTreeSet<DependencyEdge>,
         entries: &BTreeMap<String, FieldProvenance>,
         stable_refs: &BTreeSet<StableReference>,
     ) {
-        let candidate_summary = summarize_candidate(dataset_id, entries, stable_refs);
+        let candidate_summary = summarize_candidate(
+            dataset_id,
+            Some(catalog_pair),
+            Some(graph_edges),
+            entries,
+            stable_refs,
+        );
         for prior in &self.context.prior_releases {
             if !self.budget.tick() {
                 return;
@@ -73,11 +81,10 @@ impl LinkagePass<'_> {
         ds_a: &str,
         ds_b: &str,
     ) -> bool {
-        let left_domains = pseudonym_domains(left);
-        let right_domains = pseudonym_domains(right);
+        let shared = shared_token_domains(left, right);
         let mut found = false;
 
-        for domain in left_domains.intersection(&right_domains) {
+        for domain in shared {
             if !self.budget.tick() {
                 return found;
             }
@@ -92,8 +99,8 @@ impl LinkagePass<'_> {
                 .get(&assoc_id)
                 .cloned();
 
-            self.associations.insert(
-                assoc_id.clone(),
+            merge_association_record(
+                self.associations,
                 AssociationRecord {
                     association_id: assoc_id,
                     policy_relationship_label: policy_label,
@@ -101,7 +108,7 @@ impl LinkagePass<'_> {
                     channels: BTreeSet::from([DependencyChannel::StableReference]),
                     source_fields,
                     linked_datasets: BTreeSet::from([ds_a.to_owned(), ds_b.to_owned()]),
-                    identity_domains: BTreeSet::from([domain.clone()]),
+                    identity_domains: BTreeSet::from([domain.to_owned()]),
                     roles: BTreeSet::from([EvidenceRole::Pseudonymous, EvidenceRole::Sensitive]),
                     effective_classification: FieldClassification::Protected,
                     unclassified: false,
@@ -127,7 +134,7 @@ impl LinkagePass<'_> {
                 if !self.budget.tick() {
                     return found;
                 }
-                if lref.kind != rref.kind {
+                if rref.kind == StableReferenceKind::Pseudonym {
                     continue;
                 }
                 let domain_match = lref.domain == rref.domain;
@@ -137,21 +144,38 @@ impl LinkagePass<'_> {
                     continue;
                 }
                 found = true;
-                let assoc_id = format!(
-                    "assoc.shared_commitment.{}.{}.{ds_a}<->{ds_b}",
-                    lref.kind.as_str(),
-                    lref.domain
-                );
+                let (kind_a, kind_b) = ordered_pair(lref.kind.as_str(), rref.kind.as_str());
+                let kind_key = if kind_a == kind_b {
+                    kind_a.to_owned()
+                } else {
+                    format!("{kind_a}<->{kind_b}")
+                };
+                let (dom_a, dom_b) = ordered_pair(&lref.domain, &rref.domain);
+                let domain_key = if dom_a == dom_b {
+                    dom_a.to_owned()
+                } else {
+                    format!("{dom_a}<->{dom_b}")
+                };
+                let assoc_id = if let Some(fp) = lref
+                    .value_fingerprint
+                    .as_deref()
+                    .filter(|_| fingerprint_match)
+                {
+                    format!("assoc.shared_commitment.{kind_key}.{domain_key}.{fp}.{ds_a}<->{ds_b}")
+                } else {
+                    format!("assoc.shared_commitment.{kind_key}.{domain_key}.{ds_a}<->{ds_b}")
+                };
                 let mut source_fields = lref.source_fields.clone();
                 source_fields.extend(rref.source_fields.iter().cloned());
+                let identity_domains = BTreeSet::from([lref.domain.clone(), rref.domain.clone()]);
                 let policy_label = self
                     .context
                     .trusted_association_labels
                     .get(&assoc_id)
                     .cloned();
 
-                self.associations.insert(
-                    assoc_id.clone(),
+                merge_association_record(
+                    self.associations,
                     AssociationRecord {
                         association_id: assoc_id,
                         policy_relationship_label: policy_label,
@@ -159,7 +183,7 @@ impl LinkagePass<'_> {
                         channels: BTreeSet::from([DependencyChannel::StableReference]),
                         source_fields,
                         linked_datasets: BTreeSet::from([ds_a.to_owned(), ds_b.to_owned()]),
-                        identity_domains: BTreeSet::from([lref.domain.clone()]),
+                        identity_domains,
                         roles: BTreeSet::from([
                             EvidenceRole::Pseudonymous,
                             EvidenceRole::Sensitive,
@@ -235,8 +259,8 @@ impl LinkagePass<'_> {
             FieldClassification::Protected
         };
 
-        self.associations.insert(
-            assoc_id.clone(),
+        merge_association_record(
+            self.associations,
             AssociationRecord {
                 association_id: assoc_id,
                 policy_relationship_label: policy_label,
@@ -282,16 +306,15 @@ impl LinkagePass<'_> {
             .get(&assoc_id)
             .cloned();
 
-        self.associations.insert(
-            assoc_id.clone(),
+        let channels =
+            BTreeSet::from([DependencyChannel::Value, DependencyChannel::StableReference]);
+        merge_association_record(
+            self.associations,
             AssociationRecord {
                 association_id: assoc_id,
                 policy_relationship_label: policy_label,
                 kind: AssociationKind::QuasiIdentifierCombination,
-                channels: BTreeSet::from([
-                    DependencyChannel::Value,
-                    DependencyChannel::StableReference,
-                ]),
+                channels,
                 source_fields: combined,
                 linked_datasets: BTreeSet::from([ds_a.to_owned(), ds_b.to_owned()]),
                 identity_domains: BTreeSet::new(),
@@ -305,23 +328,65 @@ impl LinkagePass<'_> {
 
 pub(crate) fn summarize_candidate(
     dataset_id: &str,
+    catalog_pair: Option<&CheckedCatalogPair>,
+    graph_edges: Option<&BTreeSet<DependencyEdge>>,
     entries: &BTreeMap<String, FieldProvenance>,
     stable_refs: &BTreeSet<StableReference>,
 ) -> PriorReleaseSummary {
     let mut exposed_fields = BTreeSet::new();
     let mut exposed_quasi_fields = BTreeSet::new();
     let mut exposed_domains = BTreeSet::new();
+    let edge_quasi_index: BTreeMap<&str, bool> = graph_edges
+        .map(|edges| {
+            let mut idx: BTreeMap<&str, bool> = BTreeMap::new();
+            for edge in edges {
+                let is_quasi = edge.roles.contains(&EvidenceRole::Quasi);
+                idx.entry(edge.from.as_str())
+                    .and_modify(|prev| *prev |= is_quasi)
+                    .or_insert(is_quasi);
+            }
+            idx
+        })
+        .unwrap_or_default();
 
-    for entry in entries.values() {
+    for (loc, entry) in entries {
         let deps = entry.all_dependencies();
         if entry.propagated_roles.contains(&EvidenceRole::Quasi) {
-            exposed_quasi_fields.extend(deps.iter().cloned());
+            for dep in &deps {
+                let is_quasi = if let Some(pair) = catalog_pair {
+                    pair.field_evidence(&dep.relation, &dep.field_id)
+                        .is_some_and(|ev| ev.roles.contains(&EvidenceRole::Quasi))
+                } else {
+                    let canon = dep.canonical_id();
+                    edge_quasi_index
+                        .get(canon.as_str())
+                        .copied()
+                        .unwrap_or(true)
+                };
+                if is_quasi {
+                    exposed_quasi_fields.insert(dep.clone());
+                }
+            }
         }
         exposed_fields.extend(deps);
-        exposed_domains.extend(entry.identity_domains.iter().cloned());
+        let has_commitment_ref = entry
+            .stable_references
+            .iter()
+            .any(|r| r.kind != StableReferenceKind::Pseudonym);
+        if entry.surface_kind != SurfaceKind::LineageCommitment && !has_commitment_ref {
+            exposed_domains.extend(entry.identity_domains.iter().cloned());
+        } else if let Some(edges) = graph_edges {
+            for edge in edges {
+                if edge.to == *loc && edge.channel != DependencyChannel::StableReference {
+                    exposed_domains.extend(edge.identity_domains.iter().cloned());
+                }
+            }
+        }
     }
     for reference in stable_refs {
-        exposed_domains.insert(reference.domain.clone());
+        if reference.kind == StableReferenceKind::Pseudonym {
+            exposed_domains.insert(reference.domain.clone());
+        }
         exposed_fields.extend(reference.source_fields.iter().cloned());
     }
 
@@ -361,8 +426,8 @@ pub(crate) fn detect_intra_quasi_and_parent_refs(
             .join("+");
         let assoc_id = format!("assoc.quasi.{joined}");
         let policy_label = context.trusted_association_labels.get(&assoc_id).cloned();
-        associations.insert(
-            assoc_id.clone(),
+        merge_association_record(
+            associations,
             AssociationRecord {
                 association_id: assoc_id,
                 policy_relationship_label: policy_label,
@@ -400,8 +465,8 @@ pub(crate) fn detect_intra_quasi_and_parent_refs(
         if count >= 2 {
             let assoc_id = format!("assoc.parent_ref.{domain}.{fp}");
             let policy_label = context.trusted_association_labels.get(&assoc_id).cloned();
-            associations.insert(
-                assoc_id.clone(),
+            merge_association_record(
+                associations,
                 AssociationRecord {
                     association_id: assoc_id,
                     policy_relationship_label: policy_label,
@@ -462,6 +527,52 @@ pub(crate) fn classify_source_field(
     (roles, domain, effective)
 }
 
+pub(crate) fn merge_association_record(
+    map: &mut BTreeMap<String, AssociationRecord>,
+    record: AssociationRecord,
+) {
+    map.entry(record.association_id.clone())
+        .and_modify(|existing| {
+            match (
+                &existing.policy_relationship_label,
+                &record.policy_relationship_label,
+            ) {
+                (None, Some(label)) => {
+                    existing.policy_relationship_label = Some(label.clone());
+                }
+                (Some(left), Some(right)) if left != right => {
+                    if right < left {
+                        existing.policy_relationship_label = Some(right.clone());
+                    }
+                    existing.unclassified = true;
+                }
+                _ => {}
+            }
+            if record.kind == AssociationKind::Unclassified
+                || (existing.kind != AssociationKind::Unclassified && record.kind < existing.kind)
+            {
+                existing.kind = record.kind;
+            }
+            existing.channels.extend(record.channels.iter().copied());
+            existing
+                .source_fields
+                .extend(record.source_fields.iter().cloned());
+            existing
+                .linked_datasets
+                .extend(record.linked_datasets.iter().cloned());
+            existing
+                .identity_domains
+                .extend(record.identity_domains.iter().cloned());
+            existing.roles.extend(record.roles.iter().copied());
+            existing.effective_classification = merge_classification(
+                existing.effective_classification,
+                record.effective_classification,
+            );
+            existing.unclassified |= record.unclassified;
+        })
+        .or_insert(record);
+}
+
 pub(crate) const fn merge_classification(
     left: FieldClassification,
     right: FieldClassification,
@@ -470,35 +581,58 @@ pub(crate) const fn merge_classification(
         (FieldClassification::Forbidden, _) | (_, FieldClassification::Forbidden) => {
             FieldClassification::Forbidden
         }
-        (FieldClassification::Protected, _) | (_, FieldClassification::Protected) => {
-            FieldClassification::Protected
-        }
         (FieldClassification::Unknown, _) | (_, FieldClassification::Unknown) => {
             FieldClassification::Unknown
+        }
+        (FieldClassification::Protected, _) | (_, FieldClassification::Protected) => {
+            FieldClassification::Protected
         }
         (FieldClassification::Public, FieldClassification::Public) => FieldClassification::Public,
     }
 }
 
-fn pseudonym_domains(summary: &PriorReleaseSummary) -> BTreeSet<String> {
-    let mut domains = BTreeSet::new();
+fn index_reference_domains(summary: &PriorReleaseSummary) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let mut pseudonym_refs = BTreeSet::new();
+    let mut commitment_refs = BTreeSet::new();
     for r in &summary.stable_references {
         if r.kind == StableReferenceKind::Pseudonym {
-            domains.insert(r.domain.clone());
+            pseudonym_refs.insert(r.domain.as_str());
+        } else {
+            commitment_refs.insert(r.domain.as_str());
         }
     }
-    if domains.is_empty() {
-        for d in &summary.exposed_domains {
-            let is_non_pseudonym = summary
-                .stable_references
-                .iter()
-                .any(|r| r.kind != StableReferenceKind::Pseudonym && &r.domain == d);
-            if !is_non_pseudonym {
-                domains.insert(d.clone());
-            }
+    (pseudonym_refs, commitment_refs)
+}
+
+fn shared_token_domains<'a>(
+    left: &'a PriorReleaseSummary,
+    right: &'a PriorReleaseSummary,
+) -> BTreeSet<&'a str> {
+    let (left_pseudo, left_commit) = index_reference_domains(left);
+    let (right_pseudo, right_commit) = index_reference_domains(right);
+    let mut left_non_commit: BTreeSet<&str> =
+        left.exposed_domains.iter().map(String::as_str).collect();
+    left_non_commit.extend(left_pseudo.iter().copied());
+    let mut right_non_commit: BTreeSet<&str> =
+        right.exposed_domains.iter().map(String::as_str).collect();
+    right_non_commit.extend(right_pseudo.iter().copied());
+
+    let mut left_all = left_non_commit.clone();
+    left_all.extend(left_commit.iter().copied());
+    let mut right_all = right_non_commit.clone();
+    right_all.extend(right_commit.iter().copied());
+
+    let mut out = BTreeSet::new();
+    for domain in left_all.intersection(&right_all) {
+        let pure_commitment_pair = left_commit.contains(domain)
+            && right_commit.contains(domain)
+            && !left_non_commit.contains(domain)
+            && !right_non_commit.contains(domain);
+        if !pure_commitment_pair {
+            out.insert(*domain);
         }
     }
-    domains
+    out
 }
 
 fn fields_for_domain(summary: &PriorReleaseSummary, domain: &str) -> BTreeSet<SourceFieldRef> {
@@ -519,7 +653,12 @@ fn summary_matches_side(
     domains: &BTreeSet<String>,
     fields: &BTreeSet<SourceFieldRef>,
 ) -> bool {
-    let domain_hit = !domains.is_empty() && !domains.is_disjoint(&summary.exposed_domains);
+    let domain_hit = !domains.is_empty()
+        && (!domains.is_disjoint(&summary.exposed_domains)
+            || summary
+                .stable_references
+                .iter()
+                .any(|r| domains.contains(&r.domain)));
     let field_hit = !fields.is_empty() && !fields.is_disjoint(&summary.exposed_fields);
     domain_hit || field_hit
 }

@@ -36,6 +36,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod admit;
+pub mod containment;
 pub mod domain;
 pub mod evidence;
 pub mod footprint;
@@ -49,6 +50,15 @@ pub mod typecheck;
 pub use admit::{
     AdmissionError, AdmissionOutcome, AdmittedPlan, Obligation, ObligationEvidence, ObligationKind,
     ObligationStatus, admit_query, run_if_admitted,
+};
+pub use containment::{
+    AtomicCell, AxisAtom, CellAssignment, ClaimVerificationInput, ContainmentError, CoverageGap,
+    CoverageGapKind, CoveragePlanProposal, CoverageRejection, CoverageRejectionKind,
+    CoverageSolveOutcome, CoverageSolverConfig, CutBoundSegmentStore, CutPoint, PartitionBudget,
+    ProofBudget, ProofBudgetUsage, RequirementCoveragePlan, SEGMENT_ROWS_DOMAIN,
+    SegmentContentAdapter, SegmentContentQuery, SegmentContentResult, SegmentRow,
+    VerifiedSegmentClaim, VerifyAndSolveRequest, canonical_segment_rows_digest_hex,
+    evaluate_proposal_rows, solve_coverage, verify_and_solve_coverage,
 };
 pub use domain::{
     AxisDomain, AxisSpec, DemandCell, DemandSatisfiability, DischargeRefusal, DischargeVerdict,

@@ -42,7 +42,8 @@
     "WorkerCompensation",
     "BadgeDirectory",
     "PayrollLedger",
-    "Order"
+    "Order",
+    "Customer"
   ],
   "unitOfProtection": "record_id",
   "identityDomains": [
@@ -60,6 +61,7 @@
     "zip_prefix",
     "birth_year",
     "mystery_flag",
+    "ClinicRoster.diagnosis_code",
     "worker_token",
     "department",
     "work_region",
@@ -70,7 +72,9 @@
     "team_label",
     "payroll_alias",
     "pay_grade",
-    "public_channel"
+    "public_channel",
+    "Order.buyer",
+    "Customer.id"
   ],
   "exportableRelationships": [
     "purchase",
@@ -272,7 +276,8 @@
         "ClinicRoster"
       ],
       "allowedFields": [
-        "display_name"
+        "display_name",
+        "ClinicRoster.diagnosis_code"
       ],
       "allowedRelationships": [
         "clinic_diagnosis_cohort"
@@ -601,10 +606,13 @@
         "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
       },
       "scopes": [
-        "Order"
+        "Order",
+        "Customer"
       ],
       "allowedFields": [
-        "public_channel"
+        "public_channel",
+        "Order.buyer",
+        "Customer.id"
       ],
       "allowedRelationships": [
         "purchase"

@@ -1601,5 +1601,290 @@ mod ken_f04_contract {
             ));
             let _: BTreeMap<String, AuthoritativeInventory> = BTreeMap::new();
         }
+
+        #[test]
+        fn bs9_build_reconstructed_coverage_manifest_sorts_segments_and_claims_canonically() {
+            // Regression (BS-9): `build_reconstructed_coverage_manifest` must sort `segments` by
+            // `segment_id` and `coverage_claims` by `claim_id` so input order cannot break
+            // validation or produce divergent manifest digests.
+            let fixture = load_fixture();
+            let root = "/cut1";
+            let (fs, inputs) = mount_cut1(&fixture, root);
+            let inventory = pin_authoritative_inventory(
+                &fs,
+                &fixture.namespace,
+                &fixture.authority_id,
+                &inputs,
+            )
+            .expect("pin inventory");
+            let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture");
+
+            let slice_req_a =
+                ken_day_slice_request("seg-a-day1", "wit-a-day1", "2026-01-01", "2026-01-02");
+            let slice_req_b =
+                ken_day_slice_request("seg-b-day2", "wit-b-day2", "2026-01-02", "2026-01-03");
+            let reconstructed_a =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &slice_req_a)
+                    .expect("reconstruct seg-a");
+            let reconstructed_b =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &slice_req_b)
+                    .expect("reconstruct seg-b");
+
+            let unsorted = build_reconstructed_coverage_manifest(
+                PARLEY_ADAPTER_ISSUER_ID,
+                DEFAULT_VERIFIER_PROFILE_ID,
+                &[reconstructed_b.clone(), reconstructed_a.clone()],
+            )
+            .expect("unsorted reconstructed slice must assemble canonically");
+            let sorted = build_reconstructed_coverage_manifest(
+                PARLEY_ADAPTER_ISSUER_ID,
+                DEFAULT_VERIFIER_PROFILE_ID,
+                &[reconstructed_a, reconstructed_b],
+            )
+            .expect("sorted reconstructed slice must assemble canonically");
+
+            assert_eq!(
+                unsorted
+                    .segments
+                    .iter()
+                    .map(|s| s.segment_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["seg-a-day1", "seg-b-day2"]
+            );
+            assert_eq!(
+                unsorted
+                    .coverage_claims
+                    .iter()
+                    .map(|c| c.claim_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["claim:seg-a-day1", "claim:seg-b-day2"]
+            );
+            assert_eq!(unsorted.manifest_digest, sorted.manifest_digest);
+        }
+
+        #[test]
+        fn cr17_cr18_cr20_field_currency_temporal_axis_and_resolver_version() {
+            let fixture = load_fixture();
+            let root = "/cut1";
+            let (fs, inputs) = mount_cut1(&fixture, root);
+            let inventory = pin_authoritative_inventory(
+                &fs,
+                &fixture.namespace,
+                &fixture.authority_id,
+                &inputs,
+            )
+            .expect("pin inventory");
+            let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture");
+
+            // CR-17: Invalid lowercase currency `"usd"` in TypedFieldRef must fail reconstruction.
+            let mut bad_currency_req =
+                ken_day_slice_request("seg-cr17", "wit-cr17", "2026-01-01", "2026-01-02");
+            bad_currency_req.segment_spec.fields[0].currency = Some("usd".to_owned());
+            assert!(
+                matches!(
+                    reconstruct_segment_coverage(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &bad_currency_req
+                    ),
+                    Err(CoverageError::InvalidSegmentSpec { .. })
+                ),
+                "lowercase currency must be rejected before returning Verified witness"
+            );
+
+            // CR-18: Changing temporal_axis on an identical equality-only domain must change content/witness digest.
+            let mut axis_req_a =
+                ken_day_slice_request("seg-cr18", "wit-cr18", "2026-01-01", "2026-01-02");
+            axis_req_a.segment_spec.temporal_axis = None;
+            axis_req_a.segment_spec.domain = PopulationDomain {
+                unrestricted: false,
+                equalities: vec![FieldEquality {
+                    field_id: "repo".to_owned(),
+                    value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+            };
+            let rec_axis_a =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &axis_req_a)
+                    .expect("axis a reconstructs");
+            let mut axis_req_b = axis_req_a;
+            axis_req_b.segment_spec.temporal_axis = Some(TemporalAxis {
+                field_id: "day".to_owned(),
+                temporal_role: TemporalRole::EventTime,
+            });
+            assert!(
+                matches!(
+                    verify_reconstructed_witness(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &axis_req_b,
+                        &rec_axis_a.witness,
+                    ),
+                    Err(CoverageError::StaleWitness { .. })
+                ),
+                "changing temporal_axis must invalidate prior witness digest"
+            );
+
+            // CR-20: Unsupported resolver_version `"ken.resolver/v2"` must be rejected.
+            let mut bad_resolver_req =
+                ken_day_slice_request("seg-cr20", "wit-cr20", "2026-01-01", "2026-01-02");
+            bad_resolver_req.subject_binding.resolver_version = "ken.resolver/v2".to_owned();
+            assert!(
+                matches!(
+                    reconstruct_segment_coverage(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &bad_resolver_req
+                    ),
+                    Err(CoverageError::InvalidSegmentSpec { .. })
+                ),
+                "unsupported resolver_version must be rejected"
+            );
+        }
+
+        #[test]
+        fn cr19_relation_discriminator_not_bypassed_by_declared_relation_field() {
+            // CR-19: Adding a `relation` field to `spec.fields` must NOT disable relation isolation.
+            let other_rel_row = b"{\"run\":\"r1\",\"seq\":1,\"fact_id\":\"f-other\",\"kind\":\"assert\",\"observed_at\":10,\"payload\":{\"relation\":\"other_rel\",\"id\":\"x\"}}\n";
+            let rel_fs = fs_with_files(&[("/rel/a.jsonl", other_rel_row)]);
+            let rel_inputs = vec![CaptureInput {
+                logical_name: "a.jsonl".to_owned(),
+                path: "/rel/a.jsonl".to_owned(),
+                source: CutFileSource::Receipt,
+            }];
+            let rel_inv =
+                pin_authoritative_inventory(&rel_fs, "ns-rel", "auth/v1", &rel_inputs).unwrap();
+            let rel_manifest = capture_manifest(&rel_fs, "ns-rel", &rel_inputs).unwrap();
+            let mut rel_req =
+                ken_day_slice_request("seg-cr19", "wit-cr19", "2026-01-01", "2026-01-02");
+            rel_req.segment_spec.relation = "target_rel".to_owned();
+            rel_req.segment_spec.grain = vec!["id".to_owned()];
+            rel_req.segment_spec.temporal_axis = None;
+            rel_req.segment_spec.domain = PopulationDomain {
+                unrestricted: true,
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+            };
+            rel_req.segment_spec.fields = vec![
+                TypedFieldRef {
+                    field_id: "id".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: None,
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "relation".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: None,
+                    currency: None,
+                    temporal_role: None,
+                },
+            ];
+            let reconstructed =
+                reconstruct_segment_coverage(&rel_fs, "/rel", &rel_inv, &rel_manifest, &rel_req)
+                    .expect("reconstructs cleanly");
+            assert!(
+                reconstructed.rows.is_empty(),
+                "row with relation=other_rel must never leak into target_rel: {:?}",
+                reconstructed.rows
+            );
+        }
+
+        #[test]
+        fn f9_rejects_invalid_segment_id_and_empty_non_unrestricted_domain() {
+            // Regression (Blind Baker Street F-9): `reconstruct_segment_coverage` must validate
+            // `segment_id` (non-empty, NUL-free, within `max_identifier_bytes`) and reject a
+            // non-unrestricted `PopulationDomain` with zero predicates instead of silently
+            // matching all rows.
+            let fixture = load_fixture();
+            let root = "/cut1";
+            let (fs, inputs) = mount_cut1(&fixture, root);
+            let inventory = pin_authoritative_inventory(
+                &fs,
+                &fixture.namespace,
+                &fixture.authority_id,
+                &inputs,
+            )
+            .expect("pin inventory");
+            let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture");
+
+            let max_len = EvidenceLimits::DEFAULT.max_identifier_bytes;
+            let oversized_id = "s".repeat(max_len + 1);
+            for (label, bad_segment_id) in [
+                ("empty", String::new()),
+                ("whitespace_only", "   ".to_owned()),
+                ("nul_byte", "seg\0f9".to_owned()),
+                ("oversized", oversized_id),
+            ] {
+                let mut bad_seg_req = ken_day_slice_request(
+                    &bad_segment_id,
+                    "wit-f9-seg",
+                    "2026-01-01",
+                    "2026-01-02",
+                );
+                bad_seg_req.segment_spec.segment_id = bad_segment_id;
+                assert!(
+                    matches!(
+                        reconstruct_segment_coverage(
+                            &fs,
+                            root,
+                            &inventory,
+                            &manifest,
+                            &bad_seg_req,
+                        ),
+                        Err(CoverageError::InvalidSegmentSpec { .. })
+                    ),
+                    "invalid segment_id ({label}) must be rejected with InvalidSegmentSpec"
+                );
+            }
+
+            // Exact max_identifier_bytes length remains valid.
+            let max_valid_id = "s".repeat(max_len);
+            let max_valid_req =
+                ken_day_slice_request(&max_valid_id, "wit-f9-max", "2026-01-01", "2026-01-02");
+            let reconstructed_max =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &max_valid_req)
+                    .expect("segment_id at exact max_identifier_bytes must be accepted");
+            assert_eq!(reconstructed_max.segment.segment_id, max_valid_id);
+
+            // Non-unrestricted domain with zero predicates must be rejected.
+            let mut empty_domain_req =
+                ken_day_slice_request("seg-f9-empty", "wit-f9-empty", "2026-01-01", "2026-01-02");
+            empty_domain_req.segment_spec.temporal_axis = None;
+            empty_domain_req.segment_spec.domain = PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+                unrestricted: false,
+            };
+            assert!(
+                matches!(
+                    reconstruct_segment_coverage(
+                        &fs,
+                        root,
+                        &inventory,
+                        &manifest,
+                        &empty_domain_req,
+                    ),
+                    Err(CoverageError::InvalidSegmentSpec { .. })
+                ),
+                "unrestricted: false with empty predicate lists must be rejected"
+            );
+        }
     }
 }

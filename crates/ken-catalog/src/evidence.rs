@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ken_canon::{CanonError, decode_strict_json, domain_digest_hex};
+use ken_canon::{CanonError, canonicalize_value_jcs, decode_strict_json, domain_digest_hex};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -479,6 +479,16 @@ impl CheckedCatalogPair {
         &self.companion_digest
     }
 
+    /// Serializes the validated, role-canonicalized companion to RFC 8785
+    /// canonical JCS bytes (`RFC-00` §I03, `RFC-11` §J01–J02).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvidenceCatalogError`] if serialization or JCS framing fails.
+    pub fn companion_canonical_bytes(&self) -> Result<Vec<u8>, EvidenceCatalogError> {
+        compute_canonical_bytes(&self.companion)
+    }
+
     /// Returns `(base_digest, companion_digest)` as a pinned pair.
     #[must_use]
     pub fn digests(&self) -> (&str, &str) {
@@ -573,6 +583,23 @@ pub fn validate_evidence_catalog_v1(
     }
 
     Ok(())
+}
+
+/// Computes the canonical RFC 8785 JCS byte representation of a validated
+/// [`EvidenceCatalogV1`] (with unique role sets sorted by UTF-8 and ordered
+/// key tuples preserved).
+///
+/// # Errors
+///
+/// Returns [`EvidenceCatalogError`] if validation, serialization, or JCS
+/// canonicalization fails.
+pub fn evidence_catalog_canonical_bytes(
+    companion: &EvidenceCatalogV1,
+) -> Result<Vec<u8>, EvidenceCatalogError> {
+    validate_evidence_catalog_v1(companion)?;
+    let mut canonical = companion.clone();
+    canonicalize_companion_roles(&mut canonical);
+    compute_canonical_bytes(&canonical)
 }
 
 /// Computes the domain-separated canonical SHA-256 hex digest of a validated
@@ -1157,6 +1184,12 @@ fn canonicalize_companion_roles(companion: &mut EvidenceCatalogV1) {
             .roles
             .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
     }
+}
+
+fn compute_canonical_bytes(companion: &EvidenceCatalogV1) -> Result<Vec<u8>, EvidenceCatalogError> {
+    let value = serde_json::to_value(companion)
+        .map_err(|err| EvidenceCatalogError::InvalidShape(err.to_string()))?;
+    Ok(canonicalize_value_jcs(&value)?)
 }
 
 fn compute_canonical_digest(companion: &EvidenceCatalogV1) -> Result<String, EvidenceCatalogError> {
