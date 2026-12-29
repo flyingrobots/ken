@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Pre-push verification gate for flyingrobots/ken.
+# Enable locally with: git config core.hooksPath .githooks
+
+set -euo pipefail
+unset CDPATH GLOBIGNORE
+
+main() {
+  local zero_re='^0+$'
+  local should_check=0
+  local local_ref='' local_sha='' remote_ref='' _remote_sha=''
+
+  while IFS=' ' read -r local_ref local_sha remote_ref _remote_sha || [[ -n $local_ref ]]; do
+    if [[ -z $local_ref && -z $local_sha && -z $remote_ref ]]; then
+      continue
+    fi
+    # Skip ref deletions (handles both 40-hex SHA-1 and 64-hex SHA-256 zero OIDs).
+    if [[ $local_sha =~ $zero_re ]]; then
+      continue
+    fi
+    # Only gate branch pushes; skip refs/symphony/*, tags, and other non-branch refs.
+    if [[ $remote_ref == refs/heads/* ]]; then
+      should_check=1
+    fi
+  done
+
+  if ((should_check == 0)); then
+    exit 0
+  fi
+
+  command -v cargo >/dev/null 2>&1 || {
+    printf 'pre-push: missing required tool: cargo\n' >&2
+    exit 127
+  }
+
+  printf 'pre-push: checking formatting...\n' >&2
+  cargo fmt --all -- --check
+
+  printf 'pre-push: running Clippy (-D warnings)...\n' >&2
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  printf 'pre-push: running workspace tests...\n' >&2
+  cargo test --workspace --all-features --locked
+
+  printf 'pre-push: building documentation (-D warnings)...\n' >&2
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
