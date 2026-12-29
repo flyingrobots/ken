@@ -1,9 +1,10 @@
-//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `rehearse`, and `why` (`P4`, `W01`, `E23`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, and `why` (`P4`, `W01`, `E23`).
 
 #![forbid(unsafe_code)]
 
 mod cross_policy_cli;
 mod rehearsal_cmd;
+mod sql_cmd;
 mod why;
 
 use std::collections::BTreeMap;
@@ -75,16 +76,19 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken <explain-delta|rehearse|why> ... (run `ken --help` for commands)"
+            "usage: ken <explain-delta|check-sql|rehearse|why> ... (run `ken --help` for commands)"
                 .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ...",
-            "commands": ["explain-delta", "rehearse", "why"]
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ...",
+            "commands": ["explain-delta", "check-sql", "rehearse", "why"]
         })
         .to_string());
+    }
+    if cmd == "check-sql" {
+        return sql_cmd::run_check_sql(&args[1..]);
     }
     if cmd == "rehearse" {
         return rehearsal_cmd::run_rehearse(&args[1..]);

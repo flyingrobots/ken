@@ -194,6 +194,7 @@ name = "ken-cli"
 version = "0.1.0"
 dependencies = [
  "ken-canon",
+ "ken-compiler",
  "ken-delta",
  "ken-exec",
  "ken-history",

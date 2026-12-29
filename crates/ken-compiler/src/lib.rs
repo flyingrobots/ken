@@ -37,6 +37,7 @@
 
 pub mod admit;
 pub mod ir;
+pub mod sql;
 pub mod typecheck;
 
 pub use admit::{
@@ -50,6 +51,7 @@ pub use ir::{
     ProjectedField, QueryIr, QueryNode, RelationRef, SemanticType, SortDirection, SortKey,
     decode_query_ir_json, query_ir_digest_hex, validate_ir,
 };
+pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
 pub use typecheck::{
     ERR_NON_ADDITIVE_SUM, FieldMeta, MeasureLaw, RatioCohort, RelationMeta, TemporalRole,
     TypeCheckError, ZeroDenominatorPolicy, rollup_ratio_cohorts, typecheck_query_ir,
