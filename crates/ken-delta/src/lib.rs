@@ -12,6 +12,7 @@
 
 pub mod additive;
 pub mod diff;
+pub mod nonlinear;
 
 pub use additive::{
     AdditiveDeltaReport, Contribution, ContributionKind, ContributionReason, GroupReconciliation,
@@ -20,4 +21,9 @@ pub use additive::{
 pub use diff::{
     DeltaError, DeltaReport, EXPLAIN_DELTA_DOMAIN, EXPLAIN_DELTA_VERSION, GrainTransition,
     TransitionKind, explain_silver_delta, validate_delta_contract,
+};
+pub use nonlinear::{
+    AvgDelta, CODE_DECOMPOSITION_UNSUPPORTED, OrderStatDelta, OrderStatKind, RankBoundaryDelta,
+    UnsupportedDecomposition, explain_avg_delta, explain_order_stat_delta,
+    explain_rank_boundary_delta, refuse_unsupported_decomposition,
 };
