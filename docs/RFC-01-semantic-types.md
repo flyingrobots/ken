@@ -1,3 +1,16 @@
+---
+title: "RFC 01 — Semantic Types and Lawful Aggregation"
+summary: "Specifies nominal semantic types, measure additivity laws, ratio sufficient statistics, and compile-time obligation checks."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 01 — Semantic types and lawful aggregation
 
 Status: proposed | G0 specification, G2C/G3 implementation
@@ -13,6 +26,8 @@ views: Int64! @measure(kind: "PageViewCount", unit: "count", additiveAcross: ["d
 unique_visitors: Int64! @measure(kind: "UniqueVisitorCount", unit: "count", additiveAcross: [], law: NON_ADDITIVE)
 day: String! @temporal(role: EVENT_TIME)
 ```
+
+_Listing 1. Proposed GraphQL SDL directive syntax for semantic measures and temporal roles. Declaring `NON_ADDITIVE` on `unique_visitors` prevents unlawful summation across collapsed dimensions._
 
 Catalog must validate every referenced dimension against the grain and reject unknown law identifiers (S01). Declared additivity is an application contract, not proof that upstream observations actually satisfy disjointness.
 

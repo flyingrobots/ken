@@ -1,3 +1,16 @@
+---
+title: "RFC 02 — Bunny Numerical Profiles"
+summary: "Specifies exact rational/bigint and finite IEEE-754 binary64 numerical profiles and profile identity rules."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 02 — Bunny numerical profiles
 
 Status: proposed | G0/G2A

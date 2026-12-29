@@ -1,3 +1,15 @@
+---
+title: "Independent Acceptance Examination"
+summary: "Evidence protocol and concrete independent acceptance probes (E01–E32) for verifying KEN implementations."
+type: reference
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # Independent acceptance examination
 
 Status: proposed. The following are test designs, not executed results.
@@ -7,6 +19,8 @@ Status: proposed. The following are test designs, not executed results.
 Freeze candidate commit/artifact digest, catalog/profile versions, cut and test corpus digest before examination. Independent examiner owns expected results and negative controls. Record command, environment, exit status, canonical actual/expected bytes, first difference, and evidence references. A skipped test is not a pass. READY requires every applicable named family in the baseline and amendments; unsupported capabilities must be refused. Axio may consume these receipts once its actual integration API is audited. No fabricated READY receipt.
 
 ## Concrete independent probes
+
+Table 1 lists the thirty-two concrete probe designs that an independent examiner runs against a frozen candidate.
 
 | Probe | Input | Expected |
 |---|---|---|
@@ -42,6 +56,8 @@ Freeze candidate commit/artifact digest, catalog/profile versions, cut and test 
 | E30 | BLADE authorized metric change | Accept only if declared compatibility obligations pass |
 | E31 | Counterfactual assertion | Never labeled actual observation |
 | E32 | Missing qualifying record in proof research fixture | Completeness claim must fail |
+
+_Table 1. Concrete independent acceptance probes (E01–E32). Each row specifies a test input and required outcome across history resolution, semantic typing, exact arithmetic, deltas, bundles, and conservation._
 
 These probes supplement, not replace, baseline D/L/Q/G and new I/S/N/R/X/F/W/C/P/B families. Add independently authored randomized cases and fault-injected negative controls. The generator cannot supply its own sole oracle. Exact result comparisons include semantic types and lineage, not just displayed numbers.
 

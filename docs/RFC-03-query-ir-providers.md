@@ -1,3 +1,16 @@
+---
+title: "RFC 03 — Portable Typed Query IR and Historical Providers"
+summary: "Defines the minimal logical query IR, derivation identity rules, and provider protocol for historical cut reconstruction."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 03 — Portable typed query IR and historical providers
 
 Status: proposed | G0/G3/G4/G7B

@@ -1,3 +1,15 @@
+---
+title: "KEN"
+summary: "Project manifesto describing KEN's architecture for compiled, typed, and independently verifiable analytical conclusions."
+type: explanation
+created: 2026-12-24T18:35:15-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # KEN
 
 **Knowledge. Evidence. Numbers.**
@@ -38,8 +50,9 @@ What if a calculation like this—
 ```sql
 SELECT SUM(unique_visitors)
 FROM daily_traffic
-
 ```
+
+_Listing 1. Example SQL aggregation of daily unique visitors. A naive sum violates additivity across days even when the column is stored as an integer._
 
 —failed to compile, with an error like this?
 
@@ -52,8 +65,9 @@ The same visitor may participate in multiple daily populations.
 
 A lawful rollup requires compatible distinct-count evidence
 or an independently observed window-level count.
-
 ```
+
+_Listing 2. Illustrative compilation error for an unlawful aggregation. KEN rejects non-additive rollups before reading historical evidence._
 
 What if any result could be opened and inspected to show the observations, corrections, exclusions, and intermediate computations that produced it?
 

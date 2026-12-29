@@ -1,3 +1,16 @@
+---
+title: "RFC 00 — Integration and Normative Precedence"
+summary: "Defines authority boundaries, v3/v4 compatibility amendments, canonical JCS framing, and trust boundaries for KEN."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 00 — Integration and normative precedence
 
 Status: proposed | Gate G0

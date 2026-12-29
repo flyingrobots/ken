@@ -1,3 +1,16 @@
+---
+title: "RFC 04 — EXPLAIN DELTA"
+summary: "Specifies the contract, reconciliation algorithm, and nonlinear measure handling for comparing derivations across two cuts."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 04 — EXPLAIN DELTA
 
 Status: proposed | G5/G6
