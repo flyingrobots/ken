@@ -1,0 +1,37 @@
+{
+  "format": "ken.evidence-catalog/v1",
+  "baseCatalogDigest": "b8b0edb96719e63ecb4f7ecd63eaaa47f13dc9dee7319663ad882a2fcfadff21",
+  "relations": {
+    "repo_daily_traffic": {
+      "privacyUnit": null,
+      "fields": {
+        "conversion_rate": {
+          "nullable": true,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "day": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "repo": {
+          "nullable": false,
+          "domain": "github.repo/v1",
+          "roles": ["public"]
+        },
+        "unique_visitors": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        },
+        "views": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        }
+      }
+    }
+  },
+  "relationships": {}
+}

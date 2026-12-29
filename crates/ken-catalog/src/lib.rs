@@ -14,7 +14,10 @@
 //! # Examples
 //!
 //! ```
-//! use ken_catalog::{CATALOG_V2_FORMAT, catalog_digest_hex, load_catalog_v2_json};
+//! use ken_catalog::{
+//!     CATALOG_V2_FORMAT, EVIDENCE_CATALOG_V1_FORMAT, catalog_digest_hex,
+//!     load_catalog_v2_json, load_checked_catalog_pair_json,
+//! };
 //!
 //! let raw = include_str!("../../../vectors/catalog_v2_valid.json");
 //! let catalog = load_catalog_v2_json(raw)?;
@@ -22,7 +25,12 @@
 //!
 //! let digest = catalog_digest_hex(&catalog)?;
 //! assert_eq!(digest.len(), 64);
-//! # Ok::<(), ken_catalog::CatalogError>(())
+//!
+//! let companion_raw = include_str!("../../../vectors/evidence_catalog_v1_valid.json");
+//! let pair = load_checked_catalog_pair_json(raw, companion_raw)?;
+//! assert_eq!(pair.companion().format, EVIDENCE_CATALOG_V1_FORMAT);
+//! assert_eq!(pair.base_digest(), digest);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 #![forbid(unsafe_code)]
@@ -30,6 +38,7 @@
 
 pub mod catalog;
 pub mod compat;
+pub mod evidence;
 
 pub use catalog::{
     CATALOG_V2_DOMAIN, CATALOG_V2_FORMAT, CatalogError, CatalogV2, FieldV2, MeasureLaw,
@@ -42,5 +51,13 @@ pub use compat::{
     CatalogV1, CompatError, FieldV1, RelationV1, catalog_v1_digest_hex, digest_for_domain,
     load_catalog_compat_json, load_catalog_v1_json, reject_silent_v3_to_v4, validate_catalog_v1,
     verify_no_silent_upgrade,
+};
+pub use evidence::{
+    CheckedCatalogPair, EVIDENCE_CATALOG_V1_DOMAIN, EVIDENCE_CATALOG_V1_FORMAT,
+    EvidenceCatalogError, EvidenceCatalogV1, EvidenceRole, FieldEvidenceV1, PrivacyUnitV1,
+    RelationEvidenceV1, RelationshipAlignment, RelationshipCardinality, RelationshipEndpointV1,
+    RelationshipEvidenceV1, evidence_catalog_digest_hex, load_checked_catalog_pair_json,
+    load_evidence_catalog_v1_json, load_pinned_catalog_pair_json, load_required_catalog_pair_json,
+    validate_evidence_catalog_v1,
 };
 pub use wesley_ir::SemanticProfileId;
