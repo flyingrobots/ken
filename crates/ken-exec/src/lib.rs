@@ -53,6 +53,7 @@
 pub mod aggregate;
 pub mod exec;
 pub mod receipt;
+pub mod rehearsal;
 
 pub use aggregate::{eval_gold_ratio, eval_group, execute_query, execute_with_budget};
 pub use exec::{
@@ -62,4 +63,9 @@ pub use receipt::{
     DERIVATION_RECEIPT_DOMAIN, DERIVATION_RECEIPT_VERSION, DERIVATION_RESULT_DOMAIN,
     DerivationReceipt, ExecutionMetadata, canonical_result_digest_hex, emit_derivation_receipt,
     verify_derivation_receipt,
+};
+pub use rehearsal::{
+    COUNTERFACTUAL_OVERLAY_DOMAIN, CounterfactualOverlay, REHEARSAL_RECEIPT_DOMAIN,
+    REHEARSAL_RECEIPT_VERSION, RehearsalOutcome, RehearsalReceipt, compute_overlay_digest,
+    rehearse_counterfactual, rehearse_with_policy_filter, verify_rehearsal_receipt,
 };
