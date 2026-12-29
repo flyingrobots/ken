@@ -1,0 +1,25 @@
+[package]
+name = "ken-workbench"
+description = "Authorized, cancellable, budgeted SQL workbench tab and semantic diagnostics for KEN (G6b: W01, Q10, E22–E23)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ken-canon = { path = "../ken-canon" }
+ken-catalog = { path = "../ken-catalog" }
+ken-compiler = { path = "../ken-compiler" }
+ken-delta = { path = "../ken-delta" }
+ken-exec = { path = "../ken-exec" }
+ken-numeric = { path = "../ken-numeric" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+ken-bundle = { path = "../ken-bundle" }

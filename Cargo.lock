@@ -111,6 +111,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "ken-bundle"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ken-canon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "ken-canon"
 version = "0.1.0"
 dependencies = [
@@ -130,6 +142,18 @@ dependencies = [
  "serde_json",
  "thiserror",
  "wesley-ir",
+]
+
+[[package]]
+name = "ken-cli"
+version = "0.1.0"
+dependencies = [
+ "ken-canon",
+ "ken-delta",
+ "ken-exec",
+ "ken-numeric",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -200,6 +224,22 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ken-workbench"
+version = "0.1.0"
+dependencies = [
+ "ken-bundle",
+ "ken-canon",
+ "ken-catalog",
+ "ken-compiler",
+ "ken-delta",
+ "ken-exec",
+ "ken-numeric",
+ "serde",
  "serde_json",
  "thiserror",
 ]
