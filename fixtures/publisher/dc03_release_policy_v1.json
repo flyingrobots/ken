@@ -42,7 +42,8 @@
     "WorkerCompensation",
     "BadgeDirectory",
     "PayrollLedger",
-    "Order"
+    "Order",
+    "Customer"
   ],
   "unitOfProtection": "record_id",
   "identityDomains": [
@@ -605,7 +606,8 @@
         "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
       },
       "scopes": [
-        "Order"
+        "Order",
+        "Customer"
       ],
       "allowedFields": [
         "public_channel",

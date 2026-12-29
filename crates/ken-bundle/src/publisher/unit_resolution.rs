@@ -121,12 +121,27 @@ pub enum UnitResolutionError {
     Canon(#[from] CanonError),
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawProtectionUnitSpec {
+    domain: String,
+    key_fields: Vec<String>,
+}
+
 /// Ordered protection-unit specification matching `ken.evidence-catalog/v1` `privacyUnit`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(try_from = "RawProtectionUnitSpec", rename_all = "camelCase")]
 pub struct ProtectionUnitSpec {
     domain: String,
     key_fields: Vec<String>,
+}
+
+impl TryFrom<RawProtectionUnitSpec> for ProtectionUnitSpec {
+    type Error = UnitResolutionError;
+
+    fn try_from(raw: RawProtectionUnitSpec) -> Result<Self, Self::Error> {
+        Self::new(raw.domain, raw.key_fields)
+    }
 }
 
 impl ProtectionUnitSpec {
@@ -886,6 +901,10 @@ fn validate_request_config(request: &CellResolutionRequest) -> Result<(), UnitRe
             found: request.min_distinct_units,
         });
     }
+    let _ = ProtectionUnitSpec::new(
+        request.unit_spec.domain(),
+        request.unit_spec.key_fields().to_vec(),
+    )?;
     let _ = ExactContributionBounds::new(
         request.bounds.min_minor_units(),
         request.bounds.max_minor_units(),
@@ -1343,4 +1362,41 @@ fn compute_contribution_map_digest(
         "entries": entries,
     });
     Ok(domain_digest_hex(CONTRIBUTION_MAP_DOMAIN, &payload)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_request_config_revalidates_unit_spec_invariants() {
+        let bounds_res = ExactContributionBounds::new(0, 50);
+        assert!(bounds_res.is_ok());
+        if let Ok(bounds) = bounds_res {
+            let bad_request = CellResolutionRequest {
+                cell_id: "cell.f7.unit".to_owned(),
+                cut_digest: "a".repeat(64),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: ProtectionUnitSpec {
+                    domain: "domain.buyer".to_owned(),
+                    key_fields: vec!["buyer_id".to_owned(), "buyer_id".to_owned()],
+                },
+                min_distinct_units: 2,
+                bounds,
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: AnalysisLimits {
+                    max_units: 100,
+                    max_cells: 16,
+                    max_bytes: 65_536,
+                    max_work_steps: 1_000,
+                },
+                records: Vec::new(),
+            };
+            assert!(matches!(
+                resolve_cell_contributions(&bad_request),
+                Err(UnitResolutionError::InvalidUnitSpec { .. })
+            ));
+        }
+    }
 }

@@ -3476,3 +3476,855 @@ fn cr07_cr08_token_domain_preserved_alongside_same_domain_commitment_and_indexed
         dec.inventory().associations().keys().collect::<Vec<_>>()
     );
 }
+
+fn f1_multi_scope_authorizer(
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+    extra_deny: ReleaseGrant,
+) -> ReleaseAuthorizer {
+    let mut spec = base_policy.to_spec();
+    spec.grants.push(ReleaseGrant {
+        grant_id: "grant-multi-scope-worker-clinic".to_owned(),
+        effect: GrantEffect::Allow,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::FullDisclosure,
+        principals: BTreeSet::from(["analyst.linkage_lead".to_owned()]),
+        audience: "audience.hr-analytics".to_owned(),
+        purpose: "purpose.hr-review".to_owned(),
+        destination: "dest.hr-vault".to_owned(),
+        operations: BTreeSet::from(["export_bundle".to_owned()]),
+        catalog_pair: catalog_pair_binding(pair),
+        scopes: BTreeSet::from(["WorkerDepartment".to_owned(), "ClinicRoster".to_owned()]),
+        allowed_fields: BTreeSet::from([
+            "display_name".to_owned(),
+            "ClinicRoster.diagnosis_code".to_owned(),
+        ]),
+        allowed_relationships: BTreeSet::from(["clinic_diagnosis_cohort".to_owned()]),
+        allowed_output_shapes: BTreeSet::from(["bundle.portable/v1".to_owned()]),
+        allowed_templates: BTreeSet::from(["template.hr-table/v1".to_owned()]),
+        distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+    });
+    spec.grants.push(extra_deny);
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(spec).expect("valid policy"))
+        .expect("registers");
+    ReleaseAuthorizer::new(registry)
+}
+
+fn f1_clinic_deny_grant(
+    pair: &CheckedCatalogPair,
+    grant_id: &str,
+    fields: &[&str],
+    rels: &[&str],
+) -> ReleaseGrant {
+    ReleaseGrant {
+        grant_id: grant_id.to_owned(),
+        effect: GrantEffect::Deny,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::FullDisclosure,
+        principals: BTreeSet::from(["analyst.linkage_lead".to_owned()]),
+        audience: "audience.hr-analytics".to_owned(),
+        purpose: "purpose.hr-review".to_owned(),
+        destination: "dest.hr-vault".to_owned(),
+        operations: BTreeSet::from(["export_bundle".to_owned()]),
+        catalog_pair: catalog_pair_binding(pair),
+        scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+        allowed_fields: fields.iter().map(|s| (*s).to_owned()).collect(),
+        allowed_relationships: rels.iter().map(|s| (*s).to_owned()).collect(),
+        allowed_output_shapes: BTreeSet::new(),
+        allowed_templates: BTreeSet::new(),
+        distribution_conditions: BTreeSet::new(),
+    }
+}
+
+fn assert_explicit_grant_deny(
+    dec: &ken_bundle::publisher::DisclosureDecision,
+    expected_grant_id: &str,
+    context: &str,
+) {
+    assert_eq!(
+        dec.verdict(),
+        ReleaseVerdict::Deny,
+        "{context}: expected Deny, got deny={:?}, review={:?}",
+        dec.deny_reasons(),
+        dec.review_reasons()
+    );
+    assert!(
+        dec.deny_reasons().iter().any(|r| matches!(
+            r,
+            DisclosureReason::AuthorityReason(AuthReason::ExplicitGrantDeny { grant_id })
+                if grant_id == expected_grant_id
+        )),
+        "{context}: expected ExplicitGrantDeny({expected_grant_id}), got {:?}",
+        dec.deny_reasons()
+    );
+}
+
+fn assert_f1_unclassified_deny_prevails(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let unclass_cand = CandidateQuerySpec {
+        dataset_id: "ClinicF1Unclassified".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "notes.clinic_unclassified".to_owned(),
+            surface_kind: SurfaceKind::BranchNote,
+            source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "display_name")]),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::from([EvidenceRole::Unknown]),
+            association_label: Some("unclassified_clinic_note".to_owned()),
+            unclassified: true,
+        }],
+        stable_references: Vec::new(),
+    };
+    let unclass_auth = f1_multi_scope_authorizer(
+        pair,
+        base_policy,
+        f1_clinic_deny_grant(
+            pair,
+            "grant-deny-clinic-unclassified",
+            &[],
+            &["unclassified_clinic_note"],
+        ),
+    );
+    let unclass_req = hr_auth_request(
+        pair,
+        "analyst.linkage_lead",
+        "WorkerDepartment",
+        &["display_name"],
+        &[],
+    );
+    let dec_unclass = classifier
+        .evaluate(
+            pair,
+            &unclass_auth,
+            &unclass_req,
+            &unclass_cand,
+            &DisclosureContext::default(),
+        )
+        .expect("unclassified deny classifies");
+    assert_explicit_grant_deny(
+        &dec_unclass,
+        "grant-deny-clinic-unclassified",
+        "unclassified assoc deny",
+    );
+}
+
+/// Regression (F-1): A scoped `Deny` grant targeting a scanned relation with a bare field name,
+/// canonical `association_id`, or unclassified association label must never be bypassed by
+/// passing a different `req.scope` covered by a multi-scope `Allow` grant.
+#[test]
+fn f1_scoped_deny_grant_with_bare_field_or_association_id_cannot_be_bypassed_via_req_scope() {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+
+    let pred_cand = CandidateQuerySpec {
+        dataset_id: "ClinicF1ScopedDeny".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(QueryNode::Filter {
+                input: Box::new(scan_node("ClinicRoster")),
+                predicate: Expr::IsNull {
+                    input: Box::new(field_expr("diagnosis_code", SemanticType::String)),
+                    negated: true,
+                },
+            }),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let mut trusted_ctx = DisclosureContext::default();
+    trusted_ctx.trusted_association_labels.insert(
+        "assoc.predicate.ClinicRoster.display_name<-ClinicRoster.diagnosis_code".to_owned(),
+        "clinic_diagnosis_cohort".to_owned(),
+    );
+
+    let spoofed_scope_req = hr_auth_request(
+        &pair,
+        "analyst.linkage_lead",
+        "WorkerDepartment",
+        &["display_name"],
+        &["clinic_diagnosis_cohort"],
+    );
+
+    // 1. Bare field name ("diagnosis_code") in a Deny grant scoped to "ClinicRoster".
+    let bare_field_auth = f1_multi_scope_authorizer(
+        &pair,
+        &base_policy,
+        f1_clinic_deny_grant(
+            &pair,
+            "grant-deny-clinic-bare-diag",
+            &["diagnosis_code"],
+            &[],
+        ),
+    );
+    let dec_bare = classifier
+        .evaluate(
+            &pair,
+            &bare_field_auth,
+            &spoofed_scope_req,
+            &pred_cand,
+            &trusted_ctx,
+        )
+        .expect("bare field deny classifies");
+    assert_explicit_grant_deny(&dec_bare, "grant-deny-clinic-bare-diag", "bare field deny");
+
+    // 2. Canonical association_id in a Deny grant scoped to "ClinicRoster".
+    let assoc_id_auth = f1_multi_scope_authorizer(
+        &pair,
+        &base_policy,
+        f1_clinic_deny_grant(
+            &pair,
+            "grant-deny-clinic-assoc-id",
+            &[],
+            &["assoc.predicate.ClinicRoster.display_name<-ClinicRoster.diagnosis_code"],
+        ),
+    );
+    let dec_assoc = classifier
+        .evaluate(
+            &pair,
+            &assoc_id_auth,
+            &spoofed_scope_req,
+            &pred_cand,
+            &trusted_ctx,
+        )
+        .expect("canonical assoc_id deny classifies");
+    assert_explicit_grant_deny(
+        &dec_assoc,
+        "grant-deny-clinic-assoc-id",
+        "canonical assoc_id",
+    );
+
+    // 3. Unclassified association label in a Deny grant scoped to "ClinicRoster" prevails over Review.
+    assert_f1_unclassified_deny_prevails(classifier, &pair, &base_policy);
+}
+
+fn assert_f2_hidden_join_scope(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let mut no_customer_spec = base_policy.to_spec();
+    no_customer_spec.permitted_cut_scopes.remove("Customer");
+    for grant in &mut no_customer_spec.grants {
+        grant.scopes.remove("Customer");
+    }
+    let mut no_cust_reg = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    no_cust_reg
+        .register_policy(ReleasePolicy::from_spec(no_customer_spec).expect("valid policy"))
+        .expect("registers");
+    let no_cust_auth = ReleaseAuthorizer::new(no_cust_reg);
+
+    let join_cand = CandidateQuerySpec {
+        dataset_id: "F2HiddenJoinUnscoped".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("Order")),
+            fields: vec![projected("channel", "public_channel", SemanticType::String)],
+        }),
+        hidden_joins: vec![HiddenJoinDependency {
+            relationship_name: Some("purchase".to_owned()),
+            left_key: vec![SourceFieldRef::new("Order", "buyer")],
+            right_key: vec![SourceFieldRef::new("Customer", "id")],
+            target_relation: "Customer".to_owned(),
+            presence_only: true,
+        }],
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    let order_req = order_auth_request(
+        pair,
+        "analyst.linkage_lead",
+        ReleaseMode::FullDisclosure,
+        &["purchase"],
+    );
+    let join_dec = classifier
+        .evaluate(
+            pair,
+            &no_cust_auth,
+            &order_req,
+            &join_cand,
+            &DisclosureContext::default(),
+        )
+        .expect("hidden join classifies");
+    assert_eq!(join_dec.verdict(), ReleaseVerdict::Deny);
+    assert!(
+        join_dec.deny_reasons().iter().any(|r| matches!(
+            r,
+            DisclosureReason::AuthorityReason(AuthReason::ScopeNotPermitted { scope })
+                if scope == "Customer"
+        )),
+        "expected ScopeNotPermitted(Customer), got {:?}",
+        join_dec.deny_reasons()
+    );
+}
+
+fn assert_f2_extra_surface_deny_grant(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let mut surface_spec = base_policy.to_spec();
+    surface_spec
+        .permitted_cut_scopes
+        .insert("Customer".to_owned());
+    for grant in &mut surface_spec.grants {
+        if grant.grant_id == "grant-clinic-full-no-pred" {
+            grant.allowed_fields.insert("Customer.id".to_owned());
+        }
+    }
+    surface_spec.grants.push(ReleaseGrant {
+        grant_id: "grant-deny-customer-id".to_owned(),
+        effect: GrantEffect::Deny,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::FullDisclosure,
+        principals: BTreeSet::from(["analyst.alice".to_owned()]),
+        audience: "audience.hr-analytics".to_owned(),
+        purpose: "purpose.hr-review".to_owned(),
+        destination: "dest.hr-vault".to_owned(),
+        operations: BTreeSet::from(["export_bundle".to_owned()]),
+        catalog_pair: catalog_pair_binding(pair),
+        scopes: BTreeSet::from(["Customer".to_owned()]),
+        allowed_fields: BTreeSet::from(["id".to_owned()]),
+        allowed_relationships: BTreeSet::new(),
+        allowed_output_shapes: BTreeSet::new(),
+        allowed_templates: BTreeSet::new(),
+        distribution_conditions: BTreeSet::new(),
+    });
+    let mut surf_reg = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    surf_reg
+        .register_policy(ReleasePolicy::from_spec(surface_spec).expect("valid policy"))
+        .expect("registers");
+    let surf_auth = ReleaseAuthorizer::new(surf_reg);
+
+    let surface_cand = CandidateQuerySpec {
+        dataset_id: "F2ExtraSurfaceCustomer".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "explanations.customer_ref".to_owned(),
+            surface_kind: SurfaceKind::Explanation,
+            source_fields: BTreeSet::from([SourceFieldRef::new("Customer", "id")]),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::new(),
+            association_label: None,
+            unclassified: false,
+        }],
+        stable_references: Vec::new(),
+    };
+    let alice_clinic_req = hr_auth_request(
+        pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name"],
+        &[],
+    );
+    let surf_dec = classifier
+        .evaluate(
+            pair,
+            &surf_auth,
+            &alice_clinic_req,
+            &surface_cand,
+            &DisclosureContext::default(),
+        )
+        .expect("surface classifies");
+    assert_explicit_grant_deny(&surf_dec, "grant-deny-customer-id", "extra_surface deny");
+}
+
+fn assert_f2_stable_ref_scopes(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let sref_assoc = "assoc.stable_ref.row_hash.cust.hash/v1.F2StableRefCustomer";
+    let mut sref_spec = base_policy.to_spec();
+    sref_spec.permitted_cut_scopes.remove("Customer");
+    sref_spec
+        .exportable_relationships
+        .insert(sref_assoc.to_owned());
+    for grant in &mut sref_spec.grants {
+        grant.scopes.remove("Customer");
+        if grant.grant_id == "grant-clinic-full-no-pred" {
+            grant.allowed_fields.insert("Customer.id".to_owned());
+            grant.allowed_relationships.insert(sref_assoc.to_owned());
+        }
+    }
+    let mut sref_reg = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    sref_reg
+        .register_policy(ReleasePolicy::from_spec(sref_spec).expect("valid policy"))
+        .expect("registers");
+    let sref_auth = ReleaseAuthorizer::new(sref_reg);
+    let alice_clinic_req = hr_auth_request(
+        pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name"],
+        &[],
+    );
+
+    let cust_hash = StableReference {
+        kind: StableReferenceKind::RowHash,
+        domain: "cust.hash/v1".to_owned(),
+        label: "customer_hash".to_owned(),
+        value_fingerprint: None,
+        source_fields: BTreeSet::from([SourceFieldRef::new("Customer", "id")]),
+    };
+    let sref_cand = CandidateQuerySpec {
+        dataset_id: "F2StableRefCustomer".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: vec![cust_hash.clone()],
+    };
+    let surface_sref_cand = CandidateQuerySpec {
+        dataset_id: "F2SurfaceStableRefCustomer".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "lineage.surface_cust_hash".to_owned(),
+            surface_kind: SurfaceKind::LineageCommitment,
+            source_fields: BTreeSet::new(),
+            stable_references: BTreeSet::from([cust_hash]),
+            explicit_roles: BTreeSet::new(),
+            association_label: None,
+            unclassified: false,
+        }],
+        stable_references: Vec::new(),
+    };
+
+    for (label, cand) in [
+        ("top_level_stable_ref", &sref_cand),
+        ("surface_stable_ref", &surface_sref_cand),
+    ] {
+        let dec = classifier
+            .evaluate(
+                pair,
+                &sref_auth,
+                &alice_clinic_req,
+                cand,
+                &DisclosureContext::default(),
+            )
+            .expect("stable ref classifies");
+        assert_eq!(dec.verdict(), ReleaseVerdict::Deny, "{label} must Deny");
+        assert!(
+            dec.deny_reasons().iter().any(|r| matches!(
+                r,
+                DisclosureReason::AuthorityReason(AuthReason::ScopeNotPermitted { scope })
+                    if scope == "Customer"
+            )),
+            "{label}: expected ScopeNotPermitted(Customer), got {:?}",
+            dec.deny_reasons()
+        );
+    }
+}
+
+/// Regression (F-2): Non-scan relations referenced in `hidden_joins`, `extra_surfaces`, and
+/// `stable_references` must be enforced against `permitted_cut_scopes`, Allow grant `scopes`,
+/// and scoped `Deny` grants.
+#[test]
+fn f2_hidden_join_extra_surface_and_stable_ref_relations_enforced_against_cut_scopes_and_deny_grants()
+ {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    assert_f2_hidden_join_scope(classifier, &pair, &base_policy);
+    assert_f2_extra_surface_deny_grant(classifier, &pair, &base_policy);
+    assert_f2_stable_ref_scopes(classifier, &pair, &base_policy);
+}
+
+fn f3_commit_candidate(
+    dataset_id: &str,
+    field: &str,
+    refs: Vec<StableReference>,
+) -> CandidateQuerySpec {
+    CandidateQuerySpec {
+        dataset_id: dataset_id.to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(field, field, SemanticType::String)],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: refs,
+    }
+}
+
+fn shared_commitment_ids(dec: &ken_bundle::publisher::DisclosureDecision) -> BTreeSet<&str> {
+    dec.inventory()
+        .associations()
+        .values()
+        .filter(|a| a.kind == AssociationKind::SharedCommitmentLinkage)
+        .map(|a| a.association_id.as_str())
+        .collect()
+}
+
+fn assert_f3_cross_kind_commitments(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    authorizer: &ReleaseAuthorizer,
+) {
+    let empty_ctx = DisclosureContext::default();
+    let cand_left = f3_commit_candidate(
+        "F3LeftCommit",
+        "display_name",
+        vec![
+            StableReference {
+                kind: StableReferenceKind::SourceDigest,
+                domain: "lineage.cut/v1".to_owned(),
+                label: "cut_digest_a".to_owned(),
+                value_fingerprint: Some("fp-cut-99".to_owned()),
+                source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "record_id")]),
+            },
+            StableReference {
+                kind: StableReferenceKind::RowHash,
+                domain: "dom.alpha/v1".to_owned(),
+                label: "row_digest_a".to_owned(),
+                value_fingerprint: Some("fp-cross-dom-77".to_owned()),
+                source_fields: BTreeSet::from([SourceFieldRef::new(
+                    "ClinicRoster",
+                    "display_name",
+                )]),
+            },
+        ],
+    );
+    let cand_right = f3_commit_candidate(
+        "F3RightCommit",
+        "public_ward",
+        vec![
+            StableReference {
+                kind: StableReferenceKind::ParentReference,
+                domain: "lineage.cut/v1".to_owned(),
+                label: "parent_ref_b".to_owned(),
+                value_fingerprint: Some("fp-cut-99".to_owned()),
+                source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "record_id")]),
+            },
+            StableReference {
+                kind: StableReferenceKind::SourceDigest,
+                domain: "dom.beta/v1".to_owned(),
+                label: "src_digest_b".to_owned(),
+                value_fingerprint: Some("fp-cross-dom-77".to_owned()),
+                source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "public_ward")]),
+            },
+        ],
+    );
+    let pub_req = clinic_public_auth_request(pair, &["display_name", "public_ward"]);
+    let dec_lr = classifier
+        .evaluate_multi_dataset(
+            pair,
+            authorizer,
+            &pub_req,
+            "pkg-f3-cross-kind",
+            &[cand_left.clone(), cand_right.clone()],
+            &empty_ctx,
+        )
+        .expect("lr classifies");
+    let dec_rl = classifier
+        .evaluate_multi_dataset(
+            pair,
+            authorizer,
+            &pub_req,
+            "pkg-f3-cross-kind",
+            &[cand_right, cand_left],
+            &empty_ctx,
+        )
+        .expect("rl classifies");
+
+    assert_eq!(dec_lr.verdict(), ReleaseVerdict::Deny);
+    let ids_lr = shared_commitment_ids(&dec_lr);
+    assert_eq!(ids_lr, shared_commitment_ids(&dec_rl));
+    assert!(
+        ids_lr
+            .iter()
+            .any(|id| id.contains("parent_reference<->source_digest") && id.contains("fp-cut-99")),
+        "SourceDigest <-> ParentReference linkage must be detected: {ids_lr:?}"
+    );
+    assert!(
+        ids_lr
+            .iter()
+            .any(|id| id.contains("row_hash<->source_digest") && id.contains("fp-cross-dom-77")),
+        "RowHash <-> SourceDigest fingerprint linkage must be detected: {ids_lr:?}"
+    );
+    assert!(
+        !dec_lr
+            .inventory()
+            .associations()
+            .values()
+            .any(|a| a.kind == AssociationKind::SharedTokenLinkage),
+        "pure commitment pair must not emit SharedTokenLinkage"
+    );
+}
+
+fn assert_f3_mixed_hidden_domain_with_commitment(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    authorizer: &ReleaseAuthorizer,
+) {
+    let empty_ctx = DisclosureContext::default();
+    let pub_req = clinic_public_auth_request(pair, &["display_name", "public_ward"]);
+    let cand_hidden_plus_hash = CandidateQuerySpec {
+        dataset_id: "F3BadgeHiddenPlusHash".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(QueryNode::Filter {
+                input: Box::new(scan_node("BadgeDirectory")),
+                predicate: Expr::IsNull {
+                    input: Box::new(field_expr("badge_alias", SemanticType::String)),
+                    negated: true,
+                },
+            }),
+            fields: vec![projected("team_label", "team_label", SemanticType::String)],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: vec![StableReference {
+            kind: StableReferenceKind::RowHash,
+            domain: "hr.badge/v1".to_owned(),
+            label: "badge_hash_a".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::from([SourceFieldRef::new("BadgeDirectory", "badge_alias")]),
+        }],
+    };
+    let cand_pure_hash = CandidateQuerySpec {
+        dataset_id: "F3ClinicPureHash".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: Vec::new(),
+        stable_references: vec![StableReference {
+            kind: StableReferenceKind::RowHash,
+            domain: "hr.badge/v1".to_owned(),
+            label: "badge_hash_b".to_owned(),
+            value_fingerprint: None,
+            source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "display_name")]),
+        }],
+    };
+
+    let inv_mixed = classifier
+        .classify_candidate(pair, &cand_hidden_plus_hash, &empty_ctx)
+        .expect("mixed classifies");
+    let inv_pure = classifier
+        .classify_candidate(pair, &cand_pure_hash, &empty_ctx)
+        .expect("pure classifies");
+    let has_badge_token_linkage = |inv: &ken_bundle::publisher::DisclosureInventory| {
+        inv.associations().values().any(|a| {
+            a.kind == AssociationKind::SharedTokenLinkage
+                && a.identity_domains.contains("hr.badge/v1")
+        })
+    };
+
+    let batch_mixed = classifier
+        .evaluate_multi_dataset(
+            pair,
+            authorizer,
+            &pub_req,
+            "pkg-f3-mixed",
+            &[cand_hidden_plus_hash.clone(), cand_pure_hash.clone()],
+            &empty_ctx,
+        )
+        .expect("batch mixed classifies");
+    assert!(has_badge_token_linkage(batch_mixed.inventory()));
+
+    let cross_a = classifier
+        .evaluate(
+            pair,
+            authorizer,
+            &pub_req,
+            &cand_hidden_plus_hash,
+            &DisclosureContext {
+                prior_releases: vec![PriorReleaseSummary::from_inventory("rel-pure", &inv_pure)],
+                ..DisclosureContext::default()
+            },
+        )
+        .expect("cross_a classifies");
+    assert!(has_badge_token_linkage(cross_a.inventory()));
+
+    let cross_b = classifier
+        .evaluate(
+            pair,
+            authorizer,
+            &pub_req,
+            &cand_pure_hash,
+            &DisclosureContext {
+                prior_releases: vec![PriorReleaseSummary::from_inventory("rel-mixed", &inv_mixed)],
+                ..DisclosureContext::default()
+            },
+        )
+        .expect("cross_b classifies");
+    assert!(has_badge_token_linkage(cross_b.inventory()));
+}
+
+/// Regression (F-3): Cross-kind commitment linkage (`SourceDigest` <-> `ParentReference` /
+/// `RowHash`) must be detected symmetrically, and a domain exposed via non-commitment entries
+/// alongside a commitment `RowHash` must not be suppressed as a `pure_commitment_pair`.
+#[test]
+fn f3_cross_kind_commitments_and_mixed_hidden_domain_with_commitment_detected() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    assert_f3_cross_kind_commitments(classifier, &pair, &authorizer);
+    assert_f3_mixed_hidden_domain_with_commitment(classifier, &pair, &authorizer);
+}
+
+fn f5_join_candidate(dataset_id: &str, left_field: SourceFieldRef) -> CandidateQuerySpec {
+    CandidateQuerySpec {
+        dataset_id: dataset_id.to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(QueryNode::Filter {
+                input: Box::new(scan_node("ClinicRoster")),
+                predicate: eq_string("diagnosis_code", "D42"),
+            }),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: vec![HiddenJoinDependency {
+            relationship_name: Some("purchase".to_owned()),
+            left_key: vec![left_field],
+            right_key: vec![SourceFieldRef::new("Customer", "id")],
+            target_relation: "Customer".to_owned(),
+            presence_only: true,
+        }],
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    }
+}
+
+fn assert_f5_merged_associations(label: &str, dec: &ken_bundle::publisher::DisclosureDecision) {
+    let join = dec
+        .inventory()
+        .associations()
+        .get("assoc.join.purchase")
+        .expect("merged assoc.join.purchase present");
+    assert!(
+        join.unclassified,
+        "{label}: must preserve unclassified=true"
+    );
+    assert_eq!(join.effective_classification, FieldClassification::Unknown);
+    assert!(join.roles.contains(&EvidenceRole::Unknown));
+    assert!(
+        join.source_fields
+            .contains(&SourceFieldRef::new("ClinicRoster", "mystery_flag"))
+    );
+    assert!(
+        join.source_fields
+            .contains(&SourceFieldRef::new("Order", "buyer"))
+    );
+    assert_eq!(
+        join.linked_datasets,
+        BTreeSet::from([
+            "Customer".to_owned(),
+            "F5DatasetCleanJoin".to_owned(),
+            "F5DatasetUnknownJoin".to_owned(),
+        ])
+    );
+
+    let expected_pair = BTreeSet::from([
+        "F5DatasetCleanJoin".to_owned(),
+        "F5DatasetUnknownJoin".to_owned(),
+    ]);
+    let pred = dec
+        .inventory()
+        .associations()
+        .get("assoc.predicate.ClinicRoster.display_name<-ClinicRoster.diagnosis_code")
+        .expect("merged predicate assoc present");
+    assert_eq!(pred.linked_datasets, expected_pair);
+    let lit = dec
+        .inventory()
+        .associations()
+        .get("assoc.query_literal.ClinicRoster.diagnosis_code")
+        .expect("merged query_literal assoc present");
+    assert_eq!(lit.linked_datasets, expected_pair);
+}
+
+/// Regression (F-5): Colliding `AssociationRecord` IDs across multi-dataset batches must merge
+/// commutatively without overwriting `unclassified`, `effective_classification`, `roles`,
+/// `source_fields`, or `linked_datasets`.
+#[test]
+fn f5_colliding_association_records_merge_without_dropping_unclassified_or_datasets() {
+    let (pair, _policy, authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    let empty_ctx = DisclosureContext::default();
+
+    let ds_unknown = f5_join_candidate(
+        "F5DatasetUnknownJoin",
+        SourceFieldRef::new("ClinicRoster", "mystery_flag"),
+    );
+    let ds_clean = f5_join_candidate("F5DatasetCleanJoin", SourceFieldRef::new("Order", "buyer"));
+    let req = hr_auth_request(
+        &pair,
+        "analyst.linkage_lead",
+        "ClinicRoster",
+        &["display_name"],
+        &["purchase"],
+    );
+
+    let dec_ab = classifier
+        .evaluate_multi_dataset(
+            &pair,
+            &authorizer,
+            &req,
+            "pkg-f5-merge",
+            &[ds_unknown.clone(), ds_clean.clone()],
+            &empty_ctx,
+        )
+        .expect("ab classifies");
+    let dec_ba = classifier
+        .evaluate_multi_dataset(
+            &pair,
+            &authorizer,
+            &req,
+            "pkg-f5-merge",
+            &[ds_clean, ds_unknown],
+            &empty_ctx,
+        )
+        .expect("ba classifies");
+
+    assert_f5_merged_associations("ab", &dec_ab);
+    assert_f5_merged_associations("ba", &dec_ba);
+    assert_eq!(
+        dec_ab.inventory().associations(),
+        dec_ba.inventory().associations(),
+        "merged associations must be order-invariant"
+    );
+}
