@@ -174,6 +174,10 @@ mod ken_f05_contract {
                 provider_kind: "parley-vous".to_owned(),
                 namespace: "flyingrobots/ken".to_owned(),
                 native_cut_digest: CUT_DIGEST.to_owned(),
+                layer: Layer::Silver,
+                relation: "gh_profile_repo_daily".to_owned(),
+                claim_kind: CompletenessKind::CompleteRange,
+                domain: two_day_domain(),
                 verified_prefix_digests: vec![
                     PREFIX_1_DIGEST.to_owned(),
                     PREFIX_2_DIGEST.to_owned(),
@@ -1589,6 +1593,593 @@ mod ken_f05_contract {
                 &verifier,
             );
             assert_eq!(fresh_out.status(), CoverageDecisionStatus::Established);
+        }
+
+        /// Regression (BS-6): Per RFC 10 §2, `ContentRef::ExternalUnresolved` can never
+        /// supply an offline witness — must refuse to establish for BOTH `Reconstructed`
+        /// (`Rejected`) AND `Attested` (never `Established`).
+        #[test]
+        fn bs6_external_unresolved_segment_never_establishes_offline_for_reconstructed_or_attested()
+        {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = build_offline_verifier();
+            let expected = build_expected_binding();
+
+            // 1. Reconstructed witness backed by ExternalUnresolved segment -> Rejected.
+            let (rec_witness, rec_proof) = build_reconstructed_witness(&snapshot_digest);
+            let mut rec_manifest =
+                build_manifest_for_witness(&rec_witness, EstablishmentKind::Reconstructed);
+            rec_manifest.segments[0].content_ref = ContentRef::ExternalUnresolved {
+                uri: "s3://synthetic-bucket/external/segment-day1.parquet".to_owned(),
+            };
+            let rec_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &rec_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &rec_witness,
+                        expected: &expected,
+                        proof: &rec_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(rec_out.status(), CoverageDecisionStatus::Rejected);
+            assert!(rec_out.as_established().is_none());
+
+            // 2. Validly signed Attested witness backed by ExternalUnresolved segment -> never Established.
+            let (att_witness, att_proof) = build_attested_witness(&snapshot_digest);
+            let mut att_manifest =
+                build_manifest_for_witness(&att_witness, EstablishmentKind::Attested);
+            att_manifest.segments[0].content_ref = ContentRef::ExternalUnresolved {
+                uri: "s3://synthetic-bucket/external/segment-day1.parquet".to_owned(),
+            };
+            let att_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &att_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &att_witness,
+                        expected: &expected,
+                        proof: &att_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_ne!(
+                att_out.status(),
+                CoverageDecisionStatus::Established,
+                "ExternalUnresolved segment must never establish offline even for Attested witness: {att_out:?}"
+            );
+            assert_eq!(att_out.status(), CoverageDecisionStatus::RequiresEvidence);
+            assert!(att_out.as_established().is_none());
+
+            // 3. Invalid Attested witness + ExternalUnresolved -> Rejected still wins over RequiresEvidence.
+            let mut bad_proof = att_proof;
+            if let WitnessProof::Attestation(ref mut att) = bad_proof {
+                att.signature = "0".repeat(64);
+            }
+            let invalid_att_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &att_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &att_witness,
+                        expected: &expected,
+                        proof: &bad_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(invalid_att_out.status(), CoverageDecisionStatus::Rejected);
+        }
+
+        /// Regression (BLIND-5): An `Unestablished` manifest claim must STILL validate the
+        /// supplied witness so known-invalid witnesses (`Failed`, tampered digest, revoked
+        /// authority, embedded key) return `Rejected` instead of downgrading to `RequiresEvidence`.
+        #[test]
+        fn blind5_unestablished_manifest_claim_still_rejects_invalid_witness() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = build_offline_verifier();
+            let expected = build_expected_binding();
+
+            let (mut failed_witness, proof) = build_attested_witness(&snapshot_digest);
+            let mut unestablished_manifest =
+                build_manifest_for_witness(&failed_witness, EstablishmentKind::Attested);
+            unestablished_manifest.coverage_claims[0].establishment_kind =
+                EstablishmentKind::Unestablished;
+            unestablished_manifest.coverage_claims[0].witness_digest = None;
+
+            // 1. Tampered witness self-digest + Unestablished claim -> Rejected (not RequiresEvidence).
+            failed_witness.witness_digest = Some("0".repeat(64));
+            let tampered_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &unestablished_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &failed_witness,
+                        expected: &expected,
+                        proof: &proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(
+                tampered_out.status(),
+                CoverageDecisionStatus::Rejected,
+                "tampered witness under Unestablished manifest claim must be Rejected: {tampered_out:?}"
+            );
+
+            // 2. Embedded self-authorized key + Unestablished claim -> Rejected.
+            let (clean_witness, mut embedded_proof) = build_attested_witness(&snapshot_digest);
+            if let WitnessProof::Attestation(ref mut att) = embedded_proof {
+                att.embedded_key_material = Some(ACTIVE_ATTESTER_SECRET_HEX.to_owned());
+            }
+            let embedded_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &unestablished_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &clean_witness,
+                        expected: &expected,
+                        proof: &embedded_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(
+                embedded_out.status(),
+                CoverageDecisionStatus::Rejected,
+                "embedded key under Unestablished manifest claim must be Rejected: {embedded_out:?}"
+            );
+            assert!(matches!(
+                embedded_out,
+                WitnessVerificationOutcome::Rejected { ref reasons }
+                    if reasons.contains(&WitnessRejectionReason::SelfAuthorizedKeyForbidden)
+            ));
+        }
+
+        /// Regression (CR-12): An `Unestablished` manifest claim carrying a mismatched
+        /// `witness_digest` must return `Rejected`, not `RequiresEvidence`.
+        #[test]
+        fn cr12_unestablished_claim_with_mismatched_witness_digest_is_rejected() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = build_offline_verifier();
+            let expected = build_expected_binding();
+            let (witness, proof) = build_attested_witness(&snapshot_digest);
+            let mut manifest = build_manifest_for_witness(&witness, EstablishmentKind::Attested);
+            manifest.coverage_claims[0].establishment_kind = EstablishmentKind::Unestablished;
+            manifest.coverage_claims[0].witness_digest = Some("f".repeat(64));
+
+            let out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &witness,
+                        expected: &expected,
+                        proof: &proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        }
+
+        /// Regression (CR-13): Equality-only temporal domains must still bind
+        /// `expected.temporal_axis.field_id`; changing only `field_id` must NOT establish.
+        #[test]
+        fn cr13_equality_only_domain_enforces_temporal_axis_field_binding() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = build_offline_verifier();
+            let eq_domain = PopulationDomain {
+                unrestricted: false,
+                equalities: vec![FieldEquality {
+                    field_id: "day".to_owned(),
+                    value: CanonicalValue::String("2026-01-01".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+            };
+            let (mut witness, _) = build_attested_witness(&snapshot_digest);
+            witness.domain = eq_domain.clone();
+            rehash_witness(&mut witness);
+            let proof = WitnessProof::Attestation(
+                OfflineTrustVerifier::sign_attestation(
+                    &witness,
+                    &snapshot_digest,
+                    AUDIENCE_INTERNAL,
+                    ACTIVE_ATTESTER_KEY_ID,
+                    KEN_HMAC_SHA256_ALG,
+                    ACTIVE_ATTESTER_SECRET_HEX,
+                )
+                .unwrap(),
+            );
+            let mut expected = build_expected_binding();
+            expected.domain = Some(eq_domain);
+            expected.temporal_axis = Some(TemporalAxis {
+                field_id: "delivery_day".to_owned(),
+                temporal_role: TemporalRole::EventTime,
+            });
+            let out = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &witness,
+                    expected: &expected,
+                    proof: &proof,
+                    trust_snapshot: &snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &verifier,
+            );
+            assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+            assert!(out.as_established().is_none());
+        }
+
+        /// Regression (CR-14, CR-15, CR-16):
+        /// - CR-15: Malformed reconstruction proof (`verified_prefix_digests = []`) returns
+        ///   `Rejected` even when the inventory is absent offline (not `RequiresEvidence`).
+        /// - CR-16: Narrow registered 2-day domain must NOT establish a forged wider 3-day witness.
+        #[test]
+        fn cr15_cr16_reconstruction_proof_structure_and_domain_binding() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let expected = build_expected_binding();
+            let (witness, _) = build_reconstructed_witness(&snapshot_digest);
+
+            // CR-15: Empty verifier (absent inventory) + empty verified_prefix_digests -> Rejected.
+            let empty_verifier = OfflineTrustVerifier::new();
+            let malformed_proof = WitnessProof::LocalReconstruction(ReconstructionProof {
+                authoritative_inventory_digest: INVENTORY_DIGEST.to_owned(),
+                verified_prefix_digests: Vec::new(),
+                resolved_segment_digests: vec![
+                    SEG_DAY1_DIGEST.to_owned(),
+                    SEG_DAY2_DIGEST.to_owned(),
+                ],
+                bound_audience: AUDIENCE_INTERNAL.to_owned(),
+                reconstruction_receipt_digest: "a".repeat(64),
+            });
+            let cr15_out = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &witness,
+                    expected: &expected,
+                    proof: &malformed_proof,
+                    trust_snapshot: &snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &empty_verifier,
+            );
+            assert_eq!(
+                cr15_out.status(),
+                CoverageDecisionStatus::Rejected,
+                "malformed reconstruction proof must be Rejected even without inventory: {cr15_out:?}"
+            );
+
+            // CR-16: Registered 2-day inventory must NOT establish a forged 3-day witness.
+            let verifier = build_offline_verifier();
+            let mut wider_domain = two_day_domain();
+            wider_domain.intervals[0].upper_exclusive =
+                Some(CanonicalValue::String("2026-01-04".to_owned()));
+            let mut wider_witness = witness;
+            wider_witness.domain = wider_domain.clone();
+            rehash_witness(&mut wider_witness);
+            let wider_proof = WitnessProof::LocalReconstruction(
+                OfflineTrustVerifier::build_reconstruction_proof(
+                    &wider_witness,
+                    &snapshot_digest,
+                    AUDIENCE_INTERNAL,
+                    INVENTORY_DIGEST,
+                    &[PREFIX_1_DIGEST.to_owned(), PREFIX_2_DIGEST.to_owned()],
+                    &[SEG_DAY1_DIGEST.to_owned(), SEG_DAY2_DIGEST.to_owned()],
+                )
+                .unwrap(),
+            );
+            let mut wider_expected = expected;
+            wider_expected.domain = Some(wider_domain);
+            let cr16_out = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &wider_witness,
+                    expected: &wider_expected,
+                    proof: &wider_proof,
+                    trust_snapshot: &snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &verifier,
+            );
+            assert_eq!(
+                cr16_out.status(),
+                CoverageDecisionStatus::Rejected,
+                "narrow 2-day registered reconstruction must not establish 3-day witness: {cr16_out:?}"
+            );
+        }
+
+        #[test]
+        fn cr14_multi_segment_registration_under_same_cut_preserves_both() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+
+            // CR-14: Registering a second segment under the SAME cut must NOT overwrite the first.
+            let mut multi_verifier = build_offline_verifier();
+            let day1_only_domain = PopulationDomain {
+                unrestricted: false,
+                equalities: vec![FieldEquality {
+                    field_id: "repo".to_owned(),
+                    value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![FieldInterval {
+                    field_id: "day".to_owned(),
+                    lower_inclusive: Some(CanonicalValue::String("2026-01-01".to_owned())),
+                    upper_exclusive: Some(CanonicalValue::String("2026-01-02".to_owned())),
+                }],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+            };
+            multi_verifier
+                .register_inventory(AuthoritativeInventoryRecord {
+                    inventory_digest: INVENTORY_DIGEST.to_owned(),
+                    provider_kind: "parley-vous".to_owned(),
+                    namespace: "flyingrobots/ken".to_owned(),
+                    native_cut_digest: CUT_DIGEST.to_owned(),
+                    layer: Layer::Silver,
+                    relation: "gh_profile_repo_daily".to_owned(),
+                    claim_kind: CompletenessKind::CompleteRange,
+                    domain: day1_only_domain.clone(),
+                    verified_prefix_digests: vec![
+                        PREFIX_1_DIGEST.to_owned(),
+                        PREFIX_2_DIGEST.to_owned(),
+                    ],
+                    resolved_segment_digests: vec![SEG_DAY1_DIGEST.to_owned()],
+                })
+                .expect("register second segment on same cut");
+
+            // Original 2-day witness still establishes after second registration!
+            let (orig_w, orig_p) = build_reconstructed_witness(&snapshot_digest);
+            let orig_out = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &orig_w,
+                    expected: &build_expected_binding(),
+                    proof: &orig_p,
+                    trust_snapshot: &snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &multi_verifier,
+            );
+            assert_eq!(
+                orig_out.status(),
+                CoverageDecisionStatus::Established,
+                "first registered segment on same cut must still establish: {orig_out:?}"
+            );
+
+            // Second day-1-only witness ALSO establishes!
+            let mut day1_w = orig_w;
+            day1_w.domain = day1_only_domain.clone();
+            day1_w.covered_content_digests = vec![SEG_DAY1_DIGEST.to_owned()];
+            rehash_witness(&mut day1_w);
+            let day1_p = WitnessProof::LocalReconstruction(
+                OfflineTrustVerifier::build_reconstruction_proof(
+                    &day1_w,
+                    &snapshot_digest,
+                    AUDIENCE_INTERNAL,
+                    INVENTORY_DIGEST,
+                    &[PREFIX_1_DIGEST.to_owned(), PREFIX_2_DIGEST.to_owned()],
+                    &[SEG_DAY1_DIGEST.to_owned()],
+                )
+                .unwrap(),
+            );
+            let mut day1_expected = build_expected_binding();
+            day1_expected.domain = Some(day1_only_domain);
+            day1_expected.covered_content_digests = vec![SEG_DAY1_DIGEST.to_owned()];
+            let day1_out = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &day1_w,
+                    expected: &day1_expected,
+                    proof: &day1_p,
+                    trust_snapshot: &snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &multi_verifier,
+            );
+            assert_eq!(
+                day1_out.status(),
+                CoverageDecisionStatus::Established,
+                "second registered segment on same cut must also establish: {day1_out:?}"
+            );
+        }
+
+        fn verify_unknown_issuer_case(
+            witness: &CoverageWitness,
+            proof: &WitnessProof,
+            expected: &ExpectedWitnessBinding,
+            snapshot: &TrustSnapshot,
+            verifier: &CountingVerifierSpy,
+        ) -> WitnessVerificationOutcome {
+            verify_coverage_witness(
+                &VerificationRequest {
+                    witness,
+                    expected,
+                    proof,
+                    trust_snapshot: snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                verifier,
+            )
+        }
+
+        fn assert_malformed_reconstruction_cases_rejected(
+            snapshot: &TrustSnapshot,
+            snapshot_digest: &str,
+            expected: &ExpectedWitnessBinding,
+            verifier: &CountingVerifierSpy,
+        ) {
+            let (mut witness, _) = build_reconstructed_witness(snapshot_digest);
+            UNKNOWN_ISSUER_ID.clone_into(&mut witness.authority_ref.issuer_id);
+            rehash_witness(&mut witness);
+            let valid = OfflineTrustVerifier::build_reconstruction_proof(
+                &witness,
+                snapshot_digest,
+                AUDIENCE_INTERNAL,
+                INVENTORY_DIGEST,
+                &[PREFIX_1_DIGEST.to_owned(), PREFIX_2_DIGEST.to_owned()],
+                &[SEG_DAY1_DIGEST.to_owned(), SEG_DAY2_DIGEST.to_owned()],
+            )
+            .expect("valid reconstruction proof");
+
+            let control = verify_unknown_issuer_case(
+                &witness,
+                &WitnessProof::LocalReconstruction(valid.clone()),
+                expected,
+                snapshot,
+                verifier,
+            );
+            assert_eq!(control.status(), CoverageDecisionStatus::RequiresEvidence);
+
+            let mut bad_inv = valid.clone();
+            "not-a-valid-sha256-digest".clone_into(&mut bad_inv.authoritative_inventory_digest);
+            let mut bad_segments = valid.clone();
+            bad_segments.resolved_segment_digests = vec![SEG_DAY1_DIGEST.to_owned()];
+            let mut empty_prefixes = valid.clone();
+            empty_prefixes.verified_prefix_digests.clear();
+            let mut bad_receipt = valid;
+            "SHORT".clone_into(&mut bad_receipt.reconstruction_receipt_digest);
+
+            for (label, malformed) in [
+                ("invalid authoritative_inventory_digest", bad_inv),
+                ("contradictory resolved_segment_digests", bad_segments),
+                ("empty verified_prefix_digests", empty_prefixes),
+                ("invalid reconstruction_receipt_digest", bad_receipt),
+            ] {
+                let out = verify_unknown_issuer_case(
+                    &witness,
+                    &WitnessProof::LocalReconstruction(malformed),
+                    expected,
+                    snapshot,
+                    verifier,
+                );
+                assert_eq!(
+                    out.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "{label} with unknown issuer must be Rejected: {out:?}"
+                );
+            }
+        }
+
+        fn assert_malformed_attestation_cases_rejected(
+            snapshot: &TrustSnapshot,
+            snapshot_digest: &str,
+            expected: &ExpectedWitnessBinding,
+            verifier: &CountingVerifierSpy,
+        ) {
+            let (mut witness, _) = build_attested_witness(snapshot_digest);
+            UNKNOWN_ISSUER_ID.clone_into(&mut witness.authority_ref.issuer_id);
+            rehash_witness(&mut witness);
+            let valid = OfflineTrustVerifier::sign_attestation(
+                &witness,
+                snapshot_digest,
+                AUDIENCE_INTERNAL,
+                OTHER_ISSUER_KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                OTHER_ISSUER_SECRET_HEX,
+            )
+            .expect("valid attestation proof");
+
+            let control = verify_unknown_issuer_case(
+                &witness,
+                &WitnessProof::Attestation(valid.clone()),
+                expected,
+                snapshot,
+                verifier,
+            );
+            assert_eq!(control.status(), CoverageDecisionStatus::RequiresEvidence);
+
+            let mut empty_key = valid.clone();
+            empty_key.key_id.clear();
+            let mut empty_alg = valid.clone();
+            "   ".clone_into(&mut empty_alg.algorithm);
+            let mut empty_sig = valid;
+            empty_sig.signature.clear();
+
+            for (label, malformed) in [
+                ("empty AttestationProof key_id", empty_key),
+                ("whitespace AttestationProof algorithm", empty_alg),
+                ("empty AttestationProof signature", empty_sig),
+            ] {
+                let out = verify_unknown_issuer_case(
+                    &witness,
+                    &WitnessProof::Attestation(malformed),
+                    expected,
+                    snapshot,
+                    verifier,
+                );
+                assert_eq!(
+                    out.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "{label} with unknown issuer must be Rejected: {out:?}"
+                );
+            }
+        }
+
+        /// Regression (F-8): Malformed/contradictory `ReconstructionProof` and empty
+        /// `AttestationProof` fields must ALWAYS yield `Rejected` even when `issuer_id`
+        /// is unknown (never downgrading to `RequiresEvidence(UnknownAuthority)`).
+        #[test]
+        fn f8_malformed_proof_with_unknown_issuer_returns_rejected_over_unknown_authority() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = CountingVerifierSpy::new(build_offline_verifier());
+            let expected = build_expected_binding();
+
+            assert_malformed_reconstruction_cases_rejected(
+                &snapshot,
+                &snapshot_digest,
+                &expected,
+                &verifier,
+            );
+            assert_malformed_attestation_cases_rejected(
+                &snapshot,
+                &snapshot_digest,
+                &expected,
+                &verifier,
+            );
+            assert_eq!(
+                verifier.total_calls(),
+                0,
+                "unknown-issuer structural validation must reject before invoking adapter"
+            );
         }
     }
 }

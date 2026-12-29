@@ -24,7 +24,8 @@ use crate::trust::snapshot::{
 use crate::trust::timestamp::{UtcTimestamp, ValidityWindow, WindowStatus};
 use crate::trust::verifier::{
     AdapterVerdict, AttestationContext, AttestationProof, EvidenceVerifier, ReconstructionContext,
-    ReconstructionProof, WitnessProof,
+    ReconstructionProof, WitnessProof, validate_attestation_proof_structure,
+    validate_reconstruction_proof_structure,
 };
 
 /// Complete expected binding that a [`CoverageWitness`] must match to establish coverage.
@@ -557,6 +558,14 @@ pub fn verify_coverage_witness(
     request: &VerificationRequest<'_>,
     verifier: &dyn EvidenceVerifier,
 ) -> WitnessVerificationOutcome {
+    verify_coverage_witness_inner(request, verifier, false)
+}
+
+fn verify_coverage_witness_inner(
+    request: &VerificationRequest<'_>,
+    verifier: &dyn EvidenceVerifier,
+    manifest_segment_axis_verified: bool,
+) -> WitnessVerificationOutcome {
     let prepared = match prepare_verification(request) {
         Ok(p) => p,
         Err(reason) => {
@@ -583,6 +592,7 @@ pub fn verify_coverage_witness(
         &prepared.canonical_witness,
         request.expected,
         request.limits,
+        manifest_segment_axis_verified,
         &mut rejections,
     );
     check_trust_snapshot_binding(
@@ -597,6 +607,7 @@ pub fn verify_coverage_witness(
         request.expected,
         request.proof,
         &prepared.snapshot,
+        request.limits,
         &mut rejections,
     );
 
@@ -725,6 +736,7 @@ pub fn verify_manifest_witness(
     };
 
     let mut rejections = Vec::new();
+    let mut gaps = Vec::new();
     let witness = request.witness_request.witness;
 
     if request.manifest.subject != witness.subject {
@@ -743,25 +755,41 @@ pub fn verify_manifest_witness(
         request.witness_request.expected,
         request.witness_request.limits,
         &mut rejections,
+        &mut gaps,
     );
 
     if claim.establishment_kind == EstablishmentKind::Unestablished {
-        if !rejections.is_empty() {
-            return WitnessVerificationOutcome::Rejected {
-                reasons: rejections,
-            };
+        gaps.push(WitnessGapReason::UnestablishedManifestClaim {
+            claim_id: claim.claim_id.clone(),
+        });
+        if claim.witness_digest.is_some() {
+            check_manifest_witness_digest(claim, witness, &mut rejections);
         }
-        return WitnessVerificationOutcome::RequiresEvidence {
-            reasons: vec![WitnessGapReason::UnestablishedManifestClaim {
-                claim_id: claim.claim_id.clone(),
-            }],
+    } else {
+        check_manifest_claim_binding(claim, witness, &mut rejections);
+    }
+
+    if !rejections.is_empty() {
+        return WitnessVerificationOutcome::Rejected {
+            reasons: rejections,
         };
     }
 
+    apply_manifest_gaps(
+        verify_coverage_witness_inner(&request.witness_request, verifier, true),
+        gaps,
+    )
+}
+
+fn check_manifest_claim_binding(
+    claim: &crate::evidence::CoverageClaim,
+    witness: &CoverageWitness,
+    rejections: &mut Vec<WitnessRejectionReason>,
+) {
     let expected_auth_kind = match claim.establishment_kind {
         EstablishmentKind::Reconstructed => AuthorityKind::Reconstructed,
         EstablishmentKind::Attested => AuthorityKind::Attested,
-        EstablishmentKind::Unestablished => unreachable_guard_handled_above(),
+        EstablishmentKind::Unestablished => return,
     };
     if witness.authority_ref.authority_kind != expected_auth_kind {
         rejections.push(WitnessRejectionReason::ManifestClaimMismatch {
@@ -769,7 +797,14 @@ pub fn verify_manifest_witness(
                 .to_owned(),
         });
     }
+    check_manifest_witness_digest(claim, witness, rejections);
+}
 
+fn check_manifest_witness_digest(
+    claim: &crate::evidence::CoverageClaim,
+    witness: &CoverageWitness,
+    rejections: &mut Vec<WitnessRejectionReason>,
+) {
     match witness_digest_hex(witness) {
         Ok(computed) => {
             if claim.witness_digest.as_deref() != Some(computed.as_str()) {
@@ -782,19 +817,28 @@ pub fn verify_manifest_witness(
             detail: err.to_string(),
         }),
     }
-
-    if !rejections.is_empty() {
-        return WitnessVerificationOutcome::Rejected {
-            reasons: rejections,
-        };
-    }
-
-    verify_coverage_witness(&request.witness_request, verifier)
 }
 
-const fn unreachable_guard_handled_above() -> AuthorityKind {
-    // Unestablished is handled above; returned value is never observed.
-    AuthorityKind::Attested
+fn apply_manifest_gaps(
+    outcome: WitnessVerificationOutcome,
+    gaps: Vec<WitnessGapReason>,
+) -> WitnessVerificationOutcome {
+    match outcome {
+        WitnessVerificationOutcome::Rejected { reasons } => {
+            WitnessVerificationOutcome::Rejected { reasons }
+        }
+        WitnessVerificationOutcome::RequiresEvidence { mut reasons } => {
+            reasons.extend(gaps);
+            WitnessVerificationOutcome::RequiresEvidence { reasons }
+        }
+        WitnessVerificationOutcome::Established(checked) => {
+            if gaps.is_empty() {
+                WitnessVerificationOutcome::Established(checked)
+            } else {
+                WitnessVerificationOutcome::RequiresEvidence { reasons: gaps }
+            }
+        }
+    }
 }
 
 fn check_segment_matches_witness(
@@ -803,6 +847,7 @@ fn check_segment_matches_witness(
     expected: &ExpectedWitnessBinding,
     limits: &EvidenceLimits,
     rejections: &mut Vec<WitnessRejectionReason>,
+    gaps: &mut Vec<WitnessGapReason>,
 ) {
     if segment.layer != witness.layer {
         rejections.push(WitnessRejectionReason::ManifestClaimMismatch {
@@ -859,6 +904,12 @@ fn check_segment_matches_witness(
                 rejections.push(WitnessRejectionReason::ManifestClaimMismatch {
                     detail: "unresolved external segment cannot back reconstructed witness"
                         .to_owned(),
+                });
+            } else {
+                gaps.push(WitnessGapReason::HistoryUnavailable {
+                    detail:
+                        "unresolved external segment reference cannot supply an offline witness"
+                            .to_owned(),
                 });
             }
         }
@@ -1017,6 +1068,7 @@ fn check_target_bindings(
     witness: &CoverageWitness,
     expected: &ExpectedWitnessBinding,
     limits: &EvidenceLimits,
+    manifest_segment_axis_verified: bool,
     rejections: &mut Vec<WitnessRejectionReason>,
 ) {
     if witness.layer != expected.layer {
@@ -1032,7 +1084,12 @@ fn check_target_bindings(
         rejections.push(WitnessRejectionReason::VerifierProfileMismatch);
     }
 
-    check_temporal_axis_binding(witness, expected.temporal_axis.as_ref(), rejections);
+    check_temporal_axis_binding(
+        witness,
+        expected.temporal_axis.as_ref(),
+        manifest_segment_axis_verified,
+        rejections,
+    );
 
     if let Some(expected_domain) = &expected.domain {
         let mut budget = SortWorkBudget::new(limits.max_sort_work);
@@ -1082,6 +1139,7 @@ fn check_target_bindings(
 fn check_temporal_axis_binding(
     witness: &CoverageWitness,
     expected_axis: Option<&TemporalAxis>,
+    manifest_segment_axis_verified: bool,
     rejections: &mut Vec<WitnessRejectionReason>,
 ) {
     match expected_axis {
@@ -1099,6 +1157,28 @@ fn check_temporal_axis_binding(
             if !witness.domain.intervals.is_empty() && !has_axis_interval {
                 rejections.push(WitnessRejectionReason::TemporalAxisMismatch {
                     detail: "witness interval field disagrees with expected temporal axis fieldId",
+                });
+                return;
+            }
+            let axis_bound_in_domain = has_axis_interval
+                || witness
+                    .domain
+                    .equalities
+                    .iter()
+                    .any(|eq| eq.field_id == axis.field_id)
+                || witness
+                    .domain
+                    .key_sets
+                    .iter()
+                    .any(|ks| ks.field_id == axis.field_id)
+                || witness
+                    .domain
+                    .null_constraints
+                    .iter()
+                    .any(|nc| nc.field_id == axis.field_id);
+            if !axis_bound_in_domain && !manifest_segment_axis_verified {
+                rejections.push(WitnessRejectionReason::TemporalAxisMismatch {
+                    detail: "witness domain does not bind expected temporal axis fieldId",
                 });
             }
         }
@@ -1135,6 +1215,7 @@ fn check_proof_structural_rules(
     expected: &ExpectedWitnessBinding,
     proof: &WitnessProof,
     snapshot: &TrustSnapshot,
+    limits: &EvidenceLimits,
     rejections: &mut Vec<WitnessRejectionReason>,
 ) {
     for sig in &witness.signatures {
@@ -1164,6 +1245,9 @@ fn check_proof_structural_rules(
                     detail: "attestation boundAudience disagrees with expected audience",
                 });
             }
+            if let Err(detail) = validate_attestation_proof_structure(att, limits) {
+                rejections.push(WitnessRejectionReason::MalformedInput { detail });
+            }
         }
         WitnessProof::LocalReconstruction(rec) => {
             if witness.authority_ref.authority_kind != AuthorityKind::Reconstructed {
@@ -1173,6 +1257,12 @@ fn check_proof_structural_rules(
                 rejections.push(WitnessRejectionReason::AudienceOrScopeMismatch {
                     detail: "reconstruction boundAudience disagrees with expected audience",
                 });
+            }
+            let mut budget = SortWorkBudget::new(limits.max_sort_work);
+            if let Err(detail) =
+                validate_reconstruction_proof_structure(witness, rec, limits, &mut budget)
+            {
+                rejections.push(WitnessRejectionReason::MalformedInput { detail });
             }
         }
     }

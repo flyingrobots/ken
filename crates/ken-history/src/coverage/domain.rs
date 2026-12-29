@@ -12,7 +12,7 @@ use ken_canon::{
 };
 use ken_compiler::SemanticType;
 use ken_compiler::evidence::{
-    CanonicalValue, FieldEquality, FieldInterval, FieldKeySet, FieldNullConstraint,
+    CanonicalValue, EvidenceLimits, FieldEquality, FieldInterval, FieldKeySet, FieldNullConstraint,
     NullConstraintKind, PopulationDomain, TemporalAxis, TypedFieldRef,
 };
 use serde_json::{Map, Value};
@@ -22,7 +22,6 @@ use crate::coverage::error::CoverageError;
 /// Validated, canonically sorted field and domain binding for segment reconstruction.
 pub(crate) struct ValidatedDomainBinding {
     pub(crate) fields: Vec<TypedFieldRef>,
-    pub(crate) field_map: BTreeMap<String, TypedFieldRef>,
     pub(crate) grain_set: BTreeSet<String>,
     pub(crate) domain: PopulationDomain,
 }
@@ -42,10 +41,43 @@ pub(crate) fn validate_and_canonicalize_binding(
         return Err(spec_err("segment fields must not be empty"));
     }
 
+    let limits = &EvidenceLimits::DEFAULT;
+    if fields.len() > limits.max_fields_per_record {
+        return Err(spec_err(format!(
+            "segment declares {} fields, exceeding maxFieldsPerRecord ({})",
+            fields.len(),
+            limits.max_fields_per_record
+        )));
+    }
+
     let mut field_map = BTreeMap::new();
     for field in fields {
-        if field.field_id.trim().is_empty() || field.field_id.as_bytes().contains(&0) {
-            return Err(spec_err("field_id must be non-empty and free of NUL"));
+        if field.field_id.trim().is_empty()
+            || field.field_id.as_bytes().contains(&0)
+            || field.field_id.len() > limits.max_identifier_bytes
+        {
+            return Err(spec_err(
+                "field_id must be non-empty, NUL-free, and within maxIdentifierBytes",
+            ));
+        }
+        if let Some(unit) = field.unit.as_deref()
+            && (unit.trim().is_empty()
+                || unit.as_bytes().contains(&0)
+                || unit.len() > limits.max_identifier_bytes)
+        {
+            return Err(spec_err(format!(
+                "field `{}` has invalid unit metadata",
+                field.field_id
+            )));
+        }
+        if let Some(code) = field.currency.as_deref() {
+            let valid = code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase());
+            if !valid {
+                return Err(spec_err(format!(
+                    "field `{}` has invalid ISO-4217 currency code `{code}` (expected 3 uppercase ASCII letters)",
+                    field.field_id
+                )));
+            }
         }
         if field_map
             .insert(field.field_id.clone(), field.clone())
@@ -76,7 +108,6 @@ pub(crate) fn validate_and_canonicalize_binding(
 
     Ok(ValidatedDomainBinding {
         fields: canonical_fields,
-        field_map,
         grain_set,
         domain: canonical_domain,
     })
@@ -196,14 +227,18 @@ fn validate_and_canonicalize_domain(
     domain: &PopulationDomain,
     field_map: &BTreeMap<String, TypedFieldRef>,
 ) -> Result<PopulationDomain, CoverageError> {
-    if domain.unrestricted
-        && (!domain.equalities.is_empty()
-            || !domain.key_sets.is_empty()
-            || !domain.intervals.is_empty()
-            || !domain.null_constraints.is_empty())
-    {
+    let has_predicates = !domain.equalities.is_empty()
+        || !domain.key_sets.is_empty()
+        || !domain.intervals.is_empty()
+        || !domain.null_constraints.is_empty();
+    if domain.unrestricted && has_predicates {
         return Err(spec_err(
             "unrestricted domain must not declare predicate constraints",
+        ));
+    }
+    if !domain.unrestricted && !has_predicates {
+        return Err(spec_err(
+            "restricted domain must declare at least one predicate constraint",
         ));
     }
 
