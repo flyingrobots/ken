@@ -54,12 +54,18 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod additive;
+pub mod cross_policy;
 pub mod diff;
 pub mod nonlinear;
 
 pub use additive::{
     AdditiveDeltaReport, Contribution, ContributionKind, ContributionReason, GroupReconciliation,
     reconcile_additive_count, reconcile_additive_sum,
+};
+pub use cross_policy::{
+    AttributionCategory, CROSS_POLICY_DELTA_DOMAIN, CROSS_POLICY_DELTA_VERSION, ContractDifference,
+    ContractDimension, CrossPolicyDeltaReport, CrossPolicyOptions, CrossPolicyTransition,
+    explain_cross_policy_delta,
 };
 pub use diff::{
     DeltaError, DeltaReport, EXPLAIN_DELTA_DOMAIN, EXPLAIN_DELTA_VERSION, GrainTransition,
