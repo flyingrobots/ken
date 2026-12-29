@@ -1,0 +1,202 @@
+{
+  "format": "ken.evidence-catalog/v1",
+  "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+  "relations": {
+    "BadgeDirectory": {
+      "privacyUnit": {
+        "domain": "hr.badge/v1",
+        "key": ["badge_alias"]
+      },
+      "fields": {
+        "badge_alias": {
+          "nullable": false,
+          "domain": "hr.badge/v1",
+          "roles": ["pseudonymous"]
+        },
+        "team_label": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        }
+      }
+    },
+    "ClinicRoster": {
+      "privacyUnit": {
+        "domain": "clinic.record/v1",
+        "key": ["record_id"]
+      },
+      "fields": {
+        "birth_year": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        },
+        "diagnosis_code": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        },
+        "display_name": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "mystery_flag": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["unknown"]
+        },
+        "public_ward": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "record_id": {
+          "nullable": false,
+          "domain": "clinic.record/v1",
+          "roles": ["pseudonymous"]
+        },
+        "severity_rank": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        },
+        "visit_count": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "zip_prefix": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        }
+      }
+    },
+    "Customer": {
+      "privacyUnit": {
+        "domain": "storeA.customer/v1",
+        "key": ["id"]
+      },
+      "fields": {
+        "id": {
+          "nullable": false,
+          "domain": "storeA.customer/v1",
+          "roles": ["pseudonymous"]
+        },
+        "region": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        }
+      }
+    },
+    "Order": {
+      "privacyUnit": {
+        "domain": "storeA.customer/v1",
+        "key": ["buyer"]
+      },
+      "fields": {
+        "buyer": {
+          "nullable": true,
+          "domain": "storeA.customer/v1",
+          "roles": ["pseudonymous"]
+        },
+        "cents": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["sensitive"]
+        },
+        "id": {
+          "nullable": false,
+          "domain": "storeA.order/v1",
+          "roles": ["pseudonymous"]
+        },
+        "public_channel": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        }
+      }
+    },
+    "PayrollLedger": {
+      "privacyUnit": {
+        "domain": "hr.payroll/v1",
+        "key": ["payroll_alias"]
+      },
+      "fields": {
+        "pay_grade": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "payroll_alias": {
+          "nullable": false,
+          "domain": "hr.payroll/v1",
+          "roles": ["pseudonymous"]
+        }
+      }
+    },
+    "WorkerCompensation": {
+      "privacyUnit": {
+        "domain": "hr.worker/v1",
+        "key": ["staff_ref"]
+      },
+      "fields": {
+        "comp_band": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "hire_year": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        },
+        "staff_ref": {
+          "nullable": false,
+          "domain": "hr.worker/v1",
+          "roles": ["pseudonymous"]
+        }
+      }
+    },
+    "WorkerDepartment": {
+      "privacyUnit": {
+        "domain": "hr.worker/v1",
+        "key": ["worker_token"]
+      },
+      "fields": {
+        "department": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["public"]
+        },
+        "work_region": {
+          "nullable": false,
+          "domain": null,
+          "roles": ["quasi"]
+        },
+        "worker_token": {
+          "nullable": false,
+          "domain": "hr.worker/v1",
+          "roles": ["pseudonymous"]
+        }
+      }
+    }
+  },
+  "relationships": {
+    "purchase": {
+      "from": {
+        "relation": "Order",
+        "key": ["buyer"]
+      },
+      "to": {
+        "relation": "Customer",
+        "key": ["id"]
+      },
+      "cardinality": "MANY_TO_ONE",
+      "alignment": "SAME_CUT",
+      "roles": ["sensitive"]
+    }
+  }
+}

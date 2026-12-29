@@ -1,0 +1,156 @@
+{
+  "datasetId": "ClinicDiagnosisCohort",
+  "description": "Synthetic DC03 before/after dependency graph for public display_name selected by protected diagnosis_code predicate and projected to public_label.",
+  "beforeProjectionGraph": {
+    "stage": "before_projection",
+    "visibleFields": [
+      "birth_year",
+      "diagnosis_code",
+      "display_name",
+      "mystery_flag",
+      "public_ward",
+      "record_id",
+      "severity_rank",
+      "visit_count",
+      "zip_prefix"
+    ],
+    "hiddenContextDependencies": [
+      {
+        "relation": "ClinicRoster",
+        "fieldId": "diagnosis_code"
+      }
+    ],
+    "edges": [
+      {
+        "from": "ClinicRoster.birth_year",
+        "to": "rows.col.birth_year",
+        "channel": "value",
+        "roles": ["quasi"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.diagnosis_code",
+        "to": "presence_context",
+        "channel": "predicate_presence",
+        "roles": ["sensitive"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.diagnosis_code",
+        "to": "rows.col.diagnosis_code",
+        "channel": "value",
+        "roles": ["sensitive"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.display_name",
+        "to": "rows.col.display_name",
+        "channel": "value",
+        "roles": ["public"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.mystery_flag",
+        "to": "rows.col.mystery_flag",
+        "channel": "value",
+        "roles": ["unknown"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.public_ward",
+        "to": "rows.col.public_ward",
+        "channel": "value",
+        "roles": ["public"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.record_id",
+        "to": "rows.col.record_id",
+        "channel": "value",
+        "roles": ["pseudonymous"],
+        "identityDomains": ["clinic.record/v1"]
+      },
+      {
+        "from": "ClinicRoster.severity_rank",
+        "to": "rows.col.severity_rank",
+        "channel": "value",
+        "roles": ["sensitive"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.visit_count",
+        "to": "rows.col.visit_count",
+        "channel": "value",
+        "roles": ["public"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.zip_prefix",
+        "to": "rows.col.zip_prefix",
+        "channel": "value",
+        "roles": ["quasi"],
+        "identityDomains": []
+      }
+    ]
+  },
+  "afterProjectionGraph": {
+    "stage": "after_projection",
+    "visibleFields": [
+      "public_label"
+    ],
+    "hiddenContextDependencies": [
+      {
+        "relation": "ClinicRoster",
+        "fieldId": "diagnosis_code"
+      }
+    ],
+    "edges": [
+      {
+        "from": "ClinicRoster.diagnosis_code",
+        "to": "presence_context",
+        "channel": "predicate_presence",
+        "roles": ["sensitive"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.diagnosis_code",
+        "to": "rows.col.public_label",
+        "channel": "predicate_presence",
+        "roles": ["sensitive"],
+        "identityDomains": []
+      },
+      {
+        "from": "ClinicRoster.display_name",
+        "to": "rows.col.public_label",
+        "channel": "value",
+        "roles": ["public"],
+        "identityDomains": []
+      }
+    ]
+  },
+  "simplificationAudits": [
+    {
+      "stage": "project#1",
+      "droppedColumns": [
+        "birth_year",
+        "diagnosis_code",
+        "mystery_flag",
+        "public_ward",
+        "record_id",
+        "severity_rank",
+        "visit_count",
+        "zip_prefix"
+      ],
+      "retainedHiddenDependencies": [
+        {
+          "relation": "ClinicRoster",
+          "fieldId": "diagnosis_code"
+        }
+      ],
+      "retainedRoles": [
+        "sensitive"
+      ],
+      "retainedDomains": []
+    }
+  ]
+}

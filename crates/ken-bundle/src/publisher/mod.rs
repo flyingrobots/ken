@@ -64,6 +64,9 @@
 //! ```
 
 pub mod authority;
+pub mod classifier;
+pub mod inventory;
+mod linkage;
 pub mod policy;
 
 pub use authority::{
@@ -71,6 +74,17 @@ pub use authority::{
     PublicReleaseStatus, QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthDecision,
     ReleaseAuthRequest, ReleaseAuthorizer, ReleaseVerdict, SessionExportState,
     TrustedPolicyRegistry, authorize_before_staging,
+};
+pub use classifier::{
+    AuxiliaryAssociation, CandidateQuerySpec, DisclosureClassifier, DisclosureContext,
+    DisclosureDecision, DisclosurePreStagingOutcome, DisclosureReason, HiddenJoinDependency,
+    PriorReleaseSummary, SurfaceAttachment, evaluate_disclosure_before_staging,
+};
+pub use inventory::{
+    AssociationKind, AssociationRecord, DISCLOSURE_INVENTORY_DOMAIN, DISCLOSURE_INVENTORY_VERSION,
+    DependencyChannel, DependencyEdge, DependencyGraphSnapshot, DisclosureInventory,
+    DisclosureInventorySpec, FieldProvenance, InventoryError, SchemaSimplificationAudit,
+    SourceFieldRef, StableReference, StableReferenceKind, SurfaceKind,
 };
 pub use policy::{
     AnalysisLimits, CatalogPairBinding, ContributionBounds, EffectiveInterval, FieldClassification,
