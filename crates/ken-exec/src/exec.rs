@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use ken_canon::CanonError;
 use ken_compiler::{
     AdmittedPlan, BooleanOp, CompareOp, Expr, LiteralValue, NullsOrder, QueryIr, QueryNode,
     RelationRef, SortDirection, SortKey,
@@ -190,6 +191,15 @@ pub enum ExecError {
     UnsupportedNumericProfile {
         /// Unrecognized profile identifier.
         found: String,
+    },
+    /// Canonical JSON / JCS digesting failed.
+    #[error("canonical encoding error: {0}")]
+    Canon(#[from] CanonError),
+    /// Derivation receipt failed integrity verification.
+    #[error("derivation receipt mismatch: {reason}")]
+    ReceiptMismatch {
+        /// Diagnostic reason describing the mismatch.
+        reason: String,
     },
     /// Non-finite binary64 literal encountered.
     #[error("non-finite binary64 value")]
