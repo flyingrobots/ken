@@ -45,36 +45,66 @@ Code is an artifact. Conclusions are side effects. Why?
 
 ### What if...
 
-Each question below maps to what KEN can run today and the exact follow-up issue where a production CLI workflow is still pending.
+Every capability below is wired into the `ken` CLI (`crates/ken-cli`). Commands and outputs show real usage against the fixtures in `crates/ken-cli/tests/`.
 
 #### What if an unlawful aggregation failed to compile?
 
-```sql
-SELECT SUM(unique_visitors)
-FROM daily_traffic
+Run `ken check-sql` against a semantic catalog before reading any historical evidence:
+
+```bash
+ken check-sql \
+  --sql "SELECT SUM(unique_visitors) FROM daily_traffic" \
+  --catalog catalog.json
 ```
 
-_Listing 1. Example SQL aggregation of daily unique visitors. A naive sum violates additivity across days even when the column is stored as an integer._
+_Listing 1. Command checking a naive `SUM(unique_visitors)` aggregation against a semantic catalog._
 
-Today, `ken-compiler::typecheck_query_ir` rejects non-additive rollups over `data-query-ir/v1` before reading history (raw SQL parsing into `data-query-ir/v1` is tracked in [flyingrobots/ken#68](https://github.com/flyingrobots/ken/issues/68)) using this diagnostic format from `crates/ken-compiler/src/typecheck.rs`:
-
-```text
-E042: cannot SUM "unique_visitors" (law=NonAdditive); disallowed collapsed dimensions: ["day"]
+```json
+{
+  "error": "E042",
+  "message": "E042: cannot SUM \"unique_visitors\" (law=NonAdditive); disallowed collapsed dimensions: [\"day\", \"repo\"]"
+}
 ```
 
-_Listing 2. Actual `ERR_NON_ADDITIVE_SUM` (`E042`) diagnostic format emitted by `ken-compiler`. Non-additive rollups are rejected before reading historical evidence._
+_Listing 2. Observed `ken check-sql` output. Non-additive rollups are rejected before reading historical evidence._
 
 #### What if any result could be opened and inspected to show the observations, corrections, exclusions, and intermediate computations that produced it?
 
-The library primitives exist today: `ken-history::resolve_verified_cut` retains `ResolutionEvidence` for corrections, tombstones, and retractions, `ken-exec::emit_derivation_receipt` records lineage, and `ken-workbench::inspect_lineage` serves authorized/redacted lineage views. A user-facing `ken why <result>` CLI workflow (no `cargo test` required) is tracked in [flyingrobots/ken#72](https://github.com/flyingrobots/ken/issues/72).
+Run `ken why` on a verified result file (passing `--scope` for authorized evidence, `--json` for deterministic JCS output, or `--refuse-unauthorized` to fail closed on `E23`):
+
+```bash
+ken why result.json --scope ev-public-1,ev-secret-2
+```
+
+_Listing 3. Illustrative `ken why` invocation inspecting a verified derivation result._
+
+```text
+Derivation Receipt Verified
+  fact fact-1 [asserted] winner=r1:2
+    corrections (superseded): r1:1
+    retracted: r1:0
+  fact fact-2 [tombstoned] winner=r2:1
+  fact-3: outside effective window
+```
+
+_Listing 4. Representative lines verified by `crates/ken-cli/tests/why_cli.rs` showing observations, superseded corrections, retractions, tombstones, and exclusions._
 
 #### What if historical cuts bound each computation to the evidence available at the time, so earlier conclusions could be reconstructed without contamination by later information?
 
-Today, `ken-history` (`capture_manifest`, `verify_manifest`, `compute_cut_identity`) binds cuts by digest, ignores bytes appended after the committed prefix (`E06`), and preserves relocation-invariant `cut_id` across mount paths (`E07`).
+Today, `ken-history` (`capture_manifest`, `verify_manifest`, `compute_cut_identity`) binds cuts by digest, ignores bytes appended after the committed prefix (`E06`), and preserves relocation-invariant `cut_id` across mount paths (`E07`). Every `ken why` and `ken explain-delta` receipt pins its exact `cutDigest`.
 
 #### What if you could diff two results and attribute the change between them to specific observations, retracted evidence, a revised definition, or a shift in numerical policy?
 
-Today, `ken explain-delta` attributes observation, evidence, and group-move changes within a contract (observed output below; cross-contract and cross-policy diff attribution is tracked in [flyingrobots/ken#69](https://github.com/flyingrobots/ken/issues/69)):
+Run `ken explain-delta` on two cuts (add `--allow-cross-policy` to opt into revised definition and numeric-policy attribution instead of the default strict `CONTRACT_MISMATCH` guard):
+
+```bash
+ken explain-delta \
+  --from cut_a.json \
+  --to cut_b.json \
+  --query q_sum.json
+```
+
+_Listing 5. Command diffing two cuts with exact additive debit/credit reconciliation._
 
 ```json
 {
@@ -104,19 +134,25 @@ Today, `ken explain-delta` attributes observation, evidence, and group-move chan
 }
 ```
 
-_Listing 3. Observed output of `ken explain-delta --from cut_a.json --to cut_b.json --query q_sum.json`. Row `r1` changed from `10` to `15` in `g1` while `r2` (`20`) moved from `g1` to `g2`; both groups reconcile exactly._
+_Listing 6. Observed `ken explain-delta` output. Row `r1` changed from `10` to `15` in `g1` while `r2` (`20`) moved from `g1` to `g2`; both groups reconcile exactly._
 
 #### What if alternative policies and counterfactual histories could be explored without rewriting the original record?
 
-Bronze testimony and committed cuts are already immutable, and non-mutating counterfactual branching/rehearsal is planned in [flyingrobots/ken#67](https://github.com/flyingrobots/ken/issues/67).
+Run `ken rehearse` against a pinned baseline cut and a counterfactual overlay JSON (retractions, declarative filters, or policy overrides):
+
+```bash
+ken rehearse --cut baseline_cut.json --overlay overlay.json
+```
+
+_Listing 7. Illustrative `ken rehearse` invocation. The baseline cut and receipt stay untouched while the output receipt carries `isCounterfactual: true` and a separate `overlayDigest`._
 
 #### What if an entire investigation could travel with its evidence, contracts, computations, and verification receipts, so another party could reproduce it without access to your infrastructure?
 
-Today, `ken-bundle` exports, verifies, extracts, relocates, and reloads offline bundles, rejecting tampered content or unsafe paths (`E24`) and flagging external references with `offline_complete: false`.
+Today, `ken-bundle` exports, verifies, extracts, relocates, and reloads offline bundles (`export_bundle`, `verify_bundle`, `import_bundle_to_dir`, `load_and_verify_from_dir`), rejecting tampered content or unsafe paths (`E24`) and flagging external references with `offline_complete: false`.
 
 #### What if verifiable evidence accompanied every analytical claim?
 
-Today, `ken-exec::emit_derivation_receipt` attaches canonical RFC 8785 JCS domain-framed SHA-256 receipts, `ken-numeric` binds versioned profile digests (`bunny.binary64.finite/v1` via `bunny-num` `0.8.0` and `bunny.exact/v1`), and `ken-workbench` marks capped previews `PreviewStatus::Incomplete` (`E22`).
+Today, `ken-exec::emit_derivation_receipt` attaches canonical RFC 8785 JCS domain-framed SHA-256 receipts, `ken-numeric` binds versioned profile digests (`bunny.binary64.finite/v1` via `bunny-num` `0.8.0` and `bunny.exact/v1`), and `ken-workbench` marks capped previews `PreviewStatus::Incomplete` (`E22`). Every `ken` CLI subcommand above verifies or emits these receipts directly.
 
 ---
 
