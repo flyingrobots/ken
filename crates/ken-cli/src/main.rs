@@ -1,9 +1,9 @@
-//! `ken` CLI exposing `explain-delta` (`X4`, `X01`) and `why` (`P4`, `W01`, `E23`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `rehearse`, and `why` (`P4`, `W01`, `E23`).
 
 #![forbid(unsafe_code)]
 
+mod rehearsal_cmd;
 mod why;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::ExitCode;
@@ -73,15 +73,19 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken <explain-delta|why> ... (run `ken --help` for commands)".to_owned(),
+            "usage: ken <explain-delta|rehearse|why> ... (run `ken --help` for commands)"
+                .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken <explain-delta|why> ...",
-            "commands": ["explain-delta", "why"]
+            "usage": "ken <explain-delta|rehearse|why> ...",
+            "commands": ["explain-delta", "rehearse", "why"]
         })
         .to_string());
+    }
+    if cmd == "rehearse" {
+        return rehearsal_cmd::run_rehearse(&args[1..]);
     }
     if cmd == "why" {
         return why::run_why(&args[1..]);
