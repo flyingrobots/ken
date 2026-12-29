@@ -34,10 +34,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
+pub mod coverage;
 pub mod manifest;
 pub mod overlay;
 pub mod resolve;
 pub mod scan;
+
+pub use coverage::{
+    AUTHORITATIVE_INVENTORY_DOMAIN, AuthoritativeInventory, CoverageError,
+    DEFAULT_VERIFIER_PROFILE_ID, INVENTORY_SCOPE_DOMAIN, InventoryEntry, PARLEY_ADAPTER_ISSUER_ID,
+    PARLEY_RESOLVER_VERSION, RECONSTRUCTED_SEGMENT_DOMAIN, ReconstructedCoverage,
+    ReconstructedSilverRow, ReconstructionAuthority, ReconstructionRequest, SegmentSpec,
+    SubjectBinding, build_reconstructed_coverage_manifest, compute_inventory_scope_digest,
+    parse_authoritative_inventory_json, pin_authoritative_inventory,
+    pin_authoritative_inventory_from_manifest, reconstruct_segment_coverage,
+    serialize_authoritative_inventory_jcs, validate_authoritative_inventory,
+    verify_cut_against_inventory, verify_reconstructed_witness,
+};
 
 pub use manifest::{
     CUT_MANIFEST_DOMAIN, CUT_MANIFEST_FORMAT, CaptureInput, CutFileEntry, CutFileSource,

@@ -1,0 +1,382 @@
+{
+  "format": "wesley-data-catalog/v2",
+  "semanticProfile": "ken.semantic/v1",
+  "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+  "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+  "relations": [
+    {
+      "name": "ClinicRoster",
+      "layer": "silver",
+      "grain": ["record_id"],
+      "fields": [
+        {
+          "id": "record_id",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "ClinicRecordId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "display_name",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "DisplayName",
+            "unit": "label",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "public_ward",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "WardCode",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "diagnosis_code",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "DiagnosisCode",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "severity_rank",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "SeverityScore",
+            "unit": "score",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "zip_prefix",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "PostalPrefix",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "birth_year",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "BirthYear",
+            "unit": "year",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "mystery_flag",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "OpaqueFlag",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "visit_count",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "VisitCount",
+            "unit": "count",
+            "currency": null,
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["record_id"],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkerDepartment",
+      "layer": "silver",
+      "grain": ["worker_token"],
+      "fields": [
+        {
+          "id": "worker_token",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "WorkerToken",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "department",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "DepartmentName",
+            "unit": "label",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "work_region",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RegionCode",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkerCompensation",
+      "layer": "silver",
+      "grain": ["staff_ref"],
+      "fields": [
+        {
+          "id": "staff_ref",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "WorkerToken",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "comp_band",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CompensationBand",
+            "unit": "band",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "hire_year",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "HireYear",
+            "unit": "year",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "BadgeDirectory",
+      "layer": "silver",
+      "grain": ["badge_alias"],
+      "fields": [
+        {
+          "id": "badge_alias",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "BadgeAlias",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "team_label",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "TeamLabel",
+            "unit": "label",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "PayrollLedger",
+      "layer": "silver",
+      "grain": ["payroll_alias"],
+      "fields": [
+        {
+          "id": "payroll_alias",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "PayrollAlias",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "pay_grade",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "PayGrade",
+            "unit": "grade",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "Customer",
+      "layer": "silver",
+      "grain": ["id"],
+      "fields": [
+        {
+          "id": "id",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CustomerId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "region",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "RegionCode",
+            "unit": "code",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "Order",
+      "layer": "silver",
+      "grain": ["id"],
+      "fields": [
+        {
+          "id": "id",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "OrderId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "buyer",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "CustomerId",
+            "unit": "id",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "public_channel",
+          "physicalType": "String",
+          "semanticType": {
+            "quantityKind": "OrderChannel",
+            "unit": "label",
+            "currency": null,
+            "temporalRole": null,
+            "law": "NON_ADDITIVE",
+            "additiveAcross": [],
+            "zeroDenominator": null
+          }
+        },
+        {
+          "id": "cents",
+          "physicalType": "Int64",
+          "semanticType": {
+            "quantityKind": "OrderAmountCents",
+            "unit": "cent",
+            "currency": "USD",
+            "temporalRole": null,
+            "law": "SUM",
+            "additiveAcross": ["id"],
+            "zeroDenominator": null
+          }
+        }
+      ]
+    }
+  ]
+}
