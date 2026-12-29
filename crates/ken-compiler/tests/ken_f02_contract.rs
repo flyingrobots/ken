@@ -362,9 +362,7 @@ mod ken_f02_contract {
             QueryNode::Project { input, fields } => {
                 let mut next = BTreeSet::new();
                 for f in fields {
-                    if demanded.contains(&f.alias) {
-                        oracle_collect_expr_refs(&f.expr, &mut next);
-                    }
+                    oracle_collect_expr_refs(&f.expr, &mut next);
                 }
                 oracle_required_base_fields(input, &next, catalog)
             }
@@ -675,8 +673,10 @@ mod ken_f02_contract {
             let field_ids: Vec<String> = req.fields.iter().map(|f| f.field_id.clone()).collect();
 
             // `shadowed_out` -> `repo` (inner alias) -> `clones` (base), plus grain `[day, repo]`.
-            // `unused_commits` is never demanded and not in grain.
-            assert_eq!(field_ids, vec!["clones", "day", "repo"]);
+            // Inner `Project` also unconditionally evaluates `unused_commits` (`commits`) in
+            // `ken-exec`, so `commits` must remain in the footprint while omitted `views` is excluded.
+            assert_eq!(field_ids, vec!["clones", "commits", "day", "repo"]);
+            assert!(!field_ids.iter().any(|f| f == "views"));
             assert_eq!(
                 analysis.node_diagnostics[0]
                     .alias_provenance
@@ -1882,6 +1882,254 @@ mod ken_f02_contract {
                 );
                 assert_eq!(field_map.get("views"), Some(&SemanticType::ExactInt));
             }
+        }
+
+        fn f4_plan_with_root(root: QueryNode) -> QueryIr {
+            QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root,
+            }
+        }
+
+        fn f4_silver_scan() -> QueryNode {
+            QueryNode::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "gh_profile_repo_daily".to_owned(),
+                    schema_digest: None,
+                },
+            }
+        }
+
+        fn f4_field_proj(
+            alias: &str,
+            field_id: &str,
+            semantic_type: SemanticType,
+        ) -> ProjectedField {
+            ProjectedField {
+                alias: alias.to_owned(),
+                expr: Expr::Field {
+                    field_id: field_id.to_owned(),
+                    semantic_type,
+                },
+                semantic_type,
+            }
+        }
+
+        fn f4_count_star_measure() -> Measure {
+            Measure {
+                alias: "row_count".to_owned(),
+                op: AggregateOp::Count,
+                expr: None,
+                semantic_type: SemanticType::ExactInt,
+            }
+        }
+
+        #[test]
+        fn f4_intermediate_project_unused_column_retained_matching_ken_exec_evaluation() {
+            // Regression (F-4): `ken-exec`'s `QueryNode::Project` evaluates every projected
+            // field unconditionally with no dead-column pruning. Intermediate `Project`
+            // columns dropped by an outer `Group` or `Project` must still retain their base
+            // operands and nullability in the derived footprint.
+            let catalog = gh_profile_catalog();
+            let subject = sample_subject();
+            let request =
+                FootprintRequest::query(&subject, &catalog, vec![ObservationKind::Values]);
+
+            let group_ir = f4_plan_with_root(QueryNode::Group {
+                input: Box::new(QueryNode::Project {
+                    input: Box::new(f4_silver_scan()),
+                    fields: vec![
+                        f4_field_proj("repo", "repo", SemanticType::String),
+                        f4_field_proj("unused_views", "views", SemanticType::ExactInt),
+                    ],
+                }),
+                keys: vec![GroupKey {
+                    alias: "repo".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "repo".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![f4_count_star_measure()],
+            });
+            let group_analysis = derive_query_footprint(&group_ir, &request).expect("derive group");
+            let group_fields: BTreeSet<&str> = group_analysis.footprint.requirements[0]
+                .fields
+                .iter()
+                .map(|f| f.field_id.as_str())
+                .collect();
+            assert!(group_fields.contains("views"), "{group_fields:?}");
+
+            let nested_proj_ir = f4_plan_with_root(QueryNode::Project {
+                input: Box::new(QueryNode::Project {
+                    input: Box::new(f4_silver_scan()),
+                    fields: vec![
+                        f4_field_proj("repo", "repo", SemanticType::String),
+                        f4_field_proj("unused_views", "views", SemanticType::ExactInt),
+                        ProjectedField {
+                            alias: "unused_null_check".to_owned(),
+                            expr: Expr::IsNull {
+                                input: Box::new(Expr::Field {
+                                    field_id: "observed_at".to_owned(),
+                                    semantic_type: SemanticType::Timestamp,
+                                }),
+                                negated: false,
+                            },
+                            semantic_type: SemanticType::Bool,
+                        },
+                    ],
+                }),
+                fields: vec![f4_field_proj("repo", "repo", SemanticType::String)],
+            });
+            let proj_analysis =
+                derive_query_footprint(&nested_proj_ir, &request).expect("derive nested project");
+            let proj_req = &proj_analysis.footprint.requirements[0];
+            let proj_fields: BTreeSet<&str> = proj_req
+                .fields
+                .iter()
+                .map(|f| f.field_id.as_str())
+                .collect();
+            assert!(proj_fields.contains("views"), "{proj_fields:?}");
+            assert!(proj_fields.contains("observed_at"), "{proj_fields:?}");
+            assert!(proj_req.qualifiers.requires_nullability);
+
+            let keyless_group_ir = f4_plan_with_root(QueryNode::Group {
+                input: Box::new(QueryNode::Project {
+                    input: Box::new(f4_silver_scan()),
+                    fields: vec![ProjectedField {
+                        alias: "unused_cmp".to_owned(),
+                        expr: Expr::Compare {
+                            cmp: CompareOp::Gt,
+                            left: Box::new(Expr::Field {
+                                field_id: "views".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            right: Box::new(Expr::Literal {
+                                value: LiteralValue::ExactInt("0".to_owned()),
+                            }),
+                        },
+                        semantic_type: SemanticType::Bool,
+                    }],
+                }),
+                keys: vec![],
+                measures: vec![f4_count_star_measure()],
+            });
+            let keyless_analysis =
+                derive_query_footprint(&keyless_group_ir, &request).expect("derive keyless group");
+            let keyless_req = &keyless_analysis.footprint.requirements[0];
+            let keyless_fields: BTreeSet<&str> = keyless_req
+                .fields
+                .iter()
+                .map(|f| f.field_id.as_str())
+                .collect();
+            assert!(keyless_fields.contains("views"), "{keyless_fields:?}");
+            assert!(keyless_req.qualifiers.requires_nullability);
+        }
+
+        #[test]
+        fn f6_limit_over_group_with_values_only_observation_records_group_key_tie_fields() {
+            // Regression (F-6): `Limit` directly over `Group` (or `Project -> Group`) relies
+            // on `Group`'s deterministic `BTreeMap` key order (`unordered = false`), so it
+            // must populate `tie_fields` with the group key base fields even when only
+            // `ObservationKind::Values` is requested.
+            let catalog = gh_profile_catalog();
+            let subject = sample_subject();
+            let request =
+                FootprintRequest::query(&subject, &catalog, vec![ObservationKind::Values]);
+
+            let group_node = || QueryNode::Group {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "gh_profile_repo_daily".to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                keys: vec![GroupKey {
+                    alias: "repo".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "repo".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![Measure {
+                    alias: "total_views".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(Expr::Field {
+                        field_id: "views".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            };
+
+            let limit_over_group_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Limit {
+                    input: Box::new(group_node()),
+                    count: 1,
+                },
+            };
+            let analysis = derive_query_footprint(&limit_over_group_ir, &request)
+                .expect("derive limit over group");
+            assert_valid_canonical_footprint(&analysis);
+            assert!(!analysis.has_unordered_limit);
+            assert_eq!(
+                analysis.footprint.requirements[0].qualifiers.tie_fields,
+                vec!["repo"],
+                "Limit(1) -> Group(keys: [repo]) with Values-only observation must record group key tie_fields"
+            );
+
+            // Also verify Limit -> Project -> Group preserves group-key tie_fields.
+            let limit_over_project_group_ir = QueryIr {
+                root: QueryNode::Limit {
+                    input: Box::new(QueryNode::Project {
+                        input: Box::new(group_node()),
+                        fields: vec![ProjectedField {
+                            alias: "total_views".to_owned(),
+                            expr: Expr::AggregateRef {
+                                alias: "total_views".to_owned(),
+                                agg: AggregateOp::Sum,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        }],
+                    }),
+                    count: 1,
+                },
+                ..limit_over_group_ir.clone()
+            };
+            let proj_analysis = derive_query_footprint(&limit_over_project_group_ir, &request)
+                .expect("derive limit over project over group");
+            assert!(!proj_analysis.has_unordered_limit);
+            assert_eq!(
+                proj_analysis.footprint.requirements[0]
+                    .qualifiers
+                    .tie_fields,
+                vec!["repo"]
+            );
+
+            // Control: Group without Limit and Values-only observation keeps empty tie_fields.
+            let bare_group_ir = QueryIr {
+                root: group_node(),
+                ..limit_over_group_ir
+            };
+            let bare_analysis =
+                derive_query_footprint(&bare_group_ir, &request).expect("derive bare group");
+            assert!(
+                bare_analysis.footprint.requirements[0]
+                    .qualifiers
+                    .tie_fields
+                    .is_empty(),
+                "bare Group without Limit and without RowOrder should not emit tie_fields"
+            );
         }
     }
 }

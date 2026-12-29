@@ -420,6 +420,9 @@ impl EvidenceVerifier for OfflineTrustVerifier {
         ctx: &AttestationContext<'_>,
         proof: &AttestationProof,
     ) -> AdapterVerdict {
+        if let Err(detail) = validate_attestation_proof_structure(proof, &EvidenceLimits::DEFAULT) {
+            return AdapterVerdict::Invalid { detail };
+        }
         if proof.algorithm != ctx.trusted_key.algorithm {
             return AdapterVerdict::Invalid {
                 detail: format!(
@@ -542,12 +545,34 @@ impl EvidenceVerifier for OfflineTrustVerifier {
     }
 }
 
-fn validate_reconstruction_proof(
-    ctx: &ReconstructionContext<'_>,
+/// Validates the structural identifier invariants of an [`AttestationProof`].
+pub(crate) fn validate_attestation_proof_structure(
+    proof: &AttestationProof,
+    limits: &EvidenceLimits,
+) -> Result<(), String> {
+    if validate_identifier(&proof.key_id, "proof.keyId", limits).is_err() {
+        return Err("attestation proof has invalid keyId".to_owned());
+    }
+    if validate_identifier(&proof.algorithm, "proof.algorithm", limits).is_err() {
+        return Err("attestation proof has invalid algorithm".to_owned());
+    }
+    if validate_identifier(&proof.signature, "proof.signature", limits).is_err() {
+        return Err("attestation proof has invalid signature".to_owned());
+    }
+    if validate_identifier(&proof.bound_audience, "proof.boundAudience", limits).is_err() {
+        return Err("attestation proof has invalid boundAudience".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates the structural digest, non-empty canonical set, and witness-consistency
+/// invariants of a [`ReconstructionProof`].
+pub(crate) fn validate_reconstruction_proof_structure(
+    witness: &CoverageWitness,
     proof: &ReconstructionProof,
     limits: &EvidenceLimits,
     budget: &mut SortWorkBudget,
-) -> Result<(Vec<String>, Vec<String>, String), String> {
+) -> Result<(Vec<String>, Vec<String>), String> {
     if validate_digest_hex(
         &proof.authoritative_inventory_digest,
         "authoritativeInventoryDigest",
@@ -585,11 +610,23 @@ fn validate_reconstruction_proof(
         budget,
     )
     .map_err(|_| "reconstruction proof has invalid resolved segment digests".to_owned())?;
-    if segments != ctx.witness.covered_content_digests {
+    if segments != witness.covered_content_digests {
         return Err(
             "resolved segment digests disagree with witness coveredContentDigests".to_owned(),
         );
     }
+
+    Ok((prefixes, segments))
+}
+
+fn validate_reconstruction_proof(
+    ctx: &ReconstructionContext<'_>,
+    proof: &ReconstructionProof,
+    limits: &EvidenceLimits,
+    budget: &mut SortWorkBudget,
+) -> Result<(Vec<String>, Vec<String>, String), String> {
+    let (prefixes, segments) =
+        validate_reconstruction_proof_structure(ctx.witness, proof, limits, budget)?;
 
     let expected_receipt = reconstruction_receipt_digest(
         ctx.witness_digest,
