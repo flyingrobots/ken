@@ -1,0 +1,164 @@
+{
+  "domain": "ken.assertion-overlay/v1",
+  "operationLabels": {
+    "filterResultRows": "Filter result rows",
+    "retractSourceAssertion": "Retract source assertion"
+  },
+  "golden": [
+    {
+      "id": "PR01-seq-order-10-and-2",
+      "description": "Targets seq 10 and seq 2 arrive in either order and encode as 2 then 10 with one canonical digest.",
+      "inputs": [
+        {
+          "version": "ken.assertion-overlay/v1",
+          "scenarioId": "retract-r1-seq-2-and-10",
+          "baseCutDigest": "157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b",
+          "provider": "parley-vous",
+          "namespace": "pr01",
+          "relation": "items",
+          "scopeDigest": "a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc",
+          "targets": [
+            { "factId": "r1", "run": "run-a", "seq": "10" },
+            { "factId": "r1", "run": "run-a", "seq": "2" }
+          ]
+        },
+        {
+          "version": "ken.assertion-overlay/v1",
+          "scenarioId": "retract-r1-seq-2-and-10",
+          "baseCutDigest": "157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b",
+          "provider": "parley-vous",
+          "namespace": "pr01",
+          "relation": "items",
+          "scopeDigest": "a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc",
+          "targets": [
+            { "factId": "r1", "run": "run-a", "seq": "2" },
+            { "factId": "r1", "run": "run-a", "seq": "10" }
+          ]
+        }
+      ],
+      "canonical": "{\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"namespace\":\"pr01\",\"provider\":\"parley-vous\",\"relation\":\"items\",\"scenarioId\":\"retract-r1-seq-2-and-10\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"10\"}],\"version\":\"ken.assertion-overlay/v1\"}",
+      "digest": "5de0e8f5608dd9478b03f0443e17064ca26acd252ce6a2fd83a572505cdd7bcc"
+    },
+    {
+      "id": "PR01-single-correction",
+      "description": "Retract the RFC 13 PR01 correction (run-a, 2) on item r1.",
+      "inputs": [
+        {
+          "version": "ken.assertion-overlay/v1",
+          "scenarioId": "retract-r1-correction",
+          "baseCutDigest": "157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b",
+          "provider": "parley-vous",
+          "namespace": "pr01",
+          "relation": "items",
+          "scopeDigest": "a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc",
+          "targets": [
+            { "factId": "r1", "run": "run-a", "seq": "2" }
+          ]
+        }
+      ],
+      "canonical": "{\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"namespace\":\"pr01\",\"provider\":\"parley-vous\",\"relation\":\"items\",\"scenarioId\":\"retract-r1-correction\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"}],\"version\":\"ken.assertion-overlay/v1\"}",
+      "digest": "5dcbee0c97ac87e0d62273b9ff218d8eb64d95dc6029d8f429f09416b2946820"
+    },
+    {
+      "id": "PR01-u64-bounds-and-utf8-order",
+      "description": "Targets across u64 bounds (0, 2, 10, 2^53, 2^53+1, u64::MAX), multiple runs, and UTF-8 fact IDs (U+E000 before U+1F600) canonicalize deterministically.",
+      "inputs": [
+        {
+          "version": "ken.assertion-overlay/v1",
+          "scenarioId": "u64-bounds-and-utf8-order",
+          "baseCutDigest": "157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b",
+          "provider": "parley-vous",
+          "namespace": "pr01",
+          "relation": "items",
+          "scopeDigest": "a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc",
+          "targets": [
+            { "factId": "z\uD83D\uDE00", "run": "run-a", "seq": "4" },
+            { "factId": "r1", "run": "run-a", "seq": "18446744073709551615" },
+            { "factId": "r1", "run": "run-b", "seq": "1" },
+            { "factId": "r1", "run": "run-a", "seq": "10" },
+            { "factId": "z\uE000", "run": "run-a", "seq": "3" },
+            { "factId": "r2", "run": "run-a", "seq": "1" },
+            { "factId": "r1", "run": "run-a", "seq": "9007199254740993" },
+            { "factId": "r1", "run": "run-a", "seq": "0" },
+            { "factId": "r1", "run": "run-a", "seq": "9007199254740992" },
+            { "factId": "r1", "run": "run-a", "seq": "2" }
+          ]
+        }
+      ],
+      "canonical": "{\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"namespace\":\"pr01\",\"provider\":\"parley-vous\",\"relation\":\"items\",\"scenarioId\":\"u64-bounds-and-utf8-order\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"0\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"10\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"9007199254740992\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"9007199254740993\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"18446744073709551615\"},{\"factId\":\"r1\",\"run\":\"run-b\",\"seq\":\"1\"},{\"factId\":\"r2\",\"run\":\"run-a\",\"seq\":\"1\"},{\"factId\":\"z\uE000\",\"run\":\"run-a\",\"seq\":\"3\"},{\"factId\":\"z\uD83D\uDE00\",\"run\":\"run-a\",\"seq\":\"4\"}],\"version\":\"ken.assertion-overlay/v1\"}",
+      "digest": "e5643812987e1e2d660191a0f36018448b20f6deb730809c7d121d14e0fe337d"
+    }
+  ],
+  "reject": [
+    {
+      "id": "R01-duplicate-exact-target",
+      "reason": "duplicate native ID (run-a, 2) with same factId",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"},{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"}]}"
+    },
+    {
+      "id": "R02-duplicate-native-id-across-facts",
+      "reason": "duplicate native ID (run-a, 2) across distinct factIds",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"},{\"factId\":\"r2\",\"run\":\"run-a\",\"seq\":\"2\"}]}"
+    },
+    {
+      "id": "R03-leading-zero-seq",
+      "reason": "leading-zero decimal sequence 02",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"02\"}]}"
+    },
+    {
+      "id": "R04-double-zero-seq",
+      "reason": "leading-zero decimal sequence 00",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"00\"}]}"
+    },
+    {
+      "id": "R05-seq-above-u64",
+      "reason": "sequence 18446744073709551616 exceeds u64::MAX",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"18446744073709551616\"}]}"
+    },
+    {
+      "id": "R06-seq-numeric-not-string",
+      "reason": "seq must be canonical decimal string, not JSON number",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":2}]}"
+    },
+    {
+      "id": "R07-seq-negative",
+      "reason": "negative sequence rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"-1\"}]}"
+    },
+    {
+      "id": "R08-seq-plus-sign",
+      "reason": "plus-signed sequence rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"+2\"}]}"
+    },
+    {
+      "id": "R09-unknown-top-level-field",
+      "reason": "unknown top-level field including self-digest rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"overlayDigest\":\"deadbeef\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"}]}"
+    },
+    {
+      "id": "R10-unknown-target-field",
+      "reason": "unknown field inside target object rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\",\"extra\":\"bad\"}]}"
+    },
+    {
+      "id": "R11-unsupported-version",
+      "reason": "unsupported version string rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v2\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"}]}"
+    },
+    {
+      "id": "R12-empty-targets",
+      "reason": "empty targets array rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[]}"
+    },
+    {
+      "id": "R13-empty-scenario-id",
+      "reason": "empty scenarioId rejected",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"}]}"
+    },
+    {
+      "id": "R14-duplicate-json-key",
+      "reason": "duplicate JSON key rejected by strict decoder",
+      "input": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"s1\",\"scenarioId\":\"s2\",\"baseCutDigest\":\"157f2a5982944a9a6252b8672707c090ec3b498a44dbde85c11130a35e9e7e7b\",\"provider\":\"parley-vous\",\"namespace\":\"pr01\",\"relation\":\"items\",\"scopeDigest\":\"a22b95d789b77e22633ba925a6ca5905870f653800442f408a9ee6be6df50dfc\",\"targets\":[{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":\"2\"}]}"
+    }
+  ]
+}
