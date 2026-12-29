@@ -1,6 +1,11 @@
-//! `ken` CLI exposing `explain-delta --from CUT_A --to CUT_B --query QUERY` (`X4`, `X01`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, and `why` (`P4`, `W01`, `E23`).
 
 #![forbid(unsafe_code)]
+
+mod cross_policy_cli;
+mod rehearsal_cmd;
+mod sql_cmd;
+mod why;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,10 +31,10 @@ struct CutFile {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RowInput {
-    fields: BTreeMap<String, JsonValue>,
+pub(crate) struct RowInput {
+    pub(crate) fields: BTreeMap<String, JsonValue>,
     #[serde(default)]
-    evidence_refs: Vec<String>,
+    pub(crate) evidence_refs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,21 +76,32 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY>".to_owned(),
+            "usage: ken <explain-delta|check-sql|rehearse|why> ... (run `ken --help` for commands)"
+                .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY>",
-            "commands": ["explain-delta"]
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ...",
+            "commands": ["explain-delta", "check-sql", "rehearse", "why"]
         })
         .to_string());
+    }
+    if cmd == "check-sql" {
+        return sql_cmd::run_check_sql(&args[1..]);
+    }
+    if cmd == "rehearse" {
+        return rehearsal_cmd::run_rehearse(&args[1..]);
+    }
+    if cmd == "why" {
+        return why::run_why(&args[1..]);
     }
     if cmd != "explain-delta" {
         return Err(("UNKNOWN_COMMAND", format!("unknown command {cmd:?}")));
     }
 
-    let (from_path, to_path, query_path) = parse_explain_delta_args(&args[1..])?;
+    let (from_path, to_path, query_path, allow_cross_policy) =
+        parse_explain_delta_args(&args[1..])?;
     let from_cut: CutFile = load_json(&from_path)?;
     let to_cut: CutFile = load_json(&to_path)?;
     let query: QueryFile = load_json(&query_path)?;
@@ -94,146 +110,168 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let from_rows = decode_rows(&from_cut.rows, &tracker)?;
     let to_rows = decode_rows(&to_cut.rows, &tracker)?;
 
-    validate_delta_contract(&from_cut.receipt, &to_cut.receipt)
-        .map_err(|e| ("CONTRACT_MISMATCH", e.to_string()))?;
+    if !allow_cross_policy {
+        validate_delta_contract(&from_cut.receipt, &to_cut.receipt)
+            .map_err(|e| ("CONTRACT_MISMATCH", e.to_string()))?;
+    }
 
     let grain_refs: Vec<&str> = query.grain_fields.iter().map(String::as_str).collect();
-    let payload = match query.mode.as_str() {
-        "silver" => {
-            let report = explain_silver_delta(
-                &from_cut.receipt,
-                &from_rows,
-                &to_cut.receipt,
-                &to_rows,
-                &grain_refs,
-            )
-            .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
-            encode_silver_report(&report)
-        }
-        "additive_sum" => {
-            let group_field = req_field(query.group_field.as_deref(), "groupField")?;
-            let measure_field = req_field(query.measure_field.as_deref(), "measureField")?;
-            let report = reconcile_additive_sum(
-                &from_rows,
-                &to_rows,
-                &grain_refs,
-                group_field,
-                measure_field,
-                |_| true,
-                &mut tracker,
-            )
-            .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
-            json!({
-                "mode": "additive_sum",
-                "fromDerivationDigest": from_cut.receipt.derivation_digest,
-                "toDerivationDigest": to_cut.receipt.derivation_digest,
-                "allReconciled": report.all_reconciled,
-                "contributionCount": report.contributions.len(),
-                "groups": report.group_reconciliations.iter().map(|g| json!({
-                    "groupKey": g.group_key,
-                    "beforeTotal": g.before_total.as_ref().map(ExactBigInt::to_canonical_string),
-                    "afterTotal": g.after_total.as_ref().map(ExactBigInt::to_canonical_string),
-                    "expectedDelta": g.expected_delta.to_canonical_string(),
-                    "sumOfContributions": g.sum_of_contributions.to_canonical_string(),
-                    "reconciled": g.reconciled,
-                })).collect::<Vec<_>>(),
-            })
-        }
-        "additive_count" => {
-            let group_field = req_field(query.group_field.as_deref(), "groupField")?;
-            let report = reconcile_additive_count(
-                &from_rows,
-                &to_rows,
-                &grain_refs,
-                group_field,
-                |_| true,
-                &mut tracker,
-            )
-            .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
-            json!({
-                "mode": "additive_count",
-                "fromDerivationDigest": from_cut.receipt.derivation_digest,
-                "toDerivationDigest": to_cut.receipt.derivation_digest,
-                "allReconciled": report.all_reconciled,
-                "contributionCount": report.contributions.len(),
-                "groups": report.group_reconciliations.iter().map(|g| json!({
-                    "groupKey": g.group_key,
-                    "beforeTotal": g.before_total.as_ref().map(ExactBigInt::to_canonical_string),
-                    "afterTotal": g.after_total.as_ref().map(ExactBigInt::to_canonical_string),
-                    "expectedDelta": g.expected_delta.to_canonical_string(),
-                    "sumOfContributions": g.sum_of_contributions.to_canonical_string(),
-                    "reconciled": g.reconciled,
-                })).collect::<Vec<_>>(),
-            })
-        }
-        "avg" => {
-            let measure_field = req_field(query.measure_field.as_deref(), "measureField")?;
-            let delta = explain_avg_delta(&from_rows, &to_rows, measure_field, &mut tracker)
+    let payload = if query.mode == "cross_policy" || (allow_cross_policy && query.mode == "silver")
+    {
+        cross_policy_cli::run_cross_policy(
+            &from_cut.receipt,
+            &from_rows,
+            &to_cut.receipt,
+            &to_rows,
+            &grain_refs,
+            allow_cross_policy,
+        )?
+    } else if allow_cross_policy {
+        return Err((
+            "INVALID_MODE",
+            format!(
+                "--allow-cross-policy is supported only for \"silver\" and \"cross_policy\" modes, got {:?}",
+                query.mode
+            ),
+        ));
+    } else {
+        match query.mode.as_str() {
+            "silver" => {
+                let report = explain_silver_delta(
+                    &from_cut.receipt,
+                    &from_rows,
+                    &to_cut.receipt,
+                    &to_rows,
+                    &grain_refs,
+                )
                 .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
-            json!({
-                "mode": "avg",
-                "fromDerivationDigest": from_cut.receipt.derivation_digest,
-                "toDerivationDigest": to_cut.receipt.derivation_digest,
-                "beforeNumerator": delta.before_numerator.to_canonical_string(),
-                "beforeDenominator": delta.before_denominator.to_canonical_string(),
-                "afterNumerator": delta.after_numerator.to_canonical_string(),
-                "afterDenominator": delta.after_denominator.to_canonical_string(),
-                "numeratorDelta": delta.numerator_delta.to_canonical_string(),
-                "denominatorDelta": delta.denominator_delta.to_canonical_string(),
-                "beforeAvg": delta.before_avg.map(|r| format!("{}/{}", r.num_string(), r.den_string())),
-                "afterAvg": delta.after_avg.map(|r| format!("{}/{}", r.num_string(), r.den_string())),
-                "hasUniquePerRowAttribution": delta.has_unique_per_row_attribution,
-            })
+                encode_silver_report(&report)
+            }
+            "additive_sum" => {
+                let group_field = req_field(query.group_field.as_deref(), "groupField")?;
+                let measure_field = req_field(query.measure_field.as_deref(), "measureField")?;
+                let report = reconcile_additive_sum(
+                    &from_rows,
+                    &to_rows,
+                    &grain_refs,
+                    group_field,
+                    measure_field,
+                    |_| true,
+                    &mut tracker,
+                )
+                .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
+                json!({
+                    "mode": "additive_sum",
+                    "fromDerivationDigest": from_cut.receipt.derivation_digest,
+                    "toDerivationDigest": to_cut.receipt.derivation_digest,
+                    "allReconciled": report.all_reconciled,
+                    "contributionCount": report.contributions.len(),
+                    "groups": report.group_reconciliations.iter().map(|g| json!({
+                        "groupKey": g.group_key,
+                        "beforeTotal": g.before_total.as_ref().map(ExactBigInt::to_canonical_string),
+                        "afterTotal": g.after_total.as_ref().map(ExactBigInt::to_canonical_string),
+                        "expectedDelta": g.expected_delta.to_canonical_string(),
+                        "sumOfContributions": g.sum_of_contributions.to_canonical_string(),
+                        "reconciled": g.reconciled,
+                    })).collect::<Vec<_>>(),
+                })
+            }
+            "additive_count" => {
+                let group_field = req_field(query.group_field.as_deref(), "groupField")?;
+                let report = reconcile_additive_count(
+                    &from_rows,
+                    &to_rows,
+                    &grain_refs,
+                    group_field,
+                    |_| true,
+                    &mut tracker,
+                )
+                .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
+                json!({
+                    "mode": "additive_count",
+                    "fromDerivationDigest": from_cut.receipt.derivation_digest,
+                    "toDerivationDigest": to_cut.receipt.derivation_digest,
+                    "allReconciled": report.all_reconciled,
+                    "contributionCount": report.contributions.len(),
+                    "groups": report.group_reconciliations.iter().map(|g| json!({
+                        "groupKey": g.group_key,
+                        "beforeTotal": g.before_total.as_ref().map(ExactBigInt::to_canonical_string),
+                        "afterTotal": g.after_total.as_ref().map(ExactBigInt::to_canonical_string),
+                        "expectedDelta": g.expected_delta.to_canonical_string(),
+                        "sumOfContributions": g.sum_of_contributions.to_canonical_string(),
+                        "reconciled": g.reconciled,
+                    })).collect::<Vec<_>>(),
+                })
+            }
+            "avg" => {
+                let measure_field = req_field(query.measure_field.as_deref(), "measureField")?;
+                let delta = explain_avg_delta(&from_rows, &to_rows, measure_field, &mut tracker)
+                    .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
+                json!({
+                    "mode": "avg",
+                    "fromDerivationDigest": from_cut.receipt.derivation_digest,
+                    "toDerivationDigest": to_cut.receipt.derivation_digest,
+                    "beforeNumerator": delta.before_numerator.to_canonical_string(),
+                    "beforeDenominator": delta.before_denominator.to_canonical_string(),
+                    "afterNumerator": delta.after_numerator.to_canonical_string(),
+                    "afterDenominator": delta.after_denominator.to_canonical_string(),
+                    "numeratorDelta": delta.numerator_delta.to_canonical_string(),
+                    "denominatorDelta": delta.denominator_delta.to_canonical_string(),
+                    "beforeAvg": delta.before_avg.map(|r| format!("{}/{}", r.num_string(), r.den_string())),
+                    "afterAvg": delta.after_avg.map(|r| format!("{}/{}", r.num_string(), r.den_string())),
+                    "hasUniquePerRowAttribution": delta.has_unique_per_row_attribution,
+                })
+            }
+            "median" | "min" | "max" => {
+                let kind = match query.mode.as_str() {
+                    "median" => OrderStatKind::Median,
+                    "min" => OrderStatKind::Min,
+                    _ => OrderStatKind::Max,
+                };
+                let measure_field = req_field(query.measure_field.as_deref(), "measureField")?;
+                let delta = explain_order_stat_delta(
+                    kind,
+                    &from_rows,
+                    &to_rows,
+                    &grain_refs,
+                    measure_field,
+                    &mut tracker,
+                )
+                .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
+                json!({
+                    "mode": query.mode,
+                    "fromDerivationDigest": from_cut.receipt.derivation_digest,
+                    "toDerivationDigest": to_cut.receipt.derivation_digest,
+                    "beforeValue": delta.before_value.as_ref().map(fmt_val),
+                    "afterValue": delta.after_value.as_ref().map(fmt_val),
+                    "addedContributors": delta.added_contributors,
+                    "removedContributors": delta.removed_contributors,
+                    "changedContributors": delta.changed_contributors,
+                    "hasUniquePerRowAttribution": delta.has_unique_per_row_attribution,
+                })
+            }
+            "unsupported" => {
+                let measure = query.measure.as_deref().unwrap_or("unknown");
+                let reason = query
+                    .reason
+                    .as_deref()
+                    .unwrap_or("measure lacks a lawful per-row decomposition");
+                let refused = refuse_unsupported_decomposition(
+                    measure,
+                    &from_cut.receipt,
+                    &to_cut.receipt,
+                    reason,
+                );
+                json!({
+                    "code": refused.code,
+                    "measure": refused.measure,
+                    "fromDerivationDigest": refused.from_derivation_digest,
+                    "toDerivationDigest": refused.to_derivation_digest,
+                    "reason": refused.reason,
+                })
+            }
+            other => return Err(("INVALID_MODE", format!("unsupported query mode {other:?}"))),
         }
-        "median" | "min" | "max" => {
-            let kind = match query.mode.as_str() {
-                "median" => OrderStatKind::Median,
-                "min" => OrderStatKind::Min,
-                _ => OrderStatKind::Max,
-            };
-            let measure_field = req_field(query.measure_field.as_deref(), "measureField")?;
-            let delta = explain_order_stat_delta(
-                kind,
-                &from_rows,
-                &to_rows,
-                &grain_refs,
-                measure_field,
-                &mut tracker,
-            )
-            .map_err(|e| ("DELTA_ERROR", e.to_string()))?;
-            json!({
-                "mode": query.mode,
-                "fromDerivationDigest": from_cut.receipt.derivation_digest,
-                "toDerivationDigest": to_cut.receipt.derivation_digest,
-                "beforeValue": delta.before_value.as_ref().map(fmt_val),
-                "afterValue": delta.after_value.as_ref().map(fmt_val),
-                "addedContributors": delta.added_contributors,
-                "removedContributors": delta.removed_contributors,
-                "changedContributors": delta.changed_contributors,
-                "hasUniquePerRowAttribution": delta.has_unique_per_row_attribution,
-            })
-        }
-        "unsupported" => {
-            let measure = query.measure.as_deref().unwrap_or("unknown");
-            let reason = query
-                .reason
-                .as_deref()
-                .unwrap_or("measure lacks a lawful per-row decomposition");
-            let refused = refuse_unsupported_decomposition(
-                measure,
-                &from_cut.receipt,
-                &to_cut.receipt,
-                reason,
-            );
-            json!({
-                "code": refused.code,
-                "measure": refused.measure,
-                "fromDerivationDigest": refused.from_derivation_digest,
-                "toDerivationDigest": refused.to_derivation_digest,
-                "reason": refused.reason,
-            })
-        }
-        other => return Err(("INVALID_MODE", format!("unsupported query mode {other:?}"))),
     };
 
     let bytes = canonicalize_value_jcs(&payload).map_err(|e| ("CANON_ERROR", e.to_string()))?;
@@ -242,13 +280,19 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
 
 fn parse_explain_delta_args(
     args: &[String],
-) -> Result<(String, String, String), (&'static str, String)> {
+) -> Result<(String, String, String, bool), (&'static str, String)> {
     let mut from = None;
     let mut to = None;
     let mut query = None;
+    let mut allow_cross_policy = false;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--allow-cross-policy" {
+            allow_cross_policy = true;
+            i += 1;
+            continue;
+        }
         let val = args
             .get(i + 1)
             .ok_or_else(|| ("USAGE", format!("missing value for flag {flag}")))?;
@@ -263,10 +307,12 @@ fn parse_explain_delta_args(
     let from = from.ok_or_else(|| ("USAGE", "missing required --from".to_owned()))?;
     let to = to.ok_or_else(|| ("USAGE", "missing required --to".to_owned()))?;
     let query = query.ok_or_else(|| ("USAGE", "missing required --query".to_owned()))?;
-    Ok((from, to, query))
+    Ok((from, to, query, allow_cross_policy))
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T, (&'static str, String)> {
+pub(crate) fn load_json<T: for<'de> Deserialize<'de>>(
+    path: &str,
+) -> Result<T, (&'static str, String)> {
     let raw = fs::read_to_string(path).map_err(|e| ("IO_ERROR", format!("{path}: {e}")))?;
     serde_json::from_str(&raw).map_err(|e| ("INVALID_JSON", format!("{path}: {e}")))
 }
@@ -275,7 +321,7 @@ fn req_field<'a>(opt: Option<&'a str>, name: &str) -> Result<&'a str, (&'static 
     opt.ok_or_else(|| ("INVALID_QUERY", format!("missing required field {name:?}")))
 }
 
-fn decode_rows(
+pub(crate) fn decode_rows(
     inputs: &[RowInput],
     tracker: &ExactTracker,
 ) -> Result<Vec<Row>, (&'static str, String)> {
