@@ -24,7 +24,8 @@ use crate::trust::snapshot::{
 use crate::trust::timestamp::{UtcTimestamp, ValidityWindow, WindowStatus};
 use crate::trust::verifier::{
     AdapterVerdict, AttestationContext, AttestationProof, EvidenceVerifier, ReconstructionContext,
-    ReconstructionProof, WitnessProof,
+    ReconstructionProof, WitnessProof, validate_attestation_proof_structure,
+    validate_reconstruction_proof_structure,
 };
 
 /// Complete expected binding that a [`CoverageWitness`] must match to establish coverage.
@@ -606,6 +607,7 @@ fn verify_coverage_witness_inner(
         request.expected,
         request.proof,
         &prepared.snapshot,
+        request.limits,
         &mut rejections,
     );
 
@@ -1213,6 +1215,7 @@ fn check_proof_structural_rules(
     expected: &ExpectedWitnessBinding,
     proof: &WitnessProof,
     snapshot: &TrustSnapshot,
+    limits: &EvidenceLimits,
     rejections: &mut Vec<WitnessRejectionReason>,
 ) {
     for sig in &witness.signatures {
@@ -1242,6 +1245,9 @@ fn check_proof_structural_rules(
                     detail: "attestation boundAudience disagrees with expected audience",
                 });
             }
+            if let Err(detail) = validate_attestation_proof_structure(att, limits) {
+                rejections.push(WitnessRejectionReason::MalformedInput { detail });
+            }
         }
         WitnessProof::LocalReconstruction(rec) => {
             if witness.authority_ref.authority_kind != AuthorityKind::Reconstructed {
@@ -1251,6 +1257,12 @@ fn check_proof_structural_rules(
                 rejections.push(WitnessRejectionReason::AudienceOrScopeMismatch {
                     detail: "reconstruction boundAudience disagrees with expected audience",
                 });
+            }
+            let mut budget = SortWorkBudget::new(limits.max_sort_work);
+            if let Err(detail) =
+                validate_reconstruction_proof_structure(witness, rec, limits, &mut budget)
+            {
+                rejections.push(WitnessRejectionReason::MalformedInput { detail });
             }
         }
     }

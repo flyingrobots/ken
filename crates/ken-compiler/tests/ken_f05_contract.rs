@@ -2019,5 +2019,167 @@ mod ken_f05_contract {
                 "second registered segment on same cut must also establish: {day1_out:?}"
             );
         }
+
+        fn verify_unknown_issuer_case(
+            witness: &CoverageWitness,
+            proof: &WitnessProof,
+            expected: &ExpectedWitnessBinding,
+            snapshot: &TrustSnapshot,
+            verifier: &CountingVerifierSpy,
+        ) -> WitnessVerificationOutcome {
+            verify_coverage_witness(
+                &VerificationRequest {
+                    witness,
+                    expected,
+                    proof,
+                    trust_snapshot: snapshot,
+                    evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                verifier,
+            )
+        }
+
+        fn assert_malformed_reconstruction_cases_rejected(
+            snapshot: &TrustSnapshot,
+            snapshot_digest: &str,
+            expected: &ExpectedWitnessBinding,
+            verifier: &CountingVerifierSpy,
+        ) {
+            let (mut witness, _) = build_reconstructed_witness(snapshot_digest);
+            UNKNOWN_ISSUER_ID.clone_into(&mut witness.authority_ref.issuer_id);
+            rehash_witness(&mut witness);
+            let valid = OfflineTrustVerifier::build_reconstruction_proof(
+                &witness,
+                snapshot_digest,
+                AUDIENCE_INTERNAL,
+                INVENTORY_DIGEST,
+                &[PREFIX_1_DIGEST.to_owned(), PREFIX_2_DIGEST.to_owned()],
+                &[SEG_DAY1_DIGEST.to_owned(), SEG_DAY2_DIGEST.to_owned()],
+            )
+            .expect("valid reconstruction proof");
+
+            let control = verify_unknown_issuer_case(
+                &witness,
+                &WitnessProof::LocalReconstruction(valid.clone()),
+                expected,
+                snapshot,
+                verifier,
+            );
+            assert_eq!(control.status(), CoverageDecisionStatus::RequiresEvidence);
+
+            let mut bad_inv = valid.clone();
+            "not-a-valid-sha256-digest".clone_into(&mut bad_inv.authoritative_inventory_digest);
+            let mut bad_segments = valid.clone();
+            bad_segments.resolved_segment_digests = vec![SEG_DAY1_DIGEST.to_owned()];
+            let mut empty_prefixes = valid.clone();
+            empty_prefixes.verified_prefix_digests.clear();
+            let mut bad_receipt = valid;
+            "SHORT".clone_into(&mut bad_receipt.reconstruction_receipt_digest);
+
+            for (label, malformed) in [
+                ("invalid authoritative_inventory_digest", bad_inv),
+                ("contradictory resolved_segment_digests", bad_segments),
+                ("empty verified_prefix_digests", empty_prefixes),
+                ("invalid reconstruction_receipt_digest", bad_receipt),
+            ] {
+                let out = verify_unknown_issuer_case(
+                    &witness,
+                    &WitnessProof::LocalReconstruction(malformed),
+                    expected,
+                    snapshot,
+                    verifier,
+                );
+                assert_eq!(
+                    out.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "{label} with unknown issuer must be Rejected: {out:?}"
+                );
+            }
+        }
+
+        fn assert_malformed_attestation_cases_rejected(
+            snapshot: &TrustSnapshot,
+            snapshot_digest: &str,
+            expected: &ExpectedWitnessBinding,
+            verifier: &CountingVerifierSpy,
+        ) {
+            let (mut witness, _) = build_attested_witness(snapshot_digest);
+            UNKNOWN_ISSUER_ID.clone_into(&mut witness.authority_ref.issuer_id);
+            rehash_witness(&mut witness);
+            let valid = OfflineTrustVerifier::sign_attestation(
+                &witness,
+                snapshot_digest,
+                AUDIENCE_INTERNAL,
+                OTHER_ISSUER_KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                OTHER_ISSUER_SECRET_HEX,
+            )
+            .expect("valid attestation proof");
+
+            let control = verify_unknown_issuer_case(
+                &witness,
+                &WitnessProof::Attestation(valid.clone()),
+                expected,
+                snapshot,
+                verifier,
+            );
+            assert_eq!(control.status(), CoverageDecisionStatus::RequiresEvidence);
+
+            let mut empty_key = valid.clone();
+            empty_key.key_id.clear();
+            let mut empty_alg = valid.clone();
+            "   ".clone_into(&mut empty_alg.algorithm);
+            let mut empty_sig = valid;
+            empty_sig.signature.clear();
+
+            for (label, malformed) in [
+                ("empty AttestationProof key_id", empty_key),
+                ("whitespace AttestationProof algorithm", empty_alg),
+                ("empty AttestationProof signature", empty_sig),
+            ] {
+                let out = verify_unknown_issuer_case(
+                    &witness,
+                    &WitnessProof::Attestation(malformed),
+                    expected,
+                    snapshot,
+                    verifier,
+                );
+                assert_eq!(
+                    out.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "{label} with unknown issuer must be Rejected: {out:?}"
+                );
+            }
+        }
+
+        /// Regression (F-8): Malformed/contradictory `ReconstructionProof` and empty
+        /// `AttestationProof` fields must ALWAYS yield `Rejected` even when `issuer_id`
+        /// is unknown (never downgrading to `RequiresEvidence(UnknownAuthority)`).
+        #[test]
+        fn f8_malformed_proof_with_unknown_issuer_returns_rejected_over_unknown_authority() {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = CountingVerifierSpy::new(build_offline_verifier());
+            let expected = build_expected_binding();
+
+            assert_malformed_reconstruction_cases_rejected(
+                &snapshot,
+                &snapshot_digest,
+                &expected,
+                &verifier,
+            );
+            assert_malformed_attestation_cases_rejected(
+                &snapshot,
+                &snapshot_digest,
+                &expected,
+                &verifier,
+            );
+            assert_eq!(
+                verifier.total_calls(),
+                0,
+                "unknown-issuer structural validation must reject before invoking adapter"
+            );
+        }
     }
 }

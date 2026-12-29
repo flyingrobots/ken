@@ -417,7 +417,7 @@ pub fn derive_query_footprint(
         layer: fwd.scan.layer,
         node_diagnostics: state.node_diagnostics,
         located_predicates: state.located_predicates,
-        has_unordered_limit: state.has_unordered_limit,
+        has_unordered_limit: state.limits.has_unordered,
     })
 }
 
@@ -1372,6 +1372,12 @@ fn expr_uses_null_semantics(expr: &Expr) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
+struct LimitObservations {
+    has_unordered: bool,
+    has_ordered: bool,
+}
+
+#[derive(Default)]
 struct BackwardState {
     node_diagnostics: Vec<NodeFootprintDiagnostic>,
     located_predicates: Vec<LocatedPredicate>,
@@ -1380,7 +1386,7 @@ struct BackwardState {
     group_order_fallback_fields: Vec<String>,
     requires_multiplicity: bool,
     requires_nullability: bool,
-    has_unordered_limit: bool,
+    limits: LimitObservations,
     final_base_fields: BTreeSet<String>,
 }
 
@@ -1573,13 +1579,13 @@ fn walk_project(
     let mut local_inputs = BTreeSet::new();
     let mut node_null = false;
 
+    // `ken-exec` evaluates every projected field unconditionally with no dead-column
+    // pruning, so retain operands and nullability from every field in `fields`.
     for field in fields {
-        if demanded_outputs.contains(&field.alias) {
-            if expr_uses_null_semantics(&field.expr) {
-                node_null = true;
-            }
-            local_inputs.extend(collect_expr_refs_readonly(&field.expr));
+        if expr_uses_null_semantics(&field.expr) {
+            node_null = true;
         }
+        local_inputs.extend(collect_expr_refs_readonly(&field.expr));
     }
 
     state.requires_nullability |= node_null;
@@ -1664,9 +1670,10 @@ fn walk_limit(
     state.requires_multiplicity = true;
     let unordered = !child_fwd.has_deterministic_order;
     let propagated = if unordered {
-        state.has_unordered_limit = true;
+        state.limits.has_unordered = true;
         child_fwd.columns.keys().cloned().collect()
     } else {
+        state.limits.has_ordered = true;
         demanded_outputs.clone()
     };
     let local_inputs = if unordered {
@@ -1823,7 +1830,7 @@ fn build_scan_requirement(
     let has_resolution_history = observations.contains(&ObservationKind::ResolutionHistory);
 
     let mut tie_fields = state.tie_fields.clone();
-    if has_row_order && tie_fields.is_empty() {
+    if (has_row_order || state.limits.has_ordered) && tie_fields.is_empty() {
         tie_fields.clone_from(&state.group_order_fallback_fields);
     }
 
