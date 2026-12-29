@@ -556,14 +556,14 @@ pub fn serialize_manifest_jcs(manifest: &CutManifest) -> Result<String, CutManif
     String::from_utf8(bytes).map_err(|e| CutManifestError::Serialize(e.to_string()))
 }
 
-fn validate_namespace(namespace: &str) -> Result<(), CutManifestError> {
+pub(crate) fn validate_namespace(namespace: &str) -> Result<(), CutManifestError> {
     if namespace.trim().is_empty() {
         return Err(CutManifestError::InvalidNamespace);
     }
     Ok(())
 }
 
-fn validate_logical_name(name: &str) -> Result<String, CutManifestError> {
+pub(crate) fn validate_logical_name(name: &str) -> Result<String, CutManifestError> {
     if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') {
         return Err(CutManifestError::InvalidLogicalName {
             name: name.to_owned(),
@@ -590,7 +590,10 @@ fn validate_logical_name(name: &str) -> Result<String, CutManifestError> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_sha256_hex(logical_name: Option<&str>, value: &str) -> Result<(), CutManifestError> {
+pub(crate) fn validate_sha256_hex(
+    logical_name: Option<&str>,
+    value: &str,
+) -> Result<(), CutManifestError> {
     if value.len() != 64
         || !value
             .bytes()
@@ -604,7 +607,7 @@ fn validate_sha256_hex(logical_name: Option<&str>, value: &str) -> Result<(), Cu
     Ok(())
 }
 
-fn validate_manifest_integrity(manifest: &CutManifest) -> Result<(), CutManifestError> {
+pub(crate) fn validate_manifest_integrity(manifest: &CutManifest) -> Result<(), CutManifestError> {
     if manifest.format != CUT_MANIFEST_FORMAT {
         return Err(CutManifestError::UnsupportedFormat {
             found: manifest.format.clone(),

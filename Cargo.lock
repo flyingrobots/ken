@@ -257,6 +257,7 @@ name = "ken-history"
 version = "0.1.0"
 dependencies = [
  "ken-canon",
+ "ken-compiler",
  "parley-vous-core",
  "serde",
  "serde_json",
