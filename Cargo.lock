@@ -211,6 +211,7 @@ name = "ken-compiler"
 version = "0.1.0"
 dependencies = [
  "ken-canon",
+ "ken-catalog",
  "ken-numeric",
  "serde",
  "serde_json",

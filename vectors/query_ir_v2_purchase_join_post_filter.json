@@ -1,0 +1,112 @@
+{
+  "version": "data-query-ir/v2",
+  "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39",
+  "numericProfile": "bunny.exact/v1",
+  "executionProfile": "ken.exec/v2",
+  "parameters": {
+    "target_region": {
+      "kind": "string",
+      "value": "us-west"
+    }
+  },
+  "root": {
+    "op": "project",
+    "fields": [
+      {
+        "alias": "order_id",
+        "expr": {
+          "op": "join_field",
+          "side": "left",
+          "field_id": "id",
+          "semantic_type": "string"
+        },
+        "semanticType": "string"
+      },
+      {
+        "alias": "buyer_region",
+        "expr": {
+          "op": "join_field",
+          "side": "right",
+          "field_id": "region",
+          "semantic_type": "string"
+        },
+        "semanticType": "string"
+      },
+      {
+        "alias": "order_cents",
+        "expr": {
+          "op": "join_field",
+          "side": "left",
+          "field_id": "cents",
+          "semantic_type": "exact_int"
+        },
+        "semanticType": "exact_int"
+      }
+    ],
+    "input": {
+      "op": "filter",
+      "predicate": {
+        "op": "compare",
+        "cmp": "eq",
+        "left": {
+          "op": "join_field",
+          "side": "right",
+          "field_id": "region",
+          "semantic_type": "string"
+        },
+        "right": {
+          "op": "literal",
+          "value": {
+            "kind": "string",
+            "value": "us-west"
+          }
+        }
+      },
+      "input": {
+        "op": "join",
+        "kind": "left",
+        "relationship": "purchase",
+        "direction": "forward",
+        "equalityPairs": [
+          {
+            "leftField": "buyer",
+            "rightField": "id"
+          }
+        ],
+        "left": {
+          "op": "filter",
+          "predicate": {
+            "op": "compare",
+            "cmp": "gte",
+            "left": {
+              "op": "field",
+              "field_id": "cents",
+              "semantic_type": "exact_int"
+            },
+            "right": {
+              "op": "literal",
+              "value": {
+                "kind": "exact_int",
+                "value": "100"
+              }
+            }
+          },
+          "input": {
+            "op": "scan",
+            "relation": {
+              "layer": "silver",
+              "name": "Order"
+            }
+          }
+        },
+        "right": {
+          "op": "scan",
+          "relation": {
+            "layer": "silver",
+            "name": "Customer"
+          }
+        }
+      }
+    }
+  }
+}

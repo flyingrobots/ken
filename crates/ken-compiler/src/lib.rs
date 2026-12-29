@@ -39,6 +39,7 @@ pub mod admit;
 pub mod evidence;
 pub mod footprint;
 pub mod ir;
+pub mod ir_v2;
 pub mod sql;
 pub mod trust;
 pub mod typecheck;
@@ -58,6 +59,18 @@ pub use ir::{
     DEFAULT_EXECUTION_PROFILE, Expr, GroupKey, IrError, Layer, LiteralValue, Measure, NullsOrder,
     ProjectedField, QueryIr, QueryNode, RelationRef, SemanticType, SortDirection, SortKey,
     decode_query_ir_json, query_ir_digest_hex, validate_ir,
+};
+pub use ir_v2::{
+    DATA_QUERY_IR_V2_DOMAIN, DATA_QUERY_IR_V2_VERSION, ExprV2, GroupKeyV2, IrV2Error, IrV2Limits,
+    JOIN_EXECUTION_PROFILE_V2, JoinDirection, JoinEqualityPair, JoinKind, JoinNode, JoinOperand,
+    JoinSide, MAX_IR_V2_BYTES, MAX_IR_V2_EQUALITY_PAIRS, MAX_IR_V2_EXPR_DEPTH,
+    MAX_IR_V2_EXPR_NODES, MAX_IR_V2_FIELDS, MAX_IR_V2_IDENTIFIER_BYTES, MAX_IR_V2_JSON_DEPTH,
+    MAX_IR_V2_NODE_DEPTH, MAX_IR_V2_PARAMETERS, MeasureV2, ProjectedFieldV2, QueryIrV2,
+    QueryNodeV2, SortKeyV2, VersionedIrError, VersionedQueryIr,
+    decode_query_ir_v2_for_catalog_pair, decode_query_ir_v2_for_catalog_pair_with_limits,
+    decode_query_ir_v2_json, decode_query_ir_v2_json_with_limits, decode_versioned_query_ir_json,
+    decode_versioned_query_ir_json_with_limits, query_ir_v2_digest_hex,
+    query_ir_v2_digest_hex_with_limits, validate_ir_v2, validate_ir_v2_with_limits,
 };
 pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
 pub use typecheck::{
