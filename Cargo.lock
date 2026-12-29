@@ -232,9 +232,11 @@ dependencies = [
 name = "ken-workbench"
 version = "0.1.0"
 dependencies = [
+ "ken-bundle",
  "ken-canon",
  "ken-catalog",
  "ken-compiler",
+ "ken-delta",
  "ken-exec",
  "ken-numeric",
  "serde",

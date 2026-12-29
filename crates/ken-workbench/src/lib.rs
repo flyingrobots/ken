@@ -13,8 +13,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod inspector;
 pub mod sql_tab;
 
+pub use inspector::{
+    DeltaTransitionView, ExplainDeltaView, InspectorError, LineageInspectionView, LineageLink,
+    REDACTED_EVIDENCE, build_explain_delta_view, inspect_lineage,
+};
 pub use sql_tab::{
     CatalogSuggestion, DiagnosticSeverity, PreviewStatus, ResultPreview, SemanticDiagnostic,
     SqlTabError, SqlTabOutcome, SqlTabRequest, SqlTabSession, SuggestionKind, WorkbenchIdentities,
