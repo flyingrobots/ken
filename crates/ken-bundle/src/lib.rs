@@ -35,6 +35,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod bundle;
+pub mod publisher;
 
 pub use bundle::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_DOMAIN, BundleEntrySpec, BundleError, BundleLimits,

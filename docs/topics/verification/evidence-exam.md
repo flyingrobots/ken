@@ -67,7 +67,7 @@ The keys on the right are local work items. Each family also has an acceptance r
 
 | Probe | Independent check and expected observation | Cards |
 |---|---|---|
-| DC01 | A missing grant denies. An unknown classification requires review. A known prohibition prevails over uncertainty. | U01 |
+| DC01 | A missing grant denies. An unknown classification requires review. A known prohibition prevails over uncertainty. Fixtures: [`fixtures/publisher/dc01_release_policy_v1.json`](../../../fixtures/publisher/dc01_release_policy_v1.json), [`fixtures/publisher/dc01_grant_matrix.json`](../../../fixtures/publisher/dc01_grant_matrix.json), [`crates/ken-bundle/tests/ken_u01_contract.rs`](../../../crates/ken-bundle/tests/ken_u01_contract.rs). | U01 |
 | DC02 | Change private IDs while fixing approved public inputs. Compare deterministic public payloads. Test markers in every surface, including the HTML fallback and unused files. | U06–U07 |
 | DC03 | Link two allowed projections using a shared token, then by a specified auxiliary association. Authorization for either input alone is insufficient. | U02, V08 |
 | DC04 | Five records for one subject count once. Check both bounds. Two apparently acceptable sums of 100 over ten and five units force five zeros. | U03–U04 |

@@ -1,0 +1,80 @@
+//! This module owns publisher release policy validation and independent release
+//! authority checks (`RFC 12` §2, `ADR 0003`, `DC01`, `U01`).
+//!
+//! A validated [`ReleasePolicy`] (`ken.release-policy/v1`) binds trusted issuer,
+//! effective interval, principals, audience, purpose, destination, operation,
+//! catalog pair, scope, revision, positive allowlists, and field classifications.
+//! Validating a policy confers no right to stage or send bytes; every candidate must
+//! pass [`ReleaseAuthorizer::authorize`] (or [`authorize_before_staging`]) before
+//! private staging.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::collections::BTreeSet;
+//! use ken_bundle::publisher::{
+//!     CatalogPairBinding, HistoryAvailability, OverlapResolution, PreStagingOutcome,
+//!     QueryAccessState, ReleaseAuthRequest, ReleaseAuthorizer, ReleaseMode, ReleaseVerdict,
+//!     SessionExportState, TrustedPolicyRegistry, authorize_before_staging,
+//!     parse_release_policy_json,
+//! };
+//!
+//! let raw = include_str!("../../../../fixtures/publisher/dc01_release_policy_v1.json");
+//! let policy = parse_release_policy_json(raw)?;
+//! let mut registry = TrustedPolicyRegistry::new(["ken.policy-owner.synthetic/v1"]);
+//! registry.register_policy(policy)?;
+//! let authorizer = ReleaseAuthorizer::new(registry);
+//!
+//! let req = ReleaseAuthRequest {
+//!     policy_id: "policy.dc01.synthetic".to_owned(),
+//!     policy_revision: 1,
+//!     principal: "analyst.bob".to_owned(), // no export grant for public-web
+//!     audience: "audience.public-web".to_owned(),
+//!     purpose: "purpose.public-report".to_owned(),
+//!     destination: "dest.public-cdn".to_owned(),
+//!     operation: "export_bundle".to_owned(),
+//!     catalog_pair: CatalogPairBinding::new(
+//!         "1111111111111111111111111111111111111111111111111111111111111111",
+//!         "2222222222222222222222222222222222222222222222222222222222222222",
+//!     )?,
+//!     provider_namespace: "parley.synthetic".to_owned(),
+//!     scope: "repo_daily_traffic".to_owned(),
+//!     mode: ReleaseMode::PublicMaterial,
+//!     requested_fields: BTreeSet::from(["day".to_owned(), "views".to_owned()]),
+//!     requested_relationships: BTreeSet::from(["repo_to_traffic".to_owned()]),
+//!     requested_transformations: BTreeSet::from(["identity".to_owned()]),
+//!     output_shape: "bundle.portable/v1".to_owned(),
+//!     template: "template.public-report/v1".to_owned(),
+//!     distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+//!     evaluated_at_epoch_secs: 1_775_000_000,
+//!     query_access: QueryAccessState::Established,
+//!     session_export: SessionExportState::Authorized,
+//!     overlap_resolution: OverlapResolution::Resolved,
+//!     history_availability: HistoryAvailability::Available,
+//!     active_review_triggers: BTreeSet::new(),
+//! };
+//!
+//! let outcome =
+//!     authorize_before_staging(&authorizer, &req, |_| Ok::<_, std::convert::Infallible>(()))?;
+//! assert!(matches!(
+//!     outcome,
+//!     PreStagingOutcome::Blocked { decision } if decision.verdict() == ReleaseVerdict::Deny
+//! ));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+pub mod authority;
+pub mod policy;
+
+pub use authority::{
+    AuthReason, HistoryAvailability, OverlapResolution, PolicyRegistryError, PreStagingOutcome,
+    PublicReleaseStatus, QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthDecision,
+    ReleaseAuthRequest, ReleaseAuthorizer, ReleaseVerdict, SessionExportState,
+    TrustedPolicyRegistry, authorize_before_staging,
+};
+pub use policy::{
+    AnalysisLimits, CatalogPairBinding, ContributionBounds, EffectiveInterval, FieldClassification,
+    GrantEffect, IntervalStatus, PolicyError, RELEASE_POLICY_DOMAIN, RELEASE_POLICY_VERSION,
+    RELEASE_SUBJECT_DOMAIN, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
+    RestrictedAggregateRules, parse_release_policy_bytes, parse_release_policy_json,
+};
