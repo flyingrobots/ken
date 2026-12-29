@@ -17,7 +17,10 @@ use ken_delta::{
     reconcile_additive_count, reconcile_additive_sum, refuse_unsupported_decomposition,
     validate_delta_contract,
 };
-use ken_exec::{DerivationReceipt, Row, Value};
+use ken_exec::{
+    DerivationReceipt, REHEARSAL_RECEIPT_VERSION, RESULT_FILTER_OPERATION_LABEL, Row, Value,
+};
+use ken_history::{ASSERTION_OVERLAY_VERSION, RETRACT_SOURCE_ASSERTION_LABEL};
 use ken_numeric::{ExactBigInt, ExactBudget, ExactTracker};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -83,7 +86,17 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
             "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ...",
-            "commands": ["explain-delta", "check-sql", "rehearse", "why"]
+            "commands": ["explain-delta", "check-sql", "rehearse", "why"],
+            "commandOperations": {
+                "rehearse": {
+                    "operationKind": RESULT_FILTER_OPERATION_LABEL,
+                    "wireFormat": REHEARSAL_RECEIPT_VERSION,
+                    "distinctFrom": {
+                        "operationKind": RETRACT_SOURCE_ASSERTION_LABEL,
+                        "wireFormat": ASSERTION_OVERLAY_VERSION
+                    }
+                }
+            }
         })
         .to_string());
     }

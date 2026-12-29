@@ -35,6 +35,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod manifest;
+pub mod overlay;
 pub mod resolve;
 pub mod scan;
 
@@ -43,6 +44,12 @@ pub use manifest::{
     CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, VerifiedCut, VerifiedCutEntry,
     capture_manifest, capture_manifest_from_located, parse_manifest_json, serialize_manifest_jcs,
     verify_manifest,
+};
+pub use overlay::{
+    ASSERTION_OVERLAY_DOMAIN, ASSERTION_OVERLAY_VERSION, AssertionOverlay, AssertionOverlayTarget,
+    FILTER_RESULT_ROWS_LABEL, OverlayBinding, OverlayError, OverlayOperationKind,
+    RETRACT_SOURCE_ASSERTION_LABEL, compute_assertion_overlay_digest, parse_assertion_overlay_json,
+    parse_canonical_seq, serialize_assertion_overlay_jcs,
 };
 pub use resolve::{
     Assertion, AssertionId, AssertionKind, ResolutionDisposition, ResolutionEvidence, ResolveError,

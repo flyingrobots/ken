@@ -1,16 +1,21 @@
-//! `ken rehearse --cut <CUT> --overlay <OVERLAY>` subcommand (`RFC 09`, `B02`).
+//! `ken rehearse --cut <CUT> --overlay <OVERLAY>` subcommand (`RFC 09`, `B02`; `RFC 13`, `PR01`).
+//!
+//! Performs **Filter result rows** (`ken.rehearsal-receipt/v1`) over supplied baseline
+//! rows and a verified receipt. Distinct from **Retract source assertion**
+//! (`ken.assertion-overlay/v1`), which requires committed source history replay.
 
 use std::collections::BTreeMap;
 use std::fs;
 
 use ken_canon::canonicalize_value_jcs;
 use ken_exec::{
-    CounterfactualOverlay, DerivationReceipt, ExecutionMetadata, Row, Value,
-    rehearse_counterfactual,
+    CounterfactualOverlay, DerivationReceipt, ExecutionMetadata, REHEARSAL_RECEIPT_VERSION,
+    RESULT_FILTER_OPERATION_LABEL, Row, Value, rehearse_counterfactual,
 };
+use ken_history::{ASSERTION_OVERLAY_VERSION, RETRACT_SOURCE_ASSERTION_LABEL};
 use ken_numeric::{ExactBigInt, ExactBudget, ExactTracker};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,13 +32,30 @@ struct RowInput {
     evidence_refs: Vec<String>,
 }
 
-/// Executes `ken rehearse --cut <CUT> --overlay <OVERLAY>` and returns canonical JCS JSON.
+/// Executes `ken rehearse --cut <CUT> --overlay <OVERLAY>` (or `--help`) and returns canonical JCS JSON.
 ///
 /// # Errors
 ///
 /// Returns `(&'static str, String)` on CLI usage, I/O, JSON decoding, baseline
 /// verification, or rehearsal failures.
 pub fn run_rehearse(args: &[String]) -> Result<String, (&'static str, String)> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        let help = json!({
+            "command": "rehearse",
+            "operationKind": RESULT_FILTER_OPERATION_LABEL,
+            "wireFormat": REHEARSAL_RECEIPT_VERSION,
+            "usage": "ken rehearse --cut <CUT> --overlay <OVERLAY>",
+            "summary": "Filters supplied baseline result rows whose evidence references intersect the overlay without re-running Bronze-to-Silver resolution; whole grouped rows are dropped rather than recomputed from source history.",
+            "distinctFrom": {
+                "operationKind": RETRACT_SOURCE_ASSERTION_LABEL,
+                "wireFormat": ASSERTION_OVERLAY_VERSION,
+                "note": "Source-assertion retraction requires committed source history replay and never substitutes for result-row filtering."
+            }
+        });
+        let bytes = canonicalize_value_jcs(&help).map_err(|e| ("CANON_ERROR", e.to_string()))?;
+        return String::from_utf8(bytes).map_err(|e| ("CANON_ERROR", e.to_string()));
+    }
+
     let (cut_path, overlay_path) = parse_rehearse_args(args)?;
     let cut: CutFile = load_json(&cut_path)?;
     let overlay: CounterfactualOverlay = load_json(&overlay_path)?;
