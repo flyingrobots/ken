@@ -1,6 +1,8 @@
-//! `ken` CLI exposing `explain-delta --from CUT_A --to CUT_B --query QUERY` (`X4`, `X01`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`) and `why` (`P4`, `W01`, `E23`).
 
 #![forbid(unsafe_code)]
+
+mod why;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,10 +28,10 @@ struct CutFile {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RowInput {
-    fields: BTreeMap<String, JsonValue>,
+pub(crate) struct RowInput {
+    pub(crate) fields: BTreeMap<String, JsonValue>,
     #[serde(default)]
-    evidence_refs: Vec<String>,
+    pub(crate) evidence_refs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,15 +73,18 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY>".to_owned(),
+            "usage: ken <explain-delta|why> ... (run `ken --help` for commands)".to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY>",
-            "commands": ["explain-delta"]
+            "usage": "ken <explain-delta|why> ...",
+            "commands": ["explain-delta", "why"]
         })
         .to_string());
+    }
+    if cmd == "why" {
+        return why::run_why(&args[1..]);
     }
     if cmd != "explain-delta" {
         return Err(("UNKNOWN_COMMAND", format!("unknown command {cmd:?}")));
@@ -266,7 +271,9 @@ fn parse_explain_delta_args(
     Ok((from, to, query))
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T, (&'static str, String)> {
+pub(crate) fn load_json<T: for<'de> Deserialize<'de>>(
+    path: &str,
+) -> Result<T, (&'static str, String)> {
     let raw = fs::read_to_string(path).map_err(|e| ("IO_ERROR", format!("{path}: {e}")))?;
     serde_json::from_str(&raw).map_err(|e| ("INVALID_JSON", format!("{path}: {e}")))
 }
@@ -275,7 +282,7 @@ fn req_field<'a>(opt: Option<&'a str>, name: &str) -> Result<&'a str, (&'static 
     opt.ok_or_else(|| ("INVALID_QUERY", format!("missing required field {name:?}")))
 }
 
-fn decode_rows(
+pub(crate) fn decode_rows(
     inputs: &[RowInput],
     tracker: &ExactTracker,
 ) -> Result<Vec<Row>, (&'static str, String)> {
