@@ -1,0 +1,30 @@
+{
+  "format": "ken.parity-report/v1",
+  "cutId": "gh-profile-cut-2026-01-03",
+  "cutDigest": "d4165f6ab08220515b00b03256015d8e68fae1bbba75fec3b9984efb09083087",
+  "catalogPath": "fixtures/gh-profile/catalog_v2.json",
+  "frozenCutPath": "fixtures/gh-profile/frozen_cut.json",
+  "oracle": "sqlite3 -json :memory:",
+  "liveDatabaseUsed": false,
+  "skippedOracleChecks": 0,
+  "queries": {
+    "repo_rollup": {
+      "sql": "SELECT repo, SUM(commits) AS total_commits, SUM(views) AS total_views, SUM(clones) AS total_clones, COUNT(*) AS day_rows FROM gh_profile_repo_daily GROUP BY repo ORDER BY repo ASC;",
+      "rowCount": 4,
+      "resultDigest": "03fca5afdd00bddd6ab877816ed885a4df750d4e1d3be88198dadc73807baf11",
+      "derivationDigest": "f81bfadc2998c41832b1ae2a00bb9c108e74adeb266be84f7c3651527cd143f1"
+    },
+    "high_traffic": {
+      "sql": "SELECT day, repo, views FROM gh_profile_repo_daily WHERE views >= 100 ORDER BY views DESC, repo ASC LIMIT 5;",
+      "rowCount": 4,
+      "resultDigest": "f9d9c9f5ebd66ceb69693602b7240744cf79fdfaf8b998688e809d0658c23c74",
+      "derivationDigest": "8d8933391eceb3502f2776564bb319451932043438c6fa705d15788774d0acfe"
+    },
+    "clone_to_view_ratio": {
+      "formula": "SUM(clones) / SUM(views) across non-null cohorts",
+      "exact": "7/31",
+      "numerator": "140",
+      "denominator": "620"
+    }
+  }
+}

@@ -12,6 +12,7 @@
 pub mod adversarial;
 pub mod differential;
 pub mod r#gen;
+pub mod shrink;
 
 pub use adversarial::{
     ADVERSARIAL_FIXTURE_DOMAIN, ADVERSARIAL_FIXTURE_FORMAT, AdversarialClass, AdversarialFixture,
@@ -23,6 +24,10 @@ pub use differential::{
     DiffError, DifferentialReport, run_f2a_differential_corpus, verify_append_after_cut,
     verify_cut_relocation, verify_exact_outside_sqlite_range, verify_input_permutation,
     verify_sqlite_parity_detects_mutations, verify_sqlite_shared_subset,
+};
+pub use shrink::{
+    ExecutorMutation, MutationDetectionReport, SHRINK_TOOL_VERSION, ShrinkError, ShrinkEvidence,
+    detect_mutation, reproduce_counterexample, run_f2b_mutation_suite, shrink_counterexample,
 };
 pub use r#gen::{
     FIXTURE_DOMAIN, FIXTURE_FORMAT, FixtureBundle, FixtureConfig, GENERATOR_NAME,

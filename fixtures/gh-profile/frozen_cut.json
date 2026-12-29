@@ -1,0 +1,75 @@
+{
+  "format": "ken.frozen-cut/v1",
+  "cutId": "gh-profile-cut-2026-01-03",
+  "catalogPath": "fixtures/gh-profile/catalog_v2.json",
+  "relation": "gh_profile_repo_daily",
+  "layer": "silver",
+  "rows": [
+    {
+      "day": "2026-01-01",
+      "repo": "flyingrobots/bunny",
+      "observed_at": "2026-01-01T12:00:00Z",
+      "commits": 4,
+      "views": 120,
+      "clones": 30,
+      "unique_visitors": 85,
+      "unique_cloners": 22,
+      "evidenceRefs": ["ev-gh-001"]
+    },
+    {
+      "day": "2026-01-02",
+      "repo": "flyingrobots/bunny",
+      "observed_at": "2026-01-02T12:00:00Z",
+      "commits": 6,
+      "views": 180,
+      "clones": null,
+      "unique_visitors": 110,
+      "unique_cloners": 0,
+      "evidenceRefs": ["ev-gh-002"]
+    },
+    {
+      "day": "2026-01-01",
+      "repo": "flyingrobots/ken",
+      "observed_at": "2026-01-01T12:05:00Z",
+      "commits": 9,
+      "views": 240,
+      "clones": 60,
+      "unique_visitors": 150,
+      "unique_cloners": 40,
+      "evidenceRefs": ["ev-gh-003"]
+    },
+    {
+      "day": "2026-01-02",
+      "repo": "flyingrobots/ken",
+      "observed_at": "2026-01-02T12:05:00Z",
+      "commits": 5,
+      "views": 90,
+      "clones": 15,
+      "unique_visitors": 62,
+      "unique_cloners": 11,
+      "evidenceRefs": ["ev-gh-004"]
+    },
+    {
+      "day": "2026-01-03",
+      "repo": "flyingrobots/wesley",
+      "observed_at": "2026-01-03T12:10:00Z",
+      "commits": 3,
+      "views": 70,
+      "clones": 10,
+      "unique_visitors": 44,
+      "unique_cloners": 8,
+      "evidenceRefs": ["ev-gh-005"]
+    },
+    {
+      "day": "2026-01-03",
+      "repo": "flyingrobots/parley",
+      "observed_at": "2026-01-03T12:15:00Z",
+      "commits": 7,
+      "views": 100,
+      "clones": 25,
+      "unique_visitors": 75,
+      "unique_cloners": 19,
+      "evidenceRefs": ["ev-gh-006"]
+    }
+  ]
+}
