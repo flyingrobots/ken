@@ -348,7 +348,7 @@ pub enum BooleanOp {
 }
 
 impl BooleanOp {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::And => "and",
             Self::Or => "or",
@@ -461,6 +461,10 @@ pub enum Expr {
 /// Returns [`IrError`] if decoding or validation fails.
 pub fn decode_query_ir_json(input: &str) -> Result<QueryIr, IrError> {
     let value = decode_strict_json(input.as_bytes())?;
+    decode_query_ir_from_value(value)
+}
+
+pub(crate) fn decode_query_ir_from_value(value: serde_json::Value) -> Result<QueryIr, IrError> {
     let mut ir: QueryIr =
         serde_json::from_value(value).map_err(|err| IrError::InvalidShape(err.to_string()))?;
     normalize_ir(&mut ir);
@@ -522,7 +526,7 @@ fn require_non_empty(value: &str, context: impl Into<String>) -> Result<(), IrEr
     Ok(())
 }
 
-fn validate_literal(lit: &LiteralValue) -> Result<(), IrError> {
+pub(crate) fn validate_literal(lit: &LiteralValue) -> Result<(), IrError> {
     match lit {
         LiteralValue::Null | LiteralValue::Bool(_) | LiteralValue::String(_) => Ok(()),
         LiteralValue::Binary64Finite(v) => {
@@ -696,7 +700,7 @@ fn normalize_ir(ir: &mut QueryIr) {
     normalize_node(&mut ir.root);
 }
 
-const fn normalize_literal(lit: &mut LiteralValue) {
+pub(crate) const fn normalize_literal(lit: &mut LiteralValue) {
     if let LiteralValue::Binary64Finite(v) = lit
         && *v == 0.0
     {
@@ -704,7 +708,7 @@ const fn normalize_literal(lit: &mut LiteralValue) {
     }
 }
 
-fn normalize_expr(expr: &mut Expr) {
+pub(crate) fn normalize_expr(expr: &mut Expr) {
     match expr {
         Expr::Literal { value } => normalize_literal(value),
         Expr::Compare { left, right, .. } => {
