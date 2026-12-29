@@ -1,3 +1,16 @@
+---
+title: "RFC 09 — Rehearsal, Counterfactuals and Proof Research"
+summary: "Specifies BLADE contract rehearsal, counterfactual worldline branching, completeness proof research, and HOLMES investigations."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 09 — Rehearsal, counterfactuals and proof research
 
 Status: proposed | G8 / independent research
