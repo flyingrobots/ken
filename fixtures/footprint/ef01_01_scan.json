@@ -1,0 +1,60 @@
+{
+  "id": "ef01_01_scan",
+  "description": "Bare Scan operator over silver.gh_profile_repo_daily retains every output column, layer, and declared grain.",
+  "operator": "scan",
+  "requestedObservations": ["values"],
+  "ir": {
+    "version": "data-query-ir/v1",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "parameters": {},
+    "root": {
+      "op": "scan",
+      "relation": {
+        "layer": "silver",
+        "name": "gh_profile_repo_daily"
+      }
+    }
+  },
+  "expected": {
+    "scanIrPath": "$.root",
+    "relation": "gh_profile_repo_daily",
+    "layer": "silver",
+    "grain": ["day", "repo"],
+    "requiredFields": [
+      "clone_to_view_ratio",
+      "clones",
+      "commits",
+      "day",
+      "observed_at",
+      "repo",
+      "unique_cloners",
+      "unique_visitors",
+      "views"
+    ],
+    "tieFields": [],
+    "requiresMultiplicity": false,
+    "requiresNullability": false,
+    "requiresLineage": false,
+    "requiresResolutionHistory": false,
+    "hasUnorderedLimit": false,
+    "locatedPredicates": [],
+    "nodeSnapshots": [
+      {
+        "irPath": "$.root",
+        "operator": "scan",
+        "resolvedBaseFields": [
+          "clone_to_view_ratio",
+          "clones",
+          "commits",
+          "day",
+          "observed_at",
+          "repo",
+          "unique_cloners",
+          "unique_visitors",
+          "views"
+        ]
+      }
+    ]
+  }
+}
