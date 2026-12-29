@@ -1,0 +1,177 @@
+{
+  "id": "ef01_02_filter",
+  "description": "Filter over Scan locates compound Boolean/Compare/IsNull/In/Like predicate, retains nullability and bound parameters.",
+  "operator": "filter",
+  "requestedObservations": ["values", "rowMultiplicity"],
+  "ir": {
+    "version": "data-query-ir/v1",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "parameters": {
+      "target_repo": {
+        "kind": "string",
+        "value": "flyingrobots/ken"
+      },
+      "window_start": {
+        "kind": "string",
+        "value": "2026-01-01"
+      }
+    },
+    "root": {
+      "op": "filter",
+      "input": {
+        "op": "scan",
+        "relation": {
+          "layer": "silver",
+          "name": "gh_profile_repo_daily"
+        }
+      },
+      "predicate": {
+        "op": "boolean",
+        "bool_op": "and",
+        "args": [
+          {
+            "op": "compare",
+            "cmp": "eq",
+            "left": {
+              "op": "field",
+              "field_id": "repo",
+              "semantic_type": "string"
+            },
+            "right": {
+              "op": "literal",
+              "value": {
+                "kind": "string",
+                "value": "flyingrobots/ken"
+              }
+            }
+          },
+          {
+            "op": "compare",
+            "cmp": "gte",
+            "left": {
+              "op": "field",
+              "field_id": "day",
+              "semantic_type": "string"
+            },
+            "right": {
+              "op": "literal",
+              "value": {
+                "kind": "string",
+                "value": "2026-01-01"
+              }
+            }
+          },
+          {
+            "op": "is_null",
+            "input": {
+              "op": "field",
+              "field_id": "observed_at",
+              "semantic_type": "timestamp"
+            },
+            "negated": true
+          },
+          {
+            "op": "in",
+            "input": {
+              "op": "field",
+              "field_id": "clones",
+              "semantic_type": "exact_int"
+            },
+            "values": [
+              {
+                "op": "literal",
+                "value": {
+                  "kind": "exact_int",
+                  "value": "0"
+                }
+              },
+              {
+                "op": "literal",
+                "value": {
+                  "kind": "exact_int",
+                  "value": "10"
+                }
+              }
+            ],
+            "negated": false
+          },
+          {
+            "op": "like",
+            "input": {
+              "op": "field",
+              "field_id": "repo",
+              "semantic_type": "string"
+            },
+            "pattern": "flyingrobots/%",
+            "case_insensitive": false,
+            "negated": false
+          }
+        ]
+      }
+    }
+  },
+  "expected": {
+    "scanIrPath": "$.root.input",
+    "relation": "gh_profile_repo_daily",
+    "layer": "silver",
+    "grain": ["day", "repo"],
+    "requiredFields": [
+      "clone_to_view_ratio",
+      "clones",
+      "commits",
+      "day",
+      "observed_at",
+      "repo",
+      "unique_cloners",
+      "unique_visitors",
+      "views"
+    ],
+    "tieFields": [],
+    "requiresMultiplicity": true,
+    "requiresNullability": true,
+    "requiresLineage": false,
+    "requiresResolutionHistory": false,
+    "hasUnorderedLimit": false,
+    "locatedPredicates": [
+      {
+        "irPath": "$.root",
+        "predicateIrPath": "$.root.predicate",
+        "postGroup": false,
+        "resolvedBaseFields": ["clones", "day", "observed_at", "repo"]
+      }
+    ],
+    "nodeSnapshots": [
+      {
+        "irPath": "$.root",
+        "operator": "filter",
+        "resolvedBaseFields": [
+          "clone_to_view_ratio",
+          "clones",
+          "commits",
+          "day",
+          "observed_at",
+          "repo",
+          "unique_cloners",
+          "unique_visitors",
+          "views"
+        ]
+      },
+      {
+        "irPath": "$.root.input",
+        "operator": "scan",
+        "resolvedBaseFields": [
+          "clone_to_view_ratio",
+          "clones",
+          "commits",
+          "day",
+          "observed_at",
+          "repo",
+          "unique_cloners",
+          "unique_visitors",
+          "views"
+        ]
+      }
+    ]
+  }
+}

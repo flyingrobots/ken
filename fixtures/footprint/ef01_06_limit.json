@@ -1,0 +1,180 @@
+{
+  "id": "ef01_06_limit",
+  "description": "Full six-operator nested pipeline (Limit -> Project -> Sort -> Group -> Filter -> Scan) projecting only a total while retaining unprojected WHERE fields, sort/tie inputs, multiplicity, and bound parameters.",
+  "operator": "limit",
+  "requestedObservations": ["values", "rowMultiplicity", "rowOrder"],
+  "ir": {
+    "version": "data-query-ir/v1",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "parameters": {
+      "min_clones": {
+        "kind": "exact_int",
+        "value": "0"
+      },
+      "top_n": {
+        "kind": "exact_int",
+        "value": "5"
+      }
+    },
+    "root": {
+      "op": "limit",
+      "count": 5,
+      "input": {
+        "op": "project",
+        "input": {
+          "op": "sort",
+          "input": {
+            "op": "group",
+            "input": {
+              "op": "filter",
+              "input": {
+                "op": "scan",
+                "relation": {
+                  "layer": "silver",
+                  "name": "gh_profile_repo_daily"
+                }
+              },
+              "predicate": {
+                "op": "boolean",
+                "bool_op": "and",
+                "args": [
+                  {
+                    "op": "compare",
+                    "cmp": "gte",
+                    "left": {
+                      "op": "field",
+                      "field_id": "day",
+                      "semantic_type": "string"
+                    },
+                    "right": {
+                      "op": "literal",
+                      "value": {
+                        "kind": "string",
+                        "value": "2026-01-01"
+                      }
+                    }
+                  },
+                  {
+                    "op": "compare",
+                    "cmp": "gt",
+                    "left": {
+                      "op": "field",
+                      "field_id": "clones",
+                      "semantic_type": "exact_int"
+                    },
+                    "right": {
+                      "op": "literal",
+                      "value": {
+                        "kind": "exact_int",
+                        "value": "0"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "keys": [
+              {
+                "alias": "repo",
+                "expr": {
+                  "op": "field",
+                  "field_id": "repo",
+                  "semantic_type": "string"
+                }
+              }
+            ],
+            "measures": [
+              {
+                "alias": "sum_views",
+                "op": "SUM",
+                "expr": {
+                  "op": "field",
+                  "field_id": "views",
+                  "semantic_type": "exact_int"
+                },
+                "semanticType": "exact_int"
+              }
+            ]
+          },
+          "keys": [
+            {
+              "expr": {
+                "op": "field",
+                "field_id": "repo",
+                "semantic_type": "string"
+              },
+              "direction": "desc",
+              "nulls": "last"
+            }
+          ]
+        },
+        "fields": [
+          {
+            "alias": "total_views",
+            "expr": {
+              "op": "aggregate_ref",
+              "alias": "sum_views",
+              "agg": "SUM",
+              "semantic_type": "exact_int"
+            },
+            "semanticType": "exact_int"
+          }
+        ]
+      }
+    }
+  },
+  "expected": {
+    "scanIrPath": "$.root.input.input.input.input.input",
+    "relation": "gh_profile_repo_daily",
+    "layer": "silver",
+    "grain": ["day", "repo"],
+    "requiredFields": ["clones", "day", "repo", "views"],
+    "tieFields": ["repo", "views"],
+    "requiresMultiplicity": true,
+    "requiresNullability": true,
+    "requiresLineage": false,
+    "requiresResolutionHistory": false,
+    "hasUnorderedLimit": false,
+    "locatedPredicates": [
+      {
+        "irPath": "$.root.input.input.input.input",
+        "predicateIrPath": "$.root.input.input.input.input.predicate",
+        "postGroup": false,
+        "resolvedBaseFields": ["clones", "day"]
+      }
+    ],
+    "nodeSnapshots": [
+      {
+        "irPath": "$.root",
+        "operator": "limit",
+        "resolvedBaseFields": ["views"]
+      },
+      {
+        "irPath": "$.root.input",
+        "operator": "project",
+        "resolvedBaseFields": ["views"]
+      },
+      {
+        "irPath": "$.root.input.input",
+        "operator": "sort",
+        "resolvedBaseFields": ["repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input.input",
+        "operator": "group",
+        "resolvedBaseFields": ["repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input.input.input",
+        "operator": "filter",
+        "resolvedBaseFields": ["clones", "day", "repo", "views"]
+      },
+      {
+        "irPath": "$.root.input.input.input.input.input",
+        "operator": "scan",
+        "resolvedBaseFields": ["clones", "day", "repo", "views"]
+      }
+    ]
+  }
+}

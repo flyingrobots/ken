@@ -37,13 +37,20 @@
 
 pub mod admit;
 pub mod evidence;
+pub mod footprint;
 pub mod ir;
 pub mod sql;
+pub mod trust;
 pub mod typecheck;
 
 pub use admit::{
     AdmissionError, AdmissionOutcome, AdmittedPlan, Obligation, ObligationEvidence, ObligationKind,
     ObligationStatus, admit_query, run_if_admitted,
+};
+pub use footprint::{
+    FootprintAnalysis, FootprintError, FootprintLimits, FootprintRequest, LocatedPredicate,
+    MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_IR_NODE_DEPTH, NodeFootprintDiagnostic, OperatorKind,
+    derive_footprint_from_json, derive_query_footprint,
 };
 
 pub use ir::{

@@ -1,0 +1,631 @@
+{
+  "version": "ken.release-policy/v1",
+  "policyId": "policy.dc03.synthetic",
+  "revision": 1,
+  "issuer": "ken.policy-owner.synthetic/v1",
+  "effectiveInterval": {
+    "notBeforeEpochSecs": 1767225600,
+    "notAfterEpochSecs": 1798761600
+  },
+  "permittedPrincipals": [
+    "analyst.alice",
+    "analyst.linkage_lead"
+  ],
+  "permittedAudiences": [
+    "audience.public-web",
+    "audience.hr-analytics",
+    "audience.commerce-ops"
+  ],
+  "permittedPurposes": [
+    "purpose.public-report",
+    "purpose.hr-review",
+    "purpose.order-summary"
+  ],
+  "permittedDestinations": [
+    "dest.public-cdn",
+    "dest.hr-vault",
+    "dest.ops-drop"
+  ],
+  "distributionConditions": [
+    "cond.no-redistribution"
+  ],
+  "catalogPair": {
+    "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+    "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+  },
+  "providerNamespaces": [
+    "parley.synthetic"
+  ],
+  "permittedCutScopes": [
+    "ClinicRoster",
+    "WorkerDepartment",
+    "WorkerCompensation",
+    "BadgeDirectory",
+    "PayrollLedger",
+    "Order",
+    "Customer"
+  ],
+  "unitOfProtection": "record_id",
+  "identityDomains": [
+    "clinic.record/v1",
+    "hr.worker/v1",
+    "hr.badge/v1",
+    "hr.payroll/v1",
+    "storeA.customer/v1",
+    "storeA.order/v1"
+  ],
+  "exportableFields": [
+    "display_name",
+    "public_ward",
+    "visit_count",
+    "zip_prefix",
+    "birth_year",
+    "mystery_flag",
+    "ClinicRoster.diagnosis_code",
+    "worker_token",
+    "department",
+    "work_region",
+    "staff_ref",
+    "comp_band",
+    "hire_year",
+    "badge_alias",
+    "team_label",
+    "payroll_alias",
+    "pay_grade",
+    "public_channel",
+    "Order.buyer",
+    "Customer.id"
+  ],
+  "exportableRelationships": [
+    "purchase",
+    "clinic_diagnosis_cohort",
+    "aux_badge_to_payroll_link",
+    "assoc.stable_ref.pseudonym.hr.worker/v1.WorkerDepartment",
+    "assoc.stable_ref.pseudonym.hr.worker/v1.WorkerCompensation",
+    "assoc.stable_ref.pseudonym.hr.badge/v1.BadgeDirectory",
+    "assoc.stable_ref.pseudonym.hr.payroll/v1.PayrollLedger",
+    "assoc.shared_token.hr.worker/v1.WorkerCompensation<->WorkerDepartment"
+  ],
+  "permittedTransformations": [
+    "identity",
+    "rename",
+    "sum_exact",
+    "count_exact"
+  ],
+  "permittedOperations": [
+    "export_bundle",
+    "export_summary"
+  ],
+  "permittedOutputShapes": [
+    "bundle.portable/v1",
+    "table.summary/v1"
+  ],
+  "permittedTemplates": [
+    "template.public-report/v1",
+    "template.hr-table/v1"
+  ],
+  "auxiliaryKnowledgeAssumptions": [
+    "aux.badge-payroll-bridge/v1"
+  ],
+  "compositionDomain": "domain.synthetic.dc03-2026",
+  "restrictedAggregate": null,
+  "protectedFacts": [
+    "fact.patient-diagnosis",
+    "fact.worker-dept-to-comp",
+    "fact.order-customer-membership"
+  ],
+  "reviewTriggers": [
+    "trigger.novel-cohort"
+  ],
+  "analysisLimits": {
+    "maxUnits": 10000,
+    "maxCells": 128,
+    "maxBytes": 16777216,
+    "maxWorkSteps": 100000
+  },
+  "fieldClassifications": {
+    "ClinicRoster.record_id": "protected",
+    "ClinicRoster.display_name": "public",
+    "ClinicRoster.public_ward": "public",
+    "ClinicRoster.diagnosis_code": "protected",
+    "ClinicRoster.severity_rank": "protected",
+    "ClinicRoster.zip_prefix": "protected",
+    "ClinicRoster.birth_year": "protected",
+    "ClinicRoster.mystery_flag": "unknown",
+    "ClinicRoster.visit_count": "public",
+    "display_name": "public",
+    "public_ward": "public",
+    "visit_count": "public",
+    "zip_prefix": "protected",
+    "birth_year": "protected",
+    "mystery_flag": "unknown",
+    "WorkerDepartment.worker_token": "protected",
+    "WorkerDepartment.department": "public",
+    "WorkerDepartment.work_region": "protected",
+    "worker_token": "protected",
+    "department": "public",
+    "work_region": "protected",
+    "WorkerCompensation.staff_ref": "protected",
+    "WorkerCompensation.comp_band": "public",
+    "WorkerCompensation.hire_year": "protected",
+    "staff_ref": "protected",
+    "comp_band": "public",
+    "hire_year": "protected",
+    "BadgeDirectory.badge_alias": "protected",
+    "BadgeDirectory.team_label": "public",
+    "badge_alias": "protected",
+    "team_label": "public",
+    "PayrollLedger.payroll_alias": "protected",
+    "PayrollLedger.pay_grade": "public",
+    "payroll_alias": "protected",
+    "pay_grade": "public",
+    "Customer.id": "protected",
+    "Customer.region": "protected",
+    "Order.id": "protected",
+    "Order.buyer": "protected",
+    "Order.public_channel": "public",
+    "Order.cents": "protected",
+    "public_channel": "public"
+  },
+  "grants": [
+    {
+      "grantId": "grant-public-clinic",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.public-web",
+      "purpose": "purpose.public-report",
+      "destination": "dest.public-cdn",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "ClinicRoster"
+      ],
+      "allowedFields": [
+        "display_name",
+        "public_ward",
+        "visit_count"
+      ],
+      "allowedRelationships": [],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-clinic-full-no-pred",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "ClinicRoster"
+      ],
+      "allowedFields": [
+        "display_name",
+        "public_ward",
+        "visit_count",
+        "zip_prefix",
+        "birth_year",
+        "mystery_flag"
+      ],
+      "allowedRelationships": [],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-clinic-full-with-pred",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.linkage_lead"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "ClinicRoster"
+      ],
+      "allowedFields": [
+        "display_name",
+        "ClinicRoster.diagnosis_code"
+      ],
+      "allowedRelationships": [
+        "clinic_diagnosis_cohort"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-hr-marginal-dept",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "WorkerDepartment"
+      ],
+      "allowedFields": [
+        "worker_token",
+        "department",
+        "work_region"
+      ],
+      "allowedRelationships": [
+        "assoc.stable_ref.pseudonym.hr.worker/v1.WorkerDepartment"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-hr-marginal-comp",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "WorkerCompensation"
+      ],
+      "allowedFields": [
+        "staff_ref",
+        "comp_band",
+        "hire_year"
+      ],
+      "allowedRelationships": [
+        "assoc.stable_ref.pseudonym.hr.worker/v1.WorkerCompensation"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-hr-authorized-linkage",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.linkage_lead"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "WorkerCompensation",
+        "WorkerDepartment"
+      ],
+      "allowedFields": [
+        "worker_token",
+        "department",
+        "staff_ref",
+        "comp_band"
+      ],
+      "allowedRelationships": [
+        "assoc.stable_ref.pseudonym.hr.worker/v1.WorkerDepartment",
+        "assoc.stable_ref.pseudonym.hr.worker/v1.WorkerCompensation",
+        "assoc.shared_token.hr.worker/v1.WorkerCompensation<->WorkerDepartment"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-aux-marginal-badge",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "BadgeDirectory"
+      ],
+      "allowedFields": [
+        "badge_alias",
+        "team_label"
+      ],
+      "allowedRelationships": [
+        "assoc.stable_ref.pseudonym.hr.badge/v1.BadgeDirectory"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-aux-marginal-payroll",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "PayrollLedger"
+      ],
+      "allowedFields": [
+        "payroll_alias",
+        "pay_grade"
+      ],
+      "allowedRelationships": [
+        "assoc.stable_ref.pseudonym.hr.payroll/v1.PayrollLedger"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-aux-authorized-linkage",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.linkage_lead"
+      ],
+      "audience": "audience.hr-analytics",
+      "purpose": "purpose.hr-review",
+      "destination": "dest.hr-vault",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "PayrollLedger"
+      ],
+      "allowedFields": [
+        "payroll_alias",
+        "pay_grade"
+      ],
+      "allowedRelationships": [
+        "assoc.stable_ref.pseudonym.hr.payroll/v1.PayrollLedger",
+        "aux_badge_to_payroll_link"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.hr-table/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-order-public-no-purchase",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.commerce-ops",
+      "purpose": "purpose.order-summary",
+      "destination": "dest.ops-drop",
+      "operations": [
+        "export_summary"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "Order"
+      ],
+      "allowedFields": [
+        "public_channel"
+      ],
+      "allowedRelationships": [],
+      "allowedOutputShapes": [
+        "table.summary/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-order-full-with-purchase",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "full_disclosure",
+      "principals": [
+        "analyst.linkage_lead"
+      ],
+      "audience": "audience.commerce-ops",
+      "purpose": "purpose.order-summary",
+      "destination": "dest.ops-drop",
+      "operations": [
+        "export_summary"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "5931ff8bced74e1f5b6b0b2e05f42839f153fdfbff697fc0a0925d159c33c918",
+        "sidecarDigest": "4428245cad59a1db488fc366e33226248ed0e9c25607d8a3c9a74c770f2a23de"
+      },
+      "scopes": [
+        "Order",
+        "Customer"
+      ],
+      "allowedFields": [
+        "public_channel",
+        "Order.buyer",
+        "Customer.id"
+      ],
+      "allowedRelationships": [
+        "purchase"
+      ],
+      "allowedOutputShapes": [
+        "table.summary/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    }
+  ]
+}
