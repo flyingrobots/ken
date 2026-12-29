@@ -1,3 +1,15 @@
+---
+title: "KEN — Build Order and Superpower Unlocks"
+summary: "Dependency DAG, workstream deliverables, acceptance gates, and release policy for KEN."
+type: reference
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # KEN — build order and superpower unlocks
 
 Status: proposed replacement for baseline roadmap. No implementation status inferred. Each row is a workstream ticket, split into repository-native issues after API audit. Dependencies are acceptance dependencies; speculative work may occur in isolation but cannot claim an unlock early.
@@ -66,6 +78,8 @@ flowchart TD
  G4 --> ZK
 ```
 
+_Figure 1. KEN gate dependency DAG from G0 through specialized and research tracks. G6 is the first product release gate and depends on G5 and X rather than future provider or proof tracks._
+
 | ID | Deliverable | Dependencies | Acceptance | Unlock |
 |---|---|---|---|---|
 | G0 | Ratify amendments and audit repository APIs | None | I01–I04; schema encoding, profile and IR decisions recorded | Specification only |
@@ -93,6 +107,10 @@ flowchart TD
 | GPU | Research GPU scrubbing | P1 | P04 | Measured interactive history |
 | AMBYTE | Evaluate bounded Ambyte lowering | P1 | P01–P02 plus native authority conformance | Bounded analytical execution |
 | ZK | Research authenticated completeness and ZK | G4 | B03 | Private evidence, public verification |
+
+_Table 1. Workstream deliverables, acceptance dependencies, and unlocked capabilities. Each row maps a gate ticket to its prerequisite gates and required acceptance family IDs._
+
+Speculative work may proceed in isolation, but no workstream may claim its unlock until every prerequisite gate passes independent acceptance.
 
 ## Release policy
 

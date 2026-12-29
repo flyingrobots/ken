@@ -1,3 +1,16 @@
+---
+title: "RFC 05 — Wesley Fuzz and Independent Conformance"
+summary: "Defines seeded fixture generation, metamorphic and differential checking, and shrinking requirements for KEN."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 05 — Wesley Fuzz and independent conformance
 
 Status: proposed | G1 onward

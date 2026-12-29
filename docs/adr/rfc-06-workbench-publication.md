@@ -1,3 +1,16 @@
+---
+title: "RFC 06 — Workbench and Executable Publications"
+summary: "Specifies the SQL workbench tab, portable investigation bundles, and executable publication targets."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 06 — Workbench and executable publications
 
 Status: proposed | G6, offline acceleration G7A

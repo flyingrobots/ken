@@ -5,8 +5,34 @@
 //! Uses the published `parley-vous-core` crate from crates.io (no sibling path/git
 //! dependencies) for path normalisation, location discovery, line splitting, line
 //! scanning, SHA-256 digesting, and filesystem/environment port access.
+//!
+//! # Examples
+//!
+//! ```
+//! use ken_history::{CaptureInput, CutFileSource, capture_manifest, verify_manifest};
+//! use parley_vous_core::memory::MemoryFilesystem;
+//! use parley_vous_core::port::{Access, Filesystem, UnixNanos};
+//!
+//! let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+//! fs.create_dir_all("/cut", Access::Default)?;
+//! fs.create_new("/cut/events.jsonl", b"{\"run\":\"r1\",\"seq\":0}\n", Access::Default)?;
+//!
+//! let manifest = capture_manifest(
+//!     &fs,
+//!     "gh-profile",
+//!     &[CaptureInput {
+//!         logical_name: "events.jsonl".to_owned(),
+//!         path: "/cut/events.jsonl".to_owned(),
+//!         source: CutFileSource::History,
+//!     }],
+//! )?;
+//! let verified = verify_manifest(&fs, "/cut", &manifest)?;
+//! assert_eq!(verified.entries.len(), 1);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod manifest;
 pub mod resolve;

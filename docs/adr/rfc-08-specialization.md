@@ -1,3 +1,16 @@
+---
+title: "RFC 08 — Verified Specialization and Incremental Execution"
+summary: "Covers resource bounds, columnar and AOT projections, incremental circuits, and GPU research constraints."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 08 — Verified specialization and incremental execution
 
 Status: proposed | G7A/G8

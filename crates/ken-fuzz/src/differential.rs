@@ -435,7 +435,7 @@ pub fn verify_exact_outside_sqlite_range() -> Result<usize, DiffError> {
 /// Returns [`DiffError`] on any failed check or unavailable oracle.
 pub fn run_f2a_differential_corpus() -> Result<DifferentialReport, DiffError> {
     let ctx = ExecContext::with_scopes(["items"]);
-    let rows = sample_sqlite_rows();
+    let rows = sample_sqlite_rows()?;
     let ir_grouped = grouped_query();
     let p = sample_plan("ir-f2a", "cut-f2a");
 
@@ -451,7 +451,7 @@ pub fn run_f2a_differential_corpus() -> Result<DifferentialReport, DiffError> {
     let appended = vec![Row::with_evidence(
         BTreeMap::from([
             ("grp".to_owned(), Value::String("gamma".to_owned())),
-            ("val".to_owned(), int_val(999)),
+            ("val".to_owned(), int_val(999)?),
         ]),
         vec!["ev-late".to_owned()],
     )];
@@ -551,7 +551,7 @@ pub fn verify_sqlite_parity_detects_mutations() -> Result<(), DiffError> {
     let ctx = ExecContext::with_scopes(["items"]);
     let ir = grouped_query();
     let p = sample_plan("ir-mut", "cut-mut");
-    let rows = sample_sqlite_rows();
+    let rows = sample_sqlite_rows()?;
 
     let mut provider = InMemoryCutProvider::new();
     provider.insert(&p.cut_digest, "items", rows);
@@ -639,9 +639,11 @@ fn sample_plan(ir_digest: &str, cut: &str) -> AdmittedPlan {
     }
 }
 
-fn int_val(n: i128) -> Value {
+fn int_val(n: i128) -> Result<Value, DiffError> {
     let tracker = ExactTracker::new(ExactBudget::default());
-    Value::ExactInt(ExactBigInt::from_i128(n, &tracker).unwrap())
+    ExactBigInt::from_i128(n, &tracker)
+        .map(Value::ExactInt)
+        .map_err(|e| DiffError::Exec(ExecError::Exact(e)))
 }
 
 fn field(id: &str, ty: SemanticType) -> Expr {
@@ -661,12 +663,12 @@ fn scan_items() -> QueryNode {
     }
 }
 
-fn sample_sqlite_rows() -> Vec<Row> {
-    vec![
+fn sample_sqlite_rows() -> Result<Vec<Row>, DiffError> {
+    Ok(vec![
         Row::with_evidence(
             BTreeMap::from([
                 ("grp".to_owned(), Value::String("alpha".to_owned())),
-                ("val".to_owned(), int_val(10)),
+                ("val".to_owned(), int_val(10)?),
             ]),
             vec!["ev-1".to_owned()],
         ),
@@ -680,25 +682,25 @@ fn sample_sqlite_rows() -> Vec<Row> {
         Row::with_evidence(
             BTreeMap::from([
                 ("grp".to_owned(), Value::String("alpha".to_owned())),
-                ("val".to_owned(), int_val(25)),
+                ("val".to_owned(), int_val(25)?),
             ]),
             vec!["ev-3".to_owned()],
         ),
         Row::with_evidence(
             BTreeMap::from([
                 ("grp".to_owned(), Value::String("beta".to_owned())),
-                ("val".to_owned(), int_val(7)),
+                ("val".to_owned(), int_val(7)?),
             ]),
             vec!["ev-4".to_owned()],
         ),
         Row::with_evidence(
             BTreeMap::from([
                 ("grp".to_owned(), Value::String("beta".to_owned())),
-                ("val".to_owned(), int_val(13)),
+                ("val".to_owned(), int_val(13)?),
             ]),
             vec!["ev-5".to_owned()],
         ),
-    ]
+    ])
 }
 
 fn grouped_query() -> QueryIr {

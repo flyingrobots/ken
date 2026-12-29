@@ -1,3 +1,16 @@
+---
+title: "RFC 07 — Structured Fact Court and Conservation Laws"
+summary: "Defines structured metric claim validation and exact conservation-law verification across historical transitions."
+type: decision
+created: 2026-12-25T05:15:43-08:00
+updated: 2026-12-29T02:24:18-08:00
+visibility: public
+status: draft
+authors:
+  - James Ross
+  - Antigravity
+---
+
 # RFC 07 — Structured Fact Court and conservation laws
 
 Status: proposed | G4/G5, native worldlines G7B

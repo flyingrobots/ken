@@ -11,7 +11,10 @@ repository = "https://github.com/flyingrobots/ken"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 
 [workspace.lints.clippy]
 pedantic = "warn"
+
+[workspace.dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

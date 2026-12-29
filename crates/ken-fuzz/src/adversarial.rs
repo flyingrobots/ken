@@ -8,7 +8,7 @@
 //!   object keys, untagged unsafe integers, and truncated tails that `serde_json::Value` would
 //!   otherwise reject or normalize away).
 //!
-//! Uses [`crate::gen::SplitMix64`] with no host clock or external entropy so identical
+//! Uses `SplitMix64` with no host clock or external entropy so identical
 //! `(seed, class)` inputs always produce byte-identical fixtures.
 
 use ken_canon::{canonicalize_value_jcs, domain_digest_hex};
@@ -412,6 +412,42 @@ pub fn adversarial_fixture_digest_hex(fixture: &AdversarialFixture) -> Result<St
     Ok(domain_digest_hex(ADVERSARIAL_FIXTURE_DOMAIN, &value)?)
 }
 
+#[derive(Clone, Copy)]
+enum CatalogSchemaFault {
+    MalformedGrain,
+    UnknownDimension,
+    UnknownLawId,
+    UnknownSemanticField,
+    IncompatibleMeasureLaw,
+}
+
+#[derive(Clone, Copy)]
+enum VersionOrFramingFault {
+    DuplicateKey,
+    UnsupportedSchemaVersion,
+    SilentV3ToV4Upgrade,
+    UnsafeInteger,
+    InvalidUtf8,
+}
+
+#[derive(Clone, Copy)]
+enum LedgerOrderingFault {
+    Tie,
+    LateArrival,
+    DuplicateIdentity,
+    ConflictingIdentity,
+    PartialTail,
+}
+
+#[derive(Clone, Copy)]
+enum LedgerMutationFault {
+    Correction,
+    Tombstone,
+    Retraction,
+    NullGrainDimension,
+    IllegalMeasure,
+}
+
 fn build_adversarial_payload(
     rng: &mut SplitMix64,
     seed: u64,
@@ -419,36 +455,78 @@ fn build_adversarial_payload(
     class: AdversarialClass,
 ) -> Result<(Vec<u8>, String), GenError> {
     match class {
-        AdversarialClass::MalformedGrain
-        | AdversarialClass::UnknownDimension
-        | AdversarialClass::UnknownLawId
-        | AdversarialClass::UnknownSemanticField
-        | AdversarialClass::IncompatibleMeasureLaw => build_catalog_schema_fault(rng, base, class),
-        AdversarialClass::DuplicateKey
-        | AdversarialClass::UnsupportedSchemaVersion
-        | AdversarialClass::SilentV3ToV4Upgrade
-        | AdversarialClass::UnsafeInteger
-        | AdversarialClass::InvalidUtf8 => build_version_or_framing_fault(rng, base, class),
-        AdversarialClass::Tie
-        | AdversarialClass::LateArrival
-        | AdversarialClass::DuplicateIdentity
-        | AdversarialClass::ConflictingIdentity
-        | AdversarialClass::PartialTail => build_ledger_ordering_fault(rng, seed, base, class),
-        AdversarialClass::Correction
-        | AdversarialClass::Tombstone
-        | AdversarialClass::Retraction
-        | AdversarialClass::NullGrainDimension
-        | AdversarialClass::IllegalMeasure => build_ledger_mutation_fault(rng, seed, base, class),
+        AdversarialClass::MalformedGrain => {
+            build_catalog_schema_fault(rng, base, CatalogSchemaFault::MalformedGrain)
+        }
+        AdversarialClass::UnknownDimension => {
+            build_catalog_schema_fault(rng, base, CatalogSchemaFault::UnknownDimension)
+        }
+        AdversarialClass::UnknownLawId => {
+            build_catalog_schema_fault(rng, base, CatalogSchemaFault::UnknownLawId)
+        }
+        AdversarialClass::UnknownSemanticField => {
+            build_catalog_schema_fault(rng, base, CatalogSchemaFault::UnknownSemanticField)
+        }
+        AdversarialClass::IncompatibleMeasureLaw => {
+            build_catalog_schema_fault(rng, base, CatalogSchemaFault::IncompatibleMeasureLaw)
+        }
+        AdversarialClass::DuplicateKey => {
+            build_version_or_framing_fault(rng, base, VersionOrFramingFault::DuplicateKey)
+        }
+        AdversarialClass::UnsupportedSchemaVersion => build_version_or_framing_fault(
+            rng,
+            base,
+            VersionOrFramingFault::UnsupportedSchemaVersion,
+        ),
+        AdversarialClass::SilentV3ToV4Upgrade => {
+            build_version_or_framing_fault(rng, base, VersionOrFramingFault::SilentV3ToV4Upgrade)
+        }
+        AdversarialClass::UnsafeInteger => {
+            build_version_or_framing_fault(rng, base, VersionOrFramingFault::UnsafeInteger)
+        }
+        AdversarialClass::InvalidUtf8 => {
+            build_version_or_framing_fault(rng, base, VersionOrFramingFault::InvalidUtf8)
+        }
+        AdversarialClass::Tie => {
+            build_ledger_ordering_fault(rng, seed, base, LedgerOrderingFault::Tie)
+        }
+        AdversarialClass::LateArrival => {
+            build_ledger_ordering_fault(rng, seed, base, LedgerOrderingFault::LateArrival)
+        }
+        AdversarialClass::DuplicateIdentity => {
+            build_ledger_ordering_fault(rng, seed, base, LedgerOrderingFault::DuplicateIdentity)
+        }
+        AdversarialClass::ConflictingIdentity => {
+            build_ledger_ordering_fault(rng, seed, base, LedgerOrderingFault::ConflictingIdentity)
+        }
+        AdversarialClass::PartialTail => {
+            build_ledger_ordering_fault(rng, seed, base, LedgerOrderingFault::PartialTail)
+        }
+        AdversarialClass::Correction => {
+            build_ledger_mutation_fault(rng, seed, base, LedgerMutationFault::Correction)
+        }
+        AdversarialClass::Tombstone => {
+            build_ledger_mutation_fault(rng, seed, base, LedgerMutationFault::Tombstone)
+        }
+        AdversarialClass::Retraction => {
+            build_ledger_mutation_fault(rng, seed, base, LedgerMutationFault::Retraction)
+        }
+        AdversarialClass::NullGrainDimension => {
+            build_ledger_mutation_fault(rng, seed, base, LedgerMutationFault::NullGrainDimension)
+        }
+        AdversarialClass::IllegalMeasure => {
+            build_ledger_mutation_fault(rng, seed, base, LedgerMutationFault::IllegalMeasure)
+        }
     }
 }
 
 fn build_catalog_schema_fault(
     rng: &mut SplitMix64,
     base: &CatalogV2,
-    class: AdversarialClass,
+    fault: CatalogSchemaFault,
 ) -> Result<(Vec<u8>, String), GenError> {
-    match class {
-        AdversarialClass::MalformedGrain => {
+    match fault {
+        CatalogSchemaFault::MalformedGrain => {
             let mut bad = base.clone();
             if let Some(rel) = bad.relations.first_mut() {
                 rel.grain.clear();
@@ -458,7 +536,7 @@ fn build_catalog_schema_fault(
                 "relation grain cleared to trigger MalformedGrain".to_owned(),
             ))
         }
-        AdversarialClass::UnknownDimension => {
+        CatalogSchemaFault::UnknownDimension => {
             let mut bad = base.clone();
             let rel = ensure_first_relation(&mut bad);
             let missing_dim = format!("missing_dim_{}", rng.next_usize_inclusive(1, 999));
@@ -480,7 +558,7 @@ fn build_catalog_schema_fault(
                 format!("measure additiveAcross references undeclared dimension {missing_dim:?}"),
             ))
         }
-        AdversarialClass::UnknownLawId => {
+        CatalogSchemaFault::UnknownLawId => {
             let mut bad = base.clone();
             let bad_law = format!("X{:02}", rng.next_usize_inclusive(1, 99));
             bad.law_ids.push(bad_law.clone());
@@ -489,7 +567,7 @@ fn build_catalog_schema_fault(
                 format!("catalog declares unsupported law id {bad_law:?}"),
             ))
         }
-        AdversarialClass::UnknownSemanticField => {
+        CatalogSchemaFault::UnknownSemanticField => {
             let mut value =
                 serde_json::to_value(base).map_err(|err| GenError::Serialize(err.to_string()))?;
             let injected_key = format!("rogueField_{}", rng.next_usize_inclusive(1, 99));
@@ -510,7 +588,7 @@ fn build_catalog_schema_fault(
                 format!("injected unknown field {injected_key:?} inside semanticType"),
             ))
         }
-        AdversarialClass::IncompatibleMeasureLaw => {
+        CatalogSchemaFault::IncompatibleMeasureLaw => {
             let mut bad = base.clone();
             let rel = ensure_first_relation(&mut bad);
             let grain_dim = rel
@@ -536,17 +614,16 @@ fn build_catalog_schema_fault(
                 "NonAdditive measure declares non-empty additiveAcross".to_owned(),
             ))
         }
-        _ => unreachable!("unexpected class routed to build_catalog_schema_fault"),
     }
 }
 
 fn build_version_or_framing_fault(
     rng: &mut SplitMix64,
     base: &CatalogV2,
-    class: AdversarialClass,
+    fault: VersionOrFramingFault,
 ) -> Result<(Vec<u8>, String), GenError> {
-    match class {
-        AdversarialClass::DuplicateKey => {
+    match fault {
+        VersionOrFramingFault::DuplicateKey => {
             let base_json =
                 serde_json::to_string(base).map_err(|err| GenError::Serialize(err.to_string()))?;
             let trimmed = base_json.strip_suffix('}').unwrap_or(&base_json);
@@ -556,7 +633,7 @@ fn build_version_or_framing_fault(
                 "appended duplicate top-level \"format\" key to raw JSON".to_owned(),
             ))
         }
-        AdversarialClass::UnsupportedSchemaVersion => {
+        VersionOrFramingFault::UnsupportedSchemaVersion => {
             let mut bad = base.clone();
             let version_num = rng.next_usize_inclusive(90, 999);
             bad.format = format!("wesley-data-catalog/v{version_num}");
@@ -565,7 +642,7 @@ fn build_version_or_framing_fault(
                 format!("catalog declares unsupported format {:?}", bad.format),
             ))
         }
-        AdversarialClass::SilentV3ToV4Upgrade => {
+        VersionOrFramingFault::SilentV3ToV4Upgrade => {
             let mut bad = base.clone();
             CATALOG_V3_FORMAT.clone_into(&mut bad.format);
             Ok((
@@ -574,7 +651,7 @@ fn build_version_or_framing_fault(
                     .to_owned(),
             ))
         }
-        AdversarialClass::UnsafeInteger => {
+        VersionOrFramingFault::UnsafeInteger => {
             // IEEE-754 max safe integer is 9_007_199_254_740_991 (2^53 - 1).
             let delta = rng.next_i64_inclusive(2, 1_000_000);
             let unsafe_int = 9_007_199_254_740_991_i64.saturating_add(delta);
@@ -587,7 +664,7 @@ fn build_version_or_framing_fault(
                 format!("raw JSON contains untagged unsafe integer {unsafe_int}"),
             ))
         }
-        AdversarialClass::InvalidUtf8 => {
+        VersionOrFramingFault::InvalidUtf8 => {
             let mut raw = b"{\"format\":\"".to_vec();
             raw.extend_from_slice(&[0xFF, 0xFE, 0x80]);
             raw.extend_from_slice(b"\"}");
@@ -596,7 +673,6 @@ fn build_version_or_framing_fault(
                 "raw byte payload contains invalid UTF-8 bytes [0xFF, 0xFE, 0x80]".to_owned(),
             ))
         }
-        _ => unreachable!("unexpected class routed to build_version_or_framing_fault"),
     }
 }
 
@@ -612,11 +688,11 @@ fn build_ledger_ordering_fault(
     rng: &mut SplitMix64,
     seed: u64,
     base: &CatalogV2,
-    class: AdversarialClass,
+    fault: LedgerOrderingFault,
 ) -> Result<(Vec<u8>, String), GenError> {
     let rel = primary_relation_name(base);
-    match class {
-        AdversarialClass::Tie => {
+    match fault {
+        LedgerOrderingFault::Tie => {
             let t = BASE_EVENT_TIME_MS + rng.next_i64_inclusive(1_000, 60_000);
             let a = json!({ "sequence": 0, "recordId": format!("rec-{seed}-tie-a"), "eventTimeMs": t, "observationTimeMs": t, "values": { "day": "2024-01-01", "views": 100 } });
             let b = json!({ "sequence": 1, "recordId": format!("rec-{seed}-tie-b"), "eventTimeMs": t, "observationTimeMs": t, "values": { "day": "2024-01-01", "views": 200 } });
@@ -625,7 +701,7 @@ fn build_ledger_ordering_fault(
                 "two ledger records share identical eventTimeMs and observationTimeMs".to_owned(),
             ))
         }
-        AdversarialClass::LateArrival => {
+        LedgerOrderingFault::LateArrival => {
             let lag = rng.next_i64_inclusive(86_400_000, 604_800_000);
             let t0 = BASE_EVENT_TIME_MS;
             let ontime = json!({ "sequence": 0, "recordId": format!("rec-{seed}-ontime"), "eventTimeMs": t0 + 3_600_000, "observationTimeMs": t0 + 3_601_000, "values": { "day": "2024-01-02", "views": 50 } });
@@ -635,7 +711,7 @@ fn build_ledger_ordering_fault(
                 format!("record arrives {lag}ms after eventTimeMs and after newer event"),
             ))
         }
-        AdversarialClass::DuplicateIdentity => {
+        LedgerOrderingFault::DuplicateIdentity => {
             let dup_id = format!("rec-{seed}-dup");
             let val = rng.next_i64_inclusive(1, 500);
             let rec = json!({ "recordId": dup_id, "eventTimeMs": BASE_EVENT_TIME_MS, "observationTimeMs": BASE_EVENT_TIME_MS + 1_000, "values": { "day": "2024-01-01", "views": val } });
@@ -644,7 +720,7 @@ fn build_ledger_ordering_fault(
                 format!("two ledger records share identical recordId {dup_id:?} and payload"),
             ))
         }
-        AdversarialClass::ConflictingIdentity => {
+        LedgerOrderingFault::ConflictingIdentity => {
             let id = format!("rec-{seed}-conflict");
             let va = rng.next_i64_inclusive(1, 500);
             let vb = va + rng.next_i64_inclusive(1, 500);
@@ -657,7 +733,7 @@ fn build_ledger_ordering_fault(
                 ),
             ))
         }
-        AdversarialClass::PartialTail => {
+        LedgerOrderingFault::PartialTail => {
             let raw = format!(
                 "{{\"relation\":\"{rel}\",\"sequence\":0,\"recordId\":\"rec-{seed}-partial\",\"values\":{{\"day\":\"2024-01-01\",\"views\":"
             );
@@ -666,7 +742,6 @@ fn build_ledger_ordering_fault(
                 "raw JSON ledger payload truncated mid-object".to_owned(),
             ))
         }
-        _ => unreachable!("unexpected class routed to build_ledger_ordering_fault"),
     }
 }
 
@@ -674,11 +749,11 @@ fn build_ledger_mutation_fault(
     rng: &mut SplitMix64,
     seed: u64,
     base: &CatalogV2,
-    class: AdversarialClass,
+    fault: LedgerMutationFault,
 ) -> Result<(Vec<u8>, String), GenError> {
     let rel = primary_relation_name(base);
-    match class {
-        AdversarialClass::Correction => {
+    match fault {
+        LedgerMutationFault::Correction => {
             let orig_id = format!("rec-{seed}-orig");
             let corr_id = format!("rec-{seed}-corr");
             let v = rng.next_i64_inclusive(10, 500);
@@ -689,7 +764,7 @@ fn build_ledger_mutation_fault(
                 format!("correction record {corr_id:?} supersedes {orig_id:?}"),
             ))
         }
-        AdversarialClass::Tombstone => {
+        LedgerMutationFault::Tombstone => {
             let target_id = format!("rec-{seed}-target");
             let tomb_id = format!("rec-{seed}-tombstone");
             let a = json!({ "sequence": 0, "recordId": target_id, "kind": "assertion", "eventTimeMs": BASE_EVENT_TIME_MS, "observationTimeMs": BASE_EVENT_TIME_MS + 1_000, "values": { "day": "2024-01-01", "views": 100 } });
@@ -699,7 +774,7 @@ fn build_ledger_mutation_fault(
                 format!("tombstone record {tomb_id:?} deletes {target_id:?}"),
             ))
         }
-        AdversarialClass::Retraction => {
+        LedgerMutationFault::Retraction => {
             let target_id = format!("rec-{seed}-emitted");
             let retract_id = format!("rec-{seed}-retract");
             let a = json!({ "sequence": 0, "recordId": target_id, "kind": "assertion", "eventTimeMs": BASE_EVENT_TIME_MS, "observationTimeMs": BASE_EVENT_TIME_MS + 1_000, "values": { "day": "2024-01-01", "views": 123 } });
@@ -709,7 +784,7 @@ fn build_ledger_mutation_fault(
                 format!("retraction record {retract_id:?} retracts {target_id:?}"),
             ))
         }
-        AdversarialClass::NullGrainDimension => {
+        LedgerMutationFault::NullGrainDimension => {
             let dim = base
                 .relations
                 .first()
@@ -721,7 +796,7 @@ fn build_ledger_mutation_fault(
                 format!("ledger record contains null for required grain dimension {dim:?}"),
             ))
         }
-        AdversarialClass::IllegalMeasure => {
+        LedgerMutationFault::IllegalMeasure => {
             let payload = json!({ "relation": rel, "sequence": 0, "recordId": format!("rec-{seed}-illegal-measure"), "eventTimeMs": BASE_EVENT_TIME_MS, "observationTimeMs": BASE_EVENT_TIME_MS, "values": { "day": "2024-01-01", "conversion_rate": "10/0", "views": "not_an_integer" } });
             Ok((
                 to_json_bytes(&payload)?,
@@ -729,7 +804,6 @@ fn build_ledger_mutation_fault(
                     .to_owned(),
             ))
         }
-        _ => unreachable!("unexpected class routed to build_ledger_mutation_fault"),
     }
 }
 
