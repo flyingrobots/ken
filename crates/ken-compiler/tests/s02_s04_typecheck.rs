@@ -35,15 +35,87 @@ fn field(
 
 fn catalog() -> BTreeMap<String, RelationMeta> {
     let fields = BTreeMap::from([
-        field("day", "DateDay", "date", None, Some(TemporalRole::EventTime), MeasureLaw::NonAdditive, &[]),
-        field("observed_day", "DateDay", "date", None, Some(TemporalRole::ObservationTime), MeasureLaw::NonAdditive, &[]),
-        field("repo", "RepoId", "id", None, None, MeasureLaw::NonAdditive, &[]),
-        field("views", "PageViewCount", "count", None, None, MeasureLaw::Sum, &["day", "repo"]),
-        field("unique_visitors", "UniqueVisitorCount", "count", None, None, MeasureLaw::NonAdditive, &[]),
-        field("payload_bytes", "PayloadSize", "bytes", None, None, MeasureLaw::Sum, &["day", "repo"]),
-        field("latency_ms", "Latency", "ms", None, None, MeasureLaw::NonAdditive, &[]),
-        field("revenue_usd", "Revenue", "money", Some("USD"), None, MeasureLaw::Sum, &["day", "repo"]),
-        field("revenue_eur", "Revenue", "money", Some("EUR"), None, MeasureLaw::Sum, &["day", "repo"]),
+        field(
+            "day",
+            "DateDay",
+            "date",
+            None,
+            Some(TemporalRole::EventTime),
+            MeasureLaw::NonAdditive,
+            &[],
+        ),
+        field(
+            "observed_day",
+            "DateDay",
+            "date",
+            None,
+            Some(TemporalRole::ObservationTime),
+            MeasureLaw::NonAdditive,
+            &[],
+        ),
+        field(
+            "repo",
+            "RepoId",
+            "id",
+            None,
+            None,
+            MeasureLaw::NonAdditive,
+            &[],
+        ),
+        field(
+            "views",
+            "PageViewCount",
+            "count",
+            None,
+            None,
+            MeasureLaw::Sum,
+            &["day", "repo"],
+        ),
+        field(
+            "unique_visitors",
+            "UniqueVisitorCount",
+            "count",
+            None,
+            None,
+            MeasureLaw::NonAdditive,
+            &[],
+        ),
+        field(
+            "payload_bytes",
+            "PayloadSize",
+            "bytes",
+            None,
+            None,
+            MeasureLaw::Sum,
+            &["day", "repo"],
+        ),
+        field(
+            "latency_ms",
+            "Latency",
+            "ms",
+            None,
+            None,
+            MeasureLaw::NonAdditive,
+            &[],
+        ),
+        field(
+            "revenue_usd",
+            "Revenue",
+            "money",
+            Some("USD"),
+            None,
+            MeasureLaw::Sum,
+            &["day", "repo"],
+        ),
+        field(
+            "revenue_eur",
+            "Revenue",
+            "money",
+            Some("EUR"),
+            None,
+            MeasureLaw::Sum,
+            &["day", "repo"],
+        ),
     ]);
 
     BTreeMap::from([(
@@ -204,7 +276,10 @@ fn e12_cohort_ratio_rollup_merges_sufficient_statistics() {
         .expect("valid rollup")
         .expect("non-zero denominator");
     // 1/2 + 9/10 => (1 + 9) / (2 + 10) = 10/12 = 5/6 (not 0.7).
-    assert_eq!(format!("{}/{}", ratio.num_string(), ratio.den_string()), "5/6");
+    assert_eq!(
+        format!("{}/{}", ratio.num_string(), ratio.den_string()),
+        "5/6"
+    );
 
     let zero_den = vec![RatioCohort {
         numerator: ExactBigInt::zero(),

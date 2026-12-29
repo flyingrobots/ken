@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_catalog::load_catalog_v2_json;
 use ken_compiler::{
-    AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer,
-    Measure, MeasureLaw, QueryIr, QueryNode, RelationMeta, RelationRef, SemanticType,
+    AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer, Measure,
+    MeasureLaw, QueryIr, QueryNode, RelationMeta, RelationRef, SemanticType,
 };
 use ken_exec::{CutProvider, ExecContext, ExecError, Row, Value};
 use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker};

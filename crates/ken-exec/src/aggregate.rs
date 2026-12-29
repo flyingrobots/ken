@@ -120,7 +120,9 @@ pub fn eval_group(
         let bucket = groups
             .entry(bucket_key)
             .or_insert_with(|| GroupBucket::new(key_vals));
-        bucket.evidence_refs.extend(row.evidence_refs.iter().cloned());
+        bucket
+            .evidence_refs
+            .extend(row.evidence_refs.iter().cloned());
         bucket.rows.push(row);
     }
 
@@ -290,9 +292,12 @@ fn collect_non_null(
     ctx: &ExecContext,
     charge_retained: bool,
 ) -> Result<Vec<Value>, ExecError> {
-    let expr = measure.expr.as_ref().ok_or_else(|| ExecError::TypeMismatch {
-        detail: format!("measure {:?} requires an input expression", measure.alias),
-    })?;
+    let expr = measure
+        .expr
+        .as_ref()
+        .ok_or_else(|| ExecError::TypeMismatch {
+            detail: format!("measure {:?} requires an input expression", measure.alias),
+        })?;
     let mut out = Vec::new();
     for row in rows {
         ctx.check_cancelled()?;
@@ -359,7 +364,9 @@ fn eval_sum(
                 let rhs = binary64::from_f64_normalized(*f, "sum_operand")?;
                 acc = binary64::add(acc, rhs)?;
             }
-            Ok(Value::Binary64Finite(binary64::normalize_zero(acc).to_f64()))
+            Ok(Value::Binary64Finite(
+                binary64::normalize_zero(acc).to_f64(),
+            ))
         }
     }
 }
@@ -401,7 +408,9 @@ fn eval_avg(
             #[allow(clippy::cast_precision_loss)]
             let count = binary64::from_f64_normalized(values.len() as f64, "avg_count")?;
             let avg = binary64::div(sum, count)?;
-            Ok(Value::Binary64Finite(binary64::normalize_zero(avg).to_f64()))
+            Ok(Value::Binary64Finite(
+                binary64::normalize_zero(avg).to_f64(),
+            ))
         }
     }
 }
@@ -470,7 +479,9 @@ fn eval_median(
             let sum = binary64::add(a, b)?;
             let two = binary64::from_f64_normalized(2.0, "median_two")?;
             let mid = binary64::div(sum, two)?;
-            Ok(Value::Binary64Finite(binary64::normalize_zero(mid).to_f64()))
+            Ok(Value::Binary64Finite(
+                binary64::normalize_zero(mid).to_f64(),
+            ))
         }
         _ => Err(ExecError::TypeMismatch {
             detail: format!("cannot compute MEDIAN for {low:?} and {high:?} under {mode:?}"),

@@ -90,7 +90,9 @@ pub enum ProfileError {
     #[error("canonical profile encoding failed: {0}")]
     Canon(#[from] CanonError),
     /// Requested statistic lacks a ratified v1 algorithm and determinism contract.
-    #[error("unsupported v1 statistic {op}: requires separately ratified algorithm and tie-breaking contract")]
+    #[error(
+        "unsupported v1 statistic {op}: requires separately ratified algorithm and tie-breaking contract"
+    )]
     UnsupportedStatistic {
         /// Rejected operation name.
         op: &'static str,

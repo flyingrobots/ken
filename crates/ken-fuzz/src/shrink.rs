@@ -242,8 +242,9 @@ pub fn run_f2b_mutation_suite(
     let mut results = Vec::with_capacity(4);
     for mutation in ExecutorMutation::all() {
         let rows = fixture_for_mutation(seed, mutation)?;
-        let evidence = shrink_counterexample(seed, &rows, mutation, max_iterations, candidate_digest)?
-            .expect("seeded fixture must trigger its target mutation");
+        let evidence =
+            shrink_counterexample(seed, &rows, mutation, max_iterations, candidate_digest)?
+                .expect("seeded fixture must trigger its target mutation");
         results.push(evidence);
     }
     Ok(results)

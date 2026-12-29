@@ -59,7 +59,13 @@ fn to_rows(cut: &JsonValue) -> Vec<Row> {
                     Value::String(item[col].as_str().unwrap().to_owned()),
                 );
             }
-            for col in ["commits", "views", "clones", "unique_visitors", "unique_cloners"] {
+            for col in [
+                "commits",
+                "views",
+                "clones",
+                "unique_visitors",
+                "unique_cloners",
+            ] {
                 let val = match item.get(col) {
                     Some(JsonValue::Number(n)) => Value::ExactInt(
                         ExactBigInt::from_i128(i128::from(n.as_i64().unwrap()), &tracker).unwrap(),
@@ -253,7 +259,11 @@ fn high_traffic_ir() -> QueryIr {
 fn g5a_frozen_gh_profile_cut_matches_rebuilt_sqlite_and_captured_digests() {
     let catalog_raw = std::fs::read_to_string(fixture_path("catalog_v2.json")).unwrap();
     let catalog = load_catalog_v2_json(&catalog_raw).expect("valid gh-profile catalog v2");
-    let catalog_digest = domain_digest_hex("wesley-data-catalog/v2", &serde_json::from_str::<JsonValue>(&catalog_raw).unwrap()).unwrap();
+    let catalog_digest = domain_digest_hex(
+        "wesley-data-catalog/v2",
+        &serde_json::from_str::<JsonValue>(&catalog_raw).unwrap(),
+    )
+    .unwrap();
     assert_eq!(catalog.relations.len(), 3);
 
     let cut = load_json("frozen_cut.json");

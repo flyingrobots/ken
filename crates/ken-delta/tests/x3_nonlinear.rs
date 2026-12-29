@@ -7,7 +7,9 @@ use ken_delta::{
     explain_order_stat_delta, explain_rank_boundary_delta, refuse_unsupported_decomposition,
 };
 use ken_exec::{DerivationReceipt, ExecutionMetadata, Row, Value};
-use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBigRational, ExactBudget, ExactError, ExactTracker};
+use ken_numeric::{
+    EXACT_PROFILE_ID, ExactBigInt, ExactBigRational, ExactBudget, ExactError, ExactTracker,
+};
 
 fn int_val(n: i128) -> Value {
     let tracker = ExactTracker::new(ExactBudget::default());
@@ -85,9 +87,15 @@ fn e20_median_min_max_report_contributors_and_no_unique_attribution() {
     let before = vec![mk_row("a", 10), mk_row("b", 20), mk_row("c", 30)];
     let after = vec![mk_row("a", 10), mk_row("b", 25), mk_row("d", 100)];
 
-    let med =
-        explain_order_stat_delta(OrderStatKind::Median, &before, &after, &["id"], "val", &mut tracker)
-            .unwrap();
+    let med = explain_order_stat_delta(
+        OrderStatKind::Median,
+        &before,
+        &after,
+        &["id"],
+        "val",
+        &mut tracker,
+    )
+    .unwrap();
     assert_eq!(med.before_value, Some(int_val(20)));
     assert_eq!(med.after_value, Some(int_val(25)));
     assert_eq!(med.added_contributors, vec!["id=d"]);
@@ -95,16 +103,28 @@ fn e20_median_min_max_report_contributors_and_no_unique_attribution() {
     assert_eq!(med.changed_contributors, vec!["id=b"]);
     assert!(!med.has_unique_per_row_attribution);
 
-    let max =
-        explain_order_stat_delta(OrderStatKind::Max, &before, &after, &["id"], "val", &mut tracker)
-            .unwrap();
+    let max = explain_order_stat_delta(
+        OrderStatKind::Max,
+        &before,
+        &after,
+        &["id"],
+        "val",
+        &mut tracker,
+    )
+    .unwrap();
     assert_eq!(max.before_value, Some(int_val(30)));
     assert_eq!(max.after_value, Some(int_val(100)));
     assert!(!max.has_unique_per_row_attribution);
 
-    let min =
-        explain_order_stat_delta(OrderStatKind::Min, &before, &after, &["id"], "val", &mut tracker)
-            .unwrap();
+    let min = explain_order_stat_delta(
+        OrderStatKind::Min,
+        &before,
+        &after,
+        &["id"],
+        "val",
+        &mut tracker,
+    )
+    .unwrap();
     assert_eq!(min.before_value, Some(int_val(10)));
     assert_eq!(min.after_value, Some(int_val(10)));
     assert!(!min.has_unique_per_row_attribution);
@@ -138,7 +158,14 @@ fn x03_rank_boundary_unsupported_decomposition_and_budget_failure() {
     });
     let before = vec![mk_row("a", 1), mk_row("b", 2), mk_row("c", 3)];
     assert!(matches!(
-        explain_order_stat_delta(OrderStatKind::Median, &before, &before, &["id"], "val", &mut tiny),
+        explain_order_stat_delta(
+            OrderStatKind::Median,
+            &before,
+            &before,
+            &["id"],
+            "val",
+            &mut tiny
+        ),
         Err(DeltaError::Exact(ExactError::BudgetExceeded {
             kind: "retained_values",
             ..

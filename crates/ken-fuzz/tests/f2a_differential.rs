@@ -10,7 +10,10 @@ fn f2a_deterministic_corpus_passes_with_zero_skipped_checks() {
         report.oracle_checks_executed >= 4,
         "expected SQLite oracle checks to execute"
     );
-    assert_eq!(report.skipped_checks, 0, "skipped oracle check is not a pass");
+    assert_eq!(
+        report.skipped_checks, 0,
+        "skipped oracle check is not a pass"
+    );
     assert!(
         report.exact_outside_sqlite_checks >= 2,
         "expected independent arbitrary-precision fixtures"

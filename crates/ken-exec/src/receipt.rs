@@ -20,9 +20,7 @@ use std::collections::BTreeSet;
 
 use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, domain_digest_hex, encode_exact_int};
 use ken_compiler::{AdmittedPlan, QueryIr};
-use ken_numeric::{
-    EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex,
-};
+use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
 

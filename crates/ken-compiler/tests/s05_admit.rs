@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_compiler::{
     AdmissionOutcome, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr,
-    FieldMeta, GroupKey, Layer, Measure, MeasureLaw, ObligationEvidence, ObligationStatus,
-    QueryIr, QueryNode, RelationMeta, RelationRef, SemanticType, admit_query, run_if_admitted,
+    FieldMeta, GroupKey, Layer, Measure, MeasureLaw, ObligationEvidence, ObligationStatus, QueryIr,
+    QueryNode, RelationMeta, RelationRef, SemanticType, admit_query, run_if_admitted,
 };
 use ken_numeric::EXACT_PROFILE_ID;
 

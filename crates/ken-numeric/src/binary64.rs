@@ -85,7 +85,10 @@ pub const fn normalize_zero(value: Binary64Finite) -> Binary64Finite {
 /// # Errors
 ///
 /// Returns [`Binary64Error::NonFinite`] for `NaN`, `+Infinity`, and `-Infinity`.
-pub const fn from_f64_normalized(value: f64, op: &'static str) -> Result<Binary64Finite, Binary64Error> {
+pub const fn from_f64_normalized(
+    value: f64,
+    op: &'static str,
+) -> Result<Binary64Finite, Binary64Error> {
     match Binary64Finite::try_from_f64(value) {
         Some(finite) => Ok(normalize_zero(finite)),
         None => Err(Binary64Error::NonFinite { op }),
@@ -113,7 +116,10 @@ pub fn parse_literal(
 /// # Errors
 ///
 /// Returns [`Binary64Error::NonFinite`] on overflow or invalid operands.
-pub const fn add(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Finite, Binary64Error> {
+pub const fn add(
+    lhs: Binary64Finite,
+    rhs: Binary64Finite,
+) -> Result<Binary64Finite, Binary64Error> {
     from_f64_normalized(lhs.to_f64() + rhs.to_f64(), "add")
 }
 
@@ -122,7 +128,10 @@ pub const fn add(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Fin
 /// # Errors
 ///
 /// Returns [`Binary64Error::NonFinite`] on overflow or invalid operands.
-pub const fn sub(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Finite, Binary64Error> {
+pub const fn sub(
+    lhs: Binary64Finite,
+    rhs: Binary64Finite,
+) -> Result<Binary64Finite, Binary64Error> {
     from_f64_normalized(lhs.to_f64() - rhs.to_f64(), "sub")
 }
 
@@ -131,7 +140,10 @@ pub const fn sub(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Fin
 /// # Errors
 ///
 /// Returns [`Binary64Error::NonFinite`] on overflow or invalid operands.
-pub const fn mul(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Finite, Binary64Error> {
+pub const fn mul(
+    lhs: Binary64Finite,
+    rhs: Binary64Finite,
+) -> Result<Binary64Finite, Binary64Error> {
     from_f64_normalized(lhs.to_f64() * rhs.to_f64(), "mul")
 }
 
@@ -140,7 +152,10 @@ pub const fn mul(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Fin
 /// # Errors
 ///
 /// Returns [`Binary64Error::NonFinite`] on division by zero, overflow, or invalid operands.
-pub const fn div(lhs: Binary64Finite, rhs: Binary64Finite) -> Result<Binary64Finite, Binary64Error> {
+pub const fn div(
+    lhs: Binary64Finite,
+    rhs: Binary64Finite,
+) -> Result<Binary64Finite, Binary64Error> {
     from_f64_normalized(lhs.to_f64() / rhs.to_f64(), "div")
 }
 

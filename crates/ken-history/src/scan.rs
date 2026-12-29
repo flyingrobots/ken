@@ -97,7 +97,9 @@ pub enum ScanError {
     },
 
     /// A JSONL slice ended with an unterminated trailing fragment.
-    #[error("unterminated trailing fragment in `{logical_name}` ({trailing_bytes} bytes without newline)")]
+    #[error(
+        "unterminated trailing fragment in `{logical_name}` ({trailing_bytes} bytes without newline)"
+    )]
     UnterminatedFragment {
         /// Logical file name.
         logical_name: String,
@@ -230,14 +232,12 @@ pub fn scan_verified_cut(
     let mut deduplicated_records = 0u64;
 
     for entry in &verified.entries {
-        let path = normalise(&norm_root, &entry.logical_name).map_err(|e| {
-            ScanError::Filesystem {
+        let path =
+            normalise(&norm_root, &entry.logical_name).map_err(|e| ScanError::Filesystem {
                 logical_name: entry.logical_name.clone(),
                 message: e.to_string(),
-            }
-        })?;
-        let prefix =
-            read_prefix_bytes(fs, &path, entry.committed_bytes, &entry.logical_name)?;
+            })?;
+        let prefix = read_prefix_bytes(fs, &path, entry.committed_bytes, &entry.logical_name)?;
         let (records, blanks) = scan_jsonl_slice(&entry.logical_name, &prefix)?;
         skipped_blank_lines = skipped_blank_lines.saturating_add(blanks);
 

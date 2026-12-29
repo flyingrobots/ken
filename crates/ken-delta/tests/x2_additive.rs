@@ -169,9 +169,15 @@ fn e19_same_value_different_evidence_has_zero_numeric_delta() {
         mk_row("b", "g2", 120, &["e2"]),
         mk_row("c", "g2", 130, &["e3"]),
     ];
-    let count_report =
-        reconcile_additive_count(&c_before, &c_after, &["id"], "grp", where_gte_100, &mut tracker)
-            .unwrap();
+    let count_report = reconcile_additive_count(
+        &c_before,
+        &c_after,
+        &["id"],
+        "grp",
+        where_gte_100,
+        &mut tracker,
+    )
+    .unwrap();
     assert!(count_report.all_reconciled);
     let g1 = count_report
         .group_reconciliations

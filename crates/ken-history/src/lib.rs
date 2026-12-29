@@ -19,9 +19,8 @@ pub use manifest::{
     verify_manifest,
 };
 pub use resolve::{
-    Assertion, AssertionId, AssertionKind, ResolutionDisposition, ResolutionEvidence,
-    ResolveError, ResolvedCut, SilverRow, parse_assertion, resolve_assertions,
-    resolve_verified_cut,
+    Assertion, AssertionId, AssertionKind, ResolutionDisposition, ResolutionEvidence, ResolveError,
+    ResolvedCut, SilverRow, parse_assertion, resolve_assertions, resolve_verified_cut,
 };
 pub use scan::{
     CUT_IDENTITY_DOMAIN, ScanError, ScannedCut, ScannedRecord, compute_cut_identity,

@@ -359,7 +359,12 @@ impl BooleanOp {
 
 /// Tagged scalar literal value in the logical IR.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum LiteralValue {
     /// SQL `NULL`.
     Null,

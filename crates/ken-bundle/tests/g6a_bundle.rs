@@ -14,17 +14,23 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch_dir(label: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir()
-        .join(format!("ken-bundle-g6a-{}-{label}-{n}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("ken-bundle-g6a-{}-{label}-{n}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn sample_files() -> BTreeMap<String, Vec<u8>> {
     BTreeMap::from([
-        ("catalog.json".to_owned(), br#"{"format":"wesley-data-catalog/v2"}"#.to_vec()),
+        (
+            "catalog.json".to_owned(),
+            br#"{"format":"wesley-data-catalog/v2"}"#.to_vec(),
+        ),
         ("cut/events.jsonl".to_owned(), b"{\"id\":1}\n".to_vec()),
-        ("query.ir.json".to_owned(), br#"{"version":"data-query-ir/v1"}"#.to_vec()),
+        (
+            "query.ir.json".to_owned(),
+            br#"{"version":"data-query-ir/v1"}"#.to_vec(),
+        ),
     ])
 }
 
@@ -54,7 +60,11 @@ fn w02_relocated_offline_export_import_and_replay_succeeds() {
     let manifest = import_bundle_to_dir(&bundle, &dir_a, limits).unwrap();
     fs::create_dir_all(dir_b.join("cut")).unwrap();
     fs::copy(dir_a.join("catalog.json"), dir_b.join("catalog.json")).unwrap();
-    fs::copy(dir_a.join("cut/events.jsonl"), dir_b.join("cut/events.jsonl")).unwrap();
+    fs::copy(
+        dir_a.join("cut/events.jsonl"),
+        dir_b.join("cut/events.jsonl"),
+    )
+    .unwrap();
     fs::copy(dir_a.join("query.ir.json"), dir_b.join("query.ir.json")).unwrap();
 
     let reloaded = load_and_verify_from_dir(&dir_b, &manifest, limits).unwrap();
@@ -119,9 +129,7 @@ fn w02_rejects_unsafe_paths_exceeded_limits_and_marks_external_refs() {
         let files = BTreeMap::from([(bad_path.to_owned(), b"x".to_vec())]);
         assert!(
             matches!(
-                export_bundle(
-                    "c", "k", "q", "p", "e", "r", "l", files, &[], limits
-                ),
+                export_bundle("c", "k", "q", "p", "e", "r", "l", files, &[], limits),
                 Err(BundleError::UnsafePath { .. })
             ),
             "expected UnsafePath for {bad_path:?}"
@@ -134,7 +142,18 @@ fn w02_rejects_unsafe_paths_exceeded_limits_and_marks_external_refs() {
         ..BundleLimits::default()
     };
     assert!(matches!(
-        export_bundle("c", "k", "q", "p", "e", "r", "l", sample_files(), &[], tight),
+        export_bundle(
+            "c",
+            "k",
+            "q",
+            "p",
+            "e",
+            "r",
+            "l",
+            sample_files(),
+            &[],
+            tight
+        ),
         Err(BundleError::LimitExceeded {
             kind: "entry_bytes",
             ..

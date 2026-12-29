@@ -262,7 +262,10 @@ impl ExactBigInt {
     pub fn mul(&self, rhs: &Self, tracker: &mut ExactTracker) -> Result<Self, ExactError> {
         tracker.charge_op()?;
         let est_bits = self.0.bits().saturating_add(rhs.0.bits());
-        if !self.0.is_zero() && !rhs.0.is_zero() && est_bits > tracker.budget.max_int_bits.saturating_add(1) {
+        if !self.0.is_zero()
+            && !rhs.0.is_zero()
+            && est_bits > tracker.budget.max_int_bits.saturating_add(1)
+        {
             return Err(ExactError::BudgetExceeded {
                 kind: "int_bits",
                 limit: tracker.budget.max_int_bits,
@@ -308,7 +311,11 @@ impl ExactBigRational {
     /// # Errors
     ///
     /// Returns [`ExactError::DivisionByZero`] if `den == 0`, or [`ExactError::BudgetExceeded`].
-    pub fn new(mut num: BigInt, mut den: BigInt, tracker: &ExactTracker) -> Result<Self, ExactError> {
+    pub fn new(
+        mut num: BigInt,
+        mut den: BigInt,
+        tracker: &ExactTracker,
+    ) -> Result<Self, ExactError> {
         if den.is_zero() {
             return Err(ExactError::DivisionByZero);
         }

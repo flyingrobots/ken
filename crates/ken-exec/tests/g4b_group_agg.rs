@@ -119,7 +119,10 @@ fn e13_q06_exact_group_aggregations() {
     let ctx = ExecContext::with_scopes(["metrics"]);
     let out = execute_query(&plan("cut-1"), &ir, &provider, &ctx).unwrap();
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].fields.get("s"), Some(&int_val(9_007_199_254_740_995)));
+    assert_eq!(
+        out[0].fields.get("s"),
+        Some(&int_val(9_007_199_254_740_995))
+    );
     assert_eq!(out[0].fields.get("c_all"), Some(&int_val(2)));
     assert_eq!(out[0].fields.get("c_v"), Some(&int_val(2)));
     assert_eq!(out[0].fields.get("min_v"), Some(&int_val(2)));
@@ -127,7 +130,6 @@ fn e13_q06_exact_group_aggregations() {
         out[0].fields.get("max_v"),
         Some(&int_val(9_007_199_254_740_993))
     );
-
 }
 
 #[test]
@@ -261,10 +263,22 @@ fn q06_odd_median_and_empty_global_vs_keyed_groups() {
 #[test]
 fn q07_binary64_group_aggregations_normalize_zero_and_reject_overflow() {
     let rows = vec![
-        Row::new(BTreeMap::from([("v".to_owned(), Value::Binary64Finite(-0.0))])),
-        Row::new(BTreeMap::from([("v".to_owned(), Value::Binary64Finite(0.0))])),
-        Row::new(BTreeMap::from([("v".to_owned(), Value::Binary64Finite(3.0))])),
-        Row::new(BTreeMap::from([("v".to_owned(), Value::Binary64Finite(1.0))])),
+        Row::new(BTreeMap::from([(
+            "v".to_owned(),
+            Value::Binary64Finite(-0.0),
+        )])),
+        Row::new(BTreeMap::from([(
+            "v".to_owned(),
+            Value::Binary64Finite(0.0),
+        )])),
+        Row::new(BTreeMap::from([(
+            "v".to_owned(),
+            Value::Binary64Finite(3.0),
+        )])),
+        Row::new(BTreeMap::from([(
+            "v".to_owned(),
+            Value::Binary64Finite(1.0),
+        )])),
     ];
     let mut provider = InMemoryCutProvider::new();
     provider.insert("cut-b64", "measurements", rows);
@@ -439,9 +453,15 @@ fn q08_full_pipeline_with_aggregate_ref_and_merged_lineage() {
     let r1 = execute_query(&plan("cut-1"), &ir, &p1, &ctx).unwrap();
     let r2 = execute_query(&plan("cut-1"), &ir, &p2, &ctx).unwrap();
     assert_eq!(r1, r2);
-    assert_eq!(r1[0].fields.get("repo"), Some(&Value::String("bunny".to_owned())));
+    assert_eq!(
+        r1[0].fields.get("repo"),
+        Some(&Value::String("bunny".to_owned()))
+    );
     assert_eq!(r1[0].fields.get("total_stars"), Some(&int_val(40)));
-    assert_eq!(r1[1].fields.get("repo"), Some(&Value::String("ken".to_owned())));
+    assert_eq!(
+        r1[1].fields.get("repo"),
+        Some(&Value::String("ken".to_owned()))
+    );
     assert_eq!(r1[1].fields.get("total_stars"), Some(&int_val(25)));
     assert_eq!(r1[1].evidence_refs, vec!["ev-1", "ev-2", "ev-3"]);
 }

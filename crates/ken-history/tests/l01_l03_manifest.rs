@@ -25,7 +25,8 @@ fn fs_with_files(files: &[(&str, &[u8])]) -> MemoryFilesystem {
     fs
 }
 
-const RECEIPT_A: &[u8] = b"{\"run\":\"r1\",\"seq\":0,\"type\":\"start\"}\n{\"run\":\"r1\",\"seq\":1,\"type\":\"end\"}\n";
+const RECEIPT_A: &[u8] =
+    b"{\"run\":\"r1\",\"seq\":0,\"type\":\"start\"}\n{\"run\":\"r1\",\"seq\":1,\"type\":\"end\"}\n";
 const RECEIPT_B: &[u8] = b"{\"run\":\"r2\",\"seq\":0,\"type\":\"start\"}\n";
 const HISTORY_0: &[u8] = b"{\"run\":\"r1\",\"seq\":0,\"k\":\"v\"}\n";
 
@@ -90,7 +91,10 @@ fn l01_capture_verify_and_relocation_invariance() {
 
     assert_eq!(manifest_a, manifest_b);
     assert_eq!(manifest_a.entries.len(), 3);
-    assert_eq!(manifest_a.entries[0].logical_name, "history/2026-12-01.jsonl");
+    assert_eq!(
+        manifest_a.entries[0].logical_name,
+        "history/2026-12-01.jsonl"
+    );
     assert_eq!(manifest_a.entries[1].logical_name, "repo/r1.jsonl");
     assert_eq!(manifest_a.entries[1].line_count, 2);
     assert_eq!(manifest_a.entries[2].logical_name, "repo/r2.jsonl");
@@ -254,11 +258,18 @@ fn l02_rejects_tampered_manifest_digest_and_line_count_mismatch() {
     let mut bad_digest = manifest.digest.clone();
     bad_digest.replace_range(
         0..1,
-        if bad_digest.starts_with('0') { "1" } else { "0" },
+        if bad_digest.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        },
     );
     manifest.digest = bad_digest;
     let err = verify_manifest(&fs, "/cut", &manifest).expect_err("must reject bad digest");
-    assert!(matches!(err, CutManifestError::ManifestDigestMismatch { .. }));
+    assert!(matches!(
+        err,
+        CutManifestError::ManifestDigestMismatch { .. }
+    ));
 
     // Forged manifest with wrong line_count and recomputed manifest digest.
     manifest.entries[0].line_count = 99;
@@ -432,7 +443,13 @@ fn l03_rejects_malformed_json_and_structural_violations() {
         Err(CutManifestError::InvalidDigestHex { .. })
     ));
 
-    for bad_name in ["", "/abs.jsonl", "../escape.jsonl", "repo//double.jsonl", "repo/trail/"] {
+    for bad_name in [
+        "",
+        "/abs.jsonl",
+        "../escape.jsonl",
+        "repo//double.jsonl",
+        "repo/trail/",
+    ] {
         let err = capture_manifest(
             &fs,
             "gh-profile",

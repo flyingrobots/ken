@@ -320,7 +320,9 @@ fn extract_opt_int(
         Value::Null => Ok(None),
         Value::ExactInt(i) => Ok(Some(i.clone())),
         other => Err(DeltaError::TypeMismatch {
-            detail: format!("expected ExactInt for nonlinear field {measure_field:?}, found {other:?}"),
+            detail: format!(
+                "expected ExactInt for nonlinear field {measure_field:?}, found {other:?}"
+            ),
         }),
     }
 }

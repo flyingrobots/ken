@@ -14,9 +14,7 @@ use ken_exec::{
     execute_with_budget,
 };
 use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactError, ExactTracker};
-use ken_workbench::{
-    InspectorError, REDACTED_EVIDENCE, build_explain_delta_view, inspect_lineage,
-};
+use ken_workbench::{InspectorError, REDACTED_EVIDENCE, build_explain_delta_view, inspect_lineage};
 
 fn int_val(n: i128) -> Value {
     let tracker = ExactTracker::new(ExactBudget::default());
@@ -82,8 +80,7 @@ fn w01_e23_lineage_inspector_and_explain_delta_view_redact_unauthorized_evidence
     assert!(!view.links[1].authorized);
 
     // EXPLAIN DELTA view links transitions only to authorized evidence.
-    let delta_view =
-        build_explain_delta_view(&r_a, &before, &r_b, &after, &["id"], &auth).unwrap();
+    let delta_view = build_explain_delta_view(&r_a, &before, &r_b, &after, &["id"], &auth).unwrap();
     assert!(!delta_view.is_zero_delta);
     assert_eq!(delta_view.transitions.len(), 1);
     assert_eq!(delta_view.transitions[0].kind, TransitionKind::ChangedValue);
