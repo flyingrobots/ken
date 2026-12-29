@@ -41,6 +41,7 @@ pub mod evidence;
 pub mod footprint;
 pub mod ir;
 pub mod ir_v2;
+pub mod join_typecheck;
 pub mod sql;
 pub mod trust;
 pub mod typecheck;
@@ -78,6 +79,13 @@ pub use ir_v2::{
     decode_query_ir_v2_json, decode_query_ir_v2_json_with_limits, decode_versioned_query_ir_json,
     decode_versioned_query_ir_json_with_limits, query_ir_v2_digest_hex,
     query_ir_v2_digest_hex_with_limits, validate_ir_v2, validate_ir_v2_with_limits,
+};
+pub use join_typecheck::{
+    AuthorizedJoin, JoinAuthorizationPolicy, JoinInputSubject, JoinObligationKind,
+    JoinPendingObligation, JoinStaticAdmissionOutcome, JoinTypeCheckContext, JoinTypeCheckError,
+    ResolvedJoinKeyPair, TypedJoinPlan, admit_join_static, admit_join_static_json,
+    enter_coverage_analysis_if_typed, execution_gate_status, run_join_if_admitted,
+    typecheck_query_ir_v2, typecheck_query_ir_v2_json,
 };
 pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
 pub use typecheck::{

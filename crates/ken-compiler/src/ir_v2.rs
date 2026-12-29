@@ -406,7 +406,7 @@ impl QueryIrV2 {
 }
 
 /// Supported join semantics for a `data-query-ir/v2` equijoin (`RFC-11` §J03).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinKind {
     /// Forward many-to-one inner equijoin.
@@ -418,7 +418,7 @@ pub enum JoinKind {
 }
 
 /// Traversal direction relative to a declared relationship (`RFC-11` §J03).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinDirection {
     /// Left operand corresponds to relationship `from` and right to `to`.
@@ -429,7 +429,7 @@ pub enum JoinDirection {
 
 /// Side of the single join operator referenced by post-join expressions and
 /// diagnostics (`RFC-11` §J03).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinSide {
     /// Left join operand.
