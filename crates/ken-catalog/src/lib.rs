@@ -39,6 +39,7 @@
 pub mod catalog;
 pub mod compat;
 pub mod evidence;
+pub mod wesley;
 
 pub use catalog::{
     CATALOG_V2_DOMAIN, CATALOG_V2_FORMAT, CatalogError, CatalogV2, FieldV2, MeasureLaw,
@@ -56,8 +57,16 @@ pub use evidence::{
     CheckedCatalogPair, EVIDENCE_CATALOG_V1_DOMAIN, EVIDENCE_CATALOG_V1_FORMAT,
     EvidenceCatalogError, EvidenceCatalogV1, EvidenceRole, FieldEvidenceV1, PrivacyUnitV1,
     RelationEvidenceV1, RelationshipAlignment, RelationshipCardinality, RelationshipEndpointV1,
-    RelationshipEvidenceV1, evidence_catalog_digest_hex, load_checked_catalog_pair_json,
-    load_evidence_catalog_v1_json, load_pinned_catalog_pair_json, load_required_catalog_pair_json,
-    validate_evidence_catalog_v1,
+    RelationshipEvidenceV1, evidence_catalog_canonical_bytes, evidence_catalog_digest_hex,
+    load_checked_catalog_pair_json, load_evidence_catalog_v1_json, load_pinned_catalog_pair_json,
+    load_required_catalog_pair_json, validate_evidence_catalog_v1,
+};
+pub use wesley::{
+    CoordinateMap, DEFAULT_MAX_DIRECTIVE_ROLES, DEFAULT_MAX_FIELDS_PER_RELATION,
+    DEFAULT_MAX_KEY_ARITY, DEFAULT_MAX_RELATIONS, DEFAULT_MAX_RELATIONSHIPS, DEFAULT_MAX_TYPES,
+    DEFAULT_MAX_WESLEY_JSON_BYTES, KEN_EVIDENCE_PROFILE_ID, PINNED_WESLEY_IR_VERSION,
+    PINNED_WESLEY_PRODUCER_CRATE, WesleyLoweringError, WesleyLoweringLimits, WesleyLoweringOptions,
+    build_evidence_semantic_ir, decode_wesley_ir_json, lower_wesley_ir, lower_wesley_ir_json,
+    lower_wesley_semantic_ir_json,
 };
 pub use wesley_ir::SemanticProfileId;
