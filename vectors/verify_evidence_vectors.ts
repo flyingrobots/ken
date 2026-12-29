@@ -13,7 +13,45 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const MAX_SAFE = 9_007_199_254_740_991;
+const MAX_SAFE_BIGINT = 9_007_199_254_740_991n;
+const MIN_SAFE_BIGINT = -9_007_199_254_740_991n;
+
+function checkRawJsonIntegers(raw: string): void {
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "\"") {
+      i++;
+      while (i < raw.length) {
+        if (raw[i] === "\\") {
+          i += 2;
+        } else if (raw[i] === "\"") {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      const start = i;
+      i++;
+      while (i < raw.length && /[0-9eE.+\-]/.test(raw[i])) {
+        i++;
+      }
+      const token = raw.slice(start, i);
+      if (!/[.eE]/.test(token)) {
+        const val = BigInt(token);
+        if (val > MAX_SAFE_BIGINT || val < MIN_SAFE_BIGINT) {
+          throw new Error(`unsafe integer ${token}`);
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+}
 
 const DOMAINS = {
   requirement: "ken.evidence-requirement/v1",
@@ -58,9 +96,6 @@ function canonicalizeJcs(value: unknown): string {
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error("nonfinite number");
-    if (Number.isInteger(value) && (value > MAX_SAFE || value < -MAX_SAFE)) {
-      throw new Error(`unsafe integer ${value}`);
-    }
     return Object.is(value, -0) ? "0" : String(value);
   }
   if (typeof value === "string") return jcsString(value);
@@ -111,7 +146,30 @@ function sortStringSet(items: string[]): void {
   items.sort(cmpUtf8);
 }
 
+function materializeNull(obj: Record<string, unknown>, keys: readonly string[]): void {
+  for (const key of keys) {
+    if (!(key in obj)) obj[key] = null;
+  }
+}
+
+function materializeSubject(subject: unknown): void {
+  if (subject && typeof subject === "object") {
+    materializeNull(subject as Record<string, unknown>, ["evidenceCatalogDigest"]);
+  }
+}
+
+function materializeTypedFields(fields: unknown): void {
+  if (Array.isArray(fields)) {
+    for (const f of fields) {
+      if (f && typeof f === "object") {
+        materializeNull(f as Record<string, unknown>, ["unit", "currency", "temporalRole"]);
+      }
+    }
+  }
+}
+
 function canonicalizeDomainObject(domain: Record<string, unknown>): void {
+  materializeNull(domain, ["temporalRole"]);
   if (Array.isArray(domain.equalities)) {
     sortNamedSet(domain.equalities as Record<string, unknown>[], "fieldId");
   }
@@ -131,6 +189,9 @@ function canonicalizeDomainObject(domain: Record<string, unknown>): void {
     sortNamedSet(domain.keySets as Record<string, unknown>[], "fieldId");
   }
   if (Array.isArray(domain.intervals)) {
+    for (const iv of domain.intervals as Record<string, unknown>[]) {
+      materializeNull(iv, ["lowerInclusive", "upperExclusive"]);
+    }
     sortNamedSet(domain.intervals as Record<string, unknown>[], "fieldId");
   }
   if (Array.isArray(domain.nullConstraints)) {
@@ -146,6 +207,7 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
   switch (domain) {
     case DOMAINS.requirement: {
       delete copy.id;
+      materializeTypedFields(copy.fields);
       if (Array.isArray(copy.fields)) {
         sortNamedSet(copy.fields as Record<string, unknown>[], "fieldId");
       }
@@ -156,6 +218,10 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
     }
     case DOMAINS.footprint: {
       delete copy.footprintDigest;
+      materializeNull(copy, ["scenarioDigest"]);
+      if (Array.isArray(copy.subjects)) {
+        for (const subj of copy.subjects) materializeSubject(subj);
+      }
       if (Array.isArray(copy.requestedObservations)) {
         sortStringSet(copy.requestedObservations as string[]);
       }
@@ -163,6 +229,7 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
         for (const req of copy.requirements as Record<string, unknown>[]) {
           delete req.signatures;
           delete req.metadata;
+          materializeTypedFields(req.fields);
           if (Array.isArray(req.fields)) {
             sortNamedSet(req.fields as Record<string, unknown>[], "fieldId");
           }
@@ -183,8 +250,11 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
     }
     case DOMAINS.manifest: {
       delete copy.manifestDigest;
+      materializeSubject(copy.subject);
       if (Array.isArray(copy.segments)) {
         for (const seg of copy.segments as Record<string, unknown>[]) {
+          materializeNull(seg, ["temporalAxis"]);
+          materializeTypedFields(seg.fields);
           if (Array.isArray(seg.fields)) {
             sortNamedSet(seg.fields as Record<string, unknown>[], "fieldId");
           }
@@ -195,12 +265,24 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
         sortNamedSet(copy.segments as Record<string, unknown>[], "segmentId");
       }
       if (Array.isArray(copy.coverageClaims)) {
+        for (const claim of copy.coverageClaims as Record<string, unknown>[]) {
+          materializeNull(claim, ["witnessDigest"]);
+        }
         sortNamedSet(copy.coverageClaims as Record<string, unknown>[], "claimId");
       }
       break;
     }
     case DOMAINS.witness: {
       delete copy.witnessDigest;
+      materializeSubject(copy.subject);
+      materializeNull(copy, ["instantiatedRequirementDigest", "derivationDigest"]);
+      if (copy.authorityRef && typeof copy.authorityRef === "object") {
+        materializeNull(copy.authorityRef as Record<string, unknown>, [
+          "trustSnapshotDigest",
+          "validFrom",
+          "validUntil",
+        ]);
+      }
       if (copy.domain && typeof copy.domain === "object") {
         canonicalizeDomainObject(copy.domain as Record<string, unknown>);
       }
@@ -211,6 +293,7 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
     }
     case DOMAINS.decision: {
       delete copy.decisionDigest;
+      materializeNull(copy, ["selectedAlternativeId"]);
       if (Array.isArray(copy.obligations)) {
         for (const obl of copy.obligations as Record<string, unknown>[]) {
           if (Array.isArray(obl.acceptedWitnessDigests)) {
@@ -222,7 +305,16 @@ function canonicalizeEvidenceRecord(domain: string, raw: unknown): { canonical: 
     }
     case DOMAINS.observedValues: {
       delete copy.observedValuesDigest;
+      materializeTypedFields(copy.schema);
       if (copy.orderSemantics === "unorderedBag" && Array.isArray(copy.rows)) {
+        const seenValues = new Set<string>();
+        for (const row of copy.rows as Record<string, unknown>[]) {
+          const valsJcs = canonicalizeJcs(row.values);
+          if (seenValues.has(valsJcs)) {
+            throw new Error(`duplicate observedRowValues: ${valsJcs}`);
+          }
+          seenValues.add(valsJcs);
+        }
         (copy.rows as unknown[]).sort((a, b) =>
           cmpUtf8(canonicalizeJcs(a), canonicalizeJcs(b)),
         );
@@ -245,6 +337,7 @@ const doc = JSON.parse(readFileSync(vectorsPath, "utf8")) as {
 
 let passed = 0;
 for (const v of doc.vectors) {
+  checkRawJsonIntegers(v.input);
   const parsed = JSON.parse(v.input);
   const { canonical, digest } = canonicalizeEvidenceRecord(v.domain, parsed);
   if (canonical !== v.canonical) {

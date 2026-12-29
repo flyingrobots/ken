@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_bundle::publisher::{
-    AuthReason, CatalogPairBinding, HistoryAvailability, OverlapResolution, PolicyError,
-    PolicyRegistryError, PreStagingOutcome, PublicReleaseStatus, QueryAccessState,
-    RELEASE_BLOCKED_CODE, RELEASE_POLICY_VERSION, ReleaseAuthRequest, ReleaseAuthorizer,
-    ReleaseMode, ReleasePolicy, ReleaseVerdict, SessionExportState, TrustedPolicyRegistry,
+    AuthReason, CatalogPairBinding, ContributionBounds, EffectiveInterval, GrantEffect,
+    HistoryAvailability, OverlapResolution, PolicyError, PolicyRegistryError, PreStagingOutcome,
+    PublicReleaseStatus, QueryAccessState, RELEASE_BLOCKED_CODE, RELEASE_POLICY_VERSION,
+    ReleaseAuthRequest, ReleaseAuthorizer, ReleaseGrant, ReleaseMode, ReleasePolicy,
+    ReleaseVerdict, RestrictedAggregateRules, SessionExportState, TrustedPolicyRegistry,
     authorize_before_staging, parse_release_policy_json,
 };
 use serde::Deserialize;
@@ -739,5 +740,291 @@ fn review_uncertainty_conditions_yield_review_alone_and_deny_with_prohibition() 
             .contains(&AuthReason::ReviewTriggerMatched {
                 trigger: "trigger.novel-cohort".to_owned(),
             })
+    );
+}
+
+fn authorizer_with_custom_deny(deny_grant: ReleaseGrant) -> ReleaseAuthorizer {
+    let base_policy = parse_release_policy_json(FIXTURE_POLICY_JSON).expect("valid fixture");
+    let mut spec = base_policy.to_spec();
+    // Broaden alice's allow grant so we can test targeted Deny on every scope dimension
+    // against an overlapping Allow grant.
+    let allow = spec
+        .grants
+        .iter_mut()
+        .find(|g| g.grant_id == "grant-public-active")
+        .expect("grant-public-active exists");
+    allow
+        .allowed_output_shapes
+        .insert("table.summary/v1".to_owned());
+    allow
+        .allowed_templates
+        .insert("template.restricted-sum/v1".to_owned());
+    spec.grants.push(deny_grant);
+    let policy = ReleasePolicy::from_spec(spec).expect("policy with deny grant validates");
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry.register_policy(policy).expect("register ok");
+    ReleaseAuthorizer::new(registry)
+}
+
+fn base_alice_deny_grant(grant_id: &str) -> ReleaseGrant {
+    ReleaseGrant {
+        grant_id: grant_id.to_owned(),
+        effect: GrantEffect::Deny,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::PublicMaterial,
+        principals: BTreeSet::from(["analyst.alice".to_owned()]),
+        audience: "audience.public-web".to_owned(),
+        purpose: "purpose.public-report".to_owned(),
+        destination: "dest.public-cdn".to_owned(),
+        operations: BTreeSet::from(["export_bundle".to_owned()]),
+        catalog_pair: CatalogPairBinding::new(BASE_CATALOG_DIGEST, SIDECAR_DIGEST).unwrap(),
+        scopes: BTreeSet::from(["repo_daily_traffic".to_owned()]),
+        allowed_fields: BTreeSet::new(),
+        allowed_relationships: BTreeSet::new(),
+        allowed_output_shapes: BTreeSet::new(),
+        allowed_templates: BTreeSet::new(),
+        distribution_conditions: BTreeSet::new(),
+    }
+}
+
+/// Oracle: F-1 Baker Street finding — Explicit `Deny` grants must evaluate ALL scope dimensions
+/// (`allowed_fields`, `allowed_relationships`, `allowed_output_shapes`, `allowed_templates`)
+/// and cannot be bypassed by an overlapping `Allow` grant.
+#[test]
+fn explicit_deny_grant_enforces_field_relationship_output_shape_template_and_blanket_scope() {
+    // 1. Field-scoped deny: blocks requests touching `views`, allows requests with only `day`.
+    let mut field_deny = base_alice_deny_grant("deny-field-views");
+    field_deny.allowed_fields = BTreeSet::from(["views".to_owned()]);
+    let auth = authorizer_with_custom_deny(field_deny);
+
+    let req_with_views = golden_allow_request();
+    let dec = auth.authorize(&req_with_views);
+    assert_eq!(dec.verdict(), ReleaseVerdict::Deny);
+    assert!(dec.deny_reasons().contains(&AuthReason::ExplicitGrantDeny {
+        grant_id: "deny-field-views".to_owned(),
+    }));
+    let mut req_only_day = golden_allow_request();
+    req_only_day.requested_fields = BTreeSet::from(["day".to_owned()]);
+    assert_eq!(
+        auth.authorize(&req_only_day).verdict(),
+        ReleaseVerdict::Allow
+    );
+
+    // 2. Relationship-scoped deny: blocks requests touching `repo_to_traffic`, allows requests
+    // without that relationship. Also verify multi-dimension deny cannot be bypassed when
+    // `allowed_fields` does not match but `allowed_relationships` does.
+    let mut rel_deny = base_alice_deny_grant("deny-rel-traffic");
+    rel_deny.allowed_relationships = BTreeSet::from(["repo_to_traffic".to_owned()]);
+    let auth = authorizer_with_custom_deny(rel_deny);
+
+    let dec = auth.authorize(&golden_allow_request());
+    assert_eq!(dec.verdict(), ReleaseVerdict::Deny);
+    assert!(dec.deny_reasons().contains(&AuthReason::ExplicitGrantDeny {
+        grant_id: "deny-rel-traffic".to_owned(),
+    }));
+    let mut req_no_rel = golden_allow_request();
+    req_no_rel.requested_relationships.clear();
+    assert_eq!(auth.authorize(&req_no_rel).verdict(), ReleaseVerdict::Allow);
+
+    let mut multi_rel_deny = base_alice_deny_grant("deny-field-or-rel");
+    multi_rel_deny.allowed_fields = BTreeSet::from(["repo".to_owned()]);
+    multi_rel_deny.allowed_relationships = BTreeSet::from(["repo_to_traffic".to_owned()]);
+    let auth = authorizer_with_custom_deny(multi_rel_deny);
+    let dec = auth.authorize(&golden_allow_request());
+    assert_eq!(
+        dec.verdict(),
+        ReleaseVerdict::Deny,
+        "relationship deny must trigger even when allowed_fields does not overlap"
+    );
+    assert!(dec.deny_reasons().contains(&AuthReason::ExplicitGrantDeny {
+        grant_id: "deny-field-or-rel".to_owned(),
+    }));
+
+    // 3. Output-shape-scoped deny: blocks `bundle.portable/v1`, allows `table.summary/v1`.
+    let mut shape_deny = base_alice_deny_grant("deny-shape-portable");
+    shape_deny.allowed_fields = BTreeSet::from(["repo".to_owned()]);
+    shape_deny.allowed_output_shapes = BTreeSet::from(["bundle.portable/v1".to_owned()]);
+    let auth = authorizer_with_custom_deny(shape_deny);
+
+    let dec = auth.authorize(&golden_allow_request());
+    assert_eq!(
+        dec.verdict(),
+        ReleaseVerdict::Deny,
+        "output-shape deny must not be bypassed by overlapping allow grant"
+    );
+    assert!(dec.deny_reasons().contains(&AuthReason::ExplicitGrantDeny {
+        grant_id: "deny-shape-portable".to_owned(),
+    }));
+    let mut req_other_shape = golden_allow_request();
+    req_other_shape.output_shape = "table.summary/v1".to_owned();
+    assert_eq!(
+        auth.authorize(&req_other_shape).verdict(),
+        ReleaseVerdict::Allow
+    );
+
+    // 4. Template-scoped deny: blocks `template.public-report/v1`, allows `template.restricted-sum/v1`.
+    let mut tmpl_deny = base_alice_deny_grant("deny-template-public");
+    tmpl_deny.allowed_fields = BTreeSet::from(["repo".to_owned()]);
+    tmpl_deny.allowed_templates = BTreeSet::from(["template.public-report/v1".to_owned()]);
+    let auth = authorizer_with_custom_deny(tmpl_deny);
+
+    let dec = auth.authorize(&golden_allow_request());
+    assert_eq!(
+        dec.verdict(),
+        ReleaseVerdict::Deny,
+        "template deny must not be bypassed by overlapping allow grant"
+    );
+    assert!(dec.deny_reasons().contains(&AuthReason::ExplicitGrantDeny {
+        grant_id: "deny-template-public".to_owned(),
+    }));
+    let mut req_other_tmpl = golden_allow_request();
+    req_other_tmpl.template = "template.restricted-sum/v1".to_owned();
+    assert_eq!(
+        auth.authorize(&req_other_tmpl).verdict(),
+        ReleaseVerdict::Allow
+    );
+
+    // 5. Blanket deny: all four scope dimensions empty denies the entire core subject.
+    let blanket_deny = base_alice_deny_grant("deny-blanket-alice");
+    let auth = authorizer_with_custom_deny(blanket_deny);
+    let mut req_minimal = golden_allow_request();
+    req_minimal.requested_fields = BTreeSet::from(["day".to_owned()]);
+    req_minimal.requested_relationships.clear();
+    req_minimal.output_shape = "table.summary/v1".to_owned();
+    req_minimal.template = "template.restricted-sum/v1".to_owned();
+    let dec = auth.authorize(&req_minimal);
+    assert_eq!(dec.verdict(), ReleaseVerdict::Deny);
+    assert!(dec.deny_reasons().contains(&AuthReason::ExplicitGrantDeny {
+        grant_id: "deny-blanket-alice".to_owned(),
+    }));
+}
+
+/// Oracle: F-1 Baker Street finding — `distribution_conditions` must never be silently
+/// dropped on a `Deny` grant; policy validation rejects non-empty `distributionConditions` on `Deny`.
+#[test]
+fn deny_grant_rejects_non_empty_distribution_conditions() {
+    let mut raw: serde_json::Value = serde_json::from_str(FIXTURE_POLICY_JSON).unwrap();
+    let deny_grant = raw["grants"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["grantId"] == "grant-carol-explicit-deny")
+        .expect("carol deny grant present");
+    deny_grant["distributionConditions"] = serde_json::json!(["cond.no-redistribution"]);
+
+    assert!(matches!(
+        parse_release_policy_json(&raw.to_string()),
+        Err(PolicyError::GrantOutOfPolicyScope { grant_id, .. })
+            if grant_id == "grant-carol-explicit-deny"
+    ));
+
+    let base_policy = parse_release_policy_json(FIXTURE_POLICY_JSON).unwrap();
+    let mut spec = base_policy.to_spec();
+    let mut bad_deny = base_alice_deny_grant("deny-with-cond");
+    bad_deny
+        .distribution_conditions
+        .insert("cond.no-redistribution".to_owned());
+    spec.grants.push(bad_deny);
+    assert!(matches!(
+        ReleasePolicy::from_spec(spec),
+        Err(PolicyError::GrantOutOfPolicyScope { grant_id, .. })
+            if grant_id == "deny-with-cond"
+    ));
+}
+
+/// Oracle: F-3 Baker Street finding — Direct `serde::Deserialize` of invariant-bearing
+/// policy value types must enforce the same invariants as `::new()`.
+#[test]
+fn direct_deserialization_of_policy_value_types_enforces_invariants() {
+    // EffectiveInterval: inverted, zero-width, and unsafe integer bounds rejected.
+    assert!(
+        serde_json::from_str::<EffectiveInterval>(
+            r#"{"notBeforeEpochSecs":100,"notAfterEpochSecs":100}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EffectiveInterval>(
+            r#"{"notBeforeEpochSecs":200,"notAfterEpochSecs":100}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EffectiveInterval>(
+            r#"{"notBeforeEpochSecs":0,"notAfterEpochSecs":9007199254740992}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EffectiveInterval>(
+            r#"{"notBeforeEpochSecs":100,"notAfterEpochSecs":200}"#
+        )
+        .is_ok()
+    );
+
+    // CatalogPairBinding: blank and NUL digests rejected.
+    assert!(
+        serde_json::from_str::<CatalogPairBinding>(
+            r#"{"baseCatalogDigest":"   ","sidecarDigest":"2222"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CatalogPairBinding>(
+            r#"{"baseCatalogDigest":"1111","sidecarDigest":"a\u0000b"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CatalogPairBinding>(
+            r#"{"baseCatalogDigest":"1111","sidecarDigest":"2222"}"#
+        )
+        .is_ok()
+    );
+
+    // ContributionBounds: min >= max and unsafe ints rejected.
+    assert!(
+        serde_json::from_str::<ContributionBounds>(r#"{"minMinorUnits":50,"maxMinorUnits":50}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ContributionBounds>(r#"{"minMinorUnits":50,"maxMinorUnits":10}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ContributionBounds>(
+            r#"{"minMinorUnits":0,"maxMinorUnits":9007199254740992}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ContributionBounds>(r#"{"minMinorUnits":0,"maxMinorUnits":50}"#)
+            .is_ok()
+    );
+
+    // RestrictedAggregateRules: k < 2, k > MAX_SAFE_INT, and nested invalid bounds rejected.
+    assert!(
+        serde_json::from_str::<RestrictedAggregateRules>(
+            r#"{"minDistinctUnits":1,"contributionBounds":{"minMinorUnits":0,"maxMinorUnits":50}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RestrictedAggregateRules>(
+            r#"{"minDistinctUnits":9007199254740992,"contributionBounds":{"minMinorUnits":0,"maxMinorUnits":50}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RestrictedAggregateRules>(
+            r#"{"minDistinctUnits":5,"contributionBounds":{"minMinorUnits":50,"maxMinorUnits":50}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RestrictedAggregateRules>(
+            r#"{"minDistinctUnits":5,"contributionBounds":{"minMinorUnits":0,"maxMinorUnits":50}}"#
+        )
+        .is_ok()
     );
 }

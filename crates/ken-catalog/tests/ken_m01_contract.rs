@@ -953,6 +953,69 @@ mod ken_m01_contract {
         }
 
         #[test]
+        fn rejects_incompatible_temporal_role_relationship_key_types() {
+            // Oracle: F-5 Baker Street finding — Relationship key endpoints must match on
+            // semanticType.temporalRole as well as physicalType, quantityKind, unit, and currency.
+            let mut one_sided_base = parse_json(CUSTOMER_ORDER_BASE_FIXTURE);
+            one_sided_base["relations"][1]["fields"][1]["semanticType"]["temporalRole"] =
+                json!("EVENT_TIME");
+            let one_sided_str = one_sided_base.to_string();
+            let one_sided_cat = load_catalog_v2_json(&one_sided_str).expect("valid v2 base");
+            let one_sided_digest = catalog_digest_hex(&one_sided_cat).expect("base digest");
+
+            let mut one_sided_comp = parse_json(CUSTOMER_ORDER_COMPANION_FIXTURE);
+            one_sided_comp["baseCatalogDigest"] = json!(one_sided_digest);
+
+            assert!(matches!(
+                load_checked_catalog_pair_json(&one_sided_str, &one_sided_comp.to_string()),
+                Err(EvidenceCatalogError::IncompatibleRelationshipKey {
+                    relationship,
+                    component_index: 0,
+                    ..
+                }) if relationship == "purchase"
+            ));
+
+            // Mismatched non-null temporal roles (`EVENT_TIME` vs `OBSERVATION_TIME`) also fail.
+            let mut mismatched_base = parse_json(CUSTOMER_ORDER_BASE_FIXTURE);
+            mismatched_base["relations"][0]["fields"][0]["semanticType"]["temporalRole"] =
+                json!("OBSERVATION_TIME");
+            mismatched_base["relations"][1]["fields"][1]["semanticType"]["temporalRole"] =
+                json!("EVENT_TIME");
+            let mismatched_str = mismatched_base.to_string();
+            let mismatched_cat = load_catalog_v2_json(&mismatched_str).expect("valid v2 base");
+            let mismatched_digest = catalog_digest_hex(&mismatched_cat).expect("base digest");
+
+            let mut mismatched_comp = parse_json(CUSTOMER_ORDER_COMPANION_FIXTURE);
+            mismatched_comp["baseCatalogDigest"] = json!(mismatched_digest);
+
+            assert!(matches!(
+                load_checked_catalog_pair_json(&mismatched_str, &mismatched_comp.to_string()),
+                Err(EvidenceCatalogError::IncompatibleRelationshipKey {
+                    relationship,
+                    component_index: 0,
+                    ..
+                }) if relationship == "purchase"
+            ));
+
+            // Positive control: matching non-null temporalRole binds cleanly.
+            let mut matching_base = parse_json(CUSTOMER_ORDER_BASE_FIXTURE);
+            matching_base["relations"][0]["fields"][0]["semanticType"]["temporalRole"] =
+                json!("EVENT_TIME");
+            matching_base["relations"][1]["fields"][1]["semanticType"]["temporalRole"] =
+                json!("EVENT_TIME");
+            let matching_str = matching_base.to_string();
+            let matching_cat = load_catalog_v2_json(&matching_str).expect("valid v2 base");
+            let matching_digest = catalog_digest_hex(&matching_cat).expect("base digest");
+
+            let mut matching_comp = parse_json(CUSTOMER_ORDER_COMPANION_FIXTURE);
+            matching_comp["baseCatalogDigest"] = json!(matching_digest);
+
+            assert!(
+                load_checked_catalog_pair_json(&matching_str, &matching_comp.to_string()).is_ok()
+            );
+        }
+
+        #[test]
         fn legacy_decoders_never_accept_companion_or_silently_drop_annotations() {
             // Legacy v2 and compat decoders reject a companion document.
             assert!(matches!(

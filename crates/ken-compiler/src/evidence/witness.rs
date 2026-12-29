@@ -266,17 +266,98 @@ fn validate_authority_ref(
         authority.trust_snapshot_digest.as_deref(),
         &format!("{context}.trustSnapshotDigest"),
     )?;
-    validate_optional_identifier(
+    validate_optional_utc_timestamp(
         authority.valid_from.as_deref(),
         &format!("{context}.validFrom"),
         limits,
     )?;
-    validate_optional_identifier(
+    validate_optional_utc_timestamp(
         authority.valid_until.as_deref(),
         &format!("{context}.validUntil"),
         limits,
     )?;
     Ok(())
+}
+
+fn validate_optional_utc_timestamp(
+    value: Option<&str>,
+    context: &str,
+    limits: &EvidenceLimits,
+) -> Result<(), EvidenceError> {
+    validate_optional_identifier(value, context, limits)?;
+    let Some(ts) = value else {
+        return Ok(());
+    };
+    if !is_canonical_utc_timestamp(ts) {
+        return Err(EvidenceError::InvalidValue {
+            context: context.to_owned(),
+            reason: format!("expected canonical ISO-8601 UTC timestamp, got {ts:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn is_canonical_utc_timestamp(ts: &str) -> bool {
+    let bytes = ts.as_bytes();
+    if bytes.len() < 20 || bytes.last() != Some(&b'Z') {
+        return false;
+    }
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_ascii_u32(bytes.get(0..4)),
+        parse_ascii_u32(bytes.get(5..7)),
+        parse_ascii_u32(bytes.get(8..10)),
+        parse_ascii_u32(bytes.get(11..13)),
+        parse_ascii_u32(bytes.get(14..16)),
+        parse_ascii_u32(bytes.get(17..19)),
+    ) else {
+        return false;
+    };
+    let Some(max_day) = days_in_month(year, month) else {
+        return false;
+    };
+    if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    if bytes.len() == 20 {
+        return true;
+    }
+    if bytes.get(19) != Some(&b'.') {
+        return false;
+    }
+    let Some(frac) = bytes.get(20..bytes.len() - 1) else {
+        return false;
+    };
+    (1..=9).contains(&frac.len()) && frac.iter().all(u8::is_ascii_digit)
+}
+
+fn parse_ascii_u32(slice: Option<&[u8]>) -> Option<u32> {
+    let bytes = slice?;
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in bytes {
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+const fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 fn witness_payload_json_value(witness: &CoverageWitness) -> Result<Value, EvidenceError> {

@@ -160,6 +160,17 @@ fn decode_canonical_number(num: &Number) -> Result<CanonicalValue, String> {
         )]
         return Ok(CanonicalValue::Binary64Finite(i as f64));
     }
+    if let Some(u) = num.as_u64() {
+        let max_safe = u64::try_from(MAX_SAFE_INT).unwrap_or(0);
+        if u > max_safe {
+            return Err(format!("unsafe integer {u} outside IEEE-754 safe range"));
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "value is strictly within 0..=(2^53 - 1) so f64 representation is exact"
+        )]
+        return Ok(CanonicalValue::Binary64Finite(u as f64));
+    }
     let f = num
         .as_f64()
         .ok_or_else(|| "number is not representable as finite IEEE-754 binary64".to_owned())?;
