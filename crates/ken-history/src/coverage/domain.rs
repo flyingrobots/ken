@@ -227,14 +227,18 @@ fn validate_and_canonicalize_domain(
     domain: &PopulationDomain,
     field_map: &BTreeMap<String, TypedFieldRef>,
 ) -> Result<PopulationDomain, CoverageError> {
-    if domain.unrestricted
-        && (!domain.equalities.is_empty()
-            || !domain.key_sets.is_empty()
-            || !domain.intervals.is_empty()
-            || !domain.null_constraints.is_empty())
-    {
+    let has_predicates = !domain.equalities.is_empty()
+        || !domain.key_sets.is_empty()
+        || !domain.intervals.is_empty()
+        || !domain.null_constraints.is_empty();
+    if domain.unrestricted && has_predicates {
         return Err(spec_err(
             "unrestricted domain must not declare predicate constraints",
+        ));
+    }
+    if !domain.unrestricted && !has_predicates {
+        return Err(spec_err(
+            "restricted domain must declare at least one predicate constraint",
         ));
     }
 
