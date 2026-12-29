@@ -1,10 +1,16 @@
-//! Counterfactual rehearsal and non-mutating policy branching (`RFC 09`, `B02`).
+//! Counterfactual result-row filtering and non-mutating policy branching (`RFC 09`, `B02`; `RFC 13`, `PR01`).
 //!
-//! Branches off an immutable pinned cut and verified [`DerivationReceipt`],
-//! applies counterfactual evidence retractions and/or alternative policy overlays
-//! without mutating the baseline cut manifest, receipt, or Bronze testimony, and
-//! emits a canonical [`RehearsalReceipt`] recording the counterfactual
-//! `overlay_digest` separately from the baseline `cut_digest`.
+//! This module implements the **Filter result rows** operation over supplied baseline
+//! rows and a verified [`DerivationReceipt`]. It drops whole baseline rows whose
+//! `evidence_refs` intersect `retract_evidence_refs` or match policy exclusion rules
+//! without mutating the baseline cut manifest, receipt, or Bronze testimony, and emits
+//! a canonical [`RehearsalReceipt`] (`ken.rehearsal-receipt/v1`).
+//!
+//! **Distinction from source-assertion retraction (`RFC 13`, `PR01`):**
+//! Filtering supplied result rows removes any grouped row referencing a retracted item
+//! without re-running Bronze-to-Silver winner selection. Hypothetical source-level
+//! retractions (**Retract source assertion**) use `ken.assertion-overlay/v1` in
+//! `ken-history` and require full historical resolution replay.
 //!
 //! Guarantees:
 //! - Baseline receipt is verified before branching (fail-closed on mismatch).
@@ -33,6 +39,13 @@ pub const COUNTERFACTUAL_OVERLAY_DOMAIN: &str = "ken.counterfactual-overlay/v1";
 
 /// Domain separator for canonical rehearsal receipt digests.
 pub const REHEARSAL_RECEIPT_DOMAIN: &str = "ken.rehearsal-receipt/v1";
+
+/// Explicit human-readable operation label for v1 result-row filtering (`RFC 13`, `PR01`).
+///
+/// Kept separate from the wire payload so `ken.rehearsal-receipt/v1` retains its exact
+/// v1 wire format while callers and CLI help distinguish **Filter result rows** from
+/// **Retract source assertion** (`ken.assertion-overlay/v1`).
+pub const RESULT_FILTER_OPERATION_LABEL: &str = "Filter result rows";
 
 /// Non-mutating counterfactual overlay applied on top of a pinned baseline cut.
 ///
@@ -109,6 +122,12 @@ impl CounterfactualOverlay {
         self.note = Some(note.into());
         self
     }
+
+    /// Returns the explicit operation label (`"Filter result rows"`, `RFC 13`, `PR01`).
+    #[must_use]
+    pub const fn operation_label(&self) -> &'static str {
+        RESULT_FILTER_OPERATION_LABEL
+    }
 }
 
 /// Canonical receipt emitted for a counterfactual rehearsal branch.
@@ -156,6 +175,14 @@ pub struct RehearsalReceipt {
     pub note: Option<String>,
     /// Non-semantic invocation metadata (excluded from `rehearsal_digest`).
     pub metadata: ExecutionMetadata,
+}
+
+impl RehearsalReceipt {
+    /// Returns the explicit operation label (`"Filter result rows"`, `RFC 13`, `PR01`).
+    #[must_use]
+    pub const fn operation_label(&self) -> &'static str {
+        RESULT_FILTER_OPERATION_LABEL
+    }
 }
 
 /// Output of a counterfactual rehearsal run, pairing the receipt with retained rows.

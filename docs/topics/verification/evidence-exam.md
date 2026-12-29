@@ -39,10 +39,10 @@ The keys on the right are local work items. Each family also has an acceptance r
 
 | Probe | Independent check and expected observation | Cards |
 |---|---|---|
-| EF01 | Inspect six plan shapes by hand. Retain unprojected predicate and tie fields. Changing a parameter changes the request identity. | F01–F02 |
+| EF01 | Inspect six plan shapes by hand. Retain unprojected predicate and tie fields. Changing a parameter changes the request identity. Canonical record vectors: [`vectors/evidence_v1.json`](../../../vectors/evidence_v1.json), [`vectors/verify_evidence_vectors.ts`](../../../vectors/verify_evidence_vectors.ts), [`ken_f01_contract.rs`](../../../crates/ken-compiler/tests/ken_f01_contract.rs). | F01–F02 |
 | EF02 | Enumerate completions of the two-day KEN slice. Both show 330 locally. The wider populations give 330 and 400, so uncertified coverage cannot support the wider claim. | F03–F04, F06, Z01 |
 | EF03 | Partition a small calendar independently. Close adjacent slices, count duplicate overlap once and reject conflict. A hole blocks admission. | F03, F06 |
-| EF04 | Change each witness binding independently, including namespace, issuer scope and validity horizon. A nonempty digest never fills a missing proof. | F01, F04–F05 |
+| EF04 | Change each witness binding independently, including namespace, issuer scope and validity horizon. A nonempty digest never fills a missing proof. Canonical record vectors: [`vectors/evidence_v1.json`](../../../vectors/evidence_v1.json), [`vectors/verify_evidence_vectors.ts`](../../../vectors/verify_evidence_vectors.ts), [`ken_f01_contract.rs`](../../../crates/ken-compiler/tests/ken_f01_contract.rs). | F01, F04–F05 |
 | EF05 | Evaluate 10 successes among 12 trials by exact division. Reject the mean of means, 7/10. Vary evidence references under identical output values. | F09 |
 | EF06 | Hide the runner-up and change the leader. A preview cannot justify first place. A non-total order cannot certify ambiguous lineage. | F10, T03 |
 | EF07 | With only complete Silver rows, distinguish the admitted value from an unanswerable explanation, comparison or historical branch. | F08, T10, Z01 |
@@ -54,7 +54,7 @@ The keys on the right are local work items. Each family also has an acceptance r
 
 | Probe | Independent check and expected observation | Cards |
 |---|---|---|
-| J01 | Mutate one role. The v2 digest remains stable and the companion changes. Reject a stale pair. | M01 |
+| J01 | Mutate one role. The v2 digest remains stable and the companion changes. Reject a stale pair. Fixtures: `vectors/evidence_catalog_v1_customer_order_base.json`, `vectors/evidence_catalog_v1_customer_order_companion.json`, `vectors/evidence_catalog_v1_valid.json` (`crates/ken-catalog/tests/ken_m01_contract.rs`). | M01 |
 | J02 | Compare a manual companion with Wesley transport and KEN normalization, including a composite key and missing annotation. | M02–M03 |
 | J03 | V1 refuses a join. A wrong tenant, reversed key or incompatible type cannot reach a provider. | V01–V02 |
 | J04 | Produce the distinct demanded keys independently. Missing B is a coverage gap, even if the returned output never mentions B. A skewed cut rejects. | V03 |
@@ -67,7 +67,7 @@ The keys on the right are local work items. Each family also has an acceptance r
 
 | Probe | Independent check and expected observation | Cards |
 |---|---|---|
-| DC01 | A missing grant denies. An unknown classification requires review. A known prohibition prevails over uncertainty. | U01 |
+| DC01 | A missing grant denies. An unknown classification requires review. A known prohibition prevails over uncertainty. Fixtures: [`fixtures/publisher/dc01_release_policy_v1.json`](../../../fixtures/publisher/dc01_release_policy_v1.json), [`fixtures/publisher/dc01_grant_matrix.json`](../../../fixtures/publisher/dc01_grant_matrix.json), [`crates/ken-bundle/tests/ken_u01_contract.rs`](../../../crates/ken-bundle/tests/ken_u01_contract.rs). | U01 |
 | DC02 | Change private IDs while fixing approved public inputs. Compare deterministic public payloads. Test markers in every surface, including the HTML fallback and unused files. | U06–U07 |
 | DC03 | Link two allowed projections using a shared token, then by a specified auxiliary association. Authorization for either input alone is insufficient. | U02, V08 |
 | DC04 | Five records for one subject count once. Check both bounds. Two apparently acceptable sums of 100 over ten and five units force five zeros. | U03–U04 |
@@ -80,7 +80,7 @@ The keys on the right are local work items. Each family also has an acceptance r
 
 | Probe | Independent check and expected observation | Cards |
 |---|---|---|
-| PR01 | Filtering g1 drops that group. Withdrawing the winning observation restores 10. Make the two actions distinguishable by keyboard. | T01, T10 |
+| PR01 | Filtering g1 drops that group. Withdrawing the winning observation restores 10. Make the two actions distinguishable by keyboard. Fixture: [`vectors/assertion_overlay_v1.json`](../../../vectors/assertion_overlay_v1.json). | T01, T10 |
 | PR02 | Restore the prior winner under a tombstone. Omit the predecessor and require evidence. A fully retracted fact stays absent. | T02 |
 | PR03 | Recompute ranking from scratch. The leader drops from 15 to 10 and a group at 12 takes first. E19 changes evidence at 150 with zero numeric change. | T03–T04, Z02 |
 | PR04 | Move both carriers and delete their original directory. Recover identical embedded bytes. A missing parent dependency prevents replay. | T05–T06, T11 |

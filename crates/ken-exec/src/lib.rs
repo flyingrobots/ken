@@ -66,6 +66,7 @@ pub use receipt::{
 };
 pub use rehearsal::{
     COUNTERFACTUAL_OVERLAY_DOMAIN, CounterfactualOverlay, REHEARSAL_RECEIPT_DOMAIN,
-    REHEARSAL_RECEIPT_VERSION, RehearsalOutcome, RehearsalReceipt, compute_overlay_digest,
-    rehearse_counterfactual, rehearse_with_policy_filter, verify_rehearsal_receipt,
+    REHEARSAL_RECEIPT_VERSION, RESULT_FILTER_OPERATION_LABEL, RehearsalOutcome, RehearsalReceipt,
+    compute_overlay_digest, rehearse_counterfactual, rehearse_with_policy_filter,
+    verify_rehearsal_receipt,
 };

@@ -1,16 +1,21 @@
-//! `ken rehearse --cut <CUT> --overlay <OVERLAY>` subcommand (`RFC 09`, `B02`).
+//! `ken rehearse --cut <CUT> --overlay <OVERLAY>` subcommand (`RFC 09`, `B02`; `RFC 13`, `PR01`).
+//!
+//! Performs **Filter result rows** (`ken.rehearsal-receipt/v1`) over supplied baseline
+//! rows and a verified receipt. Distinct from **Retract source assertion**
+//! (`ken.assertion-overlay/v1`), which requires committed source history replay.
 
 use std::collections::BTreeMap;
 use std::fs;
 
 use ken_canon::canonicalize_value_jcs;
 use ken_exec::{
-    CounterfactualOverlay, DerivationReceipt, ExecutionMetadata, Row, Value,
-    rehearse_counterfactual,
+    CounterfactualOverlay, DerivationReceipt, ExecutionMetadata, REHEARSAL_RECEIPT_VERSION,
+    RESULT_FILTER_OPERATION_LABEL, Row, Value, rehearse_counterfactual,
 };
+use ken_history::{ASSERTION_OVERLAY_VERSION, RETRACT_SOURCE_ASSERTION_LABEL};
 use ken_numeric::{ExactBigInt, ExactBudget, ExactTracker};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,13 +32,30 @@ struct RowInput {
     evidence_refs: Vec<String>,
 }
 
-/// Executes `ken rehearse --cut <CUT> --overlay <OVERLAY>` and returns canonical JCS JSON.
+/// Executes `ken rehearse --cut <CUT> --overlay <OVERLAY>` (or `--help`) and returns canonical JCS JSON.
 ///
 /// # Errors
 ///
 /// Returns `(&'static str, String)` on CLI usage, I/O, JSON decoding, baseline
 /// verification, or rehearsal failures.
 pub fn run_rehearse(args: &[String]) -> Result<String, (&'static str, String)> {
+    if is_help_requested(args) {
+        let help = json!({
+            "command": "rehearse",
+            "operationKind": RESULT_FILTER_OPERATION_LABEL,
+            "wireFormat": REHEARSAL_RECEIPT_VERSION,
+            "usage": "ken rehearse --cut <CUT> --overlay <OVERLAY>",
+            "summary": "Filters supplied baseline result rows whose evidence references intersect the overlay without re-running Bronze-to-Silver resolution; whole grouped rows are dropped rather than recomputed from source history.",
+            "distinctFrom": {
+                "operationKind": RETRACT_SOURCE_ASSERTION_LABEL,
+                "wireFormat": ASSERTION_OVERLAY_VERSION,
+                "note": "Source-assertion retraction requires committed source history replay and never substitutes for result-row filtering."
+            }
+        });
+        let bytes = canonicalize_value_jcs(&help).map_err(|e| ("CANON_ERROR", e.to_string()))?;
+        return String::from_utf8(bytes).map_err(|e| ("CANON_ERROR", e.to_string()));
+    }
+
     let (cut_path, overlay_path) = parse_rehearse_args(args)?;
     let cut: CutFile = load_json(&cut_path)?;
     let overlay: CounterfactualOverlay = load_json(&overlay_path)?;
@@ -55,6 +77,18 @@ pub fn run_rehearse(args: &[String]) -> Result<String, (&'static str, String)> {
         serde_json::to_value(&outcome.receipt).map_err(|e| ("CANON_ERROR", e.to_string()))?;
     let bytes = canonicalize_value_jcs(&payload).map_err(|e| ("CANON_ERROR", e.to_string()))?;
     String::from_utf8(bytes).map_err(|e| ("CANON_ERROR", e.to_string()))
+}
+
+fn is_help_requested(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => return true,
+            "--cut" | "--overlay" => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn parse_rehearse_args(args: &[String]) -> Result<(String, String), (&'static str, String)> {
@@ -118,4 +152,21 @@ fn decode_rows(
         out.push(Row::with_evidence(fields, item.evidence_refs.clone()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_flag_is_not_matched_in_filename_value_position() {
+        let args = vec![
+            "--cut".to_owned(),
+            "nonexistent_cut.json".to_owned(),
+            "--overlay".to_owned(),
+            "-h".to_owned(),
+        ];
+        let err = run_rehearse(&args).expect_err("must treat -h as overlay path, not --help");
+        assert_eq!(err.0, "IO_ERROR");
+    }
 }

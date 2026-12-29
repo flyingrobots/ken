@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_numeric::{ExactBigInt, ExactBigRational, ExactError, ExactTracker};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ir::{AggregateOp, Expr, GroupKey, Measure, QueryIr, QueryNode};
@@ -33,7 +34,8 @@ pub enum MeasureLaw {
 }
 
 /// Temporal role declared on a time-valued field (`S01`, `S03`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TemporalRole {
     /// Time the underlying domain event occurred.
     EventTime,
