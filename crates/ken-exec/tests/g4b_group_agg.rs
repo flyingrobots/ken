@@ -355,39 +355,7 @@ fn q07_binary64_group_aggregations_normalize_zero_and_reject_overflow() {
     ));
 }
 
-#[test]
-fn q08_full_pipeline_with_aggregate_ref_and_merged_lineage() {
-    let rows = vec![
-        Row::with_evidence(
-            BTreeMap::from([
-                ("repo".to_owned(), Value::String("ken".to_owned())),
-                ("stars".to_owned(), int_val(10)),
-            ]),
-            vec!["ev-2".to_owned(), "ev-1".to_owned()],
-        ),
-        Row::with_evidence(
-            BTreeMap::from([
-                ("repo".to_owned(), Value::String("ken".to_owned())),
-                ("stars".to_owned(), int_val(15)),
-            ]),
-            vec!["ev-1".to_owned(), "ev-3".to_owned()],
-        ),
-        Row::with_evidence(
-            BTreeMap::from([
-                ("repo".to_owned(), Value::String("bunny".to_owned())),
-                ("stars".to_owned(), int_val(40)),
-            ]),
-            vec!["ev-9".to_owned()],
-        ),
-    ];
-    let mut rev_rows = rows.clone();
-    rev_rows.reverse();
-
-    let mut p1 = InMemoryCutProvider::new();
-    p1.insert("cut-1", "repos", rows);
-    let mut p2 = InMemoryCutProvider::new();
-    p2.insert("cut-1", "repos", rev_rows);
-
+fn q08_pipeline_ir() -> QueryIr {
     let filter = QueryNode::Filter {
         input: Box::new(scan("repos")),
         predicate: Expr::Compare {
@@ -438,7 +406,7 @@ fn q08_full_pipeline_with_aggregate_ref_and_merged_lineage() {
             nulls: NullsOrder::Last,
         }],
     };
-    let ir = QueryIr {
+    QueryIr {
         version: DATA_QUERY_IR_VERSION.to_owned(),
         numeric_profile: EXACT_PROFILE_ID.to_owned(),
         execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
@@ -447,8 +415,43 @@ fn q08_full_pipeline_with_aggregate_ref_and_merged_lineage() {
             input: Box::new(sort),
             count: 2,
         },
-    };
+    }
+}
 
+#[test]
+fn q08_full_pipeline_with_aggregate_ref_and_merged_lineage() {
+    let rows = vec![
+        Row::with_evidence(
+            BTreeMap::from([
+                ("repo".to_owned(), Value::String("ken".to_owned())),
+                ("stars".to_owned(), int_val(10)),
+            ]),
+            vec!["ev-2".to_owned(), "ev-1".to_owned()],
+        ),
+        Row::with_evidence(
+            BTreeMap::from([
+                ("repo".to_owned(), Value::String("ken".to_owned())),
+                ("stars".to_owned(), int_val(15)),
+            ]),
+            vec!["ev-1".to_owned(), "ev-3".to_owned()],
+        ),
+        Row::with_evidence(
+            BTreeMap::from([
+                ("repo".to_owned(), Value::String("bunny".to_owned())),
+                ("stars".to_owned(), int_val(40)),
+            ]),
+            vec!["ev-9".to_owned()],
+        ),
+    ];
+    let mut rev_rows = rows.clone();
+    rev_rows.reverse();
+
+    let mut p1 = InMemoryCutProvider::new();
+    p1.insert("cut-1", "repos", rows);
+    let mut p2 = InMemoryCutProvider::new();
+    p2.insert("cut-1", "repos", rev_rows);
+
+    let ir = q08_pipeline_ir();
     let ctx = ExecContext::with_scopes(["repos"]);
     let r1 = execute_query(&plan("cut-1"), &ir, &p1, &ctx).unwrap();
     let r2 = execute_query(&plan("cut-1"), &ir, &p2, &ctx).unwrap();

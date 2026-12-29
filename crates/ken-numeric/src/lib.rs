@@ -6,6 +6,7 @@
 //! - `G2A-3` (`N03`): versioned profile identity digests and unsupported statistic refusal.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod binary64;
 pub mod exact;

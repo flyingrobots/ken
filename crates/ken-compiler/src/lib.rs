@@ -6,6 +6,7 @@
 //! canonical SHA-256 digests via [`ken_canon`].
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod admit;
 pub mod ir;

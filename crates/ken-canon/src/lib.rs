@@ -11,6 +11,7 @@
 //! - Tagged exact integer and reduced rational canonical wire encoding.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod decode;
 pub mod error;

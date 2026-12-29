@@ -7,6 +7,7 @@
 //! scanning, SHA-256 digesting, and filesystem/environment port access.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod manifest;
 pub mod resolve;

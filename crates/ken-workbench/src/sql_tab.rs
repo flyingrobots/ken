@@ -328,29 +328,7 @@ impl SqlTabSession {
         let typed_ir_jcs =
             String::from_utf8(typed_ir_bytes).map_err(|e| SqlTabError::Serialize(e.to_string()))?;
 
-        let total_rows = rows.len();
-        let preview = if total_rows > req.preview_cap {
-            let shown_rows = req.preview_cap;
-            let truncated = rows.into_iter().take(shown_rows).collect();
-            ResultPreview {
-                status: PreviewStatus::Incomplete {
-                    shown_rows,
-                    total_rows,
-                    cap: req.preview_cap,
-                    notice: format!(
-                        "incomplete preview: showing {shown_rows} of {total_rows} rows (cap {cap}); preview is not a complete derivation",
-                        cap = req.preview_cap
-                    ),
-                },
-                rows: truncated,
-            }
-        } else {
-            ResultPreview {
-                status: PreviewStatus::Complete { total_rows },
-                rows,
-            }
-        };
-
+        let preview = build_preview(rows, req.preview_cap);
         let is_complete_derivation = preview.status.is_complete();
         Ok(SqlTabOutcome::Completed {
             identities,
@@ -467,5 +445,29 @@ fn obligation_to_diagnostic(ob: &Obligation) -> SemanticDiagnostic {
         code,
         severity,
         message: ob.reason.clone(),
+    }
+}
+
+fn build_preview(rows: Vec<Row>, cap: usize) -> ResultPreview {
+    let total_rows = rows.len();
+    if total_rows > cap {
+        let shown_rows = cap;
+        let truncated = rows.into_iter().take(shown_rows).collect();
+        ResultPreview {
+            status: PreviewStatus::Incomplete {
+                shown_rows,
+                total_rows,
+                cap,
+                notice: format!(
+                    "incomplete preview: showing {shown_rows} of {total_rows} rows (cap {cap}); preview is not a complete derivation"
+                ),
+            },
+            rows: truncated,
+        }
+    } else {
+        ResultPreview {
+            status: PreviewStatus::Complete { total_rows },
+            rows,
+        }
     }
 }
