@@ -1,0 +1,351 @@
+{
+  "version": "ken.release-policy/v1",
+  "policyId": "policy.dc01.synthetic",
+  "revision": 1,
+  "issuer": "ken.policy-owner.synthetic/v1",
+  "effectiveInterval": {
+    "notBeforeEpochSecs": 1767225600,
+    "notAfterEpochSecs": 1798761600
+  },
+  "permittedPrincipals": [
+    "analyst.alice",
+    "analyst.bob",
+    "analyst.carol"
+  ],
+  "permittedAudiences": [
+    "audience.public-web",
+    "audience.finance-exec",
+    "audience.partner-alpha"
+  ],
+  "permittedPurposes": [
+    "purpose.public-report",
+    "purpose.board-review",
+    "purpose.partner-briefing"
+  ],
+  "permittedDestinations": [
+    "dest.public-cdn",
+    "dest.finance-vault",
+    "dest.partner-drop"
+  ],
+  "distributionConditions": [
+    "cond.no-redistribution"
+  ],
+  "catalogPair": {
+    "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "providerNamespaces": [
+    "parley.synthetic"
+  ],
+  "permittedCutScopes": [
+    "repo_daily_traffic",
+    "payroll_summary"
+  ],
+  "unitOfProtection": "employee_id",
+  "identityDomains": [
+    "domain.repo",
+    "domain.employee"
+  ],
+  "exportableFields": [
+    "day",
+    "repo",
+    "views",
+    "payroll_total",
+    "unclassified_score",
+    "explicit_unknown_field",
+    "direct_ssn"
+  ],
+  "exportableRelationships": [
+    "repo_to_traffic"
+  ],
+  "permittedTransformations": [
+    "sum_exact",
+    "identity"
+  ],
+  "permittedOperations": [
+    "export_bundle",
+    "export_summary"
+  ],
+  "permittedOutputShapes": [
+    "table.summary/v1",
+    "bundle.portable/v1"
+  ],
+  "permittedTemplates": [
+    "template.public-report/v1",
+    "template.restricted-sum/v1"
+  ],
+  "auxiliaryKnowledgeAssumptions": [
+    "aux.none-declared"
+  ],
+  "compositionDomain": "domain.synthetic.payroll-2026",
+  "restrictedAggregate": {
+    "minDistinctUnits": 5,
+    "contributionBounds": {
+      "minMinorUnits": 0,
+      "maxMinorUnits": 50
+    }
+  },
+  "protectedFacts": [
+    "fact.individual-salary"
+  ],
+  "reviewTriggers": [
+    "trigger.novel-cohort"
+  ],
+  "analysisLimits": {
+    "maxUnits": 10000,
+    "maxCells": 128,
+    "maxBytes": 16777216,
+    "maxWorkSteps": 1000000
+  },
+  "fieldClassifications": {
+    "day": "public",
+    "repo": "public",
+    "views": "public",
+    "payroll_total": "protected",
+    "direct_ssn": "forbidden",
+    "explicit_unknown_field": "unknown"
+  },
+  "grants": [
+    {
+      "grantId": "grant-public-active",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.public-web",
+      "purpose": "purpose.public-report",
+      "destination": "dest.public-cdn",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "scopes": [
+        "repo_daily_traffic"
+      ],
+      "allowedFields": [
+        "day",
+        "repo",
+        "views",
+        "unclassified_score",
+        "explicit_unknown_field",
+        "payroll_total",
+        "direct_ssn"
+      ],
+      "allowedRelationships": [
+        "repo_to_traffic"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-restricted-active",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "restricted_aggregate",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.finance-exec",
+      "purpose": "purpose.board-review",
+      "destination": "dest.finance-vault",
+      "operations": [
+        "export_summary"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "scopes": [
+        "payroll_summary"
+      ],
+      "allowedFields": [
+        "payroll_total",
+        "unclassified_score"
+      ],
+      "allowedRelationships": [],
+      "allowedOutputShapes": [
+        "table.summary/v1"
+      ],
+      "allowedTemplates": [
+        "template.restricted-sum/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-expired-partner",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1770000000
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.alice"
+      ],
+      "audience": "audience.partner-alpha",
+      "purpose": "purpose.partner-briefing",
+      "destination": "dest.partner-drop",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "scopes": [
+        "repo_daily_traffic"
+      ],
+      "allowedFields": [
+        "day",
+        "views",
+        "unclassified_score"
+      ],
+      "allowedRelationships": [
+        "repo_to_traffic"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-future-partner",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1790000000,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.bob"
+      ],
+      "audience": "audience.partner-alpha",
+      "purpose": "purpose.partner-briefing",
+      "destination": "dest.partner-drop",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "scopes": [
+        "repo_daily_traffic"
+      ],
+      "allowedFields": [
+        "day",
+        "views"
+      ],
+      "allowedRelationships": [
+        "repo_to_traffic"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-carol-allow",
+      "effect": "allow",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.carol"
+      ],
+      "audience": "audience.public-web",
+      "purpose": "purpose.public-report",
+      "destination": "dest.public-cdn",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "scopes": [
+        "repo_daily_traffic"
+      ],
+      "allowedFields": [
+        "day",
+        "views"
+      ],
+      "allowedRelationships": [
+        "repo_to_traffic"
+      ],
+      "allowedOutputShapes": [
+        "bundle.portable/v1"
+      ],
+      "allowedTemplates": [
+        "template.public-report/v1"
+      ],
+      "distributionConditions": [
+        "cond.no-redistribution"
+      ]
+    },
+    {
+      "grantId": "grant-carol-explicit-deny",
+      "effect": "deny",
+      "effectiveInterval": {
+        "notBeforeEpochSecs": 1767225600,
+        "notAfterEpochSecs": 1798761600
+      },
+      "mode": "public_material",
+      "principals": [
+        "analyst.carol"
+      ],
+      "audience": "audience.public-web",
+      "purpose": "purpose.public-report",
+      "destination": "dest.public-cdn",
+      "operations": [
+        "export_bundle"
+      ],
+      "catalogPair": {
+        "baseCatalogDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "sidecarDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "scopes": [
+        "repo_daily_traffic"
+      ],
+      "allowedFields": [
+        "views"
+      ],
+      "allowedRelationships": [],
+      "allowedOutputShapes": [],
+      "allowedTemplates": [],
+      "distributionConditions": []
+    }
+  ]
+}
