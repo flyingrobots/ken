@@ -128,7 +128,7 @@ use super::linkage::{
     LinkagePass, classify_source_field, detect_intra_quasi_and_parent_refs, merge_classification,
     summarize_candidate,
 };
-use super::policy::{FieldClassification, ReleaseMode, ReleasePolicy};
+use super::policy::{FieldClassification, GrantEffect, ReleaseMode, ReleasePolicy};
 
 /// Upstream join, semi-join, or anti-join dependency whose join columns or right-side
 /// attributes may be dropped by subsequent projection (`RFC 12` §3, `U02`).
@@ -928,16 +928,20 @@ impl<'a> InventoryBuilder<'a> {
                 .or_default()
                 .extend(dep_channels.iter().copied());
 
+            let non_join_channels: BTreeSet<DependencyChannel> = dep_channels
+                .iter()
+                .copied()
+                .filter(|ch| *ch != DependencyChannel::JoinMembership)
+                .collect();
             let is_pure_public = domain.is_none()
                 && class == FieldClassification::Public
-                && roles.iter().all(|r| *r == EvidenceRole::Public)
-                && !dep_channels.contains(&DependencyChannel::JoinMembership);
-            if !is_pure_public && !dep_channels.contains(&DependencyChannel::JoinMembership) {
+                && roles.iter().all(|r| *r == EvidenceRole::Public);
+            if !is_pure_public && !non_join_channels.is_empty() {
                 self.record_hidden_assoc(
                     &value_sources_label,
                     &col.value_deps,
                     hidden_src,
-                    dep_channels,
+                    &non_join_channels,
                 );
             }
         }
@@ -1146,10 +1150,10 @@ impl<'a> InventoryBuilder<'a> {
         }
         let mut roles = surface.explicit_roles.clone();
         let mut domains = BTreeSet::new();
-        let mut effective = if surface.unclassified || roles.contains(&EvidenceRole::Unknown) {
+        let mut effective = if surface.unclassified {
             FieldClassification::Unknown
         } else {
-            FieldClassification::Public
+            classify_extra_roles(&roles)
         };
         let mut channels = BTreeSet::from([DependencyChannel::Lineage]);
 
@@ -1723,7 +1727,8 @@ fn finalize_decision(
     hidden_channel_index: &BTreeMap<(String, SourceFieldRef), BTreeSet<DependencyChannel>>,
     budget: &WorkBudget,
 ) -> DisclosureDecision {
-    let authority_decision = authorizer.authorize(auth_request);
+    let effective_request = build_effective_auth_request(auth_request, resolved_policy, &inventory);
+    let authority_decision = authorizer.authorize(&effective_request);
     let mut eval = DecisionEvalContext {
         catalog_pair,
         policy: resolved_policy,
@@ -1779,11 +1784,133 @@ fn finalize_decision(
     }
 }
 
+fn build_effective_auth_request(
+    auth_request: &ReleaseAuthRequest,
+    resolved_policy: Option<&ReleasePolicy>,
+    inventory: &DisclosureInventory,
+) -> ReleaseAuthRequest {
+    let mut effective = auth_request.clone();
+    let mut discovered_sources = BTreeSet::new();
+
+    for entry in inventory.entries().values() {
+        discovered_sources.extend(entry.value_dependencies.iter().cloned());
+        discovered_sources.extend(entry.hidden_dependencies.iter().cloned());
+    }
+    for sref in inventory.stable_references() {
+        discovered_sources.extend(sref.source_fields.iter().cloned());
+    }
+
+    for src in &discovered_sources {
+        collect_effective_field_names(
+            src,
+            resolved_policy,
+            auth_request,
+            &mut effective.requested_fields,
+        );
+    }
+    effective
+}
+
+fn collect_effective_field_names(
+    src: &SourceFieldRef,
+    resolved_policy: Option<&ReleasePolicy>,
+    auth_request: &ReleaseAuthRequest,
+    out: &mut BTreeSet<String>,
+) {
+    let canonical = src.canonical_id();
+    let bare = &src.field_id;
+    let Some(policy) = resolved_policy else {
+        out.insert(canonical);
+        return;
+    };
+    let spec = policy.spec();
+
+    // Never let bare vs qualified field naming sidestep an active explicit Deny grant.
+    let mut matched_deny = false;
+    for grant in policy.grants() {
+        if grant.effect == GrantEffect::Deny
+            && grant.mode == auth_request.mode
+            && grant.principals.contains(&auth_request.principal)
+            && grant.audience == auth_request.audience
+            && grant.purpose == auth_request.purpose
+            && grant.destination == auth_request.destination
+            && grant.operations.contains(&auth_request.operation)
+            && grant.catalog_pair == auth_request.catalog_pair
+            && grant.scopes.contains(&auth_request.scope)
+            && grant
+                .effective_interval
+                .contains(auth_request.evaluated_at_epoch_secs)
+        {
+            if grant.allowed_fields.contains(&canonical) {
+                out.insert(canonical.clone());
+                matched_deny = true;
+            }
+            if grant.allowed_fields.contains(bare) {
+                out.insert(bare.clone());
+                matched_deny = true;
+            }
+        }
+    }
+    if matched_deny {
+        return;
+    }
+
+    let canon_exportable = spec.exportable_fields.contains(&canonical);
+    let bare_exportable = spec.exportable_fields.contains(bare);
+    match (canon_exportable, bare_exportable) {
+        (true, false) => {
+            out.insert(canonical);
+        }
+        (false, true) => {
+            out.insert(bare.clone());
+        }
+        (true, true) => {
+            if auth_request.requested_fields.contains(&canonical) {
+                out.insert(canonical);
+            } else if auth_request.requested_fields.contains(bare) {
+                out.insert(bare.clone());
+            } else {
+                let canon_in_grant = policy.grants().iter().any(|g| {
+                    g.effect == GrantEffect::Allow
+                        && g.mode == auth_request.mode
+                        && g.allowed_fields.contains(&canonical)
+                });
+                if canon_in_grant {
+                    out.insert(canonical);
+                } else {
+                    out.insert(bare.clone());
+                }
+            }
+        }
+        (false, false) => {
+            let classifications = policy.field_classifications();
+            if classifications.contains_key(&canonical) {
+                out.insert(canonical);
+            } else if classifications.contains_key(bare) {
+                out.insert(bare.clone());
+            } else {
+                out.insert(canonical);
+            }
+        }
+    }
+}
+
 impl DecisionEvalContext<'_> {
     fn check_dependencies(&mut self, inventory: &DisclosureInventory) {
         for (loc, entry) in inventory.entries() {
+            let mut emitted_forbidden = false;
+            let mut emitted_protected_public = false;
+            let mut emitted_unknown = false;
+
             for src in &entry.value_dependencies {
-                self.check_single_dep(loc, src, DependencyChannel::Value);
+                self.check_single_dep(
+                    loc,
+                    src,
+                    DependencyChannel::Value,
+                    &mut emitted_forbidden,
+                    &mut emitted_protected_public,
+                    &mut emitted_unknown,
+                );
             }
             for src in &entry.hidden_dependencies {
                 let channels = self
@@ -1792,9 +1919,25 @@ impl DecisionEvalContext<'_> {
                     .cloned()
                     .unwrap_or_else(|| BTreeSet::from([DependencyChannel::PredicatePresence]));
                 for channel in channels {
-                    self.check_single_dep(loc, src, channel);
+                    self.check_single_dep(
+                        loc,
+                        src,
+                        channel,
+                        &mut emitted_forbidden,
+                        &mut emitted_protected_public,
+                        &mut emitted_unknown,
+                    );
                 }
             }
+
+            self.check_entry_level_classification(
+                inventory.dataset_id(),
+                loc,
+                entry,
+                emitted_forbidden,
+                emitted_protected_public,
+                emitted_unknown,
+            );
         }
     }
 
@@ -1803,10 +1946,14 @@ impl DecisionEvalContext<'_> {
         output_location: &str,
         src: &SourceFieldRef,
         channel: DependencyChannel,
+        emitted_forbidden: &mut bool,
+        emitted_protected_public: &mut bool,
+        emitted_unknown: &mut bool,
     ) {
         let (roles, _domain, class) = classify_source_field(self.catalog_pair, self.policy, src);
         match class {
             FieldClassification::Forbidden => {
+                *emitted_forbidden = true;
                 self.deny_reasons
                     .insert(DisclosureReason::PropagatedForbiddenDependency {
                         output_location: output_location.to_owned(),
@@ -1815,6 +1962,7 @@ impl DecisionEvalContext<'_> {
                     });
             }
             FieldClassification::Unknown => {
+                *emitted_unknown = true;
                 self.review_reasons
                     .insert(DisclosureReason::UnknownDependencyClassification {
                         output_location: output_location.to_owned(),
@@ -1824,6 +1972,7 @@ impl DecisionEvalContext<'_> {
             }
             FieldClassification::Protected => {
                 if self.mode == ReleaseMode::PublicMaterial {
+                    *emitted_protected_public = true;
                     self.deny_reasons
                         .insert(DisclosureReason::ProtectedDependencyInPublicMode {
                             output_location: output_location.to_owned(),
@@ -1836,6 +1985,7 @@ impl DecisionEvalContext<'_> {
                 if self.mode == ReleaseMode::PublicMaterial
                     && roles.iter().any(|r| *r != EvidenceRole::Public)
                 {
+                    *emitted_protected_public = true;
                     self.deny_reasons
                         .insert(DisclosureReason::ProtectedDependencyInPublicMode {
                             output_location: output_location.to_owned(),
@@ -1844,6 +1994,66 @@ impl DecisionEvalContext<'_> {
                         });
                 }
             }
+        }
+    }
+
+    fn check_entry_level_classification(
+        &mut self,
+        dataset_id: &str,
+        output_location: &str,
+        entry: &FieldProvenance,
+        emitted_forbidden: bool,
+        emitted_protected_public: bool,
+        emitted_unknown: bool,
+    ) {
+        let channel = if entry.channels.contains(&DependencyChannel::Lineage) {
+            DependencyChannel::Lineage
+        } else {
+            entry
+                .channels
+                .iter()
+                .copied()
+                .next()
+                .unwrap_or(DependencyChannel::Lineage)
+        };
+        let entry_source = SourceFieldRef::new(dataset_id, &entry.logical_location);
+
+        if entry.effective_classification == FieldClassification::Forbidden && !emitted_forbidden {
+            self.deny_reasons
+                .insert(DisclosureReason::PropagatedForbiddenDependency {
+                    output_location: output_location.to_owned(),
+                    source: entry_source.clone(),
+                    channel,
+                });
+        }
+
+        if (entry.effective_classification == FieldClassification::Unknown
+            || entry.propagated_roles.contains(&EvidenceRole::Unknown))
+            && !emitted_unknown
+        {
+            self.review_reasons
+                .insert(DisclosureReason::UnknownDependencyClassification {
+                    output_location: output_location.to_owned(),
+                    source: entry_source.clone(),
+                    channel,
+                });
+        }
+
+        let has_non_public_known_role = entry
+            .propagated_roles
+            .iter()
+            .any(|r| !matches!(r, EvidenceRole::Public | EvidenceRole::Unknown));
+        if self.mode == ReleaseMode::PublicMaterial
+            && (entry.effective_classification == FieldClassification::Protected
+                || has_non_public_known_role)
+            && !emitted_protected_public
+        {
+            self.deny_reasons
+                .insert(DisclosureReason::ProtectedDependencyInPublicMode {
+                    output_location: output_location.to_owned(),
+                    source: entry_source,
+                    channel,
+                });
         }
     }
 

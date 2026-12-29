@@ -1590,5 +1590,96 @@ mod ken_f05_contract {
             );
             assert_eq!(fresh_out.status(), CoverageDecisionStatus::Established);
         }
+
+        /// Regression (BS-6): Per RFC 10 §2, `ContentRef::ExternalUnresolved` can never
+        /// supply an offline witness — must refuse to establish for BOTH `Reconstructed`
+        /// (`Rejected`) AND `Attested` (never `Established`).
+        #[test]
+        fn bs6_external_unresolved_segment_never_establishes_offline_for_reconstructed_or_attested()
+        {
+            let (snapshot, snapshot_digest) = load_fixture_snapshot();
+            let verifier = build_offline_verifier();
+            let expected = build_expected_binding();
+
+            // 1. Reconstructed witness backed by ExternalUnresolved segment -> Rejected.
+            let (rec_witness, rec_proof) = build_reconstructed_witness(&snapshot_digest);
+            let mut rec_manifest =
+                build_manifest_for_witness(&rec_witness, EstablishmentKind::Reconstructed);
+            rec_manifest.segments[0].content_ref = ContentRef::ExternalUnresolved {
+                uri: "s3://synthetic-bucket/external/segment-day1.parquet".to_owned(),
+            };
+            let rec_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &rec_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &rec_witness,
+                        expected: &expected,
+                        proof: &rec_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(rec_out.status(), CoverageDecisionStatus::Rejected);
+            assert!(rec_out.as_established().is_none());
+
+            // 2. Validly signed Attested witness backed by ExternalUnresolved segment -> never Established.
+            let (att_witness, att_proof) = build_attested_witness(&snapshot_digest);
+            let mut att_manifest =
+                build_manifest_for_witness(&att_witness, EstablishmentKind::Attested);
+            att_manifest.segments[0].content_ref = ContentRef::ExternalUnresolved {
+                uri: "s3://synthetic-bucket/external/segment-day1.parquet".to_owned(),
+            };
+            let att_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &att_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &att_witness,
+                        expected: &expected,
+                        proof: &att_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_ne!(
+                att_out.status(),
+                CoverageDecisionStatus::Established,
+                "ExternalUnresolved segment must never establish offline even for Attested witness: {att_out:?}"
+            );
+            assert_eq!(att_out.status(), CoverageDecisionStatus::RequiresEvidence);
+            assert!(att_out.as_established().is_none());
+
+            // 3. Invalid Attested witness + ExternalUnresolved -> Rejected still wins over RequiresEvidence.
+            let mut bad_proof = att_proof;
+            if let WitnessProof::Attestation(ref mut att) = bad_proof {
+                att.signature = "0".repeat(64);
+            }
+            let invalid_att_out = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &att_manifest,
+                    claim_id: "claim-ken-two-days",
+                    witness_request: VerificationRequest {
+                        witness: &att_witness,
+                        expected: &expected,
+                        proof: &bad_proof,
+                        trust_snapshot: &snapshot,
+                        evaluation_time: eval_ts(EVAL_TIME_ACTIVE),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &verifier,
+            );
+            assert_eq!(invalid_att_out.status(), CoverageDecisionStatus::Rejected);
+        }
     }
 }

@@ -1787,5 +1787,101 @@ mod ken_f02_contract {
                 "stress suite must exercise all 6 v1 operators"
             );
         }
+
+        fn shadowed_day_project_node() -> QueryNode {
+            QueryNode::Project {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "gh_profile_repo_daily".to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                fields: vec![
+                    ProjectedField {
+                        alias: "day".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "views".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    ProjectedField {
+                        alias: "real_day".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "day".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                ],
+            }
+        }
+
+        #[test]
+        fn bs10_pre_group_alias_shadowing_does_not_overwrite_base_column_semantic_type() {
+            // Regression (BS-10): Pre-group `Project` aliasing `views` (ExactInt) as `day`
+            // (which shadows base `String` column `day`) must not overwrite base `day`'s
+            // `SemanticType::String` when a downstream pre-group Filter/Sort references alias `day`.
+            let catalog = gh_profile_catalog();
+            let subject = sample_subject();
+            let request = FootprintRequest {
+                operation: OperationKind::Query,
+                requested_observations: vec![ObservationKind::Values],
+                subject: &subject,
+                catalog: &catalog,
+                field_types: BTreeMap::new(),
+                limits: FootprintLimits::DEFAULT,
+            };
+
+            let filter_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Filter {
+                    input: Box::new(shadowed_day_project_node()),
+                    predicate: Expr::Compare {
+                        cmp: CompareOp::Gte,
+                        left: Box::new(Expr::Field {
+                            field_id: "day".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        right: Box::new(Expr::Literal {
+                            value: LiteralValue::ExactInt("10".to_owned()),
+                        }),
+                    },
+                },
+            };
+            let sort_ir = QueryIr {
+                root: QueryNode::Sort {
+                    input: Box::new(shadowed_day_project_node()),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "day".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+                ..filter_ir.clone()
+            };
+
+            for ir in [&filter_ir, &sort_ir] {
+                let analysis = derive_query_footprint(ir, &request).expect("footprint derives");
+                let field_map: BTreeMap<&str, SemanticType> = analysis.footprint.requirements[0]
+                    .fields
+                    .iter()
+                    .map(|f| (f.field_id.as_str(), f.semantic_type))
+                    .collect();
+                assert_eq!(
+                    field_map.get("day"),
+                    Some(&SemanticType::String),
+                    "shadowing alias `day` (ExactInt) must not overwrite base `day` (String): {field_map:?}"
+                );
+                assert_eq!(field_map.get("views"), Some(&SemanticType::ExactInt));
+            }
+        }
     }
 }

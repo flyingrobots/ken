@@ -1601,5 +1601,65 @@ mod ken_f04_contract {
             ));
             let _: BTreeMap<String, AuthoritativeInventory> = BTreeMap::new();
         }
+
+        #[test]
+        fn bs9_build_reconstructed_coverage_manifest_sorts_segments_and_claims_canonically() {
+            // Regression (BS-9): `build_reconstructed_coverage_manifest` must sort `segments` by
+            // `segment_id` and `coverage_claims` by `claim_id` so input order cannot break
+            // validation or produce divergent manifest digests.
+            let fixture = load_fixture();
+            let root = "/cut1";
+            let (fs, inputs) = mount_cut1(&fixture, root);
+            let inventory = pin_authoritative_inventory(
+                &fs,
+                &fixture.namespace,
+                &fixture.authority_id,
+                &inputs,
+            )
+            .expect("pin inventory");
+            let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture");
+
+            let slice_req_a =
+                ken_day_slice_request("seg-a-day1", "wit-a-day1", "2026-01-01", "2026-01-02");
+            let slice_req_b =
+                ken_day_slice_request("seg-b-day2", "wit-b-day2", "2026-01-02", "2026-01-03");
+            let reconstructed_a =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &slice_req_a)
+                    .expect("reconstruct seg-a");
+            let reconstructed_b =
+                reconstruct_segment_coverage(&fs, root, &inventory, &manifest, &slice_req_b)
+                    .expect("reconstruct seg-b");
+
+            let unsorted = build_reconstructed_coverage_manifest(
+                PARLEY_ADAPTER_ISSUER_ID,
+                DEFAULT_VERIFIER_PROFILE_ID,
+                &[reconstructed_b.clone(), reconstructed_a.clone()],
+            )
+            .expect("unsorted reconstructed slice must assemble canonically");
+            let sorted = build_reconstructed_coverage_manifest(
+                PARLEY_ADAPTER_ISSUER_ID,
+                DEFAULT_VERIFIER_PROFILE_ID,
+                &[reconstructed_a, reconstructed_b],
+            )
+            .expect("sorted reconstructed slice must assemble canonically");
+
+            assert_eq!(
+                unsorted
+                    .segments
+                    .iter()
+                    .map(|s| s.segment_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["seg-a-day1", "seg-b-day2"]
+            );
+            assert_eq!(
+                unsorted
+                    .coverage_claims
+                    .iter()
+                    .map(|c| c.claim_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["claim:seg-a-day1", "claim:seg-b-day2"]
+            );
+            assert_eq!(unsorted.manifest_digest, sorted.manifest_digest);
+        }
     }
 }

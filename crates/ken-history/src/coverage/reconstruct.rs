@@ -372,6 +372,9 @@ pub fn build_reconstructed_coverage_manifest(
         });
     }
 
+    segments.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
+    claims.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
+
     let mut manifest = CoverageManifest {
         format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
         subject,

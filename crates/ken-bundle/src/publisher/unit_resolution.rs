@@ -794,12 +794,12 @@ fn validate_non_empty(field: &'static str, value: &str) -> Result<(), UnitResolu
 
 struct UnitAccumulator {
     total_minor_units: i128,
-    grains: BTreeSet<String>,
     record_count: usize,
 }
 
 struct ResolutionAccumulator {
     units: BTreeMap<ProtectedUnitKey, UnitAccumulator>,
+    seen_grains: BTreeMap<String, ProtectedUnitKey>,
     reasons: BTreeSet<UnitResolutionReason>,
     unresolved_count: usize,
     duplicate_unit_count: usize,
@@ -818,6 +818,7 @@ impl ResolutionAccumulator {
         );
         Self {
             units: BTreeMap::new(),
+            seen_grains: BTreeMap::new(),
             reasons: BTreeSet::new(),
             unresolved_count: 0,
             duplicate_unit_count: 0,
@@ -899,6 +900,13 @@ impl ResolutionAccumulator {
                 self.unresolved_count = self.unresolved_count.saturating_add(1);
                 continue;
             };
+            if let Some(prev_unit) = self.seen_grains.get(&record.grain_id) {
+                self.duplicate_grain_count = self.duplicate_grain_count.saturating_add(1);
+                if prev_unit == &unit_key && !self.preagg_allowed {
+                    self.duplicate_unit_count = self.duplicate_unit_count.saturating_add(1);
+                }
+                continue;
+            }
             if !self.units.contains_key(&unit_key) && self.units.len() >= self.max_units {
                 let observed =
                     u64::try_from(self.units.len().saturating_add(1)).unwrap_or(u64::MAX);
@@ -968,13 +976,11 @@ impl ResolutionAccumulator {
         unit_key: ProtectedUnitKey,
         record: &ContributionRecord,
     ) {
+        self.seen_grains
+            .insert(record.grain_id.clone(), unit_key.clone());
         if let Some(entry) = self.units.get_mut(&unit_key) {
             if !self.preagg_allowed {
                 self.duplicate_unit_count = self.duplicate_unit_count.saturating_add(1);
-                return;
-            }
-            if !entry.grains.insert(record.grain_id.clone()) {
-                self.duplicate_grain_count = self.duplicate_grain_count.saturating_add(1);
                 return;
             }
             match entry
@@ -993,13 +999,10 @@ impl ResolutionAccumulator {
                 }
             }
         } else {
-            let mut grains = BTreeSet::new();
-            grains.insert(record.grain_id.clone());
             self.units.insert(
                 unit_key,
                 UnitAccumulator {
                     total_minor_units: record.contribution_minor_units,
-                    grains,
                     record_count: 1,
                 },
             );

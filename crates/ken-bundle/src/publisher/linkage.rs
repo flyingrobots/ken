@@ -137,37 +137,59 @@ impl LinkagePass<'_> {
                     continue;
                 }
                 found = true;
-                let assoc_id = format!(
-                    "assoc.shared_commitment.{}.{}.{ds_a}<->{ds_b}",
-                    lref.kind.as_str(),
-                    lref.domain
-                );
+                let (dom_a, dom_b) = ordered_pair(&lref.domain, &rref.domain);
+                let domain_key = if dom_a == dom_b {
+                    dom_a.to_owned()
+                } else {
+                    format!("{dom_a}<->{dom_b}")
+                };
+                let assoc_id = if let Some(fp) = lref
+                    .value_fingerprint
+                    .as_deref()
+                    .filter(|_| fingerprint_match)
+                {
+                    format!(
+                        "assoc.shared_commitment.{}.{domain_key}.{fp}.{ds_a}<->{ds_b}",
+                        lref.kind.as_str()
+                    )
+                } else {
+                    format!(
+                        "assoc.shared_commitment.{}.{domain_key}.{ds_a}<->{ds_b}",
+                        lref.kind.as_str()
+                    )
+                };
                 let mut source_fields = lref.source_fields.clone();
                 source_fields.extend(rref.source_fields.iter().cloned());
+                let identity_domains = BTreeSet::from([lref.domain.clone(), rref.domain.clone()]);
                 let policy_label = self
                     .context
                     .trusted_association_labels
                     .get(&assoc_id)
                     .cloned();
 
-                self.associations.insert(
-                    assoc_id.clone(),
-                    AssociationRecord {
+                self.associations
+                    .entry(assoc_id.clone())
+                    .and_modify(|existing| {
+                        existing.source_fields.extend(source_fields.iter().cloned());
+                        existing
+                            .identity_domains
+                            .extend(identity_domains.iter().cloned());
+                    })
+                    .or_insert(AssociationRecord {
                         association_id: assoc_id,
                         policy_relationship_label: policy_label,
                         kind: AssociationKind::SharedCommitmentLinkage,
                         channels: BTreeSet::from([DependencyChannel::StableReference]),
                         source_fields,
                         linked_datasets: BTreeSet::from([ds_a.to_owned(), ds_b.to_owned()]),
-                        identity_domains: BTreeSet::from([lref.domain.clone()]),
+                        identity_domains,
                         roles: BTreeSet::from([
                             EvidenceRole::Pseudonymous,
                             EvidenceRole::Sensitive,
                         ]),
                         effective_classification: FieldClassification::Protected,
                         unclassified: false,
-                    },
-                );
+                    });
             }
         }
         found
@@ -470,11 +492,11 @@ pub(crate) const fn merge_classification(
         (FieldClassification::Forbidden, _) | (_, FieldClassification::Forbidden) => {
             FieldClassification::Forbidden
         }
-        (FieldClassification::Protected, _) | (_, FieldClassification::Protected) => {
-            FieldClassification::Protected
-        }
         (FieldClassification::Unknown, _) | (_, FieldClassification::Unknown) => {
             FieldClassification::Unknown
+        }
+        (FieldClassification::Protected, _) | (_, FieldClassification::Protected) => {
+            FieldClassification::Protected
         }
         (FieldClassification::Public, FieldClassification::Public) => FieldClassification::Public,
     }
@@ -487,15 +509,17 @@ fn pseudonym_domains(summary: &PriorReleaseSummary) -> BTreeSet<String> {
             domains.insert(r.domain.clone());
         }
     }
-    if domains.is_empty() {
-        for d in &summary.exposed_domains {
-            let is_non_pseudonym = summary
+    for d in &summary.exposed_domains {
+        let is_non_pseudonym_only = summary
+            .stable_references
+            .iter()
+            .any(|r| r.kind != StableReferenceKind::Pseudonym && &r.domain == d)
+            && !summary
                 .stable_references
                 .iter()
-                .any(|r| r.kind != StableReferenceKind::Pseudonym && &r.domain == d);
-            if !is_non_pseudonym {
-                domains.insert(d.clone());
-            }
+                .any(|r| r.kind == StableReferenceKind::Pseudonym && &r.domain == d);
+        if !is_non_pseudonym_only {
+            domains.insert(d.clone());
         }
     }
     domains

@@ -919,5 +919,111 @@ mod ken_u03_contract {
                 }
             }
         }
+
+        #[test]
+        fn bs5_duplicate_grain_across_different_or_same_units_denies_without_inflating_counts() {
+            // Regression (BS-5): Repeated `grain_id` across different units OR same unit must
+            // trigger `Deny(DuplicateGrainFanout)` and never inflate distinct unit count or
+            // double-count contributions in either `OneRecordPerUnit` or `CertifiedPerUnitSum`.
+            let cut = sample_cut();
+
+            // 1. OneRecordPerUnit: repeated grain_id mapped to DIFFERENT units (u1, u2) with k=2.
+            let one_rec_cross_unit = CellResolutionRequest {
+                cell_id: "cell.bs5.one_rec.cross_unit".to_owned(),
+                cut_digest: cut.clone(),
+                measure_name: "amount".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_unit_spec(),
+                min_distinct_units: 2,
+                bounds: ExactContributionBounds::new(0, 50).unwrap(),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits: default_limits(),
+                records: vec![buyer_record("g1", "u1", 10), buyer_record("g1", "u2", 10)],
+            };
+            match resolve_cell_contributions(&one_rec_cross_unit).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::DuplicateGrainFanout { .. }
+                        )),
+                        "expected DuplicateGrainFanout, got {reasons:?}"
+                    );
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::InsufficientDistinctUnits {
+                                observed_distinct_units: 1,
+                                min_required_units: 2,
+                            }
+                        )),
+                        "duplicate grain must not inflate distinct_unit_count: {reasons:?}"
+                    );
+                }
+                UnitResolutionOutcome::Checked(c) => {
+                    panic!("duplicate grain across units must never pass OneRecordPerUnit: {c:?}")
+                }
+            }
+
+            // 2. CertifiedPerUnitSum: repeated grain_id mapped to DIFFERENT units (u1, u2) with k=2.
+            let cert_cross_unit = CellResolutionRequest {
+                cell_id: "cell.bs5.certified.cross_unit".to_owned(),
+                preaggregation: certified_buyer_preagg(&cut, "amount"),
+                ..one_rec_cross_unit.clone()
+            };
+            match resolve_cell_contributions(&cert_cross_unit).unwrap() {
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::DuplicateGrainFanout { .. }
+                        )),
+                        "expected DuplicateGrainFanout in CertifiedPerUnitSum, got {reasons:?}"
+                    );
+                    assert!(
+                        reasons.iter().any(|r| matches!(
+                            r,
+                            UnitResolutionReason::InsufficientDistinctUnits {
+                                observed_distinct_units: 1,
+                                min_required_units: 2,
+                            }
+                        )),
+                        "duplicate grain must not inflate distinct_unit_count in CertifiedPerUnitSum: {reasons:?}"
+                    );
+                }
+                UnitResolutionOutcome::Checked(c) => {
+                    panic!(
+                        "duplicate grain across units must never pass CertifiedPerUnitSum: {c:?}"
+                    )
+                }
+            }
+
+            // 3. OneRecordPerUnit: repeated grain_id mapped to the SAME unit must emit DuplicateGrainFanout.
+            let one_rec_same_unit = CellResolutionRequest {
+                cell_id: "cell.bs5.one_rec.same_unit".to_owned(),
+                records: vec![
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g1", "u1", 10),
+                    buyer_record("g2", "u2", 20),
+                ],
+                ..one_rec_cross_unit
+            };
+            assert!(matches!(
+                resolve_cell_contributions(&one_rec_same_unit).unwrap(),
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Deny,
+                    ref reasons,
+                    ..
+                } if reasons
+                    .iter()
+                    .any(|r| matches!(r, UnitResolutionReason::DuplicateGrainFanout { .. }))
+            ));
+        }
     }
 }

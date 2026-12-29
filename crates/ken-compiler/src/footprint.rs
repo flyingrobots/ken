@@ -927,6 +927,7 @@ fn require_ratified_aggregate(op: AggregateOp, ir_path: &str) -> Result<(), Foot
 #[derive(Debug, Clone)]
 struct ColumnInfo {
     base_fields: BTreeSet<String>,
+    direct_base_field: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -962,6 +963,7 @@ fn build_forward_tree(
             let refs = collect_expr_refs(
                 predicate,
                 &format!("{ir_path}.predicate"),
+                &child.columns,
                 &mut child.scan,
                 !child.post_group,
                 child.post_group,
@@ -989,6 +991,7 @@ fn build_forward_tree(
                 let refs = collect_expr_refs(
                     &key.expr,
                     &k_path,
+                    &child.columns,
                     &mut child.scan,
                     !child.post_group,
                     child.post_group,
@@ -1059,6 +1062,7 @@ fn build_forward_scan(
                 field_id.clone(),
                 ColumnInfo {
                     base_fields: BTreeSet::from([field_id.clone()]),
+                    direct_base_field: Some(field_id.clone()),
                 },
             )
         })
@@ -1095,12 +1099,19 @@ fn build_forward_group(
         let refs = collect_expr_refs(
             &key.expr,
             &k_path,
+            &child.columns,
             &mut child.scan,
             !child.post_group,
             child.post_group,
         )?;
         let base_fields = resolve_refs_checked(&refs, &child.columns, &k_path)?;
-        columns.insert(key.alias.clone(), ColumnInfo { base_fields });
+        columns.insert(
+            key.alias.clone(),
+            ColumnInfo {
+                base_fields,
+                direct_base_field: None,
+            },
+        );
     }
     for (idx, measure) in measures.iter().enumerate() {
         let base_fields = if let Some(expr) = &measure.expr {
@@ -1108,6 +1119,7 @@ fn build_forward_group(
             let refs = collect_expr_refs(
                 expr,
                 &m_path,
+                &child.columns,
                 &mut child.scan,
                 !child.post_group,
                 child.post_group,
@@ -1116,7 +1128,13 @@ fn build_forward_group(
         } else {
             BTreeSet::new()
         };
-        columns.insert(measure.alias.clone(), ColumnInfo { base_fields });
+        columns.insert(
+            measure.alias.clone(),
+            ColumnInfo {
+                base_fields,
+                direct_base_field: None,
+            },
+        );
     }
     let scan = child.scan.clone();
     Ok(ForwardNode {
@@ -1144,12 +1162,26 @@ fn build_forward_project(
         let refs = collect_expr_refs(
             &field.expr,
             &f_path,
+            &child.columns,
             &mut child.scan,
             !child.post_group,
             child.post_group,
         )?;
         let base_fields = resolve_refs_checked(&refs, &child.columns, &f_path)?;
-        columns.insert(field.alias.clone(), ColumnInfo { base_fields });
+        let direct_base_field = match &field.expr {
+            Expr::Field { field_id, .. } if !child.post_group => child
+                .columns
+                .get(field_id)
+                .and_then(|info| info.direct_base_field.clone()),
+            _ => None,
+        };
+        columns.insert(
+            field.alias.clone(),
+            ColumnInfo {
+                base_fields,
+                direct_base_field,
+            },
+        );
     }
     let scan = child.scan.clone();
     let post_group = child.post_group;
@@ -1199,31 +1231,37 @@ fn resolve_refs_checked(
     Ok(base)
 }
 
+struct ExprRefContext<'a> {
+    ir_path: &'a str,
+    columns: &'a BTreeMap<String, ColumnInfo>,
+    scan: &'a mut ScanInfo,
+    record_base_types: bool,
+    allow_agg_ref: bool,
+}
+
 fn collect_expr_refs(
     expr: &Expr,
     ir_path: &str,
+    columns: &BTreeMap<String, ColumnInfo>,
     scan: &mut ScanInfo,
     record_base_types: bool,
     allow_agg_ref: bool,
 ) -> Result<Vec<String>, FootprintError> {
     let mut out = Vec::new();
-    collect_expr_refs_inner(
-        expr,
+    let mut ctx = ExprRefContext {
         ir_path,
+        columns,
         scan,
         record_base_types,
         allow_agg_ref,
-        &mut out,
-    )?;
+    };
+    collect_expr_refs_inner(expr, &mut ctx, &mut out)?;
     Ok(out)
 }
 
 fn collect_expr_refs_inner(
     expr: &Expr,
-    ir_path: &str,
-    scan: &mut ScanInfo,
-    record_base_types: bool,
-    allow_agg_ref: bool,
+    ctx: &mut ExprRefContext<'_>,
     out: &mut Vec<String>,
 ) -> Result<(), FootprintError> {
     match expr {
@@ -1231,10 +1269,17 @@ fn collect_expr_refs_inner(
             field_id,
             semantic_type,
         } => {
-            if record_base_types && *semantic_type != SemanticType::Null {
+            if ctx.record_base_types
+                && *semantic_type != SemanticType::Null
+                && let Some(base_field) = ctx
+                    .columns
+                    .get(field_id)
+                    .and_then(|info| info.direct_base_field.as_deref())
+            {
                 // Prefer non-String explicit types when SQL frontend uses String as placeholder.
-                scan.observed_types
-                    .entry(field_id.clone())
+                ctx.scan
+                    .observed_types
+                    .entry(base_field.to_owned())
                     .and_modify(|existing| {
                         if *existing == SemanticType::String
                             && *semantic_type != SemanticType::String
@@ -1248,9 +1293,9 @@ fn collect_expr_refs_inner(
             Ok(())
         }
         Expr::AggregateRef { alias, .. } => {
-            if !allow_agg_ref {
+            if !ctx.allow_agg_ref {
                 return Err(FootprintError::UnsupportedOperator {
-                    ir_path: ir_path.to_owned(),
+                    ir_path: ctx.ir_path.to_owned(),
                     op: "aggregate_ref".to_owned(),
                     reason: "aggregate_ref is only valid above a Group operator".to_owned(),
                 });
@@ -1260,29 +1305,22 @@ fn collect_expr_refs_inner(
         }
         Expr::Literal { .. } => Ok(()),
         Expr::Compare { left, right, .. } => {
-            collect_expr_refs_inner(left, ir_path, scan, record_base_types, allow_agg_ref, out)?;
-            collect_expr_refs_inner(right, ir_path, scan, record_base_types, allow_agg_ref, out)
+            collect_expr_refs_inner(left, ctx, out)?;
+            collect_expr_refs_inner(right, ctx, out)
         }
         Expr::Boolean { args, .. } => {
             for arg in args {
-                collect_expr_refs_inner(arg, ir_path, scan, record_base_types, allow_agg_ref, out)?;
+                collect_expr_refs_inner(arg, ctx, out)?;
             }
             Ok(())
         }
         Expr::IsNull { input, .. } | Expr::Like { input, .. } => {
-            collect_expr_refs_inner(input, ir_path, scan, record_base_types, allow_agg_ref, out)
+            collect_expr_refs_inner(input, ctx, out)
         }
         Expr::In { input, values, .. } => {
-            collect_expr_refs_inner(input, ir_path, scan, record_base_types, allow_agg_ref, out)?;
+            collect_expr_refs_inner(input, ctx, out)?;
             for item in values {
-                collect_expr_refs_inner(
-                    item,
-                    ir_path,
-                    scan,
-                    record_base_types,
-                    allow_agg_ref,
-                    out,
-                )?;
+                collect_expr_refs_inner(item, ctx, out)?;
             }
             Ok(())
         }
