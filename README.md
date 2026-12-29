@@ -131,6 +131,12 @@ An independently verified derivation shows that a conclusion follows from a stat
 
 ---
 
+## Documentation
+
+See the [engineering canon index](docs/README.md) for the RFC bundle (`docs/adr/`), verification ledgers (`docs/topics/verification/`), and delivery plan (`docs/topics/delivery/`). Documentation pages are agent-assisted and marked **human review pending** until maintainer sign-off.
+
+---
+
 KEN exists because correctness shouldn’t be optional, because reproducibility shouldn’t require heroic reconstruction, and because time spent arguing about where numbers come from is time not spent understanding what they mean.
 
 **KEN.**

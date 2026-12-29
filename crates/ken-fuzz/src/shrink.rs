@@ -1,6 +1,6 @@
 //! Seeded faulty executor mutations and deterministic failure shrinking (`F2b`: `F02`, `F03`).
 //!
-//! Covers the four required mutation classes from `docs/RFC-05-conformance-fuzz.md`:
+//! Covers the four required mutation classes from `docs/adr/rfc-05-conformance-fuzz.md`:
 //! - [`ExecutorMutation::WrongWinner`]: selects the wrong winning row (`MIN` instead of `MAX`).
 //! - [`ExecutorMutation::DroppedOffset`]: drops the final row from scan input.
 //! - [`ExecutorMutation::NullCount`]: counts `NULL` values inside `COUNT(col)`.
