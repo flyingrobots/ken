@@ -2302,3 +2302,344 @@ fn bs8_shared_commitments_order_invariant_and_distinct_fingerprints_preserved() 
             .any(|a| a.association_id.contains("fp-222"))
     );
 }
+
+fn assert_bs11_denied_classified_relationship(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let mut deny_rel_spec = base_policy.to_spec();
+    deny_rel_spec.grants.push(ReleaseGrant {
+        grant_id: "grant-deny-purchase-rel".to_owned(),
+        effect: GrantEffect::Deny,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::FullDisclosure,
+        principals: BTreeSet::from(["analyst.linkage_lead".to_owned()]),
+        audience: "audience.commerce-ops".to_owned(),
+        purpose: "purpose.order-summary".to_owned(),
+        destination: "dest.ops-drop".to_owned(),
+        operations: BTreeSet::from(["export_summary".to_owned()]),
+        catalog_pair: catalog_pair_binding(pair),
+        scopes: BTreeSet::from(["Order".to_owned()]),
+        allowed_fields: BTreeSet::new(),
+        allowed_relationships: BTreeSet::from(["purchase".to_owned()]),
+        allowed_output_shapes: BTreeSet::new(),
+        allowed_templates: BTreeSet::new(),
+        distribution_conditions: BTreeSet::new(),
+    });
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(deny_rel_spec).expect("valid policy"))
+        .expect("registers");
+    let authorizer = ReleaseAuthorizer::new(registry);
+
+    let joined_cand = CandidateQuerySpec {
+        dataset_id: "OrdersDeniedPurchaseRel".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("Order")),
+            fields: vec![projected("channel", "public_channel", SemanticType::String)],
+        }),
+        hidden_joins: vec![HiddenJoinDependency {
+            relationship_name: Some("purchase".to_owned()),
+            left_key: vec![SourceFieldRef::new("Order", "buyer")],
+            right_key: vec![SourceFieldRef::new("Customer", "id")],
+            target_relation: "Customer".to_owned(),
+            presence_only: true,
+        }],
+        extra_surfaces: Vec::new(),
+        stable_references: Vec::new(),
+    };
+    // Caller omits "purchase" from requested_relationships even though an Allow grant covers it.
+    let omit_rel_req = order_auth_request(
+        pair,
+        "analyst.linkage_lead",
+        ReleaseMode::FullDisclosure,
+        &[],
+    );
+    let staged = AtomicUsize::new(0);
+    let outcome = evaluate_disclosure_before_staging(
+        &classifier,
+        pair,
+        &authorizer,
+        &omit_rel_req,
+        &joined_cand,
+        &DisclosureContext::default(),
+        |_| {
+            staged.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(())
+        },
+    )
+    .expect("classifies")
+    .expect("no staging err");
+    assert_eq!(staged.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(
+            outcome,
+            DisclosurePreStagingOutcome::Blocked { ref decision }
+                if decision.verdict() == ReleaseVerdict::Deny
+                    && decision.deny_reasons().iter().any(|r| matches!(
+                        r,
+                        DisclosureReason::AuthorityReason(AuthReason::ExplicitGrantDeny { grant_id })
+                            if grant_id == "grant-deny-purchase-rel"
+                    ))
+        ),
+        "relationship-scoped Deny grant must block even when caller omits relationship: {outcome:?}"
+    );
+}
+
+fn assert_bs11_unclassified_denied_vs_review(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let mut spec = base_policy.to_spec();
+    spec.grants.push(ReleaseGrant {
+        grant_id: "grant-deny-unclassified-rel".to_owned(),
+        effect: GrantEffect::Deny,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::FullDisclosure,
+        principals: BTreeSet::from(["analyst.alice".to_owned()]),
+        audience: "audience.hr-analytics".to_owned(),
+        purpose: "purpose.hr-review".to_owned(),
+        destination: "dest.hr-vault".to_owned(),
+        operations: BTreeSet::from(["export_bundle".to_owned()]),
+        catalog_pair: catalog_pair_binding(pair),
+        scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+        allowed_fields: BTreeSet::new(),
+        allowed_relationships: BTreeSet::from(["unclassified_blocked_rel".to_owned()]),
+        allowed_output_shapes: BTreeSet::new(),
+        allowed_templates: BTreeSet::new(),
+        distribution_conditions: BTreeSet::new(),
+    });
+    let mut registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    registry
+        .register_policy(ReleasePolicy::from_spec(spec).expect("valid policy"))
+        .expect("registers");
+    let authorizer = ReleaseAuthorizer::new(registry);
+
+    let make_unclassified = |label: &str| CandidateQuerySpec {
+        dataset_id: format!("ClinicUnclassified_{label}"),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![SurfaceAttachment {
+            logical_location: "notes.unclassified_rel".to_owned(),
+            surface_kind: SurfaceKind::BranchNote,
+            source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "display_name")]),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::from([EvidenceRole::Unknown]),
+            association_label: Some(label.to_owned()),
+            unclassified: true,
+        }],
+        stable_references: Vec::new(),
+    };
+
+    let req = hr_auth_request(
+        pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name"],
+        &[],
+    );
+    let denied = classifier
+        .evaluate(
+            pair,
+            &authorizer,
+            &req,
+            &make_unclassified("unclassified_blocked_rel"),
+            &DisclosureContext::default(),
+        )
+        .expect("classifies");
+    assert_eq!(
+        denied.verdict(),
+        ReleaseVerdict::Deny,
+        "explicit Deny on unclassified association label must win over Review: deny={:?}, review={:?}",
+        denied.deny_reasons(),
+        denied.review_reasons()
+    );
+    assert!(denied.deny_reasons().iter().any(|r| matches!(
+        r,
+        DisclosureReason::AuthorityReason(AuthReason::ExplicitGrantDeny { grant_id })
+            if grant_id == "grant-deny-unclassified-rel"
+    )));
+
+    // Ordinary unclassified association not matched by any Deny grant must still yield Review.
+    let review = classifier
+        .evaluate(
+            pair,
+            &authorizer,
+            &req,
+            &make_unclassified("unclassified_ungranted_rel"),
+            &DisclosureContext::default(),
+        )
+        .expect("classifies");
+    assert_eq!(
+        review.verdict(),
+        ReleaseVerdict::Review,
+        "non-denied unclassified association must remain Review: deny={:?}, review={:?}",
+        review.deny_reasons(),
+        review.review_reasons()
+    );
+}
+
+fn clinic_hr_allow_grant(pair: &CheckedCatalogPair, id: &str, rels: &[&str]) -> ReleaseGrant {
+    ReleaseGrant {
+        grant_id: id.to_owned(),
+        effect: GrantEffect::Allow,
+        effective_interval: EffectiveInterval::new(1_767_225_600, 1_798_761_600).unwrap(),
+        mode: ReleaseMode::FullDisclosure,
+        principals: BTreeSet::from(["analyst.alice".to_owned()]),
+        audience: "audience.hr-analytics".to_owned(),
+        purpose: "purpose.hr-review".to_owned(),
+        destination: "dest.hr-vault".to_owned(),
+        operations: BTreeSet::from(["export_bundle".to_owned()]),
+        catalog_pair: catalog_pair_binding(pair),
+        scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+        allowed_fields: BTreeSet::from(["display_name".to_owned()]),
+        allowed_relationships: rels.iter().map(|s| (*s).to_owned()).collect(),
+        allowed_output_shapes: BTreeSet::from(["bundle.portable/v1".to_owned()]),
+        allowed_templates: BTreeSet::from(["template.hr-table/v1".to_owned()]),
+        distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+    }
+}
+
+fn dual_rel_clinic_candidate() -> CandidateQuerySpec {
+    let make_surface = |loc: &str, rel: &str| SurfaceAttachment {
+        logical_location: loc.to_owned(),
+        surface_kind: SurfaceKind::Explanation,
+        source_fields: BTreeSet::from([SourceFieldRef::new("ClinicRoster", "display_name")]),
+        stable_references: BTreeSet::new(),
+        explicit_roles: BTreeSet::new(),
+        association_label: Some(rel.to_owned()),
+        unclassified: false,
+    };
+    CandidateQuerySpec {
+        dataset_id: "ClinicDualRelationships".to_owned(),
+        query: wrap_query(QueryNode::Project {
+            input: Box::new(scan_node("ClinicRoster")),
+            fields: vec![projected(
+                "display_name",
+                "display_name",
+                SemanticType::String,
+            )],
+        }),
+        hidden_joins: Vec::new(),
+        extra_surfaces: vec![
+            make_surface("explanations.alpha", "rel_alpha"),
+            make_surface("explanations.beta", "rel_beta"),
+        ],
+        stable_references: Vec::new(),
+    }
+}
+
+fn assert_bs11_split_grant_relationship_union_blocked(
+    classifier: DisclosureClassifier,
+    pair: &CheckedCatalogPair,
+    base_policy: &ReleasePolicy,
+) {
+    let mut split_spec = base_policy.to_spec();
+    split_spec
+        .exportable_relationships
+        .insert("rel_alpha".to_owned());
+    split_spec
+        .exportable_relationships
+        .insert("rel_beta".to_owned());
+    split_spec.grants.push(clinic_hr_allow_grant(
+        pair,
+        "grant-split-alpha",
+        &["rel_alpha"],
+    ));
+    split_spec.grants.push(clinic_hr_allow_grant(
+        pair,
+        "grant-split-beta",
+        &["rel_beta"],
+    ));
+
+    let mut split_registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    split_registry
+        .register_policy(ReleasePolicy::from_spec(split_spec.clone()).expect("valid policy"))
+        .expect("registers");
+    let split_authorizer = ReleaseAuthorizer::new(split_registry);
+
+    let dual_rel_cand = dual_rel_clinic_candidate();
+    let req = hr_auth_request(
+        pair,
+        "analyst.alice",
+        "ClinicRoster",
+        &["display_name"],
+        &[],
+    );
+    let staged = AtomicUsize::new(0);
+    let outcome = evaluate_disclosure_before_staging(
+        &classifier,
+        pair,
+        &split_authorizer,
+        &req,
+        &dual_rel_cand,
+        &DisclosureContext::default(),
+        |_| {
+            staged.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(())
+        },
+    )
+    .expect("classifies")
+    .expect("no staging err");
+    assert_eq!(staged.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(
+            outcome,
+            DisclosurePreStagingOutcome::Blocked { ref decision }
+                if decision.verdict() == ReleaseVerdict::Deny
+                    && decision.deny_reasons().iter().any(|r| matches!(
+                        r,
+                        DisclosureReason::AuthorityReason(AuthReason::MissingExportGrant)
+                    ))
+        ),
+        "split Allow grants must never be unioned when caller omits relationships: {outcome:?}"
+    );
+
+    // Positive control: a single grant covering both rel_alpha and rel_beta yields Allow.
+    split_spec.grants.push(clinic_hr_allow_grant(
+        pair,
+        "grant-combined-ab",
+        &["rel_alpha", "rel_beta"],
+    ));
+    let mut combined_registry = TrustedPolicyRegistry::new([TRUSTED_ISSUER]);
+    combined_registry
+        .register_policy(ReleasePolicy::from_spec(split_spec).expect("valid policy"))
+        .expect("registers");
+    let combined_dec = classifier
+        .evaluate(
+            pair,
+            &ReleaseAuthorizer::new(combined_registry),
+            &req,
+            &dual_rel_cand,
+            &DisclosureContext::default(),
+        )
+        .expect("classifies");
+    assert_eq!(
+        combined_dec.verdict(),
+        ReleaseVerdict::Allow,
+        "single grant covering both relationships must Allow: deny={:?}, review={:?}",
+        combined_dec.deny_reasons(),
+        combined_dec.review_reasons()
+    );
+}
+
+/// Regression (BS-11): Explicit relationship-scoped `Deny` grants and split-grant relationship
+/// unions must not be bypassed when the caller omits discovered relationships from
+/// `auth_request.requested_relationships`, while non-denied unclassified associations stay `Review`.
+#[test]
+fn bs11_undeclared_denied_and_split_grant_relationships_cannot_bypass_authorization() {
+    let (pair, base_policy, _authorizer) = load_dc03_fixtures();
+    let classifier = DisclosureClassifier::new();
+    assert_bs11_denied_classified_relationship(classifier, &pair, &base_policy);
+    assert_bs11_unclassified_denied_vs_review(classifier, &pair, &base_policy);
+    assert_bs11_split_grant_relationship_union_blocked(classifier, &pair, &base_policy);
+}

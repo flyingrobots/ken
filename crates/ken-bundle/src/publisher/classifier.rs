@@ -128,7 +128,7 @@ use super::linkage::{
     LinkagePass, classify_source_field, detect_intra_quasi_and_parent_refs, merge_classification,
     summarize_candidate,
 };
-use super::policy::{FieldClassification, GrantEffect, ReleaseMode, ReleasePolicy};
+use super::policy::{FieldClassification, GrantEffect, ReleaseGrant, ReleaseMode, ReleasePolicy};
 
 /// Upstream join, semi-join, or anti-join dependency whose join columns or right-side
 /// attributes may be dropped by subsequent projection (`RFC 12` §3, `U02`).
@@ -1808,7 +1808,77 @@ fn build_effective_auth_request(
             &mut effective.requested_fields,
         );
     }
+
+    for assoc in inventory.associations().values() {
+        collect_effective_relationship_names(
+            assoc,
+            resolved_policy,
+            auth_request,
+            &mut effective.requested_relationships,
+        );
+    }
+
     effective
+}
+
+fn is_active_deny_grant_for_request(grant: &ReleaseGrant, req: &ReleaseAuthRequest) -> bool {
+    grant.effect == GrantEffect::Deny
+        && grant.mode == req.mode
+        && grant.principals.contains(&req.principal)
+        && grant.audience == req.audience
+        && grant.purpose == req.purpose
+        && grant.destination == req.destination
+        && grant.operations.contains(&req.operation)
+        && grant.catalog_pair == req.catalog_pair
+        && grant.scopes.contains(&req.scope)
+        && grant
+            .effective_interval
+            .contains(req.evaluated_at_epoch_secs)
+}
+
+fn is_unclassified_association(assoc: &AssociationRecord) -> bool {
+    assoc.unclassified
+        || assoc.roles.contains(&EvidenceRole::Unknown)
+        || assoc.effective_classification == FieldClassification::Unknown
+}
+
+fn collect_effective_relationship_names(
+    assoc: &AssociationRecord,
+    resolved_policy: Option<&ReleasePolicy>,
+    auth_request: &ReleaseAuthRequest,
+    out: &mut BTreeSet<String>,
+) {
+    let required = assoc.required_relationship_label();
+    if !is_unclassified_association(assoc) {
+        out.insert(required.to_owned());
+        if let Some(policy) = resolved_policy {
+            for grant in policy.grants() {
+                if is_active_deny_grant_for_request(grant, auth_request)
+                    && grant.allowed_relationships.contains(&assoc.association_id)
+                {
+                    out.insert(assoc.association_id.clone());
+                }
+            }
+        }
+        return;
+    }
+
+    // Ordinary unclassified associations stay Review, unless an active Deny grant
+    // explicitly targets the association's required label or canonical ID.
+    let Some(policy) = resolved_policy else {
+        return;
+    };
+    for grant in policy.grants() {
+        if !is_active_deny_grant_for_request(grant, auth_request) {
+            continue;
+        }
+        if grant.allowed_relationships.contains(required) {
+            out.insert(required.to_owned());
+        }
+        if grant.allowed_relationships.contains(&assoc.association_id) {
+            out.insert(assoc.association_id.clone());
+        }
+    }
 }
 
 fn collect_effective_field_names(
@@ -1828,19 +1898,7 @@ fn collect_effective_field_names(
     // Never let bare vs qualified field naming sidestep an active explicit Deny grant.
     let mut matched_deny = false;
     for grant in policy.grants() {
-        if grant.effect == GrantEffect::Deny
-            && grant.mode == auth_request.mode
-            && grant.principals.contains(&auth_request.principal)
-            && grant.audience == auth_request.audience
-            && grant.purpose == auth_request.purpose
-            && grant.destination == auth_request.destination
-            && grant.operations.contains(&auth_request.operation)
-            && grant.catalog_pair == auth_request.catalog_pair
-            && grant.scopes.contains(&auth_request.scope)
-            && grant
-                .effective_interval
-                .contains(auth_request.evaluated_at_epoch_secs)
-        {
+        if is_active_deny_grant_for_request(grant, auth_request) {
             if grant.allowed_fields.contains(&canonical) {
                 out.insert(canonical.clone());
                 matched_deny = true;
@@ -2069,10 +2127,7 @@ impl DecisionEvalContext<'_> {
             .collect();
 
         for assoc in inventory.associations().values() {
-            if assoc.unclassified
-                || assoc.roles.contains(&EvidenceRole::Unknown)
-                || assoc.effective_classification == FieldClassification::Unknown
-            {
+            if is_unclassified_association(assoc) {
                 self.review_reasons
                     .insert(DisclosureReason::UnclassifiedAssociation {
                         association_id: assoc.association_id.clone(),
