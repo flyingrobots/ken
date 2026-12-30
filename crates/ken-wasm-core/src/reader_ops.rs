@@ -18,13 +18,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ken_bundle::{BundleKindV2, BundleRoleV2, PortableBundleV2, verify_bundle_v2};
-use ken_canon::{decode_strict_json, domain_digest_hex};
-use ken_compiler::domain::{
-    DischargeVerdict, DomainBudget, ScanDemand, SliceSpec, check_slice_discharge,
-    solve_query_demand,
+use ken_canon::{ExactInt, ExactRational, decode_strict_json, domain_digest_hex};
+use ken_compiler::containment::{
+    DEFAULT_MAX_ENDPOINTS_PER_AXIS, DEFAULT_MAX_PARTITION_CELLS, DEFAULT_MAX_PROOF_STEPS,
+    MultiSegmentDischarge, PartitionBudget, discharge_demand_over_segments,
 };
+use ken_compiler::domain::{DomainBudget, solve_query_demand};
 use ken_compiler::evidence::{
-    CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind, EvidenceSubject,
+    CanonicalValue, CompletenessKind, CoverageClaim, EstablishmentKind, EvidenceSubject,
     ObservationKind, SegmentDescriptor,
 };
 use ken_compiler::footprint::{FootprintLimits, FootprintRequest};
@@ -34,9 +35,9 @@ use ken_compiler::operations::{
     derive_operation_footprint,
 };
 use ken_compiler::{
-    AdmittedPlan, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, Layer, QueryIr, QueryNode,
-    RelationRef, SemanticType, parse_sql_to_ir_with_profile, query_ir_digest_hex,
-    typecheck_query_ir,
+    AdmittedPlan, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, Layer, LiteralValue,
+    QueryIr, QueryNode, RelationRef, SemanticType, parse_sql_to_ir_with_params,
+    query_ir_digest_hex, typecheck_query_ir,
 };
 use ken_delta::{
     BranchLineageRecord, ScenarioIdentity, compute_branch_lineage_digest_hex,
@@ -67,9 +68,10 @@ use crate::carrier_replay::{
     parse_singleton_role_json, resolve_investigation_cut_cancellable,
 };
 use crate::protocol::{
-    EvaluateReaderOperationRequest, EvaluateReaderOperationResult, ReaderActionRequest,
-    ReaderCoverageStatus, ReaderGroupDelta, ReaderOperationCapability, ReaderRetractionTarget,
-    ReaderVisibleTarget, ReplayMatchStatus, WasmAdapterError, WasmErrorCode, WasmLimits,
+    EvaluateReaderOperationRequest, EvaluateReaderOperationResult, OFFLINE_QUESTION_DOMAIN,
+    ReaderActionRequest, ReaderCoverageStatus, ReaderGroupDelta, ReaderOperationCapability,
+    ReaderRetractionTarget, ReaderVisibleTarget, ReplayMatchStatus, WasmAdapterError,
+    WasmErrorCode, WasmLimits,
 };
 use crate::value_codec::encode_rows_to_wire;
 
@@ -77,9 +79,13 @@ const BASELINE_OPERATION_LABEL: &str = "Published baseline query";
 const ASK_QUESTION_OPERATION_LABEL: &str = "New SQL question";
 const FILTER_FOOTPRINT_DOMAIN: &str = "ken.reader-filter-footprint/v1";
 const REFUSAL_FOOTPRINT_DOMAIN: &str = "ken.reader-refusal-footprint/v1";
+const PREVIEW_FOOTPRINT_DOMAIN: &str = "ken.reader-preview-footprint/v1";
+const FACT_SELECTOR_REF_DOMAIN: &str = "ken.reader-fact-selector-ref/v1";
 const OFFLINE_SCOPE_DOMAIN: &str = "ken.offline-reader-scope/v1";
 const OFFLINE_SCOPE_LABEL: &str = "offline-reader:local";
 const MAX_SQL_BYTES: usize = 8 * 1024;
+const MAX_QUESTION_PARAMS: usize = 64;
+const MAX_FACT_SELECTOR_IDS: usize = 256;
 
 const SAFE_MSG_HISTORY_REQUIRED: &str = "Source retraction unavailable · history required";
 const SAFE_MSG_RETRACTION_REJECTED: &str =
@@ -87,18 +93,38 @@ const SAFE_MSG_RETRACTION_REJECTED: &str =
 const SAFE_MSG_QUESTION_UNSUPPORTED: &str = "Question unsupported · outside admitted query profile";
 const SAFE_MSG_QUESTION_UNAUTHORIZED: &str =
     "Question unavailable · requested source is not authorized or embedded";
+const SAFE_MSG_FACT_SELECTOR_UNAUTHORIZED: &str =
+    "Question unavailable · requested fact selector is not authorized";
 const SAFE_MSG_QUESTION_HISTORY_REQUIRED: &str =
     "Question unavailable · complete source history required";
 const SAFE_MSG_QUESTION_COVERAGE_MISSING: &str =
     "Question unavailable · required population coverage not embedded";
+const SAFE_MSG_QUESTION_COVERAGE_CONFLICT: &str =
+    "Question rejected · embedded coverage manifest is inconsistent with carrier cut or rows";
 const SAFE_MSG_QUESTION_SCHEMA_MISMATCH: &str =
     "Question unsupported · incompatible fields or aggregation law";
+const SAFE_MSG_QUESTION_PREVIEW_ONLY: &str =
+    "Preview over released rows only · source completeness not established";
 
 /// Minimal deserialization view of `evidence/coverage.manifest.json` supporting both
 /// full RFC 10 manifests and compact offline investigation manifests.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReaderCoverageManifestSubjectView {
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    native_cut_digest: Option<String>,
+    #[serde(default)]
+    catalog_digest: Option<String>,
+    #[serde(default)]
+    numeric_profile_id: Option<String>,
+    #[serde(default)]
+    numeric_profile_digest: Option<String>,
+    #[serde(default)]
+    execution_profile: Option<String>,
+    #[serde(default)]
+    resolver_version: Option<String>,
     #[serde(default)]
     scope_digest: Option<String>,
 }
@@ -107,11 +133,15 @@ struct ReaderCoverageManifestSubjectView {
 #[serde(rename_all = "camelCase")]
 struct ReaderCoverageManifestView {
     #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    cut_digest: Option<String>,
+    #[serde(default)]
+    subject: Option<ReaderCoverageManifestSubjectView>,
+    #[serde(default)]
     segments: Vec<SegmentDescriptor>,
     #[serde(default)]
     coverage_claims: Vec<CoverageClaim>,
-    #[serde(default)]
-    subject: Option<ReaderCoverageManifestSubjectView>,
 }
 
 /// Embedded child-branch scenario payload and withheld commitments retained strictly for
@@ -135,7 +165,8 @@ struct ReaderCarrierContext {
     baseline: ExecutedInvestigation,
     baseline_match: ReplayMatchStatus,
     segments: Vec<SegmentDescriptor>,
-    coverage_claims: Vec<CoverageClaim>,
+    unestablished_segment_ids: BTreeSet<String>,
+    coverage_manifest_valid: bool,
     coverage_manifest_scope_digest: Option<String>,
     inventory: Option<AuthoritativeInventory>,
     source_history: Option<SourceHistoryInventory>,
@@ -207,7 +238,28 @@ pub(crate) fn evaluate_reader_operation_from_carrier_with_signal(
             targets,
         } => evaluate_retract_action(&ctx, scenario_id, targets, limits, cancel),
         ReaderActionRequest::AskQuestion { sql } => {
-            evaluate_question_action(&ctx, sql, limits, cancel)
+            let empty_params = BTreeMap::new();
+            let input = QuestionEvalInput {
+                sql,
+                parameters: &empty_params,
+                preview: false,
+                fact_selector: &[],
+            };
+            evaluate_question_action(&ctx, &input, limits, cancel)
+        }
+        ReaderActionRequest::AskPortableQuestion {
+            sql,
+            parameters,
+            preview,
+            fact_selector,
+        } => {
+            let input = QuestionEvalInput {
+                sql,
+                parameters,
+                preview: *preview,
+                fact_selector,
+            };
+            evaluate_question_action(&ctx, &input, limits, cancel)
         }
     }
 }
@@ -250,22 +302,28 @@ fn load_reader_carrier_context(
         loaded.numeric_profile,
     )?;
 
-    let coverage_manifest = parse_coverage_manifest_view(&bundle, &files_by_path);
-    let segments = coverage_manifest.segments;
-    let coverage_claims = coverage_manifest.coverage_claims;
-    let coverage_manifest_scope_digest = coverage_manifest.subject.and_then(|s| s.scope_digest);
+    let manifest_view = parse_coverage_manifest_view(&bundle, &files_by_path);
+    let (
+        segments,
+        unestablished_segment_ids,
+        coverage_manifest_valid,
+        coverage_manifest_scope_digest,
+    ) = validate_reader_coverage_manifest(manifest_view.as_ref(), &loaded, &resolved.cut_id);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
 
     let scope_digest = derive_reader_scope_digest(inventory.as_ref(), &resolved.cut_id)?;
+    let subject_scope = coverage_manifest_scope_digest
+        .as_deref()
+        .unwrap_or(&scope_digest);
     let field_types: BTreeMap<(String, String), SemanticType> = loaded
         .branch_schema
         .fields
         .iter()
         .map(|f| ((relation.clone(), f.field_id.clone()), f.semantic_type))
         .collect();
-    let subject = build_reader_subject(&loaded, &resolved.cut_id, &scope_digest);
+    let subject = build_reader_subject(&loaded, &resolved.cut_id, subject_scope);
     let available_operations = build_operation_capabilities(has_complete_bronze_history);
     let filterable_groups = extract_filterable_groups(&baseline.rows);
     let retractable_targets = if has_complete_bronze_history {
@@ -285,7 +343,8 @@ fn load_reader_carrier_context(
         baseline,
         baseline_match,
         segments,
-        coverage_claims,
+        unestablished_segment_ids,
+        coverage_manifest_valid,
         coverage_manifest_scope_digest,
         inventory,
         source_history,
@@ -347,13 +406,93 @@ fn collect_pinned_entries<'a>(
 fn parse_coverage_manifest_view(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
-) -> ReaderCoverageManifestView {
+) -> Option<ReaderCoverageManifestView> {
     parse_singleton_role_json::<ReaderCoverageManifestView>(
         bundle,
         files_by_path,
         BundleRoleV2::CoverageManifest,
     )
-    .unwrap_or_default()
+    .ok()
+}
+
+fn validate_reader_coverage_manifest(
+    view: Option<&ReaderCoverageManifestView>,
+    loaded: &LoadedInvestigationInputs,
+    cut_id: &str,
+) -> (
+    Vec<SegmentDescriptor>,
+    BTreeSet<String>,
+    bool,
+    Option<String>,
+) {
+    let Some(view) = view else {
+        return (Vec::new(), BTreeSet::new(), true, None);
+    };
+    if let Some(ns) = &view.namespace
+        && ns != &loaded.cut_manifest.namespace
+    {
+        return (Vec::new(), BTreeSet::new(), false, None);
+    }
+    if let Some(cd) = &view.cut_digest
+        && cd != cut_id
+    {
+        return (Vec::new(), BTreeSet::new(), false, None);
+    }
+    let mut scope_override = None;
+    if let Some(subj) = &view.subject {
+        let matches = subj
+            .namespace
+            .as_deref()
+            .is_none_or(|v| v == loaded.cut_manifest.namespace)
+            && subj
+                .native_cut_digest
+                .as_deref()
+                .is_none_or(|v| v == cut_id)
+            && subj
+                .catalog_digest
+                .as_deref()
+                .is_none_or(|v| v == loaded.base_catalog_digest)
+            && subj
+                .numeric_profile_id
+                .as_deref()
+                .is_none_or(|v| v == loaded.numeric_profile.id())
+            && subj
+                .numeric_profile_digest
+                .as_deref()
+                .is_none_or(|v| v == loaded.numeric_profile_digest)
+            && subj
+                .execution_profile
+                .as_deref()
+                .is_none_or(|v| v == DEFAULT_EXECUTION_PROFILE)
+            && subj
+                .resolver_version
+                .as_deref()
+                .is_none_or(|v| v == loaded.resolver_version);
+        if !matches {
+            return (Vec::new(), BTreeSet::new(), false, None);
+        }
+        scope_override.clone_from(&subj.scope_digest);
+    }
+
+    let mut unestablished = BTreeSet::new();
+    if !view.coverage_claims.is_empty() {
+        let mut established_segments = BTreeSet::new();
+        for claim in &view.coverage_claims {
+            if matches!(
+                claim.establishment_kind,
+                EstablishmentKind::Reconstructed | EstablishmentKind::Attested
+            ) {
+                established_segments.insert(claim.segment_id.clone());
+            }
+        }
+        for seg in &view.segments {
+            if !established_segments.contains(&seg.segment_id) {
+                unestablished.insert(seg.segment_id.clone());
+            }
+        }
+    }
+
+    (view.segments.clone(), unestablished, true, scope_override)
 }
 
 fn parse_optional_source_history(
@@ -612,6 +751,9 @@ fn evaluate_baseline_action(
         is_counterfactual: false,
         hypothetical_label: None,
         request_footprint_digest: Some(footprint_digest),
+        derived_question_digest: None,
+        covering_segment_ids: Vec::new(),
+        is_preview: false,
         carrier_artifact_digest: ctx.artifact_digest.clone(),
         bundle_kind: ctx.bundle_kind,
         offline_complete: ctx.offline_complete,
@@ -1069,6 +1211,9 @@ fn evaluate_filter_action(
         is_counterfactual: true,
         hypothetical_label: Some(hypothetical_label),
         request_footprint_digest: Some(filter_fp),
+        derived_question_digest: None,
+        covering_segment_ids: Vec::new(),
+        is_preview: false,
         carrier_artifact_digest: ctx.artifact_digest.clone(),
         bundle_kind: ctx.bundle_kind,
         offline_complete: ctx.offline_complete,
@@ -1304,6 +1449,9 @@ fn execute_retracted_branch(
         is_counterfactual: true,
         hypothetical_label: Some(hypothetical_label),
         request_footprint_digest: Some(request_fp),
+        derived_question_digest: None,
+        covering_segment_ids: Vec::new(),
+        is_preview: false,
         carrier_artifact_digest: ctx.artifact_digest.clone(),
         bundle_kind: ctx.bundle_kind,
         offline_complete: ctx.offline_complete,
@@ -1436,24 +1584,128 @@ fn collect_scan_refs<'a>(node: &'a QueryNode, out: &mut Vec<&'a RelationRef>) {
     }
 }
 
+struct QuestionEvalInput<'a> {
+    sql: &'a str,
+    parameters: &'a BTreeMap<String, LiteralValue>,
+    preview: bool,
+    fact_selector: &'a [String],
+}
+
+fn compute_derived_question_digest(
+    ctx: &ReaderCarrierContext,
+    input: &QuestionEvalInput<'_>,
+    query_ir_digest: Option<&str>,
+    footprint_digest: Option<&str>,
+) -> Option<String> {
+    let fact_selector_digest = if input.fact_selector.is_empty() {
+        None
+    } else {
+        domain_digest_hex(
+            FACT_SELECTOR_REF_DOMAIN,
+            &json!({ "factIds": input.fact_selector }),
+        )
+        .ok()
+    };
+    let params_val = serde_json::to_value(input.parameters).ok()?;
+    let subject_val = serde_json::to_value(&ctx.subject).ok()?;
+    domain_digest_hex(
+        OFFLINE_QUESTION_DOMAIN,
+        &json!({
+            "parentArtifactDigest": ctx.artifact_digest,
+            "cutId": ctx.resolved.cut_id,
+            "subject": subject_val,
+            "sql": input.sql,
+            "parameters": params_val,
+            "preview": input.preview,
+            "factSelectorDigest": fact_selector_digest,
+            "queryIrDigest": query_ir_digest,
+            "requestFootprintDigest": footprint_digest,
+        }),
+    )
+    .ok()
+}
+
 fn refuse_question(
     ctx: &ReaderCarrierContext,
+    input: &QuestionEvalInput<'_>,
     status: ReaderCoverageStatus,
     reason: &str,
+    query_ir_digest: Option<String>,
     footprint_digest: Option<String>,
 ) -> Box<EvaluateReaderOperationResult> {
-    Box::new(build_refusal_result(
+    let derived_digest = compute_derived_question_digest(
+        ctx,
+        input,
+        query_ir_digest.as_deref(),
+        footprint_digest.as_deref(),
+    );
+    let mut res = build_refusal_result(
         ctx,
         "askQuestion",
         ASK_QUESTION_OPERATION_LABEL,
         status,
         reason,
         footprint_digest,
-    ))
+    );
+    res.query_ir_digest = query_ir_digest;
+    res.derived_question_digest = derived_digest;
+    res.is_preview = input.preview;
+    Box::new(res)
+}
+
+fn check_fact_selector_authorization(
+    ctx: &ReaderCarrierContext,
+    input: &QuestionEvalInput<'_>,
+) -> Result<(), Box<EvaluateReaderOperationResult>> {
+    if input.fact_selector.is_empty() {
+        return Ok(());
+    }
+    if input.fact_selector.len() > MAX_FACT_SELECTOR_IDS {
+        return Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_FACT_SELECTOR_UNAUTHORIZED,
+            None,
+            None,
+        ));
+    }
+    if !ctx.has_complete_bronze_history {
+        return Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::RequiresEvidence,
+            SAFE_MSG_QUESTION_HISTORY_REQUIRED,
+            None,
+            None,
+        ));
+    }
+    let authorized_facts: BTreeSet<&str> = ctx
+        .resolved
+        .rows
+        .iter()
+        .map(|r| r.fact_id.as_str())
+        .collect();
+    let all_authorized = input
+        .fact_selector
+        .iter()
+        .all(|fid| !fid.trim().is_empty() && authorized_facts.contains(fid.as_str()));
+    if !all_authorized {
+        return Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_FACT_SELECTOR_UNAUTHORIZED,
+            None,
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn check_question_relation_and_layer(
     ctx: &ReaderCarrierContext,
+    input: &QuestionEvalInput<'_>,
     new_ir: &QueryIr,
 ) -> Result<(), Box<EvaluateReaderOperationResult>> {
     let mut scans = Vec::new();
@@ -1461,16 +1713,20 @@ fn check_question_relation_and_layer(
     let Some(scan_ref) = (scans.len() == 1).then(|| scans.first().copied()).flatten() else {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
             SAFE_MSG_QUESTION_UNSUPPORTED,
+            None,
             None,
         ));
     };
     if scan_ref.name != ctx.relation || !ctx.loaded.relation_catalog.contains_key(&scan_ref.name) {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
             SAFE_MSG_QUESTION_UNAUTHORIZED,
+            None,
             None,
         ));
     }
@@ -1486,124 +1742,182 @@ fn check_question_relation_and_layer(
                 SAFE_MSG_QUESTION_HISTORY_REQUIRED,
             )
         };
-        return Err(refuse_question(ctx, status, msg, None));
+        return Err(refuse_question(ctx, input, status, msg, None, None));
     }
     if scan_ref.layer != Layer::Silver {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::RequiresEvidence,
             SAFE_MSG_QUESTION_COVERAGE_MISSING,
+            None,
             None,
         ));
     }
     Ok(())
 }
 
-fn silver_segment_discharges_demand(
-    ctx: &ReaderCarrierContext,
-    seg: &SegmentDescriptor,
-    scan_demand: &ScanDemand,
-) -> bool {
-    if seg.layer != Layer::Silver || seg.relation != ctx.relation {
-        return false;
+fn exec_value_to_canonical(val: &Value) -> Result<CanonicalValue, WasmAdapterError> {
+    match val {
+        Value::Null => Ok(CanonicalValue::Null),
+        Value::Bool(b) => Ok(CanonicalValue::Bool(*b)),
+        Value::String(s) => Ok(CanonicalValue::String(s.clone())),
+        Value::ExactInt(i) => ExactInt::parse(&i.to_canonical_string())
+            .map(CanonicalValue::ExactInt)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::ExecutionError, e.to_string())),
+        Value::ExactRational(r) => {
+            ExactRational::from_decimal_strings(&r.num_string(), &r.den_string())
+                .map(CanonicalValue::ExactRational)
+                .map_err(|e| WasmAdapterError::new(WasmErrorCode::ExecutionError, e.to_string()))
+        }
+        Value::Binary64Finite(f) => {
+            let normalized = if *f == 0.0 { 0.0 } else { *f };
+            Ok(CanonicalValue::Binary64Finite(normalized))
+        }
     }
-    if !matches!(
-        seg.completeness_kind,
-        CompletenessKind::CompleteRange
-            | CompletenessKind::CompleteRelation
-            | CompletenessKind::CompleteKeySet
-            | CompletenessKind::EmptyCompleteRange
-    ) {
-        return false;
-    }
-    if !matches!(seg.content_ref, ContentRef::Local { .. }) {
-        return false;
-    }
-    let fields_covered = scan_demand.fields.iter().all(|demanded| {
-        seg.fields.iter().any(|provided| {
-            provided.field_id == demanded.field_id
-                && provided.semantic_type == demanded.semantic_type
-        })
-    });
-    if !fields_covered {
-        return false;
-    }
-    let claim_established = ctx.coverage_claims.is_empty()
-        || ctx.coverage_claims.iter().any(|claim| {
-            claim.segment_id == seg.segment_id
-                && matches!(
-                    claim.establishment_kind,
-                    EstablishmentKind::Reconstructed | EstablishmentKind::Attested
-                )
-        });
-    if !claim_established {
-        return false;
-    }
-    matches!(
-        check_slice_discharge(
-            scan_demand,
-            &SliceSpec {
-                relation: seg.relation.clone(),
-                layer: seg.layer,
-                domain: seg.domain.clone(),
-                temporal_axis: seg.temporal_axis.clone(),
-            },
-            &ctx.loaded.relation_catalog,
-        ),
-        Ok(DischargeVerdict::Discharged)
-    )
 }
 
-fn admit_question_ir(
+fn silver_rows_to_canonical(
+    rows: &[Row],
+) -> Result<Vec<BTreeMap<String, CanonicalValue>>, WasmAdapterError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut map = BTreeMap::new();
+        for (k, v) in &row.fields {
+            map.insert(k.clone(), exec_value_to_canonical(v)?);
+        }
+        out.push(map);
+    }
+    Ok(out)
+}
+
+struct AdmittedQuestion {
+    ir: QueryIr,
+    ir_digest: String,
+    footprint_digest: String,
+    derived_question_digest: Option<String>,
+    covering_segment_ids: Vec<String>,
+}
+
+struct ParsedQuestionPlan {
+    ir: QueryIr,
+    ir_digest: String,
+    footprint_digest: String,
+}
+
+fn parse_and_footprint_question(
     ctx: &ReaderCarrierContext,
-    sql: &str,
-) -> Result<(QueryIr, String, String), Box<EvaluateReaderOperationResult>> {
-    if sql.len() > MAX_SQL_BYTES {
+    input: &QuestionEvalInput<'_>,
+) -> Result<ParsedQuestionPlan, Box<EvaluateReaderOperationResult>> {
+    check_fact_selector_authorization(ctx, input)?;
+
+    if !ctx.coverage_manifest_valid {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
-            SAFE_MSG_QUESTION_UNSUPPORTED,
+            SAFE_MSG_QUESTION_COVERAGE_CONFLICT,
+            None,
             None,
         ));
     }
-    let Ok(new_ir) = parse_sql_to_ir_with_profile(
-        sql,
+
+    if input.sql.len() > MAX_SQL_BYTES || input.parameters.len() > MAX_QUESTION_PARAMS {
+        return Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_QUESTION_UNSUPPORTED,
+            None,
+            None,
+        ));
+    }
+    let Ok(new_ir) = parse_sql_to_ir_with_params(
+        input.sql,
+        input.parameters,
         ctx.loaded.numeric_profile.id(),
         DEFAULT_EXECUTION_PROFILE,
     ) else {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
             SAFE_MSG_QUESTION_UNSUPPORTED,
             None,
+            None,
         ));
     };
-    check_question_relation_and_layer(ctx, &new_ir)?;
+    check_question_relation_and_layer(ctx, input, &new_ir)?;
 
     if typecheck_query_ir(&new_ir, &ctx.loaded.relation_catalog).is_err() {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
             SAFE_MSG_QUESTION_SCHEMA_MISMATCH,
             None,
+            None,
         ));
     }
-    let Ok(new_ir_digest) = query_ir_digest_hex(&new_ir) else {
+    let Ok(ir_digest) = query_ir_digest_hex(&new_ir) else {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
             SAFE_MSG_QUESTION_UNSUPPORTED,
             None,
-        ));
-    };
-    let Ok(footprint_digest) = derive_value_footprint_digest(ctx, &new_ir) else {
-        return Err(refuse_question(
-            ctx,
-            ReaderCoverageStatus::Rejected,
-            SAFE_MSG_QUESTION_UNSUPPORTED,
             None,
         ));
     };
+    let Ok(base_footprint_digest) = derive_value_footprint_digest(ctx, &new_ir) else {
+        return Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_QUESTION_UNSUPPORTED,
+            Some(ir_digest),
+            None,
+        ));
+    };
+    let footprint_digest = if input.preview {
+        let Ok(preview_fp) = domain_digest_hex(
+            PREVIEW_FOOTPRINT_DOMAIN,
+            &json!({
+                "baseFootprintDigest": base_footprint_digest,
+                "preview": true,
+            }),
+        ) else {
+            return Err(refuse_question(
+                ctx,
+                input,
+                ReaderCoverageStatus::Rejected,
+                SAFE_MSG_QUESTION_UNSUPPORTED,
+                Some(ir_digest),
+                None,
+            ));
+        };
+        preview_fp
+    } else {
+        base_footprint_digest
+    };
+
+    Ok(ParsedQuestionPlan {
+        ir: new_ir,
+        ir_digest,
+        footprint_digest,
+    })
+}
+
+fn admit_question_ir(
+    ctx: &ReaderCarrierContext,
+    input: &QuestionEvalInput<'_>,
+    resolved_canonical_rows: &[BTreeMap<String, CanonicalValue>],
+) -> Result<AdmittedQuestion, Box<EvaluateReaderOperationResult>> {
+    let ParsedQuestionPlan {
+        ir: new_ir,
+        ir_digest: new_ir_digest,
+        footprint_digest,
+    } = parse_and_footprint_question(ctx, input)?;
 
     let fp_req = FootprintRequest::query(
         &ctx.subject,
@@ -1618,38 +1932,86 @@ fn admit_question_ir(
     let Ok(demand_norm) = solve_query_demand(&new_ir, &fp_req, &DomainBudget::DEFAULT) else {
         return Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::Rejected,
             SAFE_MSG_QUESTION_UNSUPPORTED,
+            Some(new_ir_digest),
             Some(footprint_digest),
         ));
     };
 
-    let discharged = ctx
-        .segments
-        .iter()
-        .any(|seg| silver_segment_discharges_demand(ctx, seg, &demand_norm.scan_demand));
-    if !discharged {
-        return Err(refuse_question(
+    let partition_budget = PartitionBudget {
+        max_endpoints_per_axis: DEFAULT_MAX_ENDPOINTS_PER_AXIS,
+        max_partition_cells: DEFAULT_MAX_PARTITION_CELLS,
+        max_steps: DEFAULT_MAX_PROOF_STEPS,
+    };
+    let discharge = discharge_demand_over_segments(
+        &demand_norm.scan_demand,
+        &ctx.segments,
+        &ctx.unestablished_segment_ids,
+        resolved_canonical_rows,
+        &ctx.loaded.relation_catalog,
+        partition_budget,
+    );
+
+    let derived_question_digest =
+        compute_derived_question_digest(ctx, input, Some(&new_ir_digest), Some(&footprint_digest));
+
+    if input.preview {
+        if matches!(discharge, MultiSegmentDischarge::Rejected { .. }) {
+            return Err(refuse_question(
+                ctx,
+                input,
+                ReaderCoverageStatus::Rejected,
+                SAFE_MSG_QUESTION_COVERAGE_CONFLICT,
+                Some(new_ir_digest),
+                Some(footprint_digest),
+            ));
+        }
+        return Ok(AdmittedQuestion {
+            ir: new_ir,
+            ir_digest: new_ir_digest,
+            footprint_digest,
+            derived_question_digest,
+            covering_segment_ids: Vec::new(),
+        });
+    }
+
+    match discharge {
+        MultiSegmentDischarge::Discharged {
+            covering_segment_ids,
+        } => Ok(AdmittedQuestion {
+            ir: new_ir,
+            ir_digest: new_ir_digest,
+            footprint_digest,
+            derived_question_digest,
+            covering_segment_ids,
+        }),
+        MultiSegmentDischarge::RequiresEvidence { .. } => Err(refuse_question(
             ctx,
+            input,
             ReaderCoverageStatus::RequiresEvidence,
             SAFE_MSG_QUESTION_COVERAGE_MISSING,
+            Some(new_ir_digest),
             Some(footprint_digest),
-        ));
+        )),
+        MultiSegmentDischarge::Rejected { .. } => Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_QUESTION_COVERAGE_CONFLICT,
+            Some(new_ir_digest),
+            Some(footprint_digest),
+        )),
     }
-    Ok((new_ir, new_ir_digest, footprint_digest))
 }
 
 fn evaluate_question_action(
     ctx: &ReaderCarrierContext,
-    sql: &str,
+    input: &QuestionEvalInput<'_>,
     limits: &WasmLimits,
     cancel: &CancelSignal<'_>,
 ) -> Result<EvaluateReaderOperationResult, WasmAdapterError> {
-    let (new_ir, new_ir_digest, footprint_digest) = match admit_question_ir(ctx, sql) {
-        Ok(admitted) => admitted,
-        Err(refusal) => return Ok(*refusal),
-    };
-
     cancel.check()?;
     let exec_ctx = cancel.to_exec_context([ctx.relation.clone()]);
     let mut decode_tracker = ExactTracker::new(limits.exact_budget);
@@ -1666,9 +2028,16 @@ fn evaluate_question_action(
         BranchExecError::Exec(exec_err) => WasmAdapterError::from_exec(exec_err),
         other => WasmAdapterError::new(WasmErrorCode::ExecutionError, other.to_string()),
     })?;
+    let resolved_canonical_rows = silver_rows_to_canonical(&silver_rows)?;
 
+    let admitted = match admit_question_ir(ctx, input, &resolved_canonical_rows) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return Ok(*refusal),
+    };
+
+    cancel.check()?;
     let admitted_plan = AdmittedPlan {
-        query_ir_digest: new_ir_digest.clone(),
+        query_ir_digest: admitted.ir_digest.clone(),
         cut_digest: ctx.resolved.cut_id.clone(),
         catalog_digest: ctx.loaded.base_catalog_digest.clone(),
         obligations: Vec::new(),
@@ -1677,7 +2046,7 @@ fn evaluate_question_action(
         BranchCutProvider::for_baseline(&ctx.resolved.cut_id, &ctx.relation, silver_rows);
     let output_rows = execute_with_budget(
         &admitted_plan,
-        &new_ir,
+        &admitted.ir,
         &provider,
         &exec_ctx,
         limits.exact_budget,
@@ -1694,29 +2063,47 @@ fn evaluate_question_action(
         .into_iter()
         .collect();
 
+    let (cov_status, cov_summary, safe_reason, scenario_status) = if input.preview {
+        (
+            ReaderCoverageStatus::RequiresEvidence,
+            SAFE_MSG_QUESTION_PREVIEW_ONLY.to_owned(),
+            Some(SAFE_MSG_QUESTION_PREVIEW_ONLY.to_owned()),
+            "preview-released-rows-only".to_owned(),
+        )
+    } else {
+        (
+            ReaderCoverageStatus::Established,
+            "New SQL question admitted · covered by embedded inputs".to_owned(),
+            None,
+            "ad-hoc-question".to_owned(),
+        )
+    };
+
     Ok(EvaluateReaderOperationResult {
         operation_kind: "askQuestion".to_owned(),
         operation_label: ASK_QUESTION_OPERATION_LABEL.to_owned(),
         is_counterfactual: false,
         hypothetical_label: None,
-        request_footprint_digest: Some(footprint_digest),
+        request_footprint_digest: Some(admitted.footprint_digest),
+        derived_question_digest: admitted.derived_question_digest,
+        covering_segment_ids: admitted.covering_segment_ids,
+        is_preview: input.preview,
         carrier_artifact_digest: ctx.artifact_digest.clone(),
         bundle_kind: ctx.bundle_kind,
         offline_complete: ctx.offline_complete,
         cut_id: ctx.resolved.cut_id.clone(),
         relation: ctx.relation.clone(),
-        query_ir_digest: Some(new_ir_digest),
+        query_ir_digest: Some(admitted.ir_digest),
         numeric_profile_id: ctx.loaded.numeric_profile.id().to_owned(),
         numeric_profile_digest: ctx.loaded.numeric_profile_digest.clone(),
         execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
         transport_integrity: "Verified .ken v2 carrier (offline complete)".to_owned(),
-        evidence_coverage_status: ReaderCoverageStatus::Established,
-        evidence_coverage_summary: "New SQL question admitted · covered by embedded inputs"
-            .to_owned(),
-        safe_reason: None,
+        evidence_coverage_status: cov_status,
+        evidence_coverage_summary: cov_summary,
+        safe_reason,
         replay_match: ReplayMatchStatus::NotProvided,
         source_authentication: "offline-local-only".to_owned(),
-        scenario_status: "ad-hoc-question".to_owned(),
+        scenario_status,
         available_operations: ctx.available_operations.clone(),
         filterable_groups: ctx.filterable_groups.clone(),
         retractable_targets: ctx.retractable_targets.clone(),
@@ -1749,6 +2136,9 @@ fn build_refusal_result(
         is_counterfactual: false,
         hypothetical_label: None,
         request_footprint_digest,
+        derived_question_digest: None,
+        covering_segment_ids: Vec::new(),
+        is_preview: false,
         carrier_artifact_digest: ctx.artifact_digest.clone(),
         bundle_kind: ctx.bundle_kind,
         offline_complete: ctx.offline_complete,

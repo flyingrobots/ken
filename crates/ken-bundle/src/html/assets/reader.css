@@ -176,7 +176,8 @@ body {
 .ken-badge[data-ken-status="running"],
 .ken-badge[data-ken-status="requires-evidence"],
 .ken-badge[data-ken-status="hypothetical"],
-.ken-badge[data-ken-status="ad-hoc"] {
+.ken-badge[data-ken-status="ad-hoc"],
+.ken-badge[data-ken-status="preview"] {
   background: var(--warning-bg);
   color: var(--warning);
   border-color: var(--warning-border);
@@ -257,6 +258,57 @@ body {
 .ken-input:focus-visible {
   outline: 3px solid var(--ring);
   outline-offset: 2px;
+}
+
+.ken-params-label {
+  margin-top: 0.65rem;
+}
+
+.ken-checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.6rem;
+  font-size: 0.9rem;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.ken-history-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.ken-history-list li {
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--background);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.ken-history-list li[data-ken-cov-status="established"] {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.ken-history-list li[data-ken-cov-status="requiresEvidence"],
+.ken-history-list li[data-ken-is-preview="true"] {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.ken-history-list li[data-ken-cov-status="rejected"] {
+  border-color: var(--destructive-border);
+  background: var(--destructive-bg);
+  color: var(--destructive);
 }
 
 .ken-cov-list,

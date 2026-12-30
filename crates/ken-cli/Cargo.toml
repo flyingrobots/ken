@@ -28,6 +28,7 @@ ken-delta = { path = "../ken-delta" }
 ken-exec = { path = "../ken-exec" }
 ken-history = { path = "../ken-history" }
 ken-numeric = { path = "../ken-numeric" }
+ken-wasm-core = { path = "../ken-wasm-core" }
 ken-workbench = { path = "../ken-workbench" }
 parley-vous-core = "0.4.0"
 serde = { version = "1.0", features = ["derive"] }

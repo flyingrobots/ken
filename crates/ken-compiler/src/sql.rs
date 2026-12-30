@@ -88,6 +88,24 @@ pub enum SqlError {
         /// Description of the unsupported construct.
         feature: String,
     },
+    /// Named SQL parameter `$name` was referenced without a supplied typed value.
+    #[error("unbound SQL parameter ${name} at byte offset {offset}")]
+    UnboundParameter {
+        /// Missing parameter identifier (without leading `$`).
+        name: String,
+        /// Byte offset of `$name` in the SQL string.
+        offset: usize,
+    },
+    /// Bound SQL parameter `$name` had an incompatible literal type for its syntactic position.
+    #[error("parameter ${name} at byte offset {offset} expects {expected}")]
+    InvalidParameterType {
+        /// Offending parameter identifier (without leading `$`).
+        name: String,
+        /// Expected literal kind for the SQL clause.
+        expected: &'static str,
+        /// Byte offset of `$name` in the SQL string.
+        offset: usize,
+    },
     /// Lowered IR failed `data-query-ir/v1` validation.
     #[error(transparent)]
     Ir(#[from] IrError),
@@ -115,16 +133,37 @@ pub fn parse_sql_to_ir_with_profile(
     numeric_profile: &str,
     execution_profile: &str,
 ) -> Result<QueryIr, SqlError> {
+    parse_sql_to_ir_with_params(sql, &BTreeMap::new(), numeric_profile, execution_profile)
+}
+
+/// Parses a SQL query with explicit typed named parameters (`$name`) into a validated
+/// [`QueryIr`] (`data-query-ir/v1`) with explicit profile identifiers (`Z01`, `EF02`).
+///
+/// Every `$name` placeholder in `sql` is resolved against `parameters` and lowered into
+/// the exact typed [`LiteralValue`] expression while also recording `parameters` in sorted
+/// canonical key order on [`QueryIr::parameters`]. Unbound placeholders and invalid
+/// parameter types fail closed.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] on lexical, syntax, unbound/mismatched parameter, unsupported
+/// feature, or IR validation errors.
+pub fn parse_sql_to_ir_with_params(
+    sql: &str,
+    parameters: &BTreeMap<String, LiteralValue>,
+    numeric_profile: &str,
+    execution_profile: &str,
+) -> Result<QueryIr, SqlError> {
     if sql.trim().is_empty() {
         return Err(SqlError::EmptyInput);
     }
     let tokens = tokenize(sql)?;
-    let mut parser = Parser::new(&tokens);
+    let mut parser = Parser::new(&tokens, parameters);
     let root = parser.parse_query()?;
     let ir = QueryIr {
         version: DATA_QUERY_IR_VERSION.to_owned(),
         root,
-        parameters: BTreeMap::new(),
+        parameters: parameters.clone(),
         numeric_profile: numeric_profile.to_owned(),
         execution_profile: execution_profile.to_owned(),
     };
@@ -136,6 +175,7 @@ pub fn parse_sql_to_ir_with_profile(
 enum TokenKind {
     Ident(String),
     QuotedIdent(String),
+    Param(String),
     StringLit(String),
     IntLit(String),
     FloatLit(String),
@@ -158,6 +198,7 @@ impl TokenKind {
     fn describe(&self) -> String {
         match self {
             Self::Ident(s) | Self::QuotedIdent(s) => format!("{s:?}"),
+            Self::Param(s) => format!("${s}"),
             Self::StringLit(s) => format!("'{s}'"),
             Self::IntLit(s) | Self::FloatLit(s) => s.clone(),
             Self::LParen => "'('".to_owned(),
@@ -253,6 +294,10 @@ fn read_next_token(
             let (s, next) = read_ident(input, pos);
             Ok((TokenKind::Ident(s), next))
         }
+        b'$' if matches!(bytes.get(one), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')) => {
+            let (s, next) = read_ident(input, one);
+            Ok((TokenKind::Param(s), next))
+        }
         _ => {
             let ch = input[pos..].chars().next().unwrap_or('?');
             Err(SqlError::UnexpectedChar { ch, offset: pos })
@@ -342,12 +387,26 @@ enum SelectItem {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    parameters: &'a BTreeMap<String, LiteralValue>,
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
-    const fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+    const fn new(tokens: &'a [Token], parameters: &'a BTreeMap<String, LiteralValue>) -> Self {
+        Self {
+            tokens,
+            parameters,
+            pos: 0,
+        }
+    }
+
+    fn resolve_param(&self, name: &str, offset: usize) -> Result<&'a LiteralValue, SqlError> {
+        self.parameters
+            .get(name)
+            .ok_or_else(|| SqlError::UnboundParameter {
+                name: name.to_owned(),
+                offset,
+            })
     }
 
     fn peek(&self) -> Option<&'a Token> {
@@ -648,6 +707,24 @@ impl<'a> Parser<'a> {
                 text: s.clone(),
                 offset: tok.offset,
             }),
+            TokenKind::Param(name) => {
+                let lit = self.resolve_param(name, tok.offset)?;
+                match lit {
+                    LiteralValue::ExactInt(s) => {
+                        s.parse::<u64>()
+                            .map_err(|_| SqlError::InvalidParameterType {
+                                name: name.clone(),
+                                expected: "non-negative integer for LIMIT",
+                                offset: tok.offset,
+                            })
+                    }
+                    _ => Err(SqlError::InvalidParameterType {
+                        name: name.clone(),
+                        expected: "non-negative integer for LIMIT",
+                        offset: tok.offset,
+                    }),
+                }
+            }
             other => Err(SqlError::UnexpectedToken {
                 expected: "non-negative integer for LIMIT".to_owned(),
                 found: other.describe(),
@@ -778,6 +855,17 @@ impl<'a> Parser<'a> {
         };
         match &tok.kind {
             TokenKind::StringLit(s) => Ok(s.clone()),
+            TokenKind::Param(name) => {
+                let lit = self.resolve_param(name, tok.offset)?;
+                match lit {
+                    LiteralValue::String(s) => Ok(s.clone()),
+                    _ => Err(SqlError::InvalidParameterType {
+                        name: name.clone(),
+                        expected,
+                        offset: tok.offset,
+                    }),
+                }
+            }
             other => Err(SqlError::UnexpectedToken {
                 expected: expected.to_owned(),
                 found: other.describe(),
@@ -805,6 +893,10 @@ impl<'a> Parser<'a> {
 
         self.pos = self.pos.saturating_add(1);
         match tok.kind {
+            TokenKind::Param(name) => {
+                let lit = self.resolve_param(&name, tok.offset)?;
+                Ok(Expr::Literal { value: lit.clone() })
+            }
             TokenKind::StringLit(s) => Ok(Expr::Literal {
                 value: LiteralValue::String(s),
             }),
