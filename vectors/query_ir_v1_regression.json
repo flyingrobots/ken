@@ -1,0 +1,104 @@
+{
+  "version": "data-query-ir/v1",
+  "numericProfile": "bunny.exact/v1",
+  "executionProfile": "ken.exec/v1",
+  "parameters": {
+    "min_cents": {
+      "kind": "exact_int",
+      "value": "100"
+    }
+  },
+  "root": {
+    "op": "limit",
+    "count": 10,
+    "input": {
+      "op": "sort",
+      "keys": [
+        {
+          "expr": {
+            "op": "field",
+            "field_id": "total_cents",
+            "semantic_type": "exact_int"
+          },
+          "direction": "desc",
+          "nulls": "last"
+        }
+      ],
+      "input": {
+        "op": "project",
+        "fields": [
+          {
+            "alias": "buyer",
+            "expr": {
+              "op": "field",
+              "field_id": "buyer",
+              "semantic_type": "string"
+            },
+            "semanticType": "string"
+          },
+          {
+            "alias": "total_cents",
+            "expr": {
+              "op": "aggregate_ref",
+              "alias": "total_cents",
+              "agg": "SUM",
+              "semantic_type": "exact_int"
+            },
+            "semanticType": "exact_int"
+          }
+        ],
+        "input": {
+          "op": "group",
+          "keys": [
+            {
+              "alias": "buyer",
+              "expr": {
+                "op": "field",
+                "field_id": "buyer",
+                "semantic_type": "string"
+              }
+            }
+          ],
+          "measures": [
+            {
+              "alias": "total_cents",
+              "op": "SUM",
+              "expr": {
+                "op": "field",
+                "field_id": "cents",
+                "semantic_type": "exact_int"
+              },
+              "semanticType": "exact_int"
+            }
+          ],
+          "input": {
+            "op": "filter",
+            "predicate": {
+              "op": "compare",
+              "cmp": "gte",
+              "left": {
+                "op": "field",
+                "field_id": "cents",
+                "semantic_type": "exact_int"
+              },
+              "right": {
+                "op": "literal",
+                "value": {
+                  "kind": "exact_int",
+                  "value": "100"
+                }
+              }
+            },
+            "input": {
+              "op": "scan",
+              "relation": {
+                "layer": "silver",
+                "name": "Order"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

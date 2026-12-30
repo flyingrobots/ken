@@ -65,9 +65,11 @@
 
 pub mod authority;
 pub mod classifier;
+pub mod history;
 pub mod inventory;
 mod linkage;
 pub mod policy;
+pub mod residual_classes;
 pub mod unit_resolution;
 
 pub use authority::{
@@ -81,6 +83,16 @@ pub use classifier::{
     DisclosureDecision, DisclosurePreStagingOutcome, DisclosureReason, HiddenJoinDependency,
     PriorReleaseSummary, SurfaceAttachment, evaluate_disclosure_before_staging,
 };
+pub use history::{
+    AudienceRecord, DOMAIN_HEAD_DOMAIN, DomainHeadBinding, DomainWatermark, EXPOSURE_RECORD_DOMAIN,
+    ExposureKind, ExternalImportApproval, ExternalImportScope, HISTORY_SNAPSHOT_DOMAIN,
+    HistoryError, HistoryQueryRequest, HistoryResolutionOutcome, HistoryResolutionReason,
+    HistoryWatermarkCheck, LedgerPartition, OVERLAP_INDEX_DOMAIN, OverlapEdge, OverlapIndex,
+    OverlapIndexSpec, PartitionRestoreState, PriorExposureRecord, ProtectedHistoryLedger,
+    ProtectedHistorySnapshot, ProtectedSnapshotDescriptor, RedactedDomainMatrix, RedactedDomainRow,
+    SeparationEvidence, SnapshotFreshness, StalenessReason, WitnessAvailability,
+    resolve_history_snapshot,
+};
 pub use inventory::{
     AssociationKind, AssociationRecord, DISCLOSURE_INVENTORY_DOMAIN, DISCLOSURE_INVENTORY_VERSION,
     DependencyChannel, DependencyEdge, DependencyGraphSnapshot, DisclosureInventory,
@@ -92,6 +104,11 @@ pub use policy::{
     GrantEffect, IntervalStatus, PolicyError, RELEASE_POLICY_DOMAIN, RELEASE_POLICY_VERSION,
     RELEASE_SUBJECT_DOMAIN, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
     RestrictedAggregateRules, parse_release_policy_bytes, parse_release_policy_json,
+};
+pub use residual_classes::{
+    KnownUnitDisclosure, ModeledCell, ModeledCellRole, RESIDUAL_PARTITION_DOMAIN,
+    ResidualClassError, ResidualClassOutcome, ResidualClassReason, ResidualClassReport,
+    ResidualClassRequest, ResidualClassSummary, evaluate_residual_classes,
 };
 pub use unit_resolution::{
     CONTRIBUTION_MAP_DOMAIN, CellResolutionRequest, CheckedCellContributions, ContributionRecord,
