@@ -337,6 +337,8 @@ async function snapshotDomState(cdp) {
     const staticEl = document.getElementById("ken-static-summary");
     const staticTextEl = document.getElementById("ken-static-summary-text");
     const noscriptEl = document.getElementById("ken-noscript-notice");
+    const hypotheticalBanner = document.getElementById("ken-hypothetical-banner");
+    const deltaTexts = Array.from(document.querySelectorAll("#ken-delta-list li")).map((li) => li.textContent.trim());
     const tableCells = Array.from(document.querySelectorAll("#ken-results-tbody td")).map((td) => td.textContent.trim());
     const status = badge ? badge.getAttribute("data-ken-status") : document.documentElement.getAttribute("data-ken-status") || "unknown";
     const badgeStyle = badge ? getComputedStyle(badge) : null;
@@ -348,6 +350,13 @@ async function snapshotDomState(cdp) {
     const shellMeta = document.querySelector('meta[name="ken-shell-version"]');
     return {
       status: status || "unknown",
+      documentTitle: document.title || "",
+      isCounterfactual: Boolean(res && res.isCounterfactual),
+      hypotheticalBannerVisible: Boolean(
+        hypotheticalBanner && hypotheticalBanner.getAttribute("data-ken-visible") === "true"
+      ),
+      hypotheticalBannerText: hypotheticalBanner ? hypotheticalBanner.textContent.trim() : "",
+      deltaTexts,
       badgeText: badge ? badge.textContent.trim() : "",
       badgeIsGreen: status === "verified" && Boolean(badgeStyle && badgeStyle.backgroundColor !== "rgba(0, 0, 0, 0)"),
       staticSummaryVisible: Boolean(staticRect && staticRect.width > 0 && staticRect.height > 0),
@@ -397,6 +406,11 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
       await waitForCondition(
         cdp,
         `window.__kenReader && (window.__kenReader.status === "verified" || window.__kenReader.status === "replayed" || window.__kenReader.status === "unavailable" || window.__kenReader.status === "mismatch")`
+      );
+    } else if (mode === "child-golden") {
+      await waitForCondition(
+        cdp,
+        `window.__kenReader && (window.__kenReader.status === "hypothetical" || window.__kenReader.status === "mismatch" || window.__kenReader.status === "unavailable" || window.__kenReader.status === "rejected" || window.__kenReader.status === "requires-evidence")`
       );
     } else if (mode === "blocked-wasm" || mode === "blocked-csp-wasm") {
       await waitForCondition(
@@ -455,6 +469,11 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
     return {
       mode,
       status: snap.status,
+      documentTitle: snap.documentTitle,
+      isCounterfactual: snap.isCounterfactual,
+      hypotheticalBannerVisible: snap.hypotheticalBannerVisible,
+      hypotheticalBannerText: snap.hypotheticalBannerText,
+      deltaTexts: snap.deltaTexts,
       badgeText: snap.badgeText,
       badgeIsGreen: snap.badgeIsGreen,
       staticSummaryVisible: snap.staticSummaryVisible,

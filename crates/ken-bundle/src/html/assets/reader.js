@@ -95,7 +95,10 @@
 
   function setHypotheticalPresentation(isCounterfactual, label, operationLabel) {
     if (isCounterfactual) {
-      document.title = "[HYPOTHETICAL] " + baseTitle + " — " + (operationLabel || "Counterfactual");
+      const prefix = "[HYPOTHETICAL]";
+      const titled =
+        baseTitle.indexOf(prefix) === 0 ? baseTitle : prefix + " " + baseTitle;
+      document.title = titled + " — " + (operationLabel || "Counterfactual");
       if (hypotheticalBannerEl) {
         hypotheticalBannerEl.setAttribute("data-ken-visible", "true");
         hypotheticalBannerEl.textContent =
@@ -476,6 +479,17 @@
     }
 
     if (res.isCounterfactual) {
+      if (res.replayMatch === "mismatch") {
+        lastResult = null;
+        setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
+        setStatus(
+          "mismatch",
+          "Replay mismatch detected",
+          "Recomputed canonical counterfactual result disagreed with embedded expected commitment.",
+          false
+        );
+        return;
+      }
       setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
       renderRecomputedRows(res.rows);
       renderDeltaList(res.deltaSummary);
