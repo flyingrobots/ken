@@ -32,6 +32,7 @@
 pub mod adapter;
 pub mod base64;
 pub mod carrier_replay;
+mod expected_result_json;
 pub mod inspect;
 pub mod profiles;
 pub mod protocol;
