@@ -40,7 +40,7 @@ pub struct JoinProviderScanRequest<'a> {
     pub authorized_relations: &'a BTreeSet<String>,
     /// Full-relation or key-scoped scan mode.
     pub mode: &'a JoinProviderScanMode,
-    /// Maximum rows allowed to be returned by this scan.
+    /// Maximum rows allowed to be visited and returned by this scan.
     pub max_rows: usize,
     /// Cooperative cancellation flag checked before and during scanning.
     pub cancelled: &'a AtomicBool,
@@ -189,6 +189,13 @@ impl JoinEvidenceProvider for CutBoundJoinProvider {
         for (idx, row) in rows.iter().enumerate() {
             if request.cancelled.load(Ordering::SeqCst) {
                 return Err(JoinProviderError::Cancelled);
+            }
+            if idx >= request.max_rows {
+                return Err(JoinProviderError::RowLimitExceeded {
+                    relation: request.subject.relation.clone(),
+                    observed: idx.saturating_add(1),
+                    max: request.max_rows,
+                });
             }
             let include = match request.mode {
                 JoinProviderScanMode::FullRelation => true,

@@ -22,7 +22,8 @@ use crate::admit::{
 use crate::containment::{SegmentRow, canonical_segment_rows_digest_hex};
 use crate::evidence::subject::validate_digest_hex;
 use crate::evidence::{
-    CompletenessKind, CoverageDecisionStatus, CoverageWitness, EvidenceSubject, PopulationDomain,
+    CompletenessKind, CoverageDecisionStatus, CoverageWitness, EvidenceSubject, ObservationKind,
+    PopulationDomain,
 };
 use crate::ir::Layer;
 use crate::ir_v2::{JOIN_EXECUTION_PROFILE_V2, JoinDirection, JoinSide, QueryIrV2};
@@ -51,6 +52,15 @@ use crate::trust::{
     WitnessVerificationOutcome, trust_snapshot_digest_hex, validate_trust_snapshot,
     verify_coverage_witness,
 };
+
+/// Canonical analytical observations required to produce, admit, and dispatch
+/// a checked `data-query-ir/v2` Silver equijoin (`RFC-11` §J04, `ADR-0001`).
+///
+/// Checked join evidence exposes filtered left row values and verified right-side
+/// key multiplicities, so callers must hold both [`ObservationKind::Values`] and
+/// [`ObservationKind::RowMultiplicity`].
+pub const REQUIRED_JOIN_OBSERVATIONS: [ObservationKind; 2] =
+    [ObservationKind::Values, ObservationKind::RowMultiplicity];
 
 /// Verified complete left-side input evidence presented to offline v2 join admission.
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +169,8 @@ pub struct CheckedJoinExecutionContext {
     population_scope: String,
     scope_digest: String,
     authorized_relations: BTreeSet<String>,
+    required_observations: BTreeSet<ObservationKind>,
+    permitted_observations: BTreeSet<ObservationKind>,
     left_predicates_digest: String,
     right_predicates_digest: String,
     key_domains: Vec<JoinKeyDomainBinding>,
@@ -237,6 +249,18 @@ impl CheckedJoinExecutionContext {
     #[must_use]
     pub const fn authorized_relations(&self) -> &BTreeSet<String> {
         &self.authorized_relations
+    }
+
+    /// Required observations enforced for this admitted join context.
+    #[must_use]
+    pub const fn required_observations(&self) -> &BTreeSet<ObservationKind> {
+        &self.required_observations
+    }
+
+    /// Permitted observations bound at admission.
+    #[must_use]
+    pub const fn permitted_observations(&self) -> &BTreeSet<ObservationKind> {
+        &self.permitted_observations
     }
 
     /// Canonical digest of left local filter predicates.
@@ -561,6 +585,21 @@ fn check_admission_authorization(
                 request.checked_authorization.audience
             ),
         });
+    }
+    for obs in REQUIRED_JOIN_OBSERVATIONS {
+        if !request
+            .checked_authorization
+            .permitted_observations
+            .contains(&obs)
+        {
+            rejections.push(JoinCoverageRejectionReason::AccessDenied {
+                reason: AccessDenialKind::ObservationNotPermitted,
+                detail: format!(
+                    "required join observation {obs:?} is not permitted for audience {:?}",
+                    request.checked_authorization.audience
+                ),
+            });
+        }
     }
     match request.checked_authorization.scope_binding() {
         Ok(b) => Some(b),
@@ -1541,6 +1580,8 @@ fn finalize_admitted(
         population_scope: request.checked_authorization.population_scope.clone(),
         scope_digest: prep.scope_binding.scope_digest().to_owned(),
         authorized_relations: request.checked_authorization.authorized_relations.clone(),
+        required_observations: REQUIRED_JOIN_OBSERVATIONS.into_iter().collect(),
+        permitted_observations: request.checked_authorization.permitted_observations.clone(),
         left_predicates_digest: prep.left_predicates_digest,
         right_predicates_digest: prep.right_predicates_digest,
         key_domains: prep.key_domains,
@@ -1695,6 +1736,19 @@ fn compute_admitted_digests(
     let decision_digest =
         domain_digest_hex(JOIN_DECISION_DOMAIN, &decision_payload).map_err(|e| e.to_string())?;
 
+    let mut required_observations: Vec<&str> = REQUIRED_JOIN_OBSERVATIONS
+        .iter()
+        .map(|o| o.as_wire_str())
+        .collect();
+    required_observations.sort_unstable();
+    let mut permitted_observations: Vec<&str> = request
+        .checked_authorization
+        .permitted_observations
+        .iter()
+        .map(|o| o.as_wire_str())
+        .collect();
+    permitted_observations.sort_unstable();
+
     let binding_payload = json!({
         "queryIrDigest": prep.typed_plan.query_ir_digest(),
         "leftSubject": request.left_subject,
@@ -1703,6 +1757,8 @@ fn compute_admitted_digests(
         "evidenceCatalogDigest": prep.catalog_pair.evidence_catalog_digest(),
         "audience": request.checked_authorization.audience,
         "scopeDigest": prep.scope_binding.scope_digest(),
+        "requiredObservations": required_observations,
+        "permittedObservations": permitted_observations,
         "leftPredicatesDigest": prep.left_predicates_digest,
         "rightPredicatesDigest": prep.right_predicates_digest,
         "demandedKeysDigest": left_ok.demand.demanded_keys_digest,

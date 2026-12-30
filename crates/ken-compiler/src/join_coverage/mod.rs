@@ -31,8 +31,8 @@ pub mod verifier;
 
 pub use admit::{
     CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinExecutionContext,
-    JoinEstablishedObligation, LeftInputEvidence, RightMatchEvidence, admit_join_checked,
-    run_if_join_checked_admitted,
+    JoinEstablishedObligation, LeftInputEvidence, REQUIRED_JOIN_OBSERVATIONS, RightMatchEvidence,
+    admit_join_checked, run_if_join_checked_admitted,
 };
 pub use demand::{
     ReconstructedLeftDemand, eval_local_operand_filters, extract_key_tuple,

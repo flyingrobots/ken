@@ -136,6 +136,16 @@ fn revalidate_authorization(
             detail: "dispatch disclosurePolicy disagreed with admitted join context".to_owned(),
         });
     }
+    for obs in checked.required_observations() {
+        if !auth.permitted_observations.contains(obs) {
+            return Err(JoinDispatchError::AccessDenied {
+                reason: AccessDenialKind::ObservationNotPermitted,
+                detail: format!(
+                    "required join observation {obs:?} is no longer permitted at dispatch"
+                ),
+            });
+        }
+    }
     if auth.authorized_relations != *checked.authorized_relations() {
         return Err(JoinDispatchError::AccessDenied {
             reason: AccessDenialKind::RelationScopeDenied,
