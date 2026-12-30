@@ -4,36 +4,73 @@
   const DEFAULT_TIMEOUT_MS = 30000;
   const cspViolations = [];
   const stateHistory = ["unverified"];
+  const announcementLog = [];
+  const baseTitle = document.title;
 
   let activeRunId = 0;
   let activeWorker = null;
   let activeBlobUrl = null;
   let activeTimer = null;
+  const liveWorkers = new Set();
+  const liveBlobUrls = new Set();
   let currentStatus = "unverified";
+  let currentOperationKind = null;
+  let currentOperationLabel = null;
   let lastResult = null;
   let lastError = null;
   let lastTelemetry = null;
   let cachedWasmBytes = null;
+  let cachedRetractableTargets = [];
+  let cachedFilterableGroups = [];
+  let staleResponsesDropped = 0;
 
   const badgeEl = document.getElementById("ken-replay-badge");
+  const announcerEl = document.getElementById("ken-live-announcer");
   const detailEl = document.getElementById("ken-status-detail");
+  const hypotheticalBannerEl = document.getElementById("ken-hypothetical-banner");
+  const resultsHeadingEl = document.getElementById("ken-results-heading");
+  const deltaListEl = document.getElementById("ken-delta-list");
   const resultsHeadEl = document.getElementById("ken-results-thead");
   const resultsBodyEl = document.getElementById("ken-results-tbody");
   const resultsEmptyEl = document.getElementById("ken-results-empty");
+  const factOperationEl = document.getElementById("ken-fact-operation");
   const factTransportEl = document.getElementById("ken-fact-transport");
+  const factCoverageEl = document.getElementById("ken-fact-coverage");
+  const factFootprintEl = document.getElementById("ken-fact-footprint");
   const factMatchEl = document.getElementById("ken-fact-match");
   const factAuthEl = document.getElementById("ken-fact-auth");
   const factScenarioEl = document.getElementById("ken-fact-scenario");
   const factProfileEl = document.getElementById("ken-fact-profile");
   const factResultDigestEl = document.getElementById("ken-fact-result-digest");
   const factLineageEl = document.getElementById("ken-fact-lineage");
+  const covBaselineEl = document.getElementById("ken-cov-baseline");
+  const covFilterEl = document.getElementById("ken-cov-filter");
+  const covRetractEl = document.getElementById("ken-cov-retract");
+  const covQuestionEl = document.getElementById("ken-cov-question");
   const btnReplay = document.getElementById("ken-btn-replay");
   const btnCancel = document.getElementById("ken-btn-cancel");
+  const btnFilterG1 = document.getElementById("ken-btn-filter-g1");
+  const btnRetractSource = document.getElementById("ken-btn-retract-source");
+  const btnReset = document.getElementById("ken-btn-reset");
+  const questionForm = document.getElementById("ken-question-form");
+  const questionInput = document.getElementById("ken-question-input");
 
   function setText(el, value) {
     if (el) {
       el.textContent = value;
     }
+  }
+
+  function announceState(message) {
+    const text = String(message || "");
+    setText(announcerEl, text);
+    announcementLog.push({
+      runId: activeRunId,
+      status: currentStatus,
+      operationKind: currentOperationKind,
+      operationLabel: currentOperationLabel,
+      text: text
+    });
   }
 
   function clearResultsTable(message) {
@@ -49,8 +86,40 @@
     }
   }
 
-  function updateFactsOnReset(matchLabel) {
+  function clearDeltaList() {
+    if (deltaListEl) {
+      deltaListEl.textContent = "";
+      deltaListEl.setAttribute("data-ken-visible", "false");
+    }
+  }
+
+  function setHypotheticalPresentation(isCounterfactual, label, operationLabel) {
+    if (isCounterfactual) {
+      document.title = "[HYPOTHETICAL] " + baseTitle + " — " + (operationLabel || "Counterfactual");
+      if (hypotheticalBannerEl) {
+        hypotheticalBannerEl.setAttribute("data-ken-visible", "true");
+        hypotheticalBannerEl.textContent =
+          (label || "Hypothetical scenario") + " · observed baseline carrier is unchanged.";
+      }
+      setText(
+        resultsHeadingEl,
+        "Hypothetical results · " + (operationLabel || "Counterfactual")
+      );
+    } else {
+      document.title = baseTitle;
+      if (hypotheticalBannerEl) {
+        hypotheticalBannerEl.setAttribute("data-ken-visible", "false");
+        hypotheticalBannerEl.textContent = "";
+      }
+      setText(resultsHeadingEl, "Recomputed offline results");
+    }
+  }
+
+  function updateFactsOnReset(matchLabel, operationLabel) {
+    setText(factOperationEl, operationLabel || "Pending");
     setText(factTransportEl, "Not yet verified");
+    setText(factCoverageEl, "Pending");
+    setText(factFootprintEl, "Pending");
     setText(factMatchEl, matchLabel);
     setText(factAuthEl, "Offline local carrier only · zero source credentials");
     setText(factScenarioEl, "Pending offline replay");
@@ -59,7 +128,7 @@
     setText(factLineageEl, "Pending");
   }
 
-  function setStatus(status, badgeText, detailText) {
+  function setStatus(status, badgeText, detailText, keepResults) {
     currentStatus = status;
     stateHistory.push(status);
     document.documentElement.setAttribute("data-ken-status", status);
@@ -68,32 +137,58 @@
       badgeEl.textContent = badgeText;
     }
     setText(detailEl, detailText || "");
-    if (status !== "verified" && status !== "replayed") {
-      lastResult = null;
+    if (!keepResults) {
+      clearDeltaList();
       clearResultsTable(detailText || "No verified recomputed results available.");
+    }
+    const announced = detailText ? badgeText + " — " + detailText : badgeText;
+    announceState(announced);
+  }
+
+  function terminateWorkerHandle(worker, blobUrl) {
+    if (worker) {
+      liveWorkers.delete(worker);
+      try {
+        worker.terminate();
+      } catch (_err) {
+        // Ignore termination errors during cleanup.
+      }
+    }
+    if (blobUrl) {
+      liveBlobUrls.delete(blobUrl);
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch (_err) {
+        // Ignore revocation errors.
+      }
     }
   }
 
-  function cleanupActiveWorker() {
+  function cleanupActiveWorker(keepOverlapping) {
     if (activeTimer !== null) {
       clearTimeout(activeTimer);
       activeTimer = null;
     }
-    if (activeWorker !== null) {
-      try {
-        activeWorker.terminate();
-      } catch (_err) {
-        // Ignore termination errors during cleanup.
-      }
+    if (!keepOverlapping) {
+      terminateWorkerHandle(activeWorker, activeBlobUrl);
       activeWorker = null;
-    }
-    if (activeBlobUrl !== null) {
-      try {
-        URL.revokeObjectURL(activeBlobUrl);
-      } catch (_err) {
-        // Ignore revocation errors.
-      }
       activeBlobUrl = null;
+      liveWorkers.forEach(function eachWorker(w) {
+        try {
+          w.terminate();
+        } catch (_err) {
+          // Ignore termination errors.
+        }
+      });
+      liveWorkers.clear();
+      liveBlobUrls.forEach(function eachUrl(u) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch (_err) {
+          // Ignore revocation errors.
+        }
+      });
+      liveBlobUrls.clear();
     }
   }
 
@@ -186,29 +281,102 @@
     }
   }
 
+  function renderDeltaList(deltas) {
+    if (!deltaListEl) {
+      return;
+    }
+    deltaListEl.textContent = "";
+    if (!Array.isArray(deltas) || deltas.length === 0) {
+      deltaListEl.setAttribute("data-ken-visible", "false");
+      return;
+    }
+    for (let i = 0; i < deltas.length; i += 1) {
+      const d = deltas[i];
+      const li = document.createElement("li");
+      if (d.status === "absent") {
+        li.textContent =
+          "group " + String(d.group) + ": " + String(d.baseline) + " -> absent (filtered)";
+      } else if (d.delta !== null && d.delta !== undefined) {
+        li.textContent =
+          "group " +
+          String(d.group) +
+          ": " +
+          String(d.baseline) +
+          " -> " +
+          String(d.current) +
+          " (delta " +
+          String(d.delta) +
+          ")";
+      } else {
+        li.textContent =
+          "group " +
+          String(d.group) +
+          ": " +
+          String(d.baseline || "absent") +
+          " -> " +
+          String(d.current || "absent");
+      }
+      deltaListEl.appendChild(li);
+    }
+    deltaListEl.setAttribute("data-ken-visible", "true");
+  }
+
+  function renderCoverageCapabilities(capabilities, activeOpKind, activeStatus, activeSummary) {
+    if (!Array.isArray(capabilities)) {
+      return;
+    }
+    const map = {
+      baseline: covBaselineEl,
+      filterResultRows: covFilterEl,
+      retractSourceAssertion: covRetractEl,
+      askQuestion: covQuestionEl
+    };
+    for (let i = 0; i < capabilities.length; i += 1) {
+      const cap = capabilities[i];
+      const el = map[cap.operationKind];
+      if (!el) {
+        continue;
+      }
+      let status = cap.status;
+      let summary = cap.summary;
+      if (cap.operationKind === "askQuestion" && activeOpKind === "askQuestion" && activeStatus) {
+        status = activeStatus;
+        summary = activeSummary || summary;
+      }
+      el.setAttribute("data-ken-cov-status", String(status));
+      el.textContent = String(cap.operationLabel) + " · " + String(summary);
+    }
+  }
+
   function enterUnavailable(reason) {
     activeRunId += 1;
-    cleanupActiveWorker();
+    cleanupActiveWorker(false);
+    lastResult = null;
     lastError = String(reason || "WASM engine unavailable");
     lastTelemetry = null;
-    updateFactsOnReset("Unavailable");
+    setHypotheticalPresentation(false, null, null);
+    updateFactsOnReset("Unavailable", currentOperationLabel || "Offline replay");
     setStatus(
       "unavailable",
       "Replay unavailable · WASM engine blocked or terminated",
-      "Engine unavailable: " + lastError + ". The unverified static summary above remains legible."
+      "Engine unavailable: " + lastError + ". The unverified static summary above remains legible.",
+      false
     );
   }
 
   function cancelReplay(reason) {
     activeRunId += 1;
-    cleanupActiveWorker();
+    cleanupActiveWorker(false);
+    lastResult = null;
     lastError = String(reason || "cancelled by reader");
     lastTelemetry = null;
-    updateFactsOnReset("Cancelled");
+    setHypotheticalPresentation(false, null, null);
+    updateFactsOnReset("Cancelled", currentOperationLabel || "Offline replay");
     setStatus(
       "cancelled",
       "Replay cancelled · no verified result",
-      "Replay was cancelled (" + lastError + "). No verified output is active; the unverified static summary remains legible."
+      "Replay was cancelled (" + lastError + "). No verified output is active; the unverified static summary remains legible.",
+      false
     );
   }
 
@@ -216,18 +384,149 @@
     enterUnavailable("worker terminated unexpectedly");
   }
 
-  function startReplay(options) {
+  function applyOperationResult(res, telemetry) {
+    lastResult = res;
+    lastTelemetry = telemetry || null;
+    currentOperationKind = String(res.operationKind || "baseline");
+    currentOperationLabel = String(res.operationLabel || "Published baseline query");
+
+    if (Array.isArray(res.filterableGroups)) {
+      cachedFilterableGroups = res.filterableGroups.slice();
+    }
+    if (Array.isArray(res.retractableTargets)) {
+      cachedRetractableTargets = res.retractableTargets.slice();
+    }
+
+    renderCoverageCapabilities(
+      res.availableOperations,
+      res.operationKind,
+      res.evidenceCoverageStatus,
+      res.evidenceCoverageSummary
+    );
+
+    setText(factOperationEl, currentOperationLabel);
+    setText(
+      factTransportEl,
+      String(res.transportIntegrity || (res.offlineComplete ? "Verified .ken v2 carrier (offline complete)" : "Incomplete"))
+    );
+    setText(
+      factCoverageEl,
+      String(res.evidenceCoverageStatus) + " · " + String(res.evidenceCoverageSummary || "")
+    );
+    setText(factFootprintEl, res.requestFootprintDigest ? String(res.requestFootprintDigest) : "None");
+    setText(factMatchEl, String(res.replayMatch));
+    setText(factAuthEl, String(res.sourceAuthentication || "offline-local-only"));
+    setText(factScenarioEl, String(res.scenarioStatus || "observed-baseline"));
+    setText(
+      factProfileEl,
+      String(res.numericProfileId) + " (" + String(res.numericProfileDigest).slice(0, 16) + "...)"
+    );
+    setText(factResultDigestEl, res.resultDigest ? String(res.resultDigest) : "None");
+    setText(
+      factLineageEl,
+      Array.isArray(res.lineageRefs) && res.lineageRefs.length > 0 ? res.lineageRefs.join(", ") : "None"
+    );
+
+    if (res.evidenceCoverageStatus === "requiresEvidence") {
+      setHypotheticalPresentation(false, null, null);
+      const reason = String(res.safeReason || res.evidenceCoverageSummary || "Required evidence not embedded");
+      setStatus("requires-evidence", reason, reason, false);
+      return;
+    }
+
+    if (res.evidenceCoverageStatus === "rejected") {
+      setHypotheticalPresentation(false, null, null);
+      const reason = String(res.safeReason || res.evidenceCoverageSummary || "Operation rejected");
+      setStatus("rejected", reason, reason, false);
+      return;
+    }
+
+    if (res.operationKind === "baseline") {
+      setHypotheticalPresentation(false, null, null);
+      if (res.replayMatch === "matched") {
+        renderRecomputedRows(res.rows);
+        clearDeltaList();
+        setStatus(
+          "verified",
+          "Verified · " + String(res.evidenceCoverageSummary || "Published total"),
+          "Recomputed " +
+            res.rows.length +
+            " row(s) from embedded inputs via bounded Rust WASM worker.",
+          true
+        );
+      } else if (res.replayMatch === "notProvided") {
+        renderRecomputedRows(res.rows);
+        clearDeltaList();
+        setStatus(
+          "replayed",
+          "Replayed offline · no expected commitment",
+          "Recomputed " + res.rows.length + " row(s) offline; no expected commitment was embedded.",
+          true
+        );
+      } else {
+        lastResult = null;
+        setStatus(
+          "mismatch",
+          "Replay mismatch detected",
+          "Recomputed canonical result disagreed with embedded expected commitment.",
+          false
+        );
+      }
+      return;
+    }
+
+    if (res.isCounterfactual) {
+      setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
+      renderRecomputedRows(res.rows);
+      renderDeltaList(res.deltaSummary);
+      setStatus(
+        "hypothetical",
+        String(res.hypotheticalLabel || ("Hypothetical · " + res.operationLabel)),
+        String(res.evidenceCoverageSummary || ("Counterfactual " + res.operationLabel + " completed.")),
+        true
+      );
+      return;
+    }
+
+    setHypotheticalPresentation(false, null, null);
+    renderRecomputedRows(res.rows);
+    clearDeltaList();
+    setStatus(
+      "ad-hoc",
+      "Ad-hoc question · " + String(res.operationLabel),
+      String(res.evidenceCoverageSummary || "New SQL question evaluated offline."),
+      true
+    );
+  }
+
+  function startReaderOperation(actionRequest, options) {
     const opts = options || {};
-    cleanupActiveWorker();
+    const keepOverlapping = Boolean(opts.overlapWorkers);
+    cleanupActiveWorker(keepOverlapping);
     activeRunId += 1;
     const myRunId = activeRunId;
+
+    currentOperationKind = String(actionRequest && actionRequest.action ? actionRequest.action : "baseline");
+    currentOperationLabel =
+      currentOperationKind === "filterResultRows"
+        ? "Filter result rows"
+        : currentOperationKind === "retractSourceAssertion"
+          ? "Retract source assertion"
+          : currentOperationKind === "askQuestion"
+            ? "New SQL question"
+            : "Published baseline query";
+
+    // Immediately clear any prior green badge, rows, and hypothetical banner before starting.
+    lastResult = null;
     lastError = null;
     lastTelemetry = null;
-    updateFactsOnReset("Running");
+    setHypotheticalPresentation(false, null, null);
+    updateFactsOnReset("Running", currentOperationLabel);
     setStatus(
       "running",
-      "Replaying in bounded WASM worker...",
-      "Verifying embedded .ken v2 carrier and executing admitted query inside isolated worker."
+      "Running " + currentOperationLabel + " in bounded WASM worker...",
+      "Deriving fresh footprint and evaluating " + currentOperationLabel + " in isolated worker.",
+      false
     );
 
     if (typeof WebAssembly === "undefined") {
@@ -267,8 +566,9 @@
     const reqObj = {
       version: "ken.wasm-request/v1",
       operation: {
-        kind: "replayInvestigation",
-        carrierBase64: carrierBase64
+        kind: "evaluateReaderOperation",
+        carrierBase64: carrierBase64,
+        request: actionRequest
       }
     };
     if (opts.budgetOverrides && typeof opts.budgetOverrides === "object") {
@@ -279,9 +579,12 @@
     try {
       const workerSource = workerSrcEl.textContent;
       const blob = new Blob([workerSource], { type: "text/javascript" });
-      activeBlobUrl = URL.createObjectURL(blob);
-      const worker = new Worker(activeBlobUrl);
+      const blobUrl = URL.createObjectURL(blob);
+      const worker = new Worker(blobUrl);
+      liveWorkers.add(worker);
+      liveBlobUrls.add(blobUrl);
       activeWorker = worker;
+      activeBlobUrl = blobUrl;
 
       const timeoutMs =
         typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
@@ -295,14 +598,21 @@
       }, timeoutMs);
 
       worker.onmessage = function onMainMessage(event) {
-        if (myRunId !== activeRunId) {
-          return;
-        }
         const msg = event.data || {};
-        if (msg.runId !== myRunId) {
+        if (myRunId !== activeRunId || msg.runId !== activeRunId) {
+          staleResponsesDropped += 1;
+          terminateWorkerHandle(worker, blobUrl);
           return;
         }
-        cleanupActiveWorker();
+        if (activeTimer !== null) {
+          clearTimeout(activeTimer);
+          activeTimer = null;
+        }
+        terminateWorkerHandle(worker, blobUrl);
+        if (activeWorker === worker) {
+          activeWorker = null;
+          activeBlobUrl = null;
+        }
 
         if (msg.kind === "unavailable") {
           enterUnavailable(msg.reason || "WASM engine unavailable");
@@ -322,45 +632,7 @@
             return;
           }
 
-          const res = parsed.result;
-          lastResult = res;
-          lastTelemetry = msg.telemetry || null;
-
-          setText(factTransportEl, res.offlineComplete ? "Verified .ken v2 carrier (offline complete)" : "Incomplete");
-          setText(factMatchEl, String(res.replayMatch));
-          setText(factAuthEl, String(res.sourceAuthentication || "offline-local-only"));
-          setText(factScenarioEl, String(res.scenarioStatus || "observed-baseline"));
-          setText(
-            factProfileEl,
-            String(res.numericProfileId) + " (" + String(res.numericProfileDigest).slice(0, 16) + "...)"
-          );
-          setText(factResultDigestEl, String(res.resultDigest));
-          setText(
-            factLineageEl,
-            Array.isArray(res.lineageRefs) ? res.lineageRefs.join(", ") : ""
-          );
-
-          if (res.replayMatch === "matched") {
-            renderRecomputedRows(res.rows);
-            setStatus(
-              "verified",
-              "Verified offline replay",
-              "Recomputed " + res.rows.length + " row(s) from embedded Parley-vous history via bounded Rust WASM worker."
-            );
-          } else if (res.replayMatch === "notProvided") {
-            renderRecomputedRows(res.rows);
-            setStatus(
-              "replayed",
-              "Replayed offline · no expected commitment",
-              "Recomputed " + res.rows.length + " row(s) offline; no expected commitment was embedded."
-            );
-          } else {
-            setStatus(
-              "mismatch",
-              "Replay mismatch detected",
-              "Recomputed canonical result disagreed with embedded expected commitment."
-            );
-          }
+          applyOperationResult(parsed.result, msg.telemetry);
         } catch (parseErr) {
           enterUnavailable("malformed worker response: " + String(parseErr));
         }
@@ -368,6 +640,8 @@
 
       worker.onerror = function onMainWorkerError(errEvent) {
         if (myRunId !== activeRunId) {
+          staleResponsesDropped += 1;
+          terminateWorkerHandle(worker, blobUrl);
           return;
         }
         const msg = errEvent && errEvent.message ? errEvent.message : "worker startup or execution error";
@@ -377,7 +651,8 @@
       const reqUtf8Copy = reqUtf8;
       WebAssembly.compile(wasmBytesCopy).then(
         function onCompiled(wasmModule) {
-          if (myRunId !== activeRunId || activeWorker !== worker) {
+          if (!keepOverlapping && myRunId !== activeRunId) {
+            terminateWorkerHandle(worker, blobUrl);
             return;
           }
           worker.postMessage(
@@ -392,6 +667,7 @@
         },
         function onCompileError(compileErr) {
           if (myRunId !== activeRunId) {
+            terminateWorkerHandle(worker, blobUrl);
             return;
           }
           enterUnavailable(
@@ -403,6 +679,65 @@
     } catch (spawnErr) {
       enterUnavailable("failed to start bounded worker: " + String(spawnErr));
     }
+  }
+
+  function startReplay(options) {
+    startReaderOperation({ action: "baseline" }, options);
+  }
+
+  function filterGroup(groupName, options) {
+    const targetGroup = groupName || (cachedFilterableGroups[0] || "g1");
+    const exclude = {};
+    exclude.group = String(targetGroup);
+    startReaderOperation(
+      {
+        action: "filterResultRows",
+        scenarioId: "filter-hide-" + String(targetGroup),
+        excludeFieldEquals: exclude,
+        retractEvidenceRefs: []
+      },
+      options
+    );
+  }
+
+  function retractPrimarySource(options) {
+    const explicitTargets = options && Array.isArray(options.targets) ? options.targets : null;
+    const targets =
+      explicitTargets && explicitTargets.length > 0
+        ? explicitTargets
+        : cachedRetractableTargets.length > 0
+          ? [
+              {
+                factId: cachedRetractableTargets[0].factId,
+                run: cachedRetractableTargets[0].run,
+                seq: cachedRetractableTargets[0].seq
+              }
+            ]
+          : [
+              {
+                factId: "r1",
+                run: "run-a",
+                seq: "2"
+              }
+            ];
+    startReaderOperation(
+      {
+        action: "retractSourceAssertion",
+        scenarioId: (options && options.scenarioId) || "retract-source-assertion",
+        targets: targets
+      },
+      options
+    );
+  }
+
+  function askQuestion(sqlText, options) {
+    startReaderOperation(
+      {
+        action: "askQuestion",
+        sql: String(sqlText || "")
+      },
+      options
+    );
   }
 
   function applyTheme(theme) {
@@ -440,6 +775,27 @@
       cancelReplay("user clicked cancel");
     });
   }
+  if (btnFilterG1) {
+    btnFilterG1.addEventListener("click", function onFilterClick() {
+      filterGroup("g1");
+    });
+  }
+  if (btnRetractSource) {
+    btnRetractSource.addEventListener("click", function onRetractClick() {
+      retractPrimarySource();
+    });
+  }
+  if (btnReset) {
+    btnReset.addEventListener("click", function onResetClick() {
+      startReplay();
+    });
+  }
+  if (questionForm) {
+    questionForm.addEventListener("submit", function onQuestionSubmit(ev) {
+      ev.preventDefault();
+      askQuestion(questionInput ? questionInput.value : "");
+    });
+  }
 
   const themeBtns = document.querySelectorAll("[data-ken-theme-btn]");
   for (let i = 0; i < themeBtns.length; i += 1) {
@@ -453,6 +809,12 @@
   window.__kenReader = {
     get status() {
       return currentStatus;
+    },
+    get activeOperationKind() {
+      return currentOperationKind;
+    },
+    get activeOperationLabel() {
+      return currentOperationLabel;
     },
     get lastResult() {
       return lastResult;
@@ -469,8 +831,29 @@
     get stateHistory() {
       return stateHistory.slice();
     },
+    get announcementLog() {
+      return announcementLog.slice();
+    },
+    get staleResponsesDropped() {
+      return staleResponsesDropped;
+    },
     replay: function replay(opts) {
       startReplay(opts);
+    },
+    resetBaseline: function resetBaseline(opts) {
+      startReplay(opts);
+    },
+    filterGroup: function filterGroupApi(groupName, opts) {
+      filterGroup(groupName, opts);
+    },
+    retractSource: function retractSourceApi(opts) {
+      retractPrimarySource(opts);
+    },
+    askQuestion: function askQuestionApi(sqlText, opts) {
+      askQuestion(sqlText, opts);
+    },
+    runOperation: function runOperationApi(actionReq, opts) {
+      startReaderOperation(actionReq, opts);
     },
     cancel: function cancel(reason) {
       cancelReplay(reason);

@@ -1346,6 +1346,7 @@ mod ken_t13_contract {
                 algorithm: fx.pinned_key.algorithm.clone(),
                 secret_hex: fx.pinned_key.secret_hex.clone(),
             }],
+            authorized_inventory_digests: BTreeSet::new(),
             local_reconstructor: Some(LocalReconstructorPolicy {
                 issuer_id: fx.local_reconstructor_id.clone(),
                 verifier_profile_id: fx.verifier_profile_id.clone(),
@@ -1703,10 +1704,15 @@ mod ken_t13_contract {
             export_fresh_carrier_to_path(Some(&orig_ken_path), &fresh_out_path, fresh_bytes)
                 .expect("export fresh carrier");
 
+            let mut fresh_policy = built.policy.clone();
+            fresh_policy
+                .authorized_inventory_digests
+                .insert(pinned_cut_inventory_digest(fresh_bytes));
+
             let verified_fresh = verify_carrier_bytes(
                 fresh_bytes,
                 CarrierFormat::Ken,
-                &built.policy,
+                &fresh_policy,
                 VerifyLimits::default(),
             )
             .expect("verify exported fresh carrier independently");
@@ -1875,6 +1881,69 @@ mod ken_t13_contract {
             );
         }
 
+        fn pinned_cut_inventory_digest(carrier_bytes: &[u8]) -> String {
+            let bundle =
+                decode_carrier_v2(carrier_bytes, BundleLimitsV2::default()).expect("decode fresh");
+            bundle
+                .manifest
+                .entries
+                .iter()
+                .filter(|e| e.role == BundleRoleV2::PinnedInput)
+                .find_map(|e| {
+                    let b = bundle
+                        .files
+                        .iter()
+                        .find(|(p, _)| p == &e.path)
+                        .map(|(_, b)| b.as_slice())?;
+                    serde_json::from_slice::<PinnedParleyCutEntry>(b).ok()
+                })
+                .expect("decode fresh PinnedParleyCutEntry")
+                .inventory
+                .digest
+        }
+
+        fn verify_exported_fresh_carrier_via_cli(
+            base_policy_json: &str,
+            fresh_export_path: &Path,
+            fresh_policy_path: &Path,
+            expected_artifact_digest: &str,
+        ) {
+            let carrier_bytes = fs::read(fresh_export_path).expect("read fresh export");
+            let mut policy_val: JsonValue =
+                serde_json::from_str(base_policy_json).expect("parse policy json");
+            policy_val["authorizedInventoryDigests"] =
+                json!([pinned_cut_inventory_digest(&carrier_bytes)]);
+            fs::write(
+                fresh_policy_path,
+                serde_json::to_string_pretty(&policy_val).expect("ser fresh policy"),
+            )
+            .expect("write fresh policy");
+
+            let verify_out = Command::new(env!("CARGO_BIN_EXE_ken"))
+                .args([
+                    "verify",
+                    "--carrier",
+                    fresh_export_path.to_str().expect("utf8 path"),
+                    "--policy",
+                    fresh_policy_path.to_str().expect("utf8 path"),
+                    "--format",
+                    "ken",
+                ])
+                .output()
+                .expect("spawn ken verify on exported fresh carrier");
+            assert!(
+                verify_out.status.success(),
+                "ken verify on fresh carrier failed: stderr={}",
+                String::from_utf8_lossy(&verify_out.stderr)
+            );
+            let verify_json: JsonValue =
+                serde_json::from_slice(&verify_out.stdout).expect("parse verify stdout");
+            assert_eq!(
+                verify_json["facts"]["byteIntegrity"]["artifactDigest"],
+                json!(expected_artifact_digest)
+            );
+        }
+
         #[test]
         fn independently_launched_cli_reader_loads_source_advance_and_exports_separate_carrier() {
             let fx = load_fixture();
@@ -1953,35 +2022,18 @@ mod ken_t13_contract {
             assert!(fresh_export_path.is_file());
 
             // Independently verify the exported fresh carrier through `ken verify`!
-            let verify_out = Command::new(env!("CARGO_BIN_EXE_ken"))
-                .args([
-                    "verify",
-                    "--carrier",
-                    fresh_export_path.to_str().expect("utf8 path"),
-                    "--policy",
-                    policy_path.to_str().expect("utf8 path"),
-                    "--format",
-                    "ken",
-                ])
-                .output()
-                .expect("spawn ken verify on exported fresh carrier");
-            assert!(
-                verify_out.status.success(),
-                "ken verify on fresh carrier failed: stderr={}",
-                String::from_utf8_lossy(&verify_out.stderr)
-            );
-            let verify_json: JsonValue =
-                serde_json::from_slice(&verify_out.stdout).expect("parse verify stdout");
-            assert_eq!(
-                verify_json["facts"]["byteIntegrity"]["artifactDigest"],
-                json!(
-                    parsed
-                        .source_comparison
-                        .fresh_investigation
-                        .as_ref()
-                        .expect("fresh")
-                        .artifact_digest
-                )
+            let fresh_policy_path = dir.join("fresh-policy.json");
+            let expected_fresh_digest = &parsed
+                .source_comparison
+                .fresh_investigation
+                .as_ref()
+                .expect("fresh")
+                .artifact_digest;
+            verify_exported_fresh_carrier_via_cli(
+                &built.policy_json,
+                &fresh_export_path,
+                &fresh_policy_path,
+                expected_fresh_digest,
             );
         }
 

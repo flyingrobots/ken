@@ -1,0 +1,97 @@
+{
+  "version": "ken.pr01-offline-reader-coverage/v1",
+  "description": "Pinned synthetic PR01 / T10 fixtures for operation-specific coverage in the offline HTML reader: complete history vs winners-only, keyboard navigation, result filtering vs source retraction, unsupported SQL refusal, restricted-ID redaction, and rapid request switching.",
+  "provider": "parley-vous",
+  "operationLabels": {
+    "baseline": "Published baseline query",
+    "filterResultRows": "Filter result rows",
+    "retractSourceAssertion": "Retract source assertion",
+    "askQuestion": "New SQL question"
+  },
+  "completeHistoryPr01": {
+    "title": "KEN Offline Investigation — PR01 Complete History",
+    "staticSummary": "Unverified static summary: group g1 = 15, group g2 = 20 (offline WASM replay pending).",
+    "namespace": "pr01-complete-history",
+    "relation": "items",
+    "authorizationScope": "pr01:complete-history:public",
+    "files": [
+      {
+        "logicalName": "history/items.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+          "{\"fact_id\":\"r2\",\"run\":\"run-a\",\"seq\":3,\"kind\":\"assert\",\"observed_at\":3000,\"effective_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20}}"
+        ]
+      }
+    ],
+    "expectedBaselineTotals": {
+      "g1": "15",
+      "g2": "20"
+    },
+    "expectedFilteredG1Totals": {
+      "g2": "20"
+    },
+    "retractCorrectionTarget": {
+      "factId": "r1",
+      "run": "run-a",
+      "seq": "2"
+    },
+    "retractPredecessorTarget": {
+      "factId": "r1",
+      "run": "run-a",
+      "seq": "1"
+    },
+    "expectedRetractedCorrectionTotals": {
+      "g1": "10",
+      "g2": "20"
+    },
+    "expectedRetractedCorrectionDeltaG1": "-5",
+    "expectedRetractedBothTotals": {
+      "g2": "20"
+    },
+    "supportedQuestionSql": "SELECT group, SUM(value) AS total FROM items WHERE group = 'g1' GROUP BY group ORDER BY group ASC",
+    "expectedSupportedQuestionTotals": {
+      "g1": "15"
+    },
+    "unsupportedQuestionSqls": [
+      "SELECT group, SUM(value) AS total FROM restricted_payroll_secret_42 GROUP BY group",
+      "SELECT a.group, SUM(a.value) AS total FROM items a JOIN other b ON a.group = b.group GROUP BY a.group",
+      "SELECT group, PERCENTILE(value) AS total FROM items GROUP BY group"
+    ]
+  },
+  "winnersOnlyPr01": {
+    "title": "KEN Offline Investigation — PR01 Winners Only",
+    "staticSummary": "Unverified static summary: group g1 = 15, group g2 = 20 (resolved winners only; offline WASM replay pending).",
+    "namespace": "pr01-winners-only",
+    "relation": "items",
+    "authorizationScope": "pr01:winners-only:public",
+    "files": [
+      {
+        "logicalName": "history/winners.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+          "{\"fact_id\":\"r2\",\"run\":\"run-a\",\"seq\":3,\"kind\":\"assert\",\"observed_at\":3000,\"effective_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20}}"
+        ]
+      }
+    ],
+    "expectedBaselineTotals": {
+      "g1": "15",
+      "g2": "20"
+    },
+    "expectedFilteredG1Totals": {
+      "g2": "20"
+    },
+    "restrictedCanaryIds": [
+      "restricted-fact-secret-777",
+      "restricted-run-internal-99",
+      "restricted_payroll_secret_42"
+    ],
+    "unsupportedQuestionSqls": [
+      "SELECT group, SUM(value) AS total FROM bronze.items GROUP BY group ORDER BY group ASC",
+      "SELECT group, SUM(value) AS total FROM restricted_payroll_secret_42 GROUP BY group",
+      "SELECT group, SUM(value) AS total FROM items WHERE group = 'g999' GROUP BY group ORDER BY group ASC"
+    ]
+  }
+}
