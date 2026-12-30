@@ -5,6 +5,7 @@
   const cspViolations = [];
   const stateHistory = ["unverified"];
   const announcementLog = [];
+  const questionHistory = [];
   const baseTitle = document.title;
 
   let activeRunId = 0;
@@ -37,6 +38,9 @@
   const factTransportEl = document.getElementById("ken-fact-transport");
   const factCoverageEl = document.getElementById("ken-fact-coverage");
   const factFootprintEl = document.getElementById("ken-fact-footprint");
+  const factQuestionDigestEl = document.getElementById("ken-fact-question-digest");
+  const factQueryIrDigestEl = document.getElementById("ken-fact-query-ir-digest");
+  const factPublicationStateEl = document.getElementById("ken-fact-publication-state");
   const factMatchEl = document.getElementById("ken-fact-match");
   const factAuthEl = document.getElementById("ken-fact-auth");
   const factScenarioEl = document.getElementById("ken-fact-scenario");
@@ -54,6 +58,10 @@
   const btnReset = document.getElementById("ken-btn-reset");
   const questionForm = document.getElementById("ken-question-form");
   const questionInput = document.getElementById("ken-question-input");
+  const questionParamsInput = document.getElementById("ken-question-params");
+  const questionPreviewInput = document.getElementById("ken-question-preview");
+  const historyListEl = document.getElementById("ken-history-list");
+  const historyEmptyEl = document.getElementById("ken-history-empty");
 
   function setText(el, value) {
     if (el) {
@@ -95,7 +103,10 @@
 
   function setHypotheticalPresentation(isCounterfactual, label, operationLabel) {
     if (isCounterfactual) {
-      document.title = "[HYPOTHETICAL] " + baseTitle + " — " + (operationLabel || "Counterfactual");
+      const prefix = "[HYPOTHETICAL]";
+      const titled =
+        baseTitle.indexOf(prefix) === 0 ? baseTitle : prefix + " " + baseTitle;
+      document.title = titled + " — " + (operationLabel || "Counterfactual");
       if (hypotheticalBannerEl) {
         hypotheticalBannerEl.setAttribute("data-ken-visible", "true");
         hypotheticalBannerEl.textContent =
@@ -120,12 +131,19 @@
     setText(factTransportEl, "Not yet verified");
     setText(factCoverageEl, "Pending");
     setText(factFootprintEl, "Pending");
+    setText(factQuestionDigestEl, "None");
+    setText(factQueryIrDigestEl, "Pending");
+    setText(factPublicationStateEl, "Local only · parent carrier unchanged");
     setText(factMatchEl, matchLabel);
     setText(factAuthEl, "Offline local carrier only · zero source credentials");
     setText(factScenarioEl, "Pending offline replay");
     setText(factProfileEl, "Pending");
     setText(factResultDigestEl, "Pending");
     setText(factLineageEl, "Pending");
+    if (covQuestionEl) {
+      covQuestionEl.setAttribute("data-ken-cov-status", "pending");
+      covQuestionEl.textContent = "New SQL question · Fresh admission required per question";
+    }
   }
 
   function setStatus(status, badgeText, detailText, keepResults) {
@@ -395,6 +413,53 @@
     enterUnavailable("worker terminated unexpectedly");
   }
 
+  function appendQuestionHistory(res) {
+    const entry = {
+      sequence: questionHistory.length + 1,
+      parentArtifactDigest: res.carrierArtifactDigest ? String(res.carrierArtifactDigest) : null,
+      derivedQuestionDigest: res.derivedQuestionDigest ? String(res.derivedQuestionDigest) : null,
+      queryIrDigest: res.queryIrDigest ? String(res.queryIrDigest) : null,
+      requestFootprintDigest: res.requestFootprintDigest ? String(res.requestFootprintDigest) : null,
+      evidenceCoverageStatus: String(res.evidenceCoverageStatus || "unknown"),
+      isPreview: Boolean(res.isPreview),
+      resultDigest: res.resultDigest ? String(res.resultDigest) : null,
+      rowCount: Array.isArray(res.rows) ? res.rows.length : 0,
+      localOnly: true,
+      parentPreserved: Boolean(res.baselinePreserved)
+    };
+    questionHistory.push(entry);
+    if (historyEmptyEl) {
+      historyEmptyEl.hidden = true;
+    }
+    if (historyListEl) {
+      const li = document.createElement("li");
+      li.setAttribute("data-ken-cov-status", entry.evidenceCoverageStatus);
+      li.setAttribute("data-ken-is-preview", entry.isPreview ? "true" : "false");
+      if (entry.derivedQuestionDigest) {
+        li.setAttribute("data-ken-question-digest", entry.derivedQuestionDigest);
+      }
+      if (entry.resultDigest) {
+        li.setAttribute("data-ken-result-digest", entry.resultDigest);
+      }
+      const shortDigest = entry.derivedQuestionDigest
+        ? entry.derivedQuestionDigest.slice(0, 12) + "..."
+        : "none";
+      const modeTag = entry.isPreview ? "preview" : entry.evidenceCoverageStatus;
+      const summary = String(res.safeReason || res.evidenceCoverageSummary || modeTag);
+      li.textContent =
+        "#" +
+        String(entry.sequence) +
+        " · " +
+        modeTag +
+        " · q=" +
+        shortDigest +
+        " · " +
+        summary +
+        " (local only)";
+      historyListEl.appendChild(li);
+    }
+  }
+
   function applyOperationResult(res, telemetry) {
     lastResult = res;
     lastTelemetry = telemetry || null;
@@ -425,6 +490,12 @@
       String(res.evidenceCoverageStatus) + " · " + String(res.evidenceCoverageSummary || "")
     );
     setText(factFootprintEl, res.requestFootprintDigest ? String(res.requestFootprintDigest) : "None");
+    setText(
+      factQuestionDigestEl,
+      res.derivedQuestionDigest ? String(res.derivedQuestionDigest) : "None"
+    );
+    setText(factQueryIrDigestEl, res.queryIrDigest ? String(res.queryIrDigest) : "None");
+    setText(factPublicationStateEl, "Local only · parent carrier unchanged");
     setText(factMatchEl, String(res.replayMatch));
     setText(factAuthEl, String(res.sourceAuthentication || "offline-local-only"));
     setText(factScenarioEl, String(res.scenarioStatus || "observed-baseline"));
@@ -437,6 +508,24 @@
       factLineageEl,
       Array.isArray(res.lineageRefs) && res.lineageRefs.length > 0 ? res.lineageRefs.join(", ") : "None"
     );
+
+    if (res.operationKind === "askQuestion") {
+      appendQuestionHistory(res);
+    }
+
+    if (res.isPreview && res.evidenceCoverageStatus !== "rejected") {
+      setHypotheticalPresentation(false, null, null);
+      renderRecomputedRows(res.rows);
+      clearDeltaList();
+      setText(resultsHeadingEl, "Unverified preview over released rows (local only)");
+      const reason = String(
+        res.safeReason ||
+          res.evidenceCoverageSummary ||
+          "Preview over released rows only · source completeness not established"
+      );
+      setStatus("preview", reason, reason, true);
+      return;
+    }
 
     if (res.evidenceCoverageStatus === "requiresEvidence") {
       setHypotheticalPresentation(false, null, null);
@@ -487,6 +576,17 @@
     }
 
     if (res.isCounterfactual) {
+      if (res.replayMatch === "mismatch") {
+        lastResult = null;
+        setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
+        setStatus(
+          "mismatch",
+          "Replay mismatch detected",
+          "Recomputed canonical counterfactual result disagreed with embedded expected commitment.",
+          false
+        );
+        return;
+      }
       setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
       renderRecomputedRows(res.rows);
       renderDeltaList(res.deltaSummary, res.operationKind);
@@ -523,7 +623,8 @@
         ? "Filter result rows"
         : currentOperationKind === "retractSourceAssertion"
           ? "Retract source assertion"
-          : currentOperationKind === "askQuestion"
+          : currentOperationKind === "askQuestion" ||
+              currentOperationKind === "askPortableQuestion"
             ? "New SQL question"
             : "Published baseline query";
 
@@ -587,13 +688,15 @@
     }
     const reqUtf8 = new TextEncoder().encode(JSON.stringify(reqObj));
 
+    let createdBlobUrl = null;
     try {
       const workerSource = workerSrcEl.textContent;
       const blob = new Blob([workerSource], { type: "text/javascript" });
       const blobUrl = URL.createObjectURL(blob);
+      createdBlobUrl = blobUrl;
+      liveBlobUrls.add(blobUrl);
       const worker = new Worker(blobUrl);
       liveWorkers.add(worker);
-      liveBlobUrls.add(blobUrl);
       activeWorker = worker;
       activeBlobUrl = blobUrl;
 
@@ -677,6 +780,11 @@
               [reqUtf8Copy.buffer]
             );
           } catch (postErr) {
+            if (myRunId !== activeRunId) {
+              staleResponsesDropped += 1;
+              terminateWorkerHandle(worker, blobUrl);
+              return;
+            }
             enterUnavailable(
               "failed to dispatch WASM module to worker: " +
                 (postErr && postErr.message ? postErr.message : String(postErr))
@@ -695,6 +803,9 @@
         }
       );
     } catch (spawnErr) {
+      if (createdBlobUrl && activeBlobUrl !== createdBlobUrl) {
+        terminateWorkerHandle(null, createdBlobUrl);
+      }
       enterUnavailable("failed to start bounded worker: " + String(spawnErr));
     }
   }
@@ -749,12 +860,57 @@
   }
 
   function askQuestion(sqlText, options) {
+    const opts = options || {};
+    let parameters = opts.parameters && typeof opts.parameters === "object" ? opts.parameters : null;
+    if (parameters === null && questionParamsInput && questionParamsInput.value.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(questionParamsInput.value);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("typed parameters must be a JSON object");
+        }
+        parameters = parsed;
+      } catch (_err) {
+        activeRunId += 1;
+        cleanupActiveWorker(false);
+        lastResult = null;
+        lastError = "invalid typed parameters JSON";
+        setHypotheticalPresentation(false, null, null);
+        updateFactsOnReset("Rejected", "New SQL question");
+        setStatus(
+          "rejected",
+          "Question rejected · invalid typed parameters JSON",
+          "Question rejected · invalid typed parameters JSON",
+          false
+        );
+        return;
+      }
+    }
+    const preview =
+      typeof opts.preview === "boolean"
+        ? opts.preview
+        : Boolean(questionPreviewInput && questionPreviewInput.checked);
+    const factSelector = Array.isArray(opts.factSelector) ? opts.factSelector.map(String) : [];
+
+    if (parameters !== null || preview || factSelector.length > 0) {
+      startReaderOperation(
+        {
+          action: "askPortableQuestion",
+          sql: String(sqlText || ""),
+          parameters: parameters || {},
+          preview: preview,
+          factSelector: factSelector
+        },
+        opts
+      );
+      return;
+    }
+
     startReaderOperation(
       {
         action: "askQuestion",
         sql: String(sqlText || "")
       },
-      options
+      opts
     );
   }
 
@@ -851,6 +1007,9 @@
     },
     get announcementLog() {
       return announcementLog.slice();
+    },
+    get questionHistory() {
+      return questionHistory.slice();
     },
     get staleResponsesDropped() {
       return staleResponsesDropped;

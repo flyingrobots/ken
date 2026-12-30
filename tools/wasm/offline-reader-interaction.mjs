@@ -85,46 +85,114 @@ class CdpSession {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = [];
+    this.closedReason = null;
     this.ws.onmessage = (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
         if (msg.error) {
           entry.reject(new Error(`CDP ${entry.method}: ${JSON.stringify(msg.error)}`));
         } else {
           entry.resolve(msg.result);
         }
       } else {
+        if (
+          msg.method === "Target.detachedFromTarget" &&
+          msg.params &&
+          msg.params.sessionId
+        ) {
+          this.rejectSessionPending(
+            msg.params.sessionId,
+            `CDP target session detached: ${msg.params.sessionId}`
+          );
+        }
         for (const fn of this.listeners) {
           fn(msg);
         }
       }
     };
+    this.ws.onclose = () => {
+      this.closedReason = "CDP WebSocket closed";
+      this.rejectAllPending(this.closedReason);
+    };
+    this.ws.onerror = () => {
+      this.closedReason = "CDP WebSocket error";
+      this.rejectAllPending(this.closedReason);
+    };
+  }
+
+  rejectSessionPending(sessionId, reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.sessionId === sessionId) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`${entry.method}: ${reason}`));
+      }
+    }
+  }
+
+  rejectAllPending(reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`${entry.method}: ${reason}`));
+    }
   }
 
   onEvent(fn) {
     this.listeners.push(fn);
   }
 
-  send(method, params = {}, sessionId = undefined) {
+  send(method, params = {}, sessionId = undefined, timeoutMs = 15000) {
+    if (this.closedReason) {
+      return Promise.reject(new Error(`CDP ${method}: ${this.closedReason}`));
+    }
     return new Promise((resolvePromise, rejectPromise) => {
       const id = this.nextId++;
-      this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, method });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          rejectPromise(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        method,
+        sessionId,
+        timer,
+      });
       const payload = { id, method, params };
       if (sessionId) {
         payload.sessionId = sessionId;
       }
-      this.ws.send(JSON.stringify(payload));
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        rejectPromise(
+          new Error(
+            `CDP ${method} send failed: ${err && err.message ? err.message : String(err)}`
+          )
+        );
+      }
     });
   }
 
-  async evalJson(expression) {
-    const res = await this.send("Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-    });
+  async evalJson(expression, timeoutMs = 15000) {
+    const res = await this.send(
+      "Runtime.evaluate",
+      {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      undefined,
+      timeoutMs
+    );
     if (res.exceptionDetails) {
       throw new Error(
         `page eval exception: ${JSON.stringify(res.exceptionDetails)}`
@@ -156,6 +224,8 @@ class CdpSession {
   }
 
   close() {
+    this.closedReason = this.closedReason || "CDP session closed";
+    this.rejectAllPending(this.closedReason);
     try {
       this.ws.close();
     } catch {
@@ -213,32 +283,109 @@ async function openColdOfflineBrowser(chromeBin, htmlPath) {
 
     const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
     await new Promise((res, rej) => {
-      ws.onopen = res;
-      ws.onerror = (e) => rej(new Error(`WebSocket error: ${String(e)}`));
+      const openTimer = setTimeout(() => {
+        rej(new Error("timed out connecting to Chrome page DevTools WebSocket"));
+      }, 15000);
+      ws.onopen = () => {
+        clearTimeout(openTimer);
+        res();
+      };
+      ws.onerror = (e) => {
+        clearTimeout(openTimer);
+        rej(new Error(`WebSocket error: ${String(e)}`));
+      };
     });
     const cdp = new CdpSession(ws);
 
     const networkRequests = [];
     const cdpCspLogs = [];
     const consoleErrors = [];
+    const workerMonitorErrors = [];
+    const detachedSessions = new Set();
+    const pendingWorkerSetups = new Set();
+    let onWorkerAttachHook = null;
+
+    const isDetachedSessionError = (sid, err) => {
+      if (detachedSessions.has(sid)) {
+        return true;
+      }
+      const text = String(err && err.message ? err.message : err);
+      return (
+        text.includes("Session with given id not found") ||
+        text.includes("Target closed") ||
+        text.includes("Inspected target navigated or closed") ||
+        text.includes("CDP target session detached")
+      );
+    };
 
     cdp.onEvent((msg) => {
-      if (msg.method === "Target.attachedToTarget") {
+      if (msg.method === "Target.detachedFromTarget") {
+        if (msg.params && msg.params.sessionId) {
+          detachedSessions.add(msg.params.sessionId);
+        }
+      } else if (msg.method === "Target.attachedToTarget") {
         const sid = msg.params.sessionId;
-        cdp.send("Network.enable", {}, sid).catch(() => {});
-        cdp
-          .send(
-            "Network.emulateNetworkConditions",
-            {
-              offline: true,
-              latency: 0,
-              downloadThroughput: 0,
-              uploadThroughput: 0,
-            },
-            sid
-          )
-          .catch(() => {});
-        cdp.send("Runtime.runIfWaitingForDebugger", {}, sid).catch(() => {});
+        const targetInfo = (msg.params && msg.params.targetInfo) || {};
+        const targetId = targetInfo.targetId || "";
+        const targetType = targetInfo.type || "";
+        const setupPromise = (async () => {
+          try {
+            await cdp.send("Network.enable", {}, sid);
+            // Dedicated Web Workers inherit offline network emulation from the parent
+            // page (plus `--host-resolver-rules=MAP * ~NOTFOUND` and CSP `connect-src 'none'`);
+            // Chrome rejects `Network.emulateNetworkConditions` on `worker` targets with
+            // `-32000 Not supported`. Apply it on non-worker attached targets and fail
+            // closed if worker/target network monitor setup fails.
+            if (targetType !== "worker") {
+              await cdp.send(
+                "Network.emulateNetworkConditions",
+                {
+                  offline: true,
+                  latency: 0,
+                  downloadThroughput: 0,
+                  uploadThroughput: 0,
+                },
+                sid
+              );
+            }
+            if (
+              targetType === "worker" &&
+              typeof onWorkerAttachHook === "function"
+            ) {
+              await onWorkerAttachHook({ sessionId: sid, targetId, targetInfo });
+            }
+          } catch (err) {
+            // Because `waitForDebuggerOnStart: true` holds the target paused until
+            // `Runtime.runIfWaitingForDebugger`, a target that terminated before
+            // setup completed never executed unmonitored. Any other failure leaves
+            // a target unmonitored and must fail the interaction run.
+            if (!isDetachedSessionError(sid, err)) {
+              workerMonitorErrors.push({
+                sessionId: sid,
+                targetId,
+                targetType,
+                error: String(err && err.message ? err.message : err),
+              });
+            }
+          } finally {
+            await cdp
+              .send("Runtime.runIfWaitingForDebugger", {}, sid)
+              .catch((err) => {
+                if (!isDetachedSessionError(sid, err)) {
+                  workerMonitorErrors.push({
+                    sessionId: sid,
+                    targetId,
+                    targetType,
+                    error: `Runtime.runIfWaitingForDebugger: ${String(err && err.message ? err.message : err)}`,
+                  });
+                }
+              });
+          }
+        })();
+        pendingWorkerSetups.add(setupPromise);
+        setupPromise.finally(() => {
+          pendingWorkerSetups.delete(setupPromise);
+        });
       } else if (msg.method === "Network.requestWillBeSent") {
         const req = msg.params.request || {};
         networkRequests.push({
@@ -278,7 +425,7 @@ async function openColdOfflineBrowser(chromeBin, htmlPath) {
     await cdp.send("Runtime.enable");
     await cdp.send("Target.setAutoAttach", {
       autoAttach: true,
-      waitForDebuggerOnStart: false,
+      waitForDebuggerOnStart: true,
       flatten: true,
     });
     await cdp.send("Network.emulateNetworkConditions", {
@@ -290,7 +437,24 @@ async function openColdOfflineBrowser(chromeBin, htmlPath) {
 
     const fileUrl = pathToFileURL(resolve(htmlPath)).href;
     await cdp.send("Page.navigate", { url: fileUrl });
-    return { cdp, networkRequests, cdpCspLogs, consoleErrors, cleanup };
+    return {
+      cdp,
+      networkRequests,
+      cdpCspLogs,
+      consoleErrors,
+      workerMonitorErrors,
+      detachedSessions,
+      isDetachedSessionError,
+      setWorkerAttachHook(fn) {
+        onWorkerAttachHook = fn;
+      },
+      async waitForPendingWorkerSetups() {
+        while (pendingWorkerSetups.size > 0) {
+          await Promise.all(Array.from(pendingWorkerSetups));
+        }
+      },
+      cleanup,
+    };
   } catch (err) {
     cleanup();
     throw err;
@@ -417,6 +581,11 @@ async function snapshotStep(cdp, stepName) {
       liveAnnouncement: announcer ? announcer.textContent.trim() : "",
       visibleDetail: detail ? detail.textContent.trim() : "",
       requestFootprintDigest: res ? res.requestFootprintDigest : null,
+      derivedQuestionDigest: res ? (res.derivedQuestionDigest || null) : null,
+      queryIrDigest: res ? (res.queryIrDigest || null) : null,
+      resultDigest: res ? (res.resultDigest || null) : null,
+      isPreview: Boolean(res && res.isPreview),
+      artifactDigest: res ? (res.carrierArtifactDigest || null) : null,
       evidenceCoverageStatus: res ? res.evidenceCoverageStatus : null,
       evidenceCoverageSummary: res ? (res.evidenceCoverageSummary || "") : "",
       covBaselineText: document.getElementById("ken-cov-baseline")?.textContent.trim() || "",
@@ -425,9 +594,26 @@ async function snapshotStep(cdp, stepName) {
       rows: res && Array.isArray(res.rows) ? res.rows : [],
       tableCells,
       deltaTexts,
+      questionHistory: Array.isArray(reader.questionHistory) ? reader.questionHistory : [],
       pageText: document.body ? document.body.innerText : "",
     };
   })()`);
+}
+
+async function runReaderActionAndWait(cdp, jsCall) {
+  const beforeLen = await cdp.evalJson(`window.__kenReader.stateHistory.length`);
+  await cdp.evalJson(jsCall);
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    const done = await cdp.evalJson(
+      `Boolean(window.__kenReader && window.__kenReader.stateHistory.length > ${beforeLen} && window.__kenReader.status !== "running")`
+    );
+    if (done) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`timed out waiting for reader action to settle: ${jsCall}`);
 }
 
 async function runMode(mode, htmlPath, chromeBin) {
@@ -437,7 +623,13 @@ async function runMode(mode, htmlPath, chromeBin) {
   let finalStep = null;
 
   try {
-    const { cdp, networkRequests, cdpCspLogs, consoleErrors } = session;
+    const {
+      cdp,
+      networkRequests,
+      cdpCspLogs,
+      consoleErrors,
+      workerMonitorErrors,
+    } = session;
     await waitForSettled(cdp);
     steps.push(await snapshotStep(cdp, "baseline"));
 
@@ -470,28 +662,294 @@ async function runMode(mode, htmlPath, chromeBin) {
       await keyboardActivateButton(cdp, "ken-btn-reset", transcript);
       steps.push(await snapshotStep(cdp, "reset-after"));
     } else if (mode === "rapid-switch-stress") {
-      // Dispatch rapid overlapping worker requests ending on an unsupported SQL refusal so
-      // earlier baseline/filter/retract workers complete after the active request and MUST
-      // be dropped as stale without restoring a green status or stale totals.
-      await cdp.evalJson(`(() => {
-        const r = window.__kenReader;
-        const opts = { overlapWorkers: true };
-        r.resetBaseline(opts);
-        r.filterGroup("g1", opts);
-        r.retractSource(opts);
-        r.resetBaseline(opts);
-        r.filterGroup("g1", opts);
-        r.retractSource(opts);
-        r.askQuestion("SELECT group, PERCENTILE(value) AS total FROM items GROUP BY group", opts);
-        return true;
-      })()`);
-      await waitForSettled(cdp);
-      // Wait for all earlier overlapping workers to finish and verify stale responses are dropped.
-      await new Promise((r) => setTimeout(r, 350));
+      // Dispatch rapid overlapping worker requests ending on an unsupported SQL refusal.
+      // Deterministically hold stale worker responses (`runId < expectedActiveRunId`)
+      // until the active refusal settles, then release them and wait (with a bounded
+      // deadline) for every dispatched worker to complete and be accounted for before
+      // snapshotting the final state (`CR-14`).
+      const expectedStaleCount = 6;
+      const baseRunId = await cdp.evalJson(
+        `(() => {
+          const log = window.__kenReader ? window.__kenReader.announcementLog : [];
+          return log.length > 0 ? log[log.length - 1].runId : 0;
+        })()`
+      );
+      const staleBefore = await cdp.evalJson(
+        `window.__kenReader ? window.__kenReader.staleResponsesDropped : 0`
+      );
+      const expectedActiveRunId = Number(baseRunId) + expectedStaleCount + 1;
+      const stressWorkerSessions = new Set();
+      let gateOpened = false;
+
+      session.setWorkerAttachHook(async ({ sessionId }) => {
+        stressWorkerSessions.add(sessionId);
+        const evalRes = await cdp.send(
+          "Runtime.evaluate",
+          {
+            expression: `(() => {
+              const origPostMessage = self.postMessage.bind(self);
+              self.__kenGateOpen = ${gateOpened ? "true" : "false"};
+              self.__kenHeldResponses = [];
+              self.__kenReleaseHeldResponses = () => {
+                self.__kenGateOpen = true;
+                const queued = self.__kenHeldResponses.splice(0);
+                for (const item of queued) {
+                  origPostMessage(item);
+                }
+                return queued.length;
+              };
+              self.postMessage = function wrappedPostMessage(payload, transfer) {
+                if (
+                  !self.__kenGateOpen &&
+                  payload &&
+                  typeof payload.runId === "number" &&
+                  payload.runId < ${expectedActiveRunId}
+                ) {
+                  self.__kenHeldResponses.push(payload);
+                  return;
+                }
+                return origPostMessage(payload, transfer);
+              };
+            })()`,
+          },
+          sessionId
+        );
+        if (evalRes && evalRes.exceptionDetails) {
+          throw new Error(
+            `failed to arm stale-worker coordination gate: ${JSON.stringify(evalRes.exceptionDetails)}`
+          );
+        }
+      });
+
+      try {
+        const dispatchedRunId = await cdp.evalJson(`(() => {
+          const r = window.__kenReader;
+          const opts = { overlapWorkers: true };
+          r.resetBaseline(opts);
+          r.filterGroup("g1", opts);
+          r.retractSource(opts);
+          r.resetBaseline(opts);
+          r.filterGroup("g1", opts);
+          r.retractSource(opts);
+          r.askQuestion("SELECT group, PERCENTILE(value) AS total FROM items GROUP BY group", opts);
+          const log = r.announcementLog || [];
+          return log.length > 0 ? log[log.length - 1].runId : 0;
+        })()`);
+        if (dispatchedRunId !== expectedActiveRunId) {
+          throw new Error(
+            `rapid-switch-stress expected active runId=${expectedActiveRunId}, got ${dispatchedRunId}`
+          );
+        }
+
+        // 1. Wait (bounded deadline) for the active unsupported-SQL refusal to settle
+        //    while stale responses are deterministically held behind the gate.
+        const activeDeadline = Date.now() + 20000;
+        let activeSettled = false;
+        while (Date.now() < activeDeadline) {
+          const activeState = await cdp.evalJson(`(() => {
+            const r = window.__kenReader;
+            if (!r) return null;
+            const log = r.announcementLog || [];
+            const last = log.length > 0 ? log[log.length - 1] : null;
+            return {
+              status: r.status,
+              opKind: r.activeOperationKind,
+              lastRunId: last ? last.runId : 0,
+              lastStatus: last ? last.status : null,
+            };
+          })()`);
+          if (
+            activeState &&
+            activeState.opKind === "askQuestion" &&
+            activeState.lastRunId === expectedActiveRunId &&
+            activeState.status !== "running" &&
+            activeState.status !== "unverified"
+          ) {
+            activeSettled = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        if (!activeSettled) {
+          throw new Error(
+            `timed out waiting for active refusal (runId=${expectedActiveRunId}) to settle`
+          );
+        }
+
+        // 2. Confirm at least one stale worker completed and is held behind the gate
+        //    strictly AFTER the active refusal settled.
+        const holdDeadline = Date.now() + 20000;
+        let heldStaleCount = 0;
+        while (Date.now() < holdDeadline) {
+          heldStaleCount = 0;
+          for (const sid of Array.from(stressWorkerSessions)) {
+            if (session.detachedSessions.has(sid)) {
+              continue;
+            }
+            try {
+              const res = await cdp.send(
+                "Runtime.evaluate",
+                {
+                  expression:
+                    "Array.isArray(self.__kenHeldResponses) ? self.__kenHeldResponses.length : 0",
+                  returnByValue: true,
+                },
+                sid,
+                5000
+              );
+              heldStaleCount += Number(res && res.result ? res.result.value : 0);
+            } catch (err) {
+              if (!session.isDetachedSessionError(sid, err)) {
+                throw err;
+              }
+            }
+          }
+          if (heldStaleCount >= 1) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        if (heldStaleCount < 1) {
+          throw new Error(
+            "rapid-switch-stress failed to hold at least one stale worker response past active refusal settlement"
+          );
+        }
+
+        // 3. Open the gate and release all held stale responses across live workers.
+        gateOpened = true;
+        for (const sid of Array.from(stressWorkerSessions)) {
+          if (session.detachedSessions.has(sid)) {
+            continue;
+          }
+          try {
+            await cdp.send(
+              "Runtime.evaluate",
+              {
+                expression:
+                  "typeof self.__kenReleaseHeldResponses === 'function' ? self.__kenReleaseHeldResponses() : 0",
+                returnByValue: true,
+              },
+              sid,
+              5000
+            );
+          } catch (err) {
+            if (!session.isDetachedSessionError(sid, err)) {
+              throw err;
+            }
+          }
+        }
+
+        // 4. Wait (bounded deadline) for every dispatched stale worker to finish and
+        //    be accounted for by the reader's stale-response guard before snapshotting.
+        const drainDeadline = Date.now() + 20000;
+        const targetDropped = Number(staleBefore) + expectedStaleCount;
+        let observedDropped = Number(staleBefore);
+        while (Date.now() < drainDeadline) {
+          observedDropped = await cdp.evalJson(
+            `window.__kenReader ? window.__kenReader.staleResponsesDropped : 0`
+          );
+          if (observedDropped >= targetDropped) {
+            break;
+          }
+          // Release any worker that attached right around gate opening.
+          for (const sid of Array.from(stressWorkerSessions)) {
+            if (session.detachedSessions.has(sid)) {
+              continue;
+            }
+            await cdp
+              .send(
+                "Runtime.evaluate",
+                {
+                  expression:
+                    "typeof self.__kenReleaseHeldResponses === 'function' ? self.__kenReleaseHeldResponses() : 0",
+                  returnByValue: true,
+                },
+                sid,
+                2000
+              )
+              .catch((err) => {
+                if (!session.isDetachedSessionError(sid, err)) {
+                  throw err;
+                }
+              });
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        if (observedDropped < targetDropped) {
+          throw new Error(
+            `timed out waiting for all ${expectedStaleCount} stale workers to finish (observed staleResponsesDropped=${observedDropped}, expected >= ${targetDropped})`
+          );
+        }
+      } finally {
+        session.setWorkerAttachHook(null);
+      }
+
       finalStep = await snapshotStep(cdp, "rapid-switch-final");
       steps.push(finalStep);
+    } else if (mode === "z01-portable-questions") {
+      const payloadBefore = await cdp.evalJson(
+        `document.getElementById("ken-investigation-payload")?.textContent || ""`
+      );
+      const paramSql =
+        "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = $repo AND day >= $day_start AND day < $day_end GROUP BY repo";
+      const twoDayParams = {
+        repo: { kind: "string", value: "flyingrobots/ken" },
+        day_start: { kind: "string", value: "2026-01-01" },
+        day_end: { kind: "string", value: "2026-01-03" },
+      };
+      const threeDayParams = {
+        repo: { kind: "string", value: "flyingrobots/ken" },
+        day_start: { kind: "string", value: "2026-01-01" },
+        day_end: { kind: "string", value: "2026-01-04" },
+      };
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(twoDayParams)} }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-two-day-param"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(threeDayParams)} }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-three-day-param"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(threeDayParams)}, preview: true }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-three-day-preview"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(threeDayParams)}, preview: false }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-three-day-after-preview"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(twoDayParams)}, factSelector: ["secret-fact-raw-9f8e7d6c"] }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-unauthorized-selector"));
+
+      const payloadAfter = await cdp.evalJson(
+        `document.getElementById("ken-investigation-payload")?.textContent || ""`
+      );
+      const outerHtmlAfter = await cdp.evalJson(`document.documentElement.outerHTML`);
+      finalStep = {
+        payloadUnchanged: payloadBefore === payloadAfter && payloadBefore.length > 0,
+        leakedRawSecretId: outerHtmlAfter.includes("secret-fact-raw-9f8e7d6c"),
+      };
     } else {
       throw new Error(`unknown interaction mode: ${mode}`);
+    }
+
+    await session.waitForPendingWorkerSetups();
+    if (workerMonitorErrors.length > 0) {
+      throw new Error(
+        `worker monitor setup failed (${workerMonitorErrors.length}): ${JSON.stringify(workerMonitorErrors)}`
+      );
     }
 
     const readerCspViolations = await cdp.evalJson(
@@ -511,6 +969,7 @@ async function runMode(mode, htmlPath, chromeBin) {
       externalNetworkRequests,
       cspViolations: [...readerCspViolations, ...cdpCspLogs],
       consoleErrors,
+      workerMonitorErrors,
       staleResponsesDropped,
       finalStep,
     };

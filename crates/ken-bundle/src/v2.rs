@@ -204,6 +204,13 @@ impl BundleRoleV2 {
                 | Self::BaselineInput
         )
     }
+
+    /// Returns `true` when this role is a semantic dependency required to reproduce
+    /// a parent investigation offline (excludes non-semantic [`Self::Auxiliary`] blobs).
+    #[must_use]
+    pub const fn is_required_for_parent_replay(self) -> bool {
+        !matches!(self, Self::Auxiliary)
+    }
 }
 
 /// Availability state of a v2 manifest entry (`RFC 13` §4, `PR04`).
@@ -1860,10 +1867,14 @@ fn all_parent_entries_satisfied(
         .filter(|e| matches!(e.availability, EntryAvailabilityV2::Embedded))
         .map(|e| (e.sha256.as_str(), e.size_bytes))
         .collect();
-    parent_manifest.entries.iter().all(|pe| {
-        matches!(pe.availability, EntryAvailabilityV2::Embedded)
-            && embedded_blobs.contains(&(pe.sha256.as_str(), pe.size_bytes))
-    })
+    parent_manifest
+        .entries
+        .iter()
+        .filter(|pe| pe.role.is_required_for_parent_replay())
+        .all(|pe| {
+            matches!(pe.availability, EntryAvailabilityV2::Embedded)
+                && embedded_blobs.contains(&(pe.sha256.as_str(), pe.size_bytes))
+        })
 }
 
 fn compute_artifact_digest_v2(

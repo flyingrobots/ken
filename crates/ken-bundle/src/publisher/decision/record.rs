@@ -192,7 +192,7 @@ pub enum DecisionReason {
         /// Specific coordinate mismatch detail.
         detail: String,
     },
-    /// `StagedPublicationCandidate` disagreed with the evaluated policy, authority, or projection (`Deny`).
+    /// `StagedPublicationCandidate` disagreed with the evaluated policy, authority, disclosure inventory, or projection (`Deny`).
     StagedCandidateBindingMismatch {
         /// Specific binding mismatch detail.
         detail: String,

@@ -22,7 +22,7 @@ mod ken_u08_contract {
     use std::path::PathBuf;
 
     use ken_bundle::publisher::{
-        AnalysisLimits, AudienceRecord, AuxiliaryAssociation, BranchValueBasis,
+        AnalysisLimits, ApprovedColumnSpec, AudienceRecord, AuxiliaryAssociation, BranchValueBasis,
         CandidateCellComponent, CandidateCellRole, CandidateQuerySpec, CatalogPairBinding,
         CellResolutionRequest, CheckedCellContributions, ContributionBounds, ContributionRecord,
         CrossCutEquivalenceProof, CrossPolicyComparisonContext, DISCLOSURE_RULE_VERSION,
@@ -31,27 +31,57 @@ mod ken_u08_contract {
         FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
         HistoryWatermarkCheck, KnownUnitDisclosure, LedgerPartition, OverlapEdge, OverlapIndex,
         OverlapIndexSpec, OverlapResolution, PreaggregationMode, PriorExposureModeling,
-        PriorExposureRecord, PriorExposureWitness, ProtectedHistoryLedger, ProtectedUnitKey,
-        ProtectedWitnessStore, ProtectionUnitSpec, PublicReleaseStatus, QueryAccessState,
+        PriorExposureRecord, PriorExposureWitness, ProjectionOutcome, ProjectionRequest,
+        ProjectionSpec, ProtectedHistoryLedger, ProtectedUnitKey, ProtectedWitnessStore,
+        ProtectionUnitSpec, PublicReleaseStatus, PublicationTarget, QueryAccessState,
         RELEASE_BLOCKED_CODE, RELEASE_DECISION_DOMAIN, RELEASE_DECISION_VERSION,
         ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseDecision,
-        ReleaseEvaluationRequest, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
-        ReleaseVerdict, RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput,
-        SeparationEvidence, SessionExportState, SourceFanout, StagedCandidateInput,
-        StagedCarrierKind, StagedPublicationCandidate, StagingLimits, StagingOutcome,
-        StagingRequest, StagingTarget, TrustedPolicyRegistry, UnitKeyValue, UnitMapping,
-        UnitResolutionOutcome, WitnessAvailability, evaluate_release, resolve_cell_contributions,
-        stage_publication,
+        ReleaseEvaluationError, ReleaseEvaluationRequest, ReleaseGrant, ReleaseMode, ReleasePolicy,
+        ReleasePolicySpec, ReleaseVerdict, RendererApproval, RestrictedAggregateRules,
+        RestrictedCompositionInput, SeparationEvidence, SessionExportState, SourceFanout,
+        StagedCandidateInput, StagedCarrierKind, StagedProjection, StagedPublicationCandidate,
+        StagingLimits, StagingOutcome, StagingRequest, StagingTarget, TrustedPolicyRegistry,
+        UnitKeyValue, UnitMapping, UnitResolutionOutcome, WitnessAvailability,
+        build_bundle_v2_from_staged_projection, build_projected_claim, evaluate_release,
+        resolve_cell_contributions, stage_publication,
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, HtmlCarrierProfile,
         HtmlShellSpec, PortableBundleV2, export_bundle_v2,
     };
-    use ken_canon::{canonicalize_value_jcs, domain_digest_hex};
+    use ken_canon::{ExactInt, canonicalize_value_jcs, domain_digest_hex};
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_compiler::containment::{
+        ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
+    };
+    use ken_compiler::domain::DomainBudget;
+    use ken_compiler::evidence::{
+        AuthorityKind, AuthorityRef, COVERAGE_MANIFEST_DOMAIN, COVERAGE_WITNESS_DOMAIN,
+        CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, CoverageManifest,
+        CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION, EstablishmentKind, EvidenceLimits,
+        EvidenceSubject, ObservationKind, OperationKind, PopulationDomain, SegmentDescriptor,
+        TypedFieldRef, WitnessCheckResult, manifest_digest_hex, witness_digest_hex,
+    };
+    use ken_compiler::footprint::FootprintLimits;
+    use ken_compiler::trust::{
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
+        PinnedCatalogPair, ScopeBinding, TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority,
+        TrustedKey, UtcTimestamp, WitnessProof, trust_snapshot_digest_hex,
+    };
     use ken_compiler::{
-        DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, ProjectedField, QueryIr,
-        QueryNode, RelationRef, SemanticType,
+        AggregateOp, AudienceGrant, CheckedAdmissionOutcome, CheckedAdmissionRequest,
+        CheckedAuthorization, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE,
+        DiagnosticDisclosurePolicy, Expr, FieldMeta, GroupKey, Layer, Measure, MeasureLaw,
+        NullsOrder, ProjectedField, QueryIr, QueryNode, RelationMeta, RelationRef, SemanticType,
+        SortDirection, SortKey, admit_checked_query,
+    };
+    use ken_exec::{
+        CheckedDispatchContracts, CheckedDispatchRequest, CheckedExecutionResult, ExecContext,
+        ExecutionMetadata, InMemoryCutProvider, Row, Value, execute_checked,
+    };
+    use ken_numeric::{
+        EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, NumericProfile,
+        profile_digest_hex,
     };
     use serde::Deserialize;
     use serde_json::json;
@@ -3173,6 +3203,1245 @@ mod ken_u08_contract {
                 allow_cases > 0 && deny_cases > 0,
                 "seed={SEED:#x} generated degenerate corpus: allow={allow_cases}, deny={deny_cases}"
             );
+        }
+
+        fn build_clinic_projection_policy(
+            pair: &CheckedCatalogPair,
+            policy_id: &str,
+        ) -> ReleasePolicy {
+            let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+                .expect("catalog pair binding");
+            let effective_interval =
+                EffectiveInterval::new(INTERVAL_START, INTERVAL_END).expect("effective interval");
+            let bounds = ContributionBounds::new(0, 100).expect("contribution bounds");
+            let restricted = RestrictedAggregateRules::new(3, bounds).expect("restricted rules");
+
+            let restricted_grant = ReleaseGrant {
+                grant_id: "grant.clinic.proj.allow".to_owned(),
+                effect: GrantEffect::Allow,
+                effective_interval,
+                mode: ReleaseMode::RestrictedAggregate,
+                principals: BTreeSet::from(["analyst.alice".to_owned()]),
+                audience: "audience.partner-summary".to_owned(),
+                purpose: "purpose.partner-aggregate".to_owned(),
+                destination: "dest.partner-sftp".to_owned(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair: catalog_pair.clone(),
+                scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+                allowed_fields: BTreeSet::from([
+                    "display_name".to_owned(),
+                    "visit_count".to_owned(),
+                ]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            };
+
+            ReleasePolicy::from_spec(ReleasePolicySpec {
+                version: "ken.release-policy/v1".to_owned(),
+                policy_id: policy_id.to_owned(),
+                revision: 1,
+                issuer: ISSUER_ID.to_owned(),
+                effective_interval,
+                permitted_principals: BTreeSet::from(["analyst.alice".to_owned()]),
+                permitted_audiences: BTreeSet::from(["audience.partner-summary".to_owned()]),
+                permitted_purposes: BTreeSet::from(["purpose.partner-aggregate".to_owned()]),
+                permitted_destinations: BTreeSet::from(["dest.partner-sftp".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+                catalog_pair,
+                provider_namespaces: BTreeSet::from(["parley.synthetic".to_owned()]),
+                permitted_cut_scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+                unit_of_protection: Some("employee_id".to_owned()),
+                identity_domains: BTreeSet::from(["domain.employee.synthetic".to_owned()]),
+                exportable_fields: BTreeSet::from([
+                    "display_name".to_owned(),
+                    "visit_count".to_owned(),
+                ]),
+                exportable_relationships: BTreeSet::new(),
+                permitted_transformations: BTreeSet::from([
+                    "identity".to_owned(),
+                    "group_key".to_owned(),
+                    "agg_sum".to_owned(),
+                ]),
+                permitted_operations: BTreeSet::from(["export_bundle".to_owned()]),
+                permitted_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                permitted_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                auxiliary_knowledge_assumptions: BTreeSet::new(),
+                composition_domain: COMP_DOMAIN_V1.to_owned(),
+                restricted_aggregate: Some(restricted),
+                protected_facts: BTreeSet::from(["visit_count".to_owned()]),
+                review_triggers: BTreeSet::new(),
+                analysis_limits: default_analysis_limits(),
+                field_classifications: BTreeMap::from([
+                    ("display_name".to_owned(), FieldClassification::Public),
+                    ("visit_count".to_owned(), FieldClassification::Protected),
+                ]),
+                grants: vec![restricted_grant],
+            })
+            .expect("build clinic projection policy")
+        }
+
+        fn build_clinic_agg_query(dataset_id: &str) -> CandidateQuerySpec {
+            CandidateQuerySpec {
+                dataset_id: dataset_id.to_owned(),
+                query: QueryIr {
+                    version: DATA_QUERY_IR_VERSION.to_owned(),
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    parameters: BTreeMap::new(),
+                    root: QueryNode::Group {
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: "ClinicRoster".to_owned(),
+                                schema_digest: None,
+                            },
+                        }),
+                        keys: vec![GroupKey {
+                            alias: "display_name".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "display_name".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        }],
+                        measures: vec![Measure {
+                            alias: "total_visits".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(Expr::Field {
+                                field_id: "visit_count".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactInt,
+                        }],
+                    },
+                },
+                hidden_joins: Vec::new(),
+                extra_surfaces: Vec::new(),
+                stable_references: Vec::new(),
+            }
+        }
+
+        fn execute_clinic_checked(
+            pair: &CheckedCatalogPair,
+            cut_digest: &str,
+            ir: &QueryIr,
+        ) -> CheckedExecutionResult {
+            const PROVIDER_KIND: &str = "parley-vous";
+            const NAMESPACE: &str = "parley.synthetic";
+            const RESOLVER_VERSION: &str = "ken.resolver/v1";
+            const VERIFIER_PROFILE_ID: &str = "ken.verifier/v1";
+            const ADMISSION_POLICY_DIGEST: &str =
+                "6666666666666666666666666666666666666666666666666666666666666666";
+            const POPULATION_SCOPE: &str = "relation=ClinicRoster;layer=silver";
+            const VALID_FROM: &str = "2026-01-01T00:00:00Z";
+            const VALID_UNTIL: &str = "2026-12-31T23:59:59Z";
+            const KEY_ID: &str = "key.u08.clinic.1";
+            const SECRET_HEX: &str =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+            let catalog_pair =
+                PinnedCatalogPair::new(pair.base_digest(), pair.companion_digest()).expect("pair");
+            let scope =
+                ScopeBinding::new("audience.partner-summary", POPULATION_SCOPE).expect("scope");
+            let exact_profile_digest =
+                profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
+            let subject = EvidenceSubject {
+                provider_kind: PROVIDER_KIND.to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                native_cut_digest: cut_digest.to_owned(),
+                resolver_version: RESOLVER_VERSION.to_owned(),
+                catalog_digest: pair.base_digest().to_owned(),
+                evidence_catalog_digest: Some(pair.companion_digest().to_owned()),
+                numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                numeric_profile_digest: exact_profile_digest,
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                scope_digest: scope.scope_digest().to_owned(),
+            };
+
+            let admitted_at = UtcTimestamp::parse("2026-04-01T00:00:00Z").expect("admitted_at");
+            let dispatched_at = UtcTimestamp::parse("2026-04-01T00:01:00Z").expect("dispatched_at");
+
+            let mut verifier = OfflineTrustVerifier::new();
+            let key_digest = verifier
+                .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+                .expect("register key");
+
+            let mut snapshot = TrustSnapshot {
+                format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+                snapshot_id: "snap.u08.clinic".to_owned(),
+                valid_from: VALID_FROM.to_owned(),
+                valid_until: VALID_UNTIL.to_owned(),
+                freshness_policy: FreshnessPolicy::OfflinePinned,
+                require_pinned_snapshot_digest: true,
+                require_witness_expiry: true,
+                authorities: vec![TrustedAuthority {
+                    issuer_id: ISSUER_ID.to_owned(),
+                    scope: AuthorityScope {
+                        allowed_authority_kinds: vec![
+                            AuthorityKind::Attested,
+                            AuthorityKind::Reconstructed,
+                        ],
+                        allowed_verifier_profiles: vec![VERIFIER_PROFILE_ID.to_owned()],
+                        allowed_providers: vec![PROVIDER_KIND.to_owned()],
+                        allowed_namespaces: vec![NAMESPACE.to_owned()],
+                        allowed_audiences: vec!["audience.partner-summary".to_owned()],
+                        allowed_layers: vec![Layer::Silver],
+                        allowed_relations: vec!["ClinicRoster".to_owned()],
+                        allowed_claim_kinds: vec![CompletenessKind::CompleteRelation],
+                        allowed_scope_digests: Vec::new(),
+                    },
+                    pinned_keys: vec![TrustedKey {
+                        key_id: KEY_ID.to_owned(),
+                        algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                        key_digest,
+                        status: KeyStatus::Active,
+                    }],
+                    valid_from: Some(VALID_FROM.to_owned()),
+                    valid_until: Some(VALID_UNTIL.to_owned()),
+                    revoked: false,
+                }],
+                revoked_issuers: Vec::new(),
+                revoked_key_ids: Vec::new(),
+                snapshot_digest: None,
+            };
+            let trust_snapshot_digest =
+                trust_snapshot_digest_hex(&snapshot).expect("trust snapshot digest");
+            snapshot.snapshot_digest = Some(trust_snapshot_digest.clone());
+
+            let seg_id = "seg.u08.clinic.complete".to_owned();
+            let mut store =
+                CutBoundSegmentStore::new(PROVIDER_KIND, NAMESPACE, cut_digest).expect("store");
+            let seg_rows = vec![
+                SegmentRow {
+                    values: BTreeMap::from([
+                        (
+                            "display_name".to_owned(),
+                            CanonicalValue::String("Clinic North".to_owned()),
+                        ),
+                        (
+                            "visit_count".to_owned(),
+                            CanonicalValue::ExactInt(ExactInt::parse("12").expect("exact int")),
+                        ),
+                    ]),
+                },
+                SegmentRow {
+                    values: BTreeMap::from([
+                        (
+                            "display_name".to_owned(),
+                            CanonicalValue::String("Clinic North".to_owned()),
+                        ),
+                        (
+                            "visit_count".to_owned(),
+                            CanonicalValue::ExactInt(ExactInt::parse("18").expect("exact int")),
+                        ),
+                    ]),
+                },
+            ];
+            let (content_digest, byte_length) = store
+                .register_segment_rows(&seg_id, seg_rows)
+                .expect("register segment rows");
+
+            let domain = PopulationDomain {
+                equalities: Vec::new(),
+                key_sets: Vec::new(),
+                intervals: Vec::new(),
+                null_constraints: Vec::new(),
+                temporal_role: None,
+                unrestricted: true,
+            };
+            let mut witness = CoverageWitness {
+                format: COVERAGE_WITNESS_DOMAIN.to_owned(),
+                witness_id: "wit.u08.clinic".to_owned(),
+                subject: subject.clone(),
+                layer: Layer::Silver,
+                relation: "ClinicRoster".to_owned(),
+                claim_kind: CompletenessKind::CompleteRelation,
+                domain: domain.clone(),
+                check_result: WitnessCheckResult::Verified,
+                covered_content_digests: vec![content_digest.clone()],
+                check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                authority_ref: AuthorityRef {
+                    authority_kind: AuthorityKind::Attested,
+                    issuer_id: ISSUER_ID.to_owned(),
+                    verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                    trust_snapshot_digest: Some(trust_snapshot_digest.clone()),
+                    valid_from: Some(VALID_FROM.to_owned()),
+                    valid_until: Some(VALID_UNTIL.to_owned()),
+                },
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+                witness_digest: None,
+                signatures: Vec::new(),
+                metadata: None,
+            };
+            let w_digest = witness_digest_hex(&witness).expect("witness digest");
+            witness.witness_digest = Some(w_digest.clone());
+
+            let att = OfflineTrustVerifier::sign_attestation(
+                &witness,
+                &trust_snapshot_digest,
+                "audience.partner-summary",
+                KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                SECRET_HEX,
+            )
+            .expect("sign attestation");
+
+            let typed_fields = vec![
+                TypedFieldRef {
+                    field_id: "record_id".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: Some("id".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "display_name".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: Some("label".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "visit_count".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                    unit: Some("count".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+            ];
+
+            let claim_id = "claim.u08.clinic".to_owned();
+            let mut manifest = CoverageManifest {
+                format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
+                subject: subject.clone(),
+                issuer_id: ISSUER_ID.to_owned(),
+                verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                segments: vec![SegmentDescriptor {
+                    segment_id: seg_id.clone(),
+                    layer: Layer::Silver,
+                    relation: "ClinicRoster".to_owned(),
+                    grain: vec!["record_id".to_owned()],
+                    fields: typed_fields,
+                    domain,
+                    temporal_axis: None,
+                    completeness_kind: CompletenessKind::CompleteRelation,
+                    content_ref: ContentRef::Local {
+                        content_digest,
+                        byte_length,
+                    },
+                }],
+                coverage_claims: vec![CoverageClaim {
+                    claim_id: claim_id.clone(),
+                    segment_id: seg_id,
+                    establishment_kind: EstablishmentKind::Attested,
+                    witness_digest: Some(w_digest),
+                }],
+                manifest_digest: None,
+                signatures: Vec::new(),
+                metadata: None,
+            };
+            manifest.manifest_digest = Some(manifest_digest_hex(&manifest).expect("manifest"));
+
+            let claim_inputs = BTreeMap::from([(
+                claim_id,
+                ClaimVerificationInput {
+                    witness,
+                    proof: WitnessProof::Attestation(att),
+                },
+            )]);
+            let auth = CheckedAuthorization {
+                audience: "audience.partner-summary".to_owned(),
+                population_scope: POPULATION_SCOPE.to_owned(),
+                grant: AudienceGrant::Entitled,
+                authorized_relations: BTreeSet::from(["ClinicRoster".to_owned()]),
+                permitted_observations: BTreeSet::from([
+                    ObservationKind::Values,
+                    ObservationKind::RowMultiplicity,
+                    ObservationKind::RowOrder,
+                    ObservationKind::Lineage,
+                ]),
+                disclosure_policy: DiagnosticDisclosurePolicy::RedactedGeneric,
+            };
+            let solver_config = CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: trust_snapshot_digest.clone(),
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            };
+            let catalog_metas = BTreeMap::from([(
+                "ClinicRoster".to_owned(),
+                RelationMeta {
+                    name: "ClinicRoster".to_owned(),
+                    grain: vec!["record_id".to_owned()],
+                    fields: BTreeMap::from([
+                        (
+                            "record_id".to_owned(),
+                            FieldMeta {
+                                field_id: "record_id".to_owned(),
+                                quantity_kind: "ClinicRecordId".to_owned(),
+                                unit: "id".to_owned(),
+                                currency: None,
+                                law: MeasureLaw::NonAdditive,
+                                additive_across: BTreeSet::new(),
+                                temporal_role: None,
+                            },
+                        ),
+                        (
+                            "display_name".to_owned(),
+                            FieldMeta {
+                                field_id: "display_name".to_owned(),
+                                quantity_kind: "DisplayName".to_owned(),
+                                unit: "label".to_owned(),
+                                currency: None,
+                                law: MeasureLaw::NonAdditive,
+                                additive_across: BTreeSet::new(),
+                                temporal_role: None,
+                            },
+                        ),
+                        (
+                            "visit_count".to_owned(),
+                            FieldMeta {
+                                field_id: "visit_count".to_owned(),
+                                quantity_kind: "VisitCount".to_owned(),
+                                unit: "count".to_owned(),
+                                currency: None,
+                                law: MeasureLaw::Sum,
+                                additive_across: BTreeSet::from(["record_id".to_owned()]),
+                                temporal_role: None,
+                            },
+                        ),
+                    ]),
+                },
+            )]);
+            let field_types = BTreeMap::from([
+                (
+                    ("ClinicRoster".to_owned(), "record_id".to_owned()),
+                    SemanticType::String,
+                ),
+                (
+                    ("ClinicRoster".to_owned(), "display_name".to_owned()),
+                    SemanticType::String,
+                ),
+                (
+                    ("ClinicRoster".to_owned(), "visit_count".to_owned()),
+                    SemanticType::ExactInt,
+                ),
+            ]);
+            let admission = admit_checked_query(
+                &CheckedAdmissionRequest {
+                    ir,
+                    operation: OperationKind::Query,
+                    requested_observations: &[ObservationKind::Values, ObservationKind::Lineage],
+                    subject: &subject,
+                    catalog: &catalog_metas,
+                    catalog_pair: &catalog_pair,
+                    field_types: &field_types,
+                    manifest: &manifest,
+                    claim_inputs: &claim_inputs,
+                    trust_snapshot: &snapshot,
+                    authorization: &auth,
+                    evaluation_time: admitted_at,
+                    live_revocation_verified: false,
+                    disjointness_evidence: &[],
+                    required_disjointness_fields: &BTreeSet::new(),
+                    footprint_limits: FootprintLimits::DEFAULT,
+                    domain_budget: DomainBudget::DEFAULT,
+                    solver_config: &solver_config,
+                },
+                &verifier,
+                &store,
+            );
+            let CheckedAdmissionOutcome::Admitted(checked_ctx) = admission else {
+                panic!("expected Admitted clinic query, got {admission:?}");
+            };
+
+            let tracker = ExactTracker::new(ExactBudget::default());
+            let mut provider = InMemoryCutProvider::new();
+            provider.insert(
+                cut_digest,
+                "ClinicRoster",
+                vec![
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("record_id".to_owned(), Value::String("rec.1".to_owned())),
+                            (
+                                "display_name".to_owned(),
+                                Value::String("Clinic North".to_owned()),
+                            ),
+                            (
+                                "visit_count".to_owned(),
+                                Value::ExactInt(
+                                    ExactBigInt::from_i128(12, &tracker).expect("exact int"),
+                                ),
+                            ),
+                        ]),
+                        vec!["ev.clinic.1".to_owned()],
+                    ),
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("record_id".to_owned(), Value::String("rec.2".to_owned())),
+                            (
+                                "display_name".to_owned(),
+                                Value::String("Clinic North".to_owned()),
+                            ),
+                            (
+                                "visit_count".to_owned(),
+                                Value::ExactInt(
+                                    ExactBigInt::from_i128(18, &tracker).expect("exact int"),
+                                ),
+                            ),
+                        ]),
+                        vec!["ev.clinic.2".to_owned()],
+                    ),
+                ],
+            );
+
+            let contracts = CheckedDispatchContracts {
+                provider_kind: PROVIDER_KIND,
+                namespace: NAMESPACE,
+                active_cut_digest: cut_digest,
+                resolver_version: RESOLVER_VERSION,
+                catalog_pair: &catalog_pair,
+                trust_snapshot_digest: &trust_snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                authorization: &auth,
+                dispatch_time: dispatched_at,
+            };
+            let exec_ctx = ExecContext::with_scopes(["ClinicRoster"]);
+            let metadata = ExecutionMetadata {
+                invocation_id: "inv.u08.clinic.1".to_owned(),
+                physical_plan_id: "plan.u08.clinic.1".to_owned(),
+                elapsed_ms: 1,
+                cache_hit: false,
+            };
+            let dispatch_req = CheckedDispatchRequest::with_default_budget(
+                &checked_ctx,
+                ir,
+                &contracts,
+                &exec_ctx,
+                metadata,
+            );
+            execute_checked(&dispatch_req, &provider).expect("execute_checked clinic")
+        }
+
+        fn build_clinic_projected_stage(
+            pair: &CheckedCatalogPair,
+            authorizer: &ReleaseAuthorizer,
+            policy: &ReleasePolicy,
+            auth_req: &ReleaseAuthRequest,
+            query: &CandidateQuerySpec,
+            cut_digest: &str,
+        ) -> (StagedProjection, StagedPublicationCandidate) {
+            let checked = execute_clinic_checked(pair, cut_digest, &query.query);
+            let disclosure = DisclosureClassifier::new()
+                .evaluate(
+                    pair,
+                    authorizer,
+                    auth_req,
+                    query,
+                    &DisclosureContext::default(),
+                )
+                .expect("classify clinic projection query");
+            assert_eq!(
+                disclosure.verdict(),
+                ReleaseVerdict::Allow,
+                "clinic projection disclosure must allow: deny={:?} review={:?}",
+                disclosure.deny_reasons(),
+                disclosure.review_reasons()
+            );
+
+            let public_query = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Sort {
+                    input: Box::new(QueryNode::Project {
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: "ClinicSummaryPublic".to_owned(),
+                                schema_digest: None,
+                            },
+                        }),
+                        fields: vec![
+                            ProjectedField {
+                                alias: "display_name".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "display_name".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "total_visits".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "total_visits".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                    }),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "display_name".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+            };
+
+            let proj_outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &checked,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec: ProjectionSpec {
+                    public_relation: "ClinicSummaryPublic".to_owned(),
+                    approved_labels: vec![ApprovedColumnSpec {
+                        source_field: "display_name".to_owned(),
+                        public_label: "display_name".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }],
+                    approved_measures: vec![ApprovedColumnSpec {
+                        source_field: "total_visits".to_owned(),
+                        public_label: "total_visits".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                    approved_cell_keys: None,
+                    require_all_approved_cells: false,
+                    checked_cell_anchors: BTreeMap::new(),
+                    public_query,
+                },
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_analysis_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("build_projected_claim");
+
+            let staged_proj = match proj_outcome {
+                ProjectionOutcome::Staged(s) => *s,
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    review_reasons,
+                    ..
+                } => panic!(
+                    "expected Staged projection, got Blocked({verdict:?}, deny={deny_reasons:?}, review={review_reasons:?})"
+                ),
+            };
+
+            let bundle =
+                build_bundle_v2_from_staged_projection(&staged_proj, BundleLimitsV2::default())
+                    .expect("build bundle from staged projection");
+            let renderer = RendererApproval {
+                template_id: auth_req.template.clone(),
+                output_shape: auth_req.output_shape.clone(),
+                carrier_kind: StagedCarrierKind::KenBinaryV2,
+                approved_shell_version: None,
+                approved_wasm_sha256: None,
+                approved_script_sha256_integrity: None,
+                approved_style_sha256_integrity: None,
+                approved_worker_sha256: None,
+                allowed_bundle_roles: RendererApproval::standard_baseline_roles(),
+                allow_nested_carriers: false,
+                allow_external_entries: false,
+            };
+            let stage_outcome = stage_publication(&StagingRequest {
+                policy,
+                disclosure_decision: &disclosure,
+                staged_projection: Some(&staged_proj),
+                bundle: &bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage projected candidate");
+            let candidate = match stage_outcome {
+                StagingOutcome::Staged(c) => *c,
+                StagingOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    review_reasons,
+                } => panic!(
+                    "expected Staged projected candidate, got Blocked({verdict:?}, deny={deny_reasons:?}, review={review_reasons:?})"
+                ),
+            };
+            (staged_proj, candidate)
+        }
+
+        /// Oracle: Baker Street F-1 / R-1 (`RFC 12` §2, §6, `U08` `verify_staged_candidate_bindings`):
+        /// Staging `C1` for query `Q1`, then calling `evaluate_release` with a different query `Q2`
+        /// under the identical `ReleaseAuthRequest` must return `ReleaseVerdict::Deny` with
+        /// `DecisionReason::StagedCandidateBindingMismatch`.
+        #[test]
+        fn staged_candidate_from_different_query_denied_by_disclosure_inventory_mismatch() {
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(&pair, "policy.f1.query", 1, PUBLIC_DOMAIN, 3, 0, 100);
+            let authorizer = build_authorizer(vec![policy.clone()]);
+            let index = build_overlap_index();
+            let ledger = build_empty_ledger();
+            let store = ProtectedWitnessStore::new();
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                ReleaseMode::PublicMaterial,
+                "audience.public-web",
+                "purpose.public-report",
+                "dest.public-cdn",
+                "bundle.portable/v2",
+                "template.ken-v2/v1",
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "audience.public-web",
+                "f1-query-swap.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let q1 = build_simple_query("dataset.q1");
+            let q2 = build_simple_query("dataset.q2");
+            let c1 = stage_ken_candidate(&pair, &authorizer, &policy, &auth_req, &q1, "c1-q1");
+
+            // Control: evaluating Q1 with C1 under auth_req succeeds.
+            let matching_outcome = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f1.matching".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&q1),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from(["1".repeat(64)]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&c1),
+                restricted_composition: None,
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate matching Q1 + C1");
+            assert_eq!(matching_outcome.verdict(), ReleaseVerdict::Allow);
+
+            // Attack: evaluate Q2 while presenting C1 staged for Q1 under the same ReleaseAuthRequest.
+            let swapped_outcome = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f1.swapped".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&q2),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from(["1".repeat(64)]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&c1),
+                restricted_composition: None,
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate swapped Q2 + C1");
+            assert_eq!(swapped_outcome.verdict(), ReleaseVerdict::Deny);
+            assert_eq!(
+                swapped_outcome.public_status(),
+                PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE
+                }
+            );
+            assert!(
+                swapped_outcome
+                    .decision()
+                    .deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, DecisionReason::StagedCandidateBindingMismatch { .. })),
+                "expected StagedCandidateBindingMismatch, got deny={:?} review={:?}",
+                swapped_outcome.decision().deny_reasons(),
+                swapped_outcome.decision().review_reasons()
+            );
+        }
+
+        /// Oracle: Baker Street F-1 / R-1 (`RFC 12` §2, §3, `U08` symmetric `staged_projection`):
+        /// Passing `staged_projection: None` when the staged candidate binds a
+        /// `projected_claim_digest` or `private_derivation_mapping_digest` must return
+        /// `ReleaseVerdict::Deny` with `DecisionReason::StagedCandidateBindingMismatch`.
+        #[test]
+        fn staged_candidate_with_bound_projection_denied_when_request_omits_staged_projection() {
+            let pair = load_dc03_catalog_pair();
+            let policy = build_clinic_projection_policy(&pair, "policy.f1.projection");
+            let authorizer = build_authorizer(vec![policy.clone()]);
+            let index = build_overlap_index();
+            let ledger = build_empty_ledger();
+            let store = ProtectedWitnessStore::new();
+            let cut = "8".repeat(64);
+            let query = build_clinic_agg_query("dataset.clinic.proj");
+            let auth_req = ReleaseAuthRequest {
+                policy_id: policy.policy_id().to_owned(),
+                policy_revision: policy.revision(),
+                principal: "analyst.alice".to_owned(),
+                audience: "audience.partner-summary".to_owned(),
+                purpose: "purpose.partner-aggregate".to_owned(),
+                destination: "dest.partner-sftp".to_owned(),
+                operation: "export_bundle".to_owned(),
+                catalog_pair: CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+                    .expect("catalog pair"),
+                provider_namespace: "parley.synthetic".to_owned(),
+                scope: "ClinicRoster".to_owned(),
+                mode: ReleaseMode::RestrictedAggregate,
+                requested_fields: BTreeSet::from([
+                    "display_name".to_owned(),
+                    "visit_count".to_owned(),
+                ]),
+                requested_relationships: BTreeSet::new(),
+                requested_transformations: BTreeSet::from([
+                    "identity".to_owned(),
+                    "group_key".to_owned(),
+                    "agg_sum".to_owned(),
+                ]),
+                output_shape: "bundle.portable/v2".to_owned(),
+                template: "template.ken-v2/v1".to_owned(),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+                evaluated_at_epoch_secs: EVAL_EPOCH_SECS,
+                query_access: QueryAccessState::Established,
+                session_export: SessionExportState::Authorized,
+                overlap_resolution: OverlapResolution::Resolved,
+                history_availability: HistoryAvailability::Available,
+                active_review_triggers: BTreeSet::new(),
+            };
+            let (staged_proj, candidate) =
+                build_clinic_projected_stage(&pair, &authorizer, &policy, &auth_req, &query, &cut);
+            assert!(candidate.inventory().projected_claim_digest().is_some());
+            assert!(candidate.private_derivation_mapping_digest().is_some());
+
+            let unit_spec = ProtectionUnitSpec::new(
+                "domain.employee.synthetic",
+                vec!["employee_id".to_owned()],
+            )
+            .expect("unit spec");
+            let bounds = ExactContributionBounds::new(0, 100).expect("bounds");
+            let cell = resolve_cell(
+                "cell.clinic.visits",
+                &cut,
+                "visit_count",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.p-1".to_owned(), 10),
+                    ("emp.p-2".to_owned(), 10),
+                    ("emp.p-3".to_owned(), 10),
+                ],
+            );
+            let comp_input = RestrictedCompositionInput {
+                cut_digest: cut.clone(),
+                measure_name: "visit_count".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec,
+                candidate_cells: vec![CandidateCellComponent::from_checked(
+                    "comp.visits",
+                    CandidateCellRole::Baseline,
+                    BranchValueBasis::FrozenContributions,
+                    cell,
+                )],
+                additional_known_units: Vec::new(),
+            };
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "audience.partner-summary",
+                "f1-proj-omit.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // Control: providing the matching StagedProjection allows the release.
+            let with_proj = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f1.proj.present".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&query),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from([cut.clone()]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: Some(&staged_proj),
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&candidate),
+                restricted_composition: Some(&comp_input),
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate with staged_projection present");
+            assert_eq!(with_proj.verdict(), ReleaseVerdict::Allow);
+            assert!(with_proj.decision().projected_identities().is_some());
+
+            // Regression: omitting staged_projection when candidate binds a projection must Deny.
+            let omitted_proj = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f1.proj.omitted".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&query),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from([cut]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&candidate),
+                restricted_composition: Some(&comp_input),
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate with staged_projection omitted");
+            assert_eq!(omitted_proj.verdict(), ReleaseVerdict::Deny);
+            assert_eq!(
+                omitted_proj.public_status(),
+                PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE
+                }
+            );
+            assert!(
+                omitted_proj
+                    .decision()
+                    .deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, DecisionReason::StagedCandidateBindingMismatch { .. })),
+                "expected StagedCandidateBindingMismatch when staged_projection omitted, got deny={:?} review={:?}",
+                omitted_proj.decision().deny_reasons(),
+                omitted_proj.decision().review_reasons()
+            );
+        }
+
+        /// Oracle: Baker Street F-2 / R-2 (`RFC 12` §4–§5, `U08` `ingest_prior_exposure_witnesses`):
+        /// `PriorExposureModeling::UnrelatedToMeasure` attested by an untrusted issuer must
+        /// block with `ReleaseVerdict::Review` (`DecisionReason::ExposureWitnessMismatch`).
+        #[test]
+        fn unrelated_to_measure_witness_with_untrusted_issuer_blocks_with_review() {
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(&pair, "policy.f2.untrusted", 1, COMP_DOMAIN_V1, 3, 0, 100);
+            let authorizer = build_authorizer(vec![policy.clone()]);
+            let index = build_overlap_index();
+            let mut ledger = build_empty_ledger();
+            let mut store = ProtectedWitnessStore::new();
+            let cut = "a".repeat(64);
+            let query = build_simple_query("dataset.f2.untrusted");
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                ReleaseMode::RestrictedAggregate,
+                "audience.partner-summary",
+                "purpose.partner-aggregate",
+                "dest.partner-sftp",
+                "bundle.portable/v2",
+                "template.ken-v2/v1",
+            );
+            let staged =
+                stage_ken_candidate(&pair, &authorizer, &policy, &auth_req, &query, "f2-untrust");
+
+            let untrusted_witness = PriorExposureWitness::new(
+                "wit.unrel.untrusted",
+                "exp.unrel.untrusted",
+                PriorExposureModeling::UnrelatedToMeasure {
+                    attestation_id: "att.self.claimed.1".to_owned(),
+                    attested_by: "untrusted.self-attested/v1".to_owned(),
+                },
+            )
+            .expect("build untrusted unrelated witness");
+            ledger
+                .partition_mut(COMP_DOMAIN_V1)
+                .expect("comp v1 partition")
+                .append(PriorExposureRecord {
+                    exposure_id: "exp.unrel.untrusted".to_owned(),
+                    domain_id: COMP_DOMAIN_V1.to_owned(),
+                    sequence: 1,
+                    decision_id: "dec.prior.untrusted".to_owned(),
+                    audience_id: "audience.partner-summary".to_owned(),
+                    policy_id: "policy.f2.untrusted".to_owned(),
+                    policy_revision: 1,
+                    mode: ReleaseMode::FullDisclosure,
+                    kind: ExposureKind::FullDisclosure,
+                    artifact_name: "prior-unrelated-untrusted.ken".to_owned(),
+                    byte_digest: "b".repeat(64),
+                    witness: WitnessAvailability::Present {
+                        witness_digest: untrusted_witness.witness_digest().to_owned(),
+                    },
+                    release_summary: None,
+                })
+                .expect("append prior exposure");
+            store
+                .insert(untrusted_witness)
+                .expect("insert untrusted witness");
+
+            let unit_spec = ProtectionUnitSpec::new(
+                "domain.employee.synthetic",
+                vec!["employee_id".to_owned()],
+            )
+            .expect("unit spec");
+            let bounds = ExactContributionBounds::new(0, 100).expect("bounds");
+            let cell = resolve_cell(
+                "cell.f2.base",
+                &cut,
+                "bonus_minor_units",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.f2-1".to_owned(), 20),
+                    ("emp.f2-2".to_owned(), 25),
+                    ("emp.f2-3".to_owned(), 30),
+                ],
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "audience.partner-summary",
+                "f2-untrusted-eval.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let outcome = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f2.untrusted".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&query),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from([cut.clone()]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&staged),
+                restricted_composition: Some(&RestrictedCompositionInput {
+                    cut_digest: cut,
+                    measure_name: "bonus_minor_units".to_owned(),
+                    time_basis: "EVENT_TIME".to_owned(),
+                    unit_spec,
+                    candidate_cells: vec![CandidateCellComponent::from_checked(
+                        "comp.f2.base",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell,
+                    )],
+                    additional_known_units: Vec::new(),
+                }),
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate untrusted unrelated witness");
+            assert_eq!(outcome.verdict(), ReleaseVerdict::Review);
+            assert_eq!(
+                outcome.public_status(),
+                PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE
+                }
+            );
+            assert!(
+                outcome.decision().review_reasons().iter().any(|r| matches!(
+                    r,
+                    DecisionReason::ExposureWitnessMismatch { exposure_id, .. }
+                        if exposure_id == "exp.unrel.untrusted"
+                )),
+                "expected ExposureWitnessMismatch for untrusted issuer, got deny={:?} review={:?}",
+                outcome.decision().deny_reasons(),
+                outcome.decision().review_reasons()
+            );
+        }
+
+        /// Oracle: Baker Street F-2 / R-2 (`RFC 12` §4–§5, `U08` `ingest_prior_exposure_witnesses`):
+        /// `PriorExposureModeling::UnrelatedToMeasure` attested by a trusted policy issuer with a
+        /// non-blank attestation ID allows release, while a blank `attestation_id` is rejected.
+        #[test]
+        fn unrelated_to_measure_witness_with_trusted_issuer_allows_and_blank_attestation_rejected()
+        {
+            // Blank attestation_id is rejected at witness construction.
+            for blank in ["", "   "] {
+                let err = PriorExposureWitness::new(
+                    "wit.unrel.blank",
+                    "exp.unrel.blank",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: blank.to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                    },
+                )
+                .expect_err("blank attestation_id must be rejected");
+                assert!(
+                    matches!(
+                        err,
+                        ReleaseEvaluationError::InvalidIdentifier {
+                            field: "attestationId",
+                            ..
+                        }
+                    ),
+                    "expected InvalidIdentifier for attestationId, got {err:?}"
+                );
+            }
+
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(&pair, "policy.f2.trusted", 1, COMP_DOMAIN_V1, 3, 0, 100);
+            let authorizer = build_authorizer(vec![policy.clone()]);
+            let index = build_overlap_index();
+            let mut ledger = build_empty_ledger();
+            let mut store = ProtectedWitnessStore::new();
+            let cut = "c".repeat(64);
+            let query = build_simple_query("dataset.f2.trusted");
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                ReleaseMode::RestrictedAggregate,
+                "audience.partner-summary",
+                "purpose.partner-aggregate",
+                "dest.partner-sftp",
+                "bundle.portable/v2",
+                "template.ken-v2/v1",
+            );
+            let staged =
+                stage_ken_candidate(&pair, &authorizer, &policy, &auth_req, &query, "f2-trust");
+
+            let trusted_witness = PriorExposureWitness::new(
+                "wit.unrel.trusted",
+                "exp.unrel.trusted",
+                PriorExposureModeling::UnrelatedToMeasure {
+                    attestation_id: "att.trusted.policy.1".to_owned(),
+                    attested_by: ISSUER_ID.to_owned(),
+                },
+            )
+            .expect("build trusted unrelated witness");
+            ledger
+                .partition_mut(COMP_DOMAIN_V1)
+                .expect("comp v1 partition")
+                .append(PriorExposureRecord {
+                    exposure_id: "exp.unrel.trusted".to_owned(),
+                    domain_id: COMP_DOMAIN_V1.to_owned(),
+                    sequence: 1,
+                    decision_id: "dec.prior.trusted".to_owned(),
+                    audience_id: "audience.partner-summary".to_owned(),
+                    policy_id: "policy.f2.trusted".to_owned(),
+                    policy_revision: 1,
+                    mode: ReleaseMode::FullDisclosure,
+                    kind: ExposureKind::FullDisclosure,
+                    artifact_name: "prior-unrelated-trusted.ken".to_owned(),
+                    byte_digest: "d".repeat(64),
+                    witness: WitnessAvailability::Present {
+                        witness_digest: trusted_witness.witness_digest().to_owned(),
+                    },
+                    release_summary: None,
+                })
+                .expect("append prior exposure");
+            store
+                .insert(trusted_witness)
+                .expect("insert trusted witness");
+
+            let unit_spec = ProtectionUnitSpec::new(
+                "domain.employee.synthetic",
+                vec!["employee_id".to_owned()],
+            )
+            .expect("unit spec");
+            let bounds = ExactContributionBounds::new(0, 100).expect("bounds");
+            let cell = resolve_cell(
+                "cell.f2.trusted.base",
+                &cut,
+                "bonus_minor_units",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.f2t-1".to_owned(), 20),
+                    ("emp.f2t-2".to_owned(), 25),
+                    ("emp.f2t-3".to_owned(), 30),
+                ],
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "audience.partner-summary",
+                "f2-trusted-eval.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let outcome = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f2.trusted".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&query),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from([cut.clone()]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&staged),
+                restricted_composition: Some(&RestrictedCompositionInput {
+                    cut_digest: cut,
+                    measure_name: "bonus_minor_units".to_owned(),
+                    time_basis: "EVENT_TIME".to_owned(),
+                    unit_spec,
+                    candidate_cells: vec![CandidateCellComponent::from_checked(
+                        "comp.f2t.base",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell,
+                    )],
+                    additional_known_units: Vec::new(),
+                }),
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate trusted unrelated witness");
+            assert_eq!(outcome.verdict(), ReleaseVerdict::Allow);
+            assert_eq!(outcome.decision().deny_reasons(), []);
+            assert_eq!(outcome.decision().review_reasons(), []);
         }
     }
 }

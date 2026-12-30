@@ -391,6 +391,7 @@ pub(crate) fn evaluate_restricted_composition(
     if let Some(snap) = snapshot {
         ingest_prior_exposure_witnesses(
             snap,
+            authorizer,
             witness_store,
             &mut modeled_cells,
             &mut known_units,
@@ -488,6 +489,7 @@ fn validate_policy_unit_binding(
 
 fn ingest_prior_exposure_witnesses(
     snapshot: &ProtectedHistorySnapshot,
+    authorizer: &ReleaseAuthorizer,
     witness_store: &ProtectedWitnessStore,
     modeled_cells: &mut Vec<ModeledCell>,
     known_units: &mut Vec<KnownUnitDisclosure>,
@@ -546,12 +548,25 @@ fn ingest_prior_exposure_witnesses(
                     ));
                 }
             }
-            PriorExposureModeling::UnrelatedToMeasure { .. } => {
+            PriorExposureModeling::UnrelatedToMeasure {
+                attestation_id,
+                attested_by,
+            } => {
                 if matches!(exposure.kind, ExposureKind::RestrictedAggregate { .. }) {
                     review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
                         exposure_id: exposure.exposure_id.clone(),
                         detail: "restricted aggregate exposure cannot be marked UnrelatedToMeasure"
                             .to_owned(),
+                    });
+                }
+                if attestation_id.trim().is_empty()
+                    || !authorizer.registry().is_trusted_issuer(attested_by)
+                {
+                    review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+                        exposure_id: exposure.exposure_id.clone(),
+                        detail: format!(
+                            "UnrelatedToMeasure attestation {attestation_id:?} was not issued by a trusted policy issuer ({attested_by:?})"
+                        ),
                     });
                 }
             }
@@ -900,4 +915,121 @@ fn encode_known_units(known_units: &[KnownUnitDisclosure]) -> Vec<serde_json::Va
         .collect();
     entries.sort_by_key(std::string::ToString::to_string);
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publisher::authority::TrustedPolicyRegistry;
+    use crate::publisher::history::{
+        AudienceRecord, HistoryQueryRequest, HistoryResolutionOutcome, HistoryWatermarkCheck,
+        LedgerPartition, OverlapIndex, OverlapIndexSpec, ProtectedHistoryLedger,
+        SeparationEvidence, resolve_history_snapshot,
+    };
+    use crate::publisher::policy::{AnalysisLimits, ReleaseMode};
+
+    #[test]
+    fn ingest_prior_exposure_witnesses_rejects_blank_attestation_id_even_for_trusted_issuer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TRUSTED_ISSUER: &str = "ken.policy-owner.synthetic/v1";
+        const DOMAIN: &str = "comp.unit.test";
+        const AUDIENCE: &str = "audience.unit.test";
+
+        let authorizer = ReleaseAuthorizer::new(TrustedPolicyRegistry::new([TRUSTED_ISSUER]));
+        let index = OverlapIndex::from_spec(OverlapIndexSpec {
+            generation: 1,
+            public_domains: BTreeSet::new(),
+            audiences: vec![AudienceRecord {
+                audience_id: AUDIENCE.to_owned(),
+                aliases: BTreeSet::new(),
+                composition_domains: BTreeSet::from([DOMAIN.to_owned()]),
+                collusion_groups: BTreeSet::new(),
+                policy_namespaces: BTreeSet::from(["ns.unit".to_owned()]),
+                separation: SeparationEvidence::VerifiedDisjoint {
+                    attestation_id: "att.sep.1".to_owned(),
+                    attested_by: TRUSTED_ISSUER.to_owned(),
+                },
+            }],
+            edges: Vec::new(),
+        })?;
+
+        let blank_digest = "e".repeat(64);
+        let witness = PriorExposureWitness {
+            witness_id: "wit.blank.att".to_owned(),
+            exposure_id: "exp.blank.att".to_owned(),
+            witness_digest: blank_digest.clone(),
+            modeling: PriorExposureModeling::UnrelatedToMeasure {
+                attestation_id: "   ".to_owned(),
+                attested_by: TRUSTED_ISSUER.to_owned(),
+            },
+        };
+
+        let mut ledger = ProtectedHistoryLedger::new();
+        let mut partition = LedgerPartition::empty(DOMAIN)?;
+        partition.append(PriorExposureRecord {
+            exposure_id: "exp.blank.att".to_owned(),
+            domain_id: DOMAIN.to_owned(),
+            sequence: 1,
+            decision_id: "dec.blank.att".to_owned(),
+            audience_id: AUDIENCE.to_owned(),
+            policy_id: "policy.unit".to_owned(),
+            policy_revision: 1,
+            mode: ReleaseMode::FullDisclosure,
+            kind: ExposureKind::FullDisclosure,
+            artifact_name: "prior-blank-att.ken".to_owned(),
+            byte_digest: "f".repeat(64),
+            witness: WitnessAvailability::Present {
+                witness_digest: blank_digest,
+            },
+            release_summary: None,
+        })?;
+        ledger.insert_partition(partition)?;
+
+        let mut witness_store = ProtectedWitnessStore::new();
+        witness_store.insert(witness)?;
+
+        let hreq = HistoryQueryRequest {
+            target_audience: AUDIENCE.to_owned(),
+            policy_id: "policy.unit".to_owned(),
+            policy_revision: 1,
+            candidate_composition_domain: DOMAIN.to_owned(),
+            candidate_artifact_name: "cand.ken".to_owned(),
+            limits: AnalysisLimits {
+                max_units: 1000,
+                max_cells: 64,
+                max_bytes: 1024 * 1024,
+                max_work_steps: 10_000,
+            },
+            watermark_check: HistoryWatermarkCheck::LedgerOnly,
+        };
+        let HistoryResolutionOutcome::Resolved(snapshot) =
+            resolve_history_snapshot(&index, &ledger, &hreq)?
+        else {
+            return Err("expected resolved history snapshot".into());
+        };
+
+        let mut modeled_cells = Vec::new();
+        let mut known_units = Vec::new();
+        let mut seen_scoped_ids = BTreeSet::new();
+        let mut review_reasons = BTreeSet::new();
+        ingest_prior_exposure_witnesses(
+            &snapshot,
+            &authorizer,
+            &witness_store,
+            &mut modeled_cells,
+            &mut known_units,
+            &mut seen_scoped_ids,
+            &mut review_reasons,
+        )?;
+
+        assert!(
+            review_reasons.iter().any(|r| matches!(
+                r,
+                DecisionReason::ExposureWitnessMismatch { exposure_id, .. }
+                    if exposure_id == "exp.blank.att"
+            )),
+            "expected ExposureWitnessMismatch for blank attestation_id, got {review_reasons:?}"
+        );
+        Ok(())
+    }
 }
