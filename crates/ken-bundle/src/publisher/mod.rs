@@ -70,6 +70,7 @@ pub mod delivery;
 pub mod gate;
 pub mod history;
 pub mod inventory;
+pub mod join_disclosure;
 mod linkage;
 pub mod policy;
 pub mod projection;
@@ -130,6 +131,13 @@ pub use inventory::{
     DependencyChannel, DependencyEdge, DependencyGraphSnapshot, DisclosureInventory,
     DisclosureInventorySpec, FieldProvenance, InventoryError, SchemaSimplificationAudit,
     SourceFieldRef, StableReference, StableReferenceKind, SurfaceKind,
+};
+pub use join_disclosure::{
+    EarlierAudienceFileReview, JOIN_DISCLOSURE_INVENTORY_DOMAIN, JOIN_DISCLOSURE_INVENTORY_VERSION,
+    JoinCandidateSpec, JoinDisclosureClassifier, JoinDisclosureDecision, JoinDisclosureEvalRequest,
+    JoinDisclosureInventory, JoinDisclosureReason, JoinMatchLineageSummary,
+    JoinedCellResolutionSpec, JoinedUnitRow, ManagedJoinGateOutcome, ManagedJoinPublicationGate,
+    ManagedJoinSubmission, evaluate_join_disclosure, resolve_joined_cell_units,
 };
 pub use policy::{
     AnalysisLimits, CatalogPairBinding, ContributionBounds, EffectiveInterval, FieldClassification,
