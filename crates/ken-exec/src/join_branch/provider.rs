@@ -154,8 +154,43 @@ pub struct JoinBranchProvider {
 }
 
 impl JoinBranchProvider {
+    fn validate_subject_pair(
+        left_subject: &JoinSubjectBinding,
+        right_subject: &JoinSubjectBinding,
+    ) -> Result<(), JoinBranchExecError> {
+        if left_subject.branch_id != right_subject.branch_id {
+            return Err(JoinBranchExecError::InvalidIdentity {
+                detail: format!(
+                    "left and right subjects must share the same branchId ({:?} != {:?})",
+                    left_subject.branch_id, right_subject.branch_id
+                ),
+            });
+        }
+        if left_subject.native_cut_digest != right_subject.native_cut_digest {
+            return Err(JoinBranchExecError::InvalidIdentity {
+                detail: format!(
+                    "left and right subjects must share the same nativeCutDigest ({:?} != {:?})",
+                    left_subject.native_cut_digest, right_subject.native_cut_digest
+                ),
+            });
+        }
+        if left_subject.relation == right_subject.relation {
+            return Err(JoinBranchExecError::InvalidIdentity {
+                detail: format!(
+                    "left and right subjects must reference distinct relations, both were {:?}",
+                    left_subject.relation
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Constructs a branch-local provider serving observed baseline operands.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JoinBranchExecError::InvalidIdentity`] if `left_subject` and `right_subject`
+    /// disagree on `branch_id` or `native_cut_digest`, or reference the same relation.
     pub fn for_observed_baseline(
         left_subject: JoinSubjectBinding,
         right_subject: JoinSubjectBinding,
@@ -163,8 +198,9 @@ impl JoinBranchProvider {
         right_rows: Vec<Row>,
         left_segments: Vec<SegmentRow>,
         right_segments: Vec<SegmentRow>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, JoinBranchExecError> {
+        Self::validate_subject_pair(&left_subject, &right_subject)?;
+        Ok(Self {
             left_subject,
             right_subject,
             scenario_binding: None,
@@ -176,12 +212,16 @@ impl JoinBranchProvider {
             evidence_right_scans: AtomicUsize::new(0),
             exec_left_scans: AtomicUsize::new(0),
             exec_right_scans: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// Constructs a branch-local provider serving hypothetical scenario operands bound
     /// to `(scenario_id, scenario_digest, overlay_digest)` without minting an observed cut.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JoinBranchExecError::InvalidIdentity`] if `left_subject` and `right_subject`
+    /// disagree on `branch_id` or `native_cut_digest`, or reference the same relation.
     #[allow(clippy::too_many_arguments)]
     pub fn for_counterfactual_branch(
         left_subject: JoinSubjectBinding,
@@ -193,8 +233,9 @@ impl JoinBranchProvider {
         right_rows: Vec<Row>,
         left_segments: Vec<SegmentRow>,
         right_segments: Vec<SegmentRow>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, JoinBranchExecError> {
+        Self::validate_subject_pair(&left_subject, &right_subject)?;
+        Ok(Self {
             left_subject,
             right_subject,
             scenario_binding: Some((
@@ -210,7 +251,7 @@ impl JoinBranchProvider {
             evidence_right_scans: AtomicUsize::new(0),
             exec_left_scans: AtomicUsize::new(0),
             exec_right_scans: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// Returns `true` iff this provider serves counterfactual branch rows.
@@ -353,7 +394,15 @@ impl JoinEvidenceProvider for JoinBranchProvider {
             };
 
         Self::verify_expected_subject(expected_subj, request.subject)?;
-        counter.fetch_add(1, Ordering::SeqCst);
+        if counter
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(JoinProviderError::HistoryUnavailable {
+                relation: request.subject.relation.clone(),
+                cut_digest: request.subject.native_cut_digest.clone(),
+            });
+        }
 
         let mut out = Vec::new();
         for (idx, row) in segments.iter().enumerate() {
@@ -412,17 +461,47 @@ impl CutProvider for JoinBranchProvider {
     ) -> Result<Vec<Row>, ExecError> {
         ctx.check_cancelled()?;
         ctx.require_scope(&relation.name)?;
-        if relation.layer != Layer::Silver || cut_digest != self.left_subject.native_cut_digest {
+        if relation.layer != Layer::Silver {
             return Err(ExecError::HistoryUnavailable {
                 cut_digest: cut_digest.to_owned(),
                 relation: relation.name.clone(),
             });
         }
         if relation.name == self.left_subject.relation {
-            self.exec_left_scans.fetch_add(1, Ordering::SeqCst);
+            if cut_digest != self.left_subject.native_cut_digest {
+                return Err(ExecError::HistoryUnavailable {
+                    cut_digest: cut_digest.to_owned(),
+                    relation: relation.name.clone(),
+                });
+            }
+            if self
+                .exec_left_scans
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(ExecError::HistoryUnavailable {
+                    cut_digest: cut_digest.to_owned(),
+                    relation: relation.name.clone(),
+                });
+            }
             Ok(self.left_rows.clone())
         } else if relation.name == self.right_subject.relation {
-            self.exec_right_scans.fetch_add(1, Ordering::SeqCst);
+            if cut_digest != self.right_subject.native_cut_digest {
+                return Err(ExecError::HistoryUnavailable {
+                    cut_digest: cut_digest.to_owned(),
+                    relation: relation.name.clone(),
+                });
+            }
+            if self
+                .exec_right_scans
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(ExecError::HistoryUnavailable {
+                    cut_digest: cut_digest.to_owned(),
+                    relation: relation.name.clone(),
+                });
+            }
             Ok(self.right_rows.clone())
         } else {
             Err(ExecError::HistoryUnavailable {

@@ -15,6 +15,7 @@ use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, pro
 
 use crate::anti_join::AntiJoinOutcome;
 use crate::forward_join::{ForwardJoinResult, GrainKey, GrainScalar};
+use crate::join_branch::JOIN_BRANCH_ID_PREFIX;
 use crate::join_receipt::codec::{
     canonical_join_lineage_digest_hex, canonical_join_result_digest_hex, check_safe_u64,
     compute_join_receipt_digest_hex, decode_join_receipt_json, validate_output_rows_wire,
@@ -617,6 +618,42 @@ fn validate_ordered_subjects(receipt: &JoinReceipt) -> Result<(), JoinReceiptErr
             field: "orderedSubjects".to_owned(),
             reason: "left and right subjects must share the same branchId".to_owned(),
         });
+    }
+    match &receipt.subject_kind {
+        JoinReceiptSubjectKind::Observed => {
+            for (label, subj) in [("orderedSubjects[0]", left), ("orderedSubjects[1]", right)] {
+                if subj.branch_id.starts_with(JOIN_BRANCH_ID_PREFIX) {
+                    return Err(JoinReceiptError::StructuralViolation {
+                        field: format!("{label}.branchId"),
+                        reason: format!(
+                            "observed join receipt must not use hypothetical branchId prefix {JOIN_BRANCH_ID_PREFIX:?}"
+                        ),
+                    });
+                }
+            }
+        }
+        JoinReceiptSubjectKind::Hypothetical {
+            scenario_digest, ..
+        } => {
+            let expected_branch_id = format!("{JOIN_BRANCH_ID_PREFIX}{scenario_digest}");
+            for (label, subj) in [("orderedSubjects[0]", left), ("orderedSubjects[1]", right)] {
+                if subj.branch_id != expected_branch_id {
+                    return Err(JoinReceiptError::StructuralViolation {
+                        field: format!("{label}.branchId"),
+                        reason: format!(
+                            "hypothetical join receipt branchId must equal {expected_branch_id:?}, found {:?}",
+                            subj.branch_id
+                        ),
+                    });
+                }
+            }
+            if scenario_digest == &left.native_cut_digest {
+                return Err(JoinReceiptError::StructuralViolation {
+                    field: "subjectKind.scenarioDigest".to_owned(),
+                    reason: "hypothetical scenarioDigest must not equal nativeCutDigest".to_owned(),
+                });
+            }
+        }
     }
     Ok(())
 }

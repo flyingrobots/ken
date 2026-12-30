@@ -99,8 +99,9 @@ pub use forward_join::{
     JoinUnmatchedReason, execute_forward_join, execute_forward_join_traced,
 };
 pub use join_branch::{
-    ExecutedJoinBaseline, ExecutedJoinBranch, JOIN_BRANCH_ID_PREFIX, JOIN_SCENARIO_DOMAIN,
-    JoinBranchBudgets, JoinBranchCoverageSource, JoinBranchExecError, JoinBranchExecutionCounts,
+    ExecutedJoinBaseline, ExecutedJoinBranch, JOIN_BRANCH_ID_PREFIX,
+    JOIN_RESOLUTION_PROFILE_DOMAIN, JOIN_SCENARIO_DOMAIN, JoinBranchBudgets,
+    JoinBranchCoverageSource, JoinBranchExecError, JoinBranchExecutionCounts,
     JoinBranchExecutionOutput, JoinBranchOutcome, JoinBranchParleyInputs, JoinBranchPolicyInputs,
     JoinBranchProvider, JoinBranchRefusalReason, JoinBranchWitnessLookupEvent,
     JoinBranchWitnessLookupKey, JoinBranchWitnessStore, OBSERVED_JOIN_BRANCH_ID,

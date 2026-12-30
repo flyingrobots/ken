@@ -33,8 +33,9 @@ pub use orchestrate::{
 };
 pub use provider::{JoinBranchProvider, JoinBranchWitnessStore, decode_join_operand_rows};
 pub use types::{
-    ExecutedJoinBaseline, ExecutedJoinBranch, JOIN_BRANCH_ID_PREFIX, JOIN_SCENARIO_DOMAIN,
-    JoinBranchBudgets, JoinBranchCoverageSource, JoinBranchExecError, JoinBranchExecutionCounts,
+    ExecutedJoinBaseline, ExecutedJoinBranch, JOIN_BRANCH_ID_PREFIX,
+    JOIN_RESOLUTION_PROFILE_DOMAIN, JOIN_SCENARIO_DOMAIN, JoinBranchBudgets,
+    JoinBranchCoverageSource, JoinBranchExecError, JoinBranchExecutionCounts,
     JoinBranchExecutionOutput, JoinBranchOutcome, JoinBranchParleyInputs, JoinBranchPolicyInputs,
     JoinBranchRefusalReason, JoinBranchWitnessLookupEvent, JoinBranchWitnessLookupKey,
     OBSERVED_JOIN_BRANCH_ID, ParleyJoinBaselineRequest, ParleyJoinBranchRequest,
