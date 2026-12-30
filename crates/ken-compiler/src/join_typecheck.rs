@@ -1954,12 +1954,29 @@ struct AliasInfo {
     aggregate_op: Option<AggregateOp>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum GrainDim {
+    /// Original left-relation catalog field name (eligible to match `additive_across`).
+    LeftCatalogField(String),
+    /// Derived or non-left group key alias (can never spoof an original catalog
+    /// dimension in `additive_across`).
+    DerivedKey(String),
+}
+
+impl GrainDim {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::LeftCatalogField(name) | Self::DerivedKey(name) => name.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct JoinEnv {
     join_kind: JoinKind,
     left_relation: String,
     right_relation: String,
-    left_grain: Vec<String>,
+    left_grain: Vec<GrainDim>,
     raw_join_in_scope: bool,
     left_fields: BTreeMap<String, ColumnInfo>,
     right_fields: BTreeMap<String, ColumnInfo>,
@@ -2017,7 +2034,13 @@ fn build_initial_join_env(
         join_kind,
         left_relation: left_rel.base.name.clone(),
         right_relation: right_rel.base.name.clone(),
-        left_grain: left_rel.base.grain.clone(),
+        left_grain: left_rel
+            .base
+            .grain
+            .iter()
+            .cloned()
+            .map(GrainDim::LeftCatalogField)
+            .collect(),
         raw_join_in_scope: true,
         left_fields,
         right_fields,
@@ -2074,7 +2097,7 @@ fn check_group_node_v2(
     measures: &[MeasureV2],
 ) -> Result<JoinEnv, JoinTypeCheckError> {
     let mut seen_aliases = BTreeSet::new();
-    let mut grouped_left_dims = BTreeSet::new();
+    let mut grouped_dims = BTreeSet::new();
     let mut out_aliases = BTreeMap::new();
     let mut out_grain = Vec::new();
 
@@ -2086,15 +2109,13 @@ fn check_group_node_v2(
                 context: format!("group.key.{}", key.alias),
             });
         }
-        if let Some((JoinSide::Left, _, ref field_id)) = info.origin_field {
-            grouped_left_dims.insert(field_id.clone());
-        }
-        let grouped_origin =
-            if info.origin_sides.len() == 1 && info.origin_sides.contains(&JoinSide::Left) {
-                Some((JoinSide::Left, env.left_relation.clone(), key.alias.clone()))
-            } else {
-                info.origin_field
-            };
+        let grain_dim = if let Some((JoinSide::Left, _, ref field_id)) = info.origin_field {
+            let dim = GrainDim::LeftCatalogField(field_id.clone());
+            grouped_dims.insert(dim.clone());
+            dim
+        } else {
+            GrainDim::DerivedKey(key.alias.clone())
+        };
         out_aliases.insert(
             key.alias.clone(),
             AliasInfo {
@@ -2104,19 +2125,30 @@ fn check_group_node_v2(
                     ..m
                 }),
                 origin_sides: info.origin_sides,
-                origin_field: grouped_origin,
+                origin_field: info.origin_field,
                 aggregate_op: None,
             },
         );
-        out_grain.push(key.alias.clone());
+        if !out_grain.contains(&grain_dim) {
+            out_grain.push(grain_dim);
+        }
     }
 
-    let collapsed_left_grain: Vec<String> = env
+    let collapsed_left_grain: Vec<GrainDim> = env
         .left_grain
         .iter()
-        .filter(|dim| !grouped_left_dims.contains(*dim))
+        .filter(|dim| !grouped_dims.contains(*dim))
         .cloned()
         .collect();
+
+    if !collapsed_left_grain.is_empty() {
+        for alias_info in out_aliases.values_mut() {
+            if let Some(meta) = &mut alias_info.meta {
+                meta.law = MeasureLaw::NonAdditive;
+                meta.additive_across.clear();
+            }
+        }
+    }
 
     for measure in measures {
         register_unique_alias(&measure.alias, "group", &mut seen_aliases)?;
@@ -2139,7 +2171,7 @@ fn check_group_node_v2(
 fn check_measure_v2(
     measure: &MeasureV2,
     env: &JoinEnv,
-    collapsed_left_grain: &[String],
+    collapsed_left_grain: &[GrainDim],
 ) -> Result<AliasInfo, JoinTypeCheckError> {
     let expr_info = match &measure.expr {
         Some(expr) => Some(check_expr_v2(expr, env)?),
@@ -2186,7 +2218,7 @@ fn check_measure_v2(
 fn check_sum_measure_v2(
     measure: &MeasureV2,
     expr_info: Option<ExprV2Info>,
-    collapsed_left_grain: &[String],
+    collapsed_left_grain: &[GrainDim],
 ) -> Result<AliasInfo, JoinTypeCheckError> {
     let Some(info) = expr_info else {
         return Err(JoinTypeCheckError::TypeCheck(
@@ -2195,6 +2227,26 @@ fn check_sum_measure_v2(
             },
         ));
     };
+    if let Some(meta) = &info.meta
+        && meta.law != MeasureLaw::Sum
+    {
+        check_exact_non_null_semantic_type(
+            &format!("group.measure.{}", measure.alias),
+            info.semantic_type,
+            measure.semantic_type,
+        )?;
+        return Err(JoinTypeCheckError::TypeCheck(
+            TypeCheckError::NonAdditiveSum {
+                field_id: meta.field_id.clone(),
+                law: meta.law,
+                collapsed: collapsed_left_grain
+                    .iter()
+                    .map(GrainDim::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            },
+        ));
+    }
     let Some((JoinSide::Left, _, _)) = &info.origin_field else {
         return Err(JoinTypeCheckError::TypeCheck(
             TypeCheckError::UnsupportedSumExpr {
@@ -2214,19 +2266,12 @@ fn check_sum_measure_v2(
         info.semantic_type,
         measure.semantic_type,
     )?;
-    if meta.law != MeasureLaw::Sum {
-        return Err(JoinTypeCheckError::TypeCheck(
-            TypeCheckError::NonAdditiveSum {
-                field_id: meta.field_id.clone(),
-                law: meta.law,
-                collapsed: collapsed_left_grain.to_vec(),
-            },
-        ));
-    }
     let disallowed: Vec<String> = collapsed_left_grain
         .iter()
-        .filter(|dim| !meta.additive_across.contains(*dim))
-        .cloned()
+        .filter_map(|dim| match dim {
+            GrainDim::LeftCatalogField(name) if meta.additive_across.contains(name) => None,
+            GrainDim::LeftCatalogField(name) | GrainDim::DerivedKey(name) => Some(name.clone()),
+        })
         .collect();
     if !disallowed.is_empty() {
         return Err(JoinTypeCheckError::TypeCheck(
@@ -2287,6 +2332,8 @@ fn check_other_measure_v2(
         semantic_type: measure.semantic_type,
         meta: info.meta.map(|m| FieldMeta {
             field_id: measure.alias.clone(),
+            law: MeasureLaw::NonAdditive,
+            additive_across: BTreeSet::new(),
             ..m
         }),
         origin_sides: info.origin_sides,
