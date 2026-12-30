@@ -134,3 +134,76 @@ fn budgets_reject_excessive_bits_ops_and_retained_values() {
         })
     ));
 }
+
+#[test]
+fn parse_str_rejects_huge_decimal_before_bigint_parsing_cr13() {
+    let mut tracker = ExactTracker::new(ExactBudget {
+        max_int_bits: 16,
+        ..ExactBudget::default()
+    });
+    let digits = 500_000usize;
+    let huge_pos = "9".repeat(digits);
+    let huge_neg = format!("-{huge_pos}");
+    let expected_min_bits = (digits as u64 - 1) * 3 + 1;
+
+    assert_eq!(
+        ExactBigInt::parse_str(&huge_pos, &mut tracker),
+        Err(ExactError::BudgetExceeded {
+            kind: "int_bits",
+            limit: 16,
+            actual: expected_min_bits,
+        })
+    );
+    assert_eq!(
+        ExactBigInt::parse_str(&huge_neg, &mut tracker),
+        Err(ExactError::BudgetExceeded {
+            kind: "int_bits",
+            limit: 16,
+            actual: expected_min_bits,
+        })
+    );
+
+    // Leading zeros must not falsely trigger the digit-count pre-check.
+    let padded_small = format!("{}42", "0".repeat(digits));
+    let parsed_small =
+        ExactBigInt::parse_str(&padded_small, &mut tracker).expect("leading zeros fit 16 bits");
+    assert_eq!(parsed_small.to_canonical_string(), "42");
+
+    // Exact 16-bit boundary: 65535 (16 bits) succeeds; 65536 (17 bits) fails via exact check.
+    let max_16 = ExactBigInt::parse_str("65535", &mut tracker).expect("2^16 - 1 fits 16 bits");
+    assert_eq!(max_16.bits(), 16);
+    assert_eq!(
+        ExactBigInt::parse_str("65536", &mut tracker),
+        Err(ExactError::BudgetExceeded {
+            kind: "int_bits",
+            limit: 16,
+            actual: 17,
+        })
+    );
+
+    // Zero budget allows 0 and -0, rejects 1 via pre-check (min_bits = 1 > 0).
+    let mut zero_budget = ExactTracker::new(ExactBudget {
+        max_int_bits: 0,
+        ..ExactBudget::default()
+    });
+    assert_eq!(
+        ExactBigInt::parse_str("0", &mut zero_budget)
+            .expect("0 fits 0 bits")
+            .to_canonical_string(),
+        "0"
+    );
+    assert_eq!(
+        ExactBigInt::parse_str("-000", &mut zero_budget)
+            .expect("-000 fits 0 bits")
+            .to_canonical_string(),
+        "0"
+    );
+    assert_eq!(
+        ExactBigInt::parse_str("1", &mut zero_budget),
+        Err(ExactError::BudgetExceeded {
+            kind: "int_bits",
+            limit: 0,
+            actual: 1,
+        })
+    );
+}

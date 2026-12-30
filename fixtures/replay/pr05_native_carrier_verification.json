@@ -1,0 +1,113 @@
+{
+  "format": "ken.test-fixture.t09-native-carrier-verification/v1",
+  "probe": "PR05",
+  "issue": "flyingrobots/ken#101",
+  "description": "Independent recipient-controlled native carrier verification fixtures for T09 (PR05): verifies byte-identical facts across .ken and .html carriers with zero evaluator expected-output reads, catches tampered results/lineage/explanations/receipts in structurally valid containers, and withholds historical claims when historical trust material is missing or unauthorized.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "resolverVersion": "ken.resolver/v1",
+  "audience": "audience:pr05-recipient",
+  "issuerId": "ken.pr05-attester/v1",
+  "verifierProfileId": "ken.verifier/v1",
+  "localReconstructorId": "ken.recipient-local-reconstructor/v1",
+  "historicalKey": {
+    "keyId": "key-pr05-hist-v1",
+    "algorithm": "ken-hmac-sha256/v1",
+    "secretHex": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30"
+  },
+  "rotatedCurrentKey": {
+    "keyId": "key-pr05-curr-v2",
+    "algorithm": "ken-hmac-sha256/v1",
+    "secretHex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00"
+  },
+  "historicalEvaluationTime": "2026-06-01T00:00:00Z",
+  "currentEvaluationTime": "2026-09-01T00:00:00Z",
+  "datasets": {
+    "ranked151210": {
+      "namespace": "pr05-ranked",
+      "relation": "items",
+      "authorizationScope": "scope:pr05:ranked-complete",
+      "authorizedInventoryDigests": [
+        "73a92ca5790177503e5bd66caa4e01934c0686265d5278c3ed9b4b9e6d04cd23"
+      ],
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+            "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+            "{\"run\":\"run-a\",\"seq\":4,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":15}}"
+          ]
+        }
+      ],
+      "scenarioId": "pr05-retract-r1-promotes-g2",
+      "targets": [
+        { "factId": "r1", "run": "run-a", "seq": 2 }
+      ],
+      "expectedBaselineWinner": {
+        "group": "g1",
+        "total": "15",
+        "factId": "r1",
+        "run": "run-a",
+        "seq": 2
+      },
+      "expectedBranchWinner": {
+        "group": "g2",
+        "total": "12",
+        "factId": "r2",
+        "run": "run-a",
+        "seq": 3
+      }
+    },
+    "e19UnchangedValue": {
+      "namespace": "pr05-e19",
+      "relation": "metrics",
+      "authorizationScope": "scope:pr05:e19-complete",
+      "authorizedInventoryDigests": [
+        "9da540ba33999fb83de097b4898f955f041c12870e24c5d8ad9710630a490ed2"
+      ],
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":2,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        }
+      ],
+      "scenarioId": "pr05-e19-evidence-only-change",
+      "targets": [
+        { "factId": "e1", "run": "run-e19", "seq": 2 }
+      ],
+      "expectedBaselineWinner": {
+        "group": "g_e19",
+        "total": "150",
+        "factId": "e1",
+        "run": "run-e19",
+        "seq": 2
+      },
+      "expectedBranchWinner": {
+        "group": "g_e19",
+        "total": "150",
+        "factId": "e1",
+        "run": "run-e19",
+        "seq": 1
+      }
+    }
+  }
+}

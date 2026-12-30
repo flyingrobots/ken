@@ -1,0 +1,1944 @@
+//! In-memory `.ken` v2 carrier loader and end-to-end scenario replay orchestrator
+//! (`RFC 13 §2–§5`, `PR06`, `T07`).
+//!
+//! Resolves every dependency strictly from decoded in-memory carrier bytes — zero
+//! host filesystem I/O, zero network I/O, and zero wall-clock reads. Wires F08
+//! checked operation admission, Parley-vous history resolution over
+//! [`parley_vous_core::memory::MemoryFilesystem`], baseline replay with expected
+//! outputs withheld, gated counterfactual branch execution, and private
+//! `ken.branch-receipt/v1` attribution.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use ken_bundle::{
+    BundleEntryInputV2, BundleKindV2, BundleRoleV2, EntryAvailabilityV2, ParentRefV2,
+    PortableBundleV2, decode_carrier_v2, encode_carrier_v2, encode_manifest_v2_jcs,
+    export_bundle_v2, verify_bundle_v2,
+};
+use ken_canon::decode_strict_json;
+use ken_catalog::{
+    CatalogV2, MeasureLaw as CatalogMeasureLaw, RelationLayer, TemporalRole as CatalogTemporalRole,
+    load_checked_catalog_pair_json,
+};
+use ken_compiler::containment::{
+    ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
+};
+use ken_compiler::domain::DomainBudget;
+use ken_compiler::evidence::{
+    CanonicalValue, CoverageManifest, EvidenceLimits, EvidenceSubject, ObservationKind,
+    TypedFieldRef,
+};
+use ken_compiler::footprint::FootprintLimits;
+use ken_compiler::operations::{
+    DEFAULT_SOURCE_REHEARSAL_VERSION, OperationAdmissionOutcome, OperationAdmissionRequest,
+    OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
+    SourceHistoryInventory, SourceRehearsalSpec, SourceRetractionTarget, admit_operation,
+};
+use ken_compiler::trust::{
+    OfflineTrustVerifier, PinnedCatalogPair, ScopeBinding, TrustSnapshot, UtcTimestamp,
+    trust_snapshot_digest_hex,
+};
+use ken_compiler::{
+    AdmittedPlan, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_VERSION,
+    DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer, MeasureLaw, QueryIr, QueryNode,
+    RelationMeta, RelationRef, SemanticType, TemporalRole, query_ir_digest_hex,
+};
+use ken_delta::{
+    BranchAttributionRequest, BranchDeltaStrategy, BranchReceiptMetadata,
+    attribute_executed_branch, canonical_resolution_profile_digest_hex,
+    compute_branch_delta_digest_hex, compute_branch_lineage_digest_hex,
+    compute_branch_trace_digest_hex,
+};
+use ken_exec::{
+    BranchExecError, BranchExecutionOutcome, BranchRefusalReason, BranchRelationSchema,
+    DerivationReceipt, ExecContext, InMemoryCutProvider, ParleyBranchRequest, Row, Value,
+    execute_with_budget, orchestrate_parley_scenario_branch,
+};
+use ken_history::{
+    AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND,
+    PARLEY_RESOLVER_VERSION, ScenarioRefusalReason, build_source_history_inventory_from_cut,
+    compute_assertion_overlay_digest, parse_assertion_overlay_json,
+    parse_authoritative_inventory_json, parse_manifest_json, resolve_verified_cut,
+    scan_verified_cut,
+};
+use ken_numeric::NumericProfile;
+use parley_vous_core::memory::MemoryFilesystem;
+use parley_vous_core::port::{Access, Filesystem, UnixNanos};
+use serde::{Deserialize, Serialize};
+
+use crate::adapter::CancelSignal;
+use crate::base64::{decode_base64_bounded, encode_base64};
+use crate::profiles::verify_numeric_profile_binding;
+use crate::protocol::{
+    InspectCarrierResult, ReplayScenarioRequest, ReplayScenarioResult, WasmAdapterError,
+    WasmClaimVerificationInput, WasmDeltaStrategy, WasmErrorCode, WasmLimits,
+};
+use crate::value_codec::encode_rows_to_wire;
+
+/// Standard relative path for the Parley-vous `CutManifest` inside a carrier's `PinnedInput` set.
+pub const CARRIER_CUT_MANIFEST_PATH: &str = "inputs/cut/manifest.json";
+
+/// Standard relative path for the Parley-vous `AuthoritativeInventory` inside `PinnedInput`.
+pub const CARRIER_CUT_INVENTORY_PATH: &str = "inputs/cut/inventory.json";
+
+/// Standard relative path for the signed coverage claims inside `PinnedInput`.
+pub const CARRIER_CLAIMS_PATH: &str = "inputs/evidence/claims.json";
+
+/// Standard relative path prefix for raw Parley-vous cut JSONL files inside `PinnedInput`.
+pub const CARRIER_CUT_FILES_PREFIX: &str = "inputs/cut/files/";
+
+/// Standard relative path for the optional in-memory segment rows snapshot inside `PinnedInput`.
+pub const CARRIER_SEGMENTS_PATH: &str = "inputs/evidence/segments.json";
+
+const IN_MEMORY_CUT_ROOT: &str = "/ken-wasm-cut";
+
+/// Wire DTO for the `NumericProfile` entry inside a `.ken` v2 carrier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CarrierNumericProfileDoc {
+    /// Ratified profile identifier (`bunny.exact/v1` or `ken.binary64.finite/v1`).
+    pub profile: String,
+    /// Optional canonical `ken.numeric-profile/v1` digest verified against the native registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// Wire DTO for the `ExecutionProfile` entry inside a `.ken` v2 carrier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CarrierExecutionProfileDoc {
+    /// Execution semantic profile identifier (must equal `ken.exec/v1`).
+    pub profile: String,
+}
+
+/// Wire DTO for the `ResolutionProfile` entry inside a `.ken` v2 carrier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CarrierResolutionProfileDoc {
+    /// Parley-vous resolver version string (must equal `ken.resolver/v1`).
+    pub resolver_version: String,
+}
+
+/// Wire DTO for `inputs/evidence/segments.json` registering in-memory Silver segment rows
+/// for `CutBoundSegmentStore` verification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CarrierSegmentRowsDoc {
+    /// Segment rows keyed by segment identifier.
+    pub segments: BTreeMap<String, Vec<BTreeMap<String, CanonicalValue>>>,
+}
+
+/// Decodes and verifies a base64-encoded `.ken` v2 binary carrier under `limits`.
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] with [`WasmErrorCode::LimitExceeded`] or
+/// [`WasmErrorCode::MalformedCarrier`] on any decode, framing, digest, role, or bound failure.
+pub fn decode_base64_carrier_v2(
+    carrier_base64: &str,
+    limits: &WasmLimits,
+) -> Result<PortableBundleV2, WasmAdapterError> {
+    let raw_bytes = decode_base64_bounded(carrier_base64, limits.bundle_limits.max_carrier_bytes)?;
+    decode_carrier_v2(&raw_bytes, limits.bundle_limits).map_err(|e| {
+        let code = match e {
+            ken_bundle::BundleV2Error::LimitExceeded { .. } => WasmErrorCode::LimitExceeded,
+            _ => WasmErrorCode::MalformedCarrier,
+        };
+        WasmAdapterError::new(code, format!("carrier verification failed: {e}"))
+    })
+}
+
+/// Inspects a base64-encoded `.ken` v2 binary carrier in memory and summarizes its verified
+/// identity and offline completeness.
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] if base64 decoding or `.ken` v2 verification fails.
+pub fn inspect_carrier_in_memory(
+    carrier_base64: &str,
+    limits: &WasmLimits,
+) -> Result<InspectCarrierResult, WasmAdapterError> {
+    let bundle = decode_base64_carrier_v2(carrier_base64, limits)?;
+    let caps = verify_bundle_v2(&bundle, limits.bundle_limits).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("carrier verification failed: {e}"),
+        )
+    })?;
+    let embedded_entry_count = bundle
+        .manifest
+        .entries
+        .iter()
+        .filter(|e| matches!(e.availability, EntryAvailabilityV2::Embedded))
+        .count();
+    let external_entry_count = bundle
+        .manifest
+        .entries
+        .len()
+        .saturating_sub(embedded_entry_count);
+
+    Ok(InspectCarrierResult {
+        artifact_digest: bundle.manifest.artifact_digest,
+        kind: bundle.manifest.kind,
+        offline_complete: caps.offline_complete,
+        embedded_entry_count,
+        external_entry_count,
+        parent_artifact_digest: bundle
+            .manifest
+            .parent
+            .as_ref()
+            .map(|p| p.parent_artifact_digest.clone()),
+    })
+}
+
+/// Executes a full counterfactual scenario replay from a `.ken` v2 carrier purely in memory:
+/// carrier verification → numeric profile verification → Parley-vous `MemoryFilesystem` mount →
+/// F08 checked operation admission → baseline replay (expected withheld) & comparison →
+/// counterfactual resolution & execution → `ken.branch-receipt/v1` attribution (`PR06`, `T07`).
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] fail-closed on cancellation, malformed carrier, non-offline
+/// carrier, unknown or mismatched numeric profile, admission refusal, missing history,
+/// baseline mismatch, budget exhaustion, or attribution failure.
+pub fn replay_scenario_from_carrier(
+    request: &ReplayScenarioRequest,
+    limits: &WasmLimits,
+    cancelled: &AtomicBool,
+) -> Result<ReplayScenarioResult, WasmAdapterError> {
+    let signal = CancelSignal::Borrowed(cancelled);
+    replay_scenario_from_carrier_with_signal(request, limits, &signal)
+}
+
+/// Executes a full counterfactual scenario replay from a `.ken` v2 carrier purely in memory
+/// with a shared [`Arc<AtomicBool>`] cancellation flag wired directly into [`ExecContext`],
+/// enabling live mid-execution cancellation across history replay and query execution.
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] fail-closed on cancellation, malformed carrier, non-offline
+/// carrier, unknown or mismatched numeric profile, admission refusal, missing history,
+/// baseline mismatch, budget exhaustion, or attribution failure.
+pub fn replay_scenario_from_carrier_with_cancel_arc(
+    request: &ReplayScenarioRequest,
+    limits: &WasmLimits,
+    cancelled: Arc<AtomicBool>,
+) -> Result<ReplayScenarioResult, WasmAdapterError> {
+    let signal = CancelSignal::Shared(cancelled);
+    replay_scenario_from_carrier_with_signal(request, limits, &signal)
+}
+
+fn verify_branch_carrier_envelope(
+    bundle: &PortableBundleV2,
+    limits: &WasmLimits,
+) -> Result<String, WasmAdapterError> {
+    let caps = verify_bundle_v2(bundle, limits.bundle_limits).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("carrier verification failed: {e}"),
+        )
+    })?;
+    if !caps.offline_complete {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::CarrierNotOfflineComplete,
+            "carrier declares external dependencies; WASM execution resolves embedded in-memory inputs only",
+        ));
+    }
+    if bundle.manifest.kind != BundleKindV2::Branch {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "scenario replay requires a branch v2 carrier",
+        ));
+    }
+    bundle
+        .manifest
+        .parent
+        .as_ref()
+        .map(|p| p.parent_artifact_digest.clone())
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                "branch carrier missing parent artifact digest",
+            )
+        })
+}
+
+pub(crate) fn replay_scenario_from_carrier_with_signal(
+    request: &ReplayScenarioRequest,
+    limits: &WasmLimits,
+    cancel: &CancelSignal<'_>,
+) -> Result<ReplayScenarioResult, WasmAdapterError> {
+    cancel.check()?;
+
+    let bundle = decode_base64_carrier_v2(&request.carrier_base64, limits)?;
+    let parent_artifact_digest = verify_branch_carrier_envelope(&bundle, limits)?;
+
+    cancel.check()?;
+    let loaded = load_carrier_inputs(&bundle, limits)?;
+    cancel.check()?;
+
+    let source_token = run_in_memory_admission(&loaded, request, limits)?;
+    cancel.check()?;
+
+    let exec_ctx = cancel.to_exec_context([loaded.overlay.relation().to_owned()]);
+    let plan = AdmittedPlan {
+        query_ir_digest: loaded.query_ir_digest.clone(),
+        cut_digest: loaded.cut_id.clone(),
+        catalog_digest: loaded.base_catalog_digest.clone(),
+        obligations: Vec::new(),
+    };
+
+    let branch_req = ParleyBranchRequest {
+        inventory: &loaded.inventory,
+        manifest: &loaded.cut_manifest,
+        overlay: &loaded.overlay,
+        relation: loaded.overlay.relation(),
+        authorization_scope: &request.authorization_scope,
+        source_history: Some(&loaded.source_history),
+        admission_token: &source_token,
+        plan: &plan,
+        ir: &loaded.query_ir,
+        schema: &loaded.branch_schema,
+        expected_baseline_receipt: &loaded.expected_baseline_receipt,
+        exec_ctx: &exec_ctx,
+        disclosure_policy: request.disclosure_policy.into(),
+        scenario_budget: limits.scenario_budget,
+        exec_budget: limits.exact_budget,
+    };
+
+    let outcome = orchestrate_parley_scenario_branch(&loaded.fs, IN_MEMORY_CUT_ROOT, &branch_req);
+    let executed = unwrap_branch_outcome(outcome)?;
+    cancel.check()?;
+
+    let attribution = run_branch_attribution(
+        &executed,
+        &loaded,
+        &source_token,
+        &parent_artifact_digest,
+        &request.delta_strategy,
+        &exec_ctx,
+        limits,
+    )?;
+
+    let branch_trace_digest = compute_branch_trace_digest_hex(&attribution.trace)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AttributionError, e.to_string()))?;
+    let branch_lineage_digest = compute_branch_lineage_digest_hex(&attribution.lineage)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AttributionError, e.to_string()))?;
+    let branch_delta_digest =
+        match &attribution.explanation {
+            Some(exp) => Some(compute_branch_delta_digest_hex(exp).map_err(|e| {
+                WasmAdapterError::new(WasmErrorCode::AttributionError, e.to_string())
+            })?),
+            None => None,
+        };
+
+    Ok(ReplayScenarioResult {
+        is_counterfactual: true,
+        carrier_artifact_digest: bundle.manifest.artifact_digest,
+        numeric_profile_id: loaded.numeric_profile.id().to_owned(),
+        numeric_profile_digest: loaded.numeric_profile_digest,
+        baseline_receipt: executed.baseline_receipt,
+        baseline_rows: encode_rows_to_wire(&executed.baseline_rows)?,
+        branch_rows: encode_rows_to_wire(&executed.branch_rows)?,
+        branch_result_digest: executed.branch_result_digest,
+        branch_lineage_refs: executed.branch_lineage_refs,
+        scenario_digest: attribution.scenario_digest.into_inner(),
+        branch_trace_digest,
+        branch_lineage_digest,
+        delta_status: attribution.receipt.delta_status,
+        branch_delta_digest,
+        branch_receipt_digest: attribution.receipt_digest.into_inner(),
+        branch_receipt: attribution.receipt,
+    })
+}
+
+struct LoadedCarrierInputs {
+    query_ir: QueryIr,
+    query_ir_digest: String,
+    base_catalog_digest: String,
+    evidence_catalog_digest: String,
+    relation_catalog: BTreeMap<String, RelationMeta>,
+    branch_schema: BranchRelationSchema,
+    numeric_profile: NumericProfile,
+    numeric_profile_digest: String,
+    resolution_profile_digest: String,
+    coverage_manifest: CoverageManifest,
+    trust_snapshot: TrustSnapshot,
+    claims: BTreeMap<String, ClaimVerificationInput>,
+    segment_rows: CarrierSegmentRowsDoc,
+    overlay: AssertionOverlay,
+    expected_baseline_receipt: DerivationReceipt,
+    fs: MemoryFilesystem,
+    cut_manifest: CutManifest,
+    inventory: AuthoritativeInventory,
+    cut_id: String,
+    source_history: SourceHistoryInventory,
+}
+
+struct ValidatedCarrierProfiles {
+    numeric_profile: NumericProfile,
+    numeric_profile_digest: String,
+    resolver_version: String,
+    resolution_profile_digest: String,
+}
+
+fn validate_carrier_profiles(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+    query_ir: &QueryIr,
+) -> Result<ValidatedCarrierProfiles, WasmAdapterError> {
+    let num_doc: CarrierNumericProfileDoc =
+        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::NumericProfile)?;
+    let (numeric_profile, numeric_profile_digest) =
+        verify_numeric_profile_binding(&num_doc.profile, num_doc.digest.as_deref())?;
+    if query_ir.numeric_profile != numeric_profile.id() {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::NumericProfileMismatch,
+            format!(
+                "query IR numericProfile {:?} disagrees with carrier numericProfile {:?}",
+                query_ir.numeric_profile,
+                numeric_profile.id()
+            ),
+        ));
+    }
+
+    let exec_doc: CarrierExecutionProfileDoc =
+        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::ExecutionProfile)?;
+    if exec_doc.profile != DEFAULT_EXECUTION_PROFILE
+        || query_ir.execution_profile != DEFAULT_EXECUTION_PROFILE
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("unsupported execution profile {:?}", exec_doc.profile),
+        ));
+    }
+
+    let res_doc: CarrierResolutionProfileDoc =
+        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::ResolutionProfile)?;
+    if res_doc.resolver_version != PARLEY_RESOLVER_VERSION {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "unsupported resolver version {:?}; expected {PARLEY_RESOLVER_VERSION:?}",
+                res_doc.resolver_version
+            ),
+        ));
+    }
+    let resolution_profile_digest =
+        canonical_resolution_profile_digest_hex(&res_doc.resolver_version)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+
+    Ok(ValidatedCarrierProfiles {
+        numeric_profile,
+        numeric_profile_digest,
+        resolver_version: res_doc.resolver_version,
+        resolution_profile_digest,
+    })
+}
+
+fn load_verified_catalog_pair(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+    numeric_profile: NumericProfile,
+    relation: &str,
+) -> Result<
+    (
+        String,
+        String,
+        BTreeMap<String, RelationMeta>,
+        BranchRelationSchema,
+    ),
+    WasmAdapterError,
+> {
+    let base_bytes = get_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::BaseCatalog)?;
+    let base_str = std::str::from_utf8(base_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "baseCatalog entry is not valid UTF-8",
+        )
+    })?;
+    let ev_bytes = get_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::EvidenceCatalog)?;
+    let ev_str = std::str::from_utf8(ev_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "evidenceCatalog entry is not valid UTF-8",
+        )
+    })?;
+
+    let checked_pair = load_checked_catalog_pair_json(base_str, ev_str).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("catalog pair verification failed: {e}"),
+        )
+    })?;
+    let base_catalog = checked_pair.base();
+    if !base_catalog
+        .numeric_profiles
+        .iter()
+        .any(|p| p == numeric_profile.id())
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::NumericProfileMismatch,
+            format!(
+                "base catalog does not enable numeric profile {:?}",
+                numeric_profile.id()
+            ),
+        ));
+    }
+
+    let base_catalog_digest = checked_pair.base_digest().to_owned();
+    let evidence_catalog_digest = checked_pair.companion_digest().to_owned();
+    let relation_catalog = catalog_v2_to_relation_meta(base_catalog);
+    let branch_schema = relation_schema_from_catalog(base_catalog, relation)?;
+
+    Ok((
+        base_catalog_digest,
+        evidence_catalog_digest,
+        relation_catalog,
+        branch_schema,
+    ))
+}
+
+fn catalog_v2_to_relation_meta(catalog: &CatalogV2) -> BTreeMap<String, RelationMeta> {
+    let mut out = BTreeMap::new();
+    for rel in &catalog.relations {
+        let mut fields = BTreeMap::new();
+        for f in &rel.fields {
+            let law = match f.semantic_type.law {
+                CatalogMeasureLaw::Sum => MeasureLaw::Sum,
+                CatalogMeasureLaw::NonAdditive => MeasureLaw::NonAdditive,
+                CatalogMeasureLaw::Ratio => MeasureLaw::Ratio,
+            };
+            let temporal_role = f.semantic_type.temporal_role.map(|t| match t {
+                CatalogTemporalRole::EventTime => TemporalRole::EventTime,
+                CatalogTemporalRole::ObservationTime => TemporalRole::ObservationTime,
+            });
+            fields.insert(
+                f.id.clone(),
+                FieldMeta {
+                    field_id: f.id.clone(),
+                    quantity_kind: f.semantic_type.quantity_kind.clone(),
+                    unit: f.semantic_type.unit.clone(),
+                    currency: f.semantic_type.currency.clone(),
+                    temporal_role,
+                    law,
+                    additive_across: f.semantic_type.additive_across.iter().cloned().collect(),
+                },
+            );
+        }
+        out.insert(
+            rel.name.clone(),
+            RelationMeta {
+                name: rel.name.clone(),
+                grain: rel.grain.clone(),
+                fields,
+            },
+        );
+    }
+    out
+}
+
+fn relation_schema_from_catalog(
+    catalog: &CatalogV2,
+    relation: &str,
+) -> Result<BranchRelationSchema, WasmAdapterError> {
+    let rel = catalog
+        .relations
+        .iter()
+        .find(|r| r.name == relation)
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("relation {relation:?} not found in baseCatalog"),
+            )
+        })?;
+    if rel.layer != RelationLayer::Silver {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "relation {relation:?} must have Silver layer, found {:?}",
+                rel.layer
+            ),
+        ));
+    }
+    let mut fields = Vec::with_capacity(rel.fields.len());
+    let mut fact_id_field = None;
+    for f in &rel.fields {
+        let semantic_type = parse_physical_type(&f.physical_type)?;
+        if f.id == "fact_id" && semantic_type == SemanticType::String {
+            fact_id_field = Some("fact_id".to_owned());
+        }
+        let temporal_role = f.semantic_type.temporal_role.map(|t| match t {
+            CatalogTemporalRole::EventTime => TemporalRole::EventTime,
+            CatalogTemporalRole::ObservationTime => TemporalRole::ObservationTime,
+        });
+        fields.push(TypedFieldRef {
+            field_id: f.id.clone(),
+            semantic_type,
+            unit: Some(f.semantic_type.unit.clone()),
+            currency: f.semantic_type.currency.clone(),
+            temporal_role,
+        });
+    }
+    Ok(BranchRelationSchema {
+        relation: rel.name.clone(),
+        fact_id_field,
+        fields,
+    })
+}
+
+fn parse_physical_type(raw: &str) -> Result<SemanticType, WasmAdapterError> {
+    match raw {
+        "String" | "Text" | "Date" => Ok(SemanticType::String),
+        "Int64" | "ExactInt" | "Integer" => Ok(SemanticType::ExactInt),
+        "Rational" | "ExactRational" => Ok(SemanticType::ExactRational),
+        "Float64" | "Binary64Finite" | "Float" => Ok(SemanticType::Binary64Finite),
+        "Bool" | "Boolean" => Ok(SemanticType::Bool),
+        "Timestamp" => Ok(SemanticType::Timestamp),
+        other => Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("unsupported catalog physicalType {other:?}"),
+        )),
+    }
+}
+
+fn parse_verified_coverage_manifest(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+    base_catalog_digest: &str,
+    evidence_catalog_digest: &str,
+    expected_resolver_version: &str,
+) -> Result<CoverageManifest, WasmAdapterError> {
+    let coverage_manifest: CoverageManifest =
+        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::CoverageManifest)?;
+    if coverage_manifest.subject.catalog_digest != base_catalog_digest {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest catalogDigest {:?} disagrees with computed base catalog digest {base_catalog_digest:?}",
+                coverage_manifest.subject.catalog_digest
+            ),
+        ));
+    }
+    if coverage_manifest.subject.evidence_catalog_digest.as_deref() != Some(evidence_catalog_digest)
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest evidenceCatalogDigest {:?} disagrees with computed evidence catalog digest {evidence_catalog_digest:?}",
+                coverage_manifest.subject.evidence_catalog_digest
+            ),
+        ));
+    }
+    if coverage_manifest.subject.resolver_version != expected_resolver_version {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest resolverVersion {:?} disagrees with carrier resolution profile {expected_resolver_version:?}",
+                coverage_manifest.subject.resolver_version
+            ),
+        ));
+    }
+    Ok(coverage_manifest)
+}
+
+fn parse_carrier_overlay(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+) -> Result<AssertionOverlay, WasmAdapterError> {
+    let overlay_bytes =
+        get_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::AssertionOverlay)?;
+    let overlay_str = std::str::from_utf8(overlay_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "assertionOverlay entry is not valid UTF-8",
+        )
+    })?;
+    parse_assertion_overlay_json(overlay_str).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("invalid assertion overlay in carrier: {e}"),
+        )
+    })
+}
+
+fn load_carrier_inputs(
+    bundle: &PortableBundleV2,
+    limits: &WasmLimits,
+) -> Result<LoadedCarrierInputs, WasmAdapterError> {
+    let files_by_path: BTreeMap<&str, &[u8]> = bundle
+        .files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+
+    let query_ir: QueryIr = parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::Query)?;
+    let query_ir_digest = query_ir_digest_hex(&query_ir).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::InvalidRequest,
+            format!("invalid query IR in carrier: {e}"),
+        )
+    })?;
+    let profiles = validate_carrier_profiles(bundle, &files_by_path, &query_ir)?;
+    let overlay = parse_carrier_overlay(bundle, &files_by_path)?;
+    let (base_catalog_digest, evidence_catalog_digest, relation_catalog, branch_schema) =
+        load_verified_catalog_pair(
+            bundle,
+            &files_by_path,
+            profiles.numeric_profile,
+            overlay.relation(),
+        )?;
+    let coverage_manifest = parse_verified_coverage_manifest(
+        bundle,
+        &files_by_path,
+        &base_catalog_digest,
+        &evidence_catalog_digest,
+        &profiles.resolver_version,
+    )?;
+    let trust_snapshot: TrustSnapshot =
+        parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::TrustSnapshot)?;
+    let expected_baseline_receipt: DerivationReceipt =
+        parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::BaselineReceipt)?;
+
+    let pinned_entries: BTreeMap<&str, &[u8]> = bundle
+        .manifest
+        .entries
+        .iter()
+        .filter(|e| e.role == BundleRoleV2::PinnedInput)
+        .filter_map(|e| {
+            files_by_path
+                .get(e.path.as_str())
+                .map(|b| (e.path.as_str(), *b))
+        })
+        .collect();
+
+    let cut_manifest = parse_pinned_cut_manifest(&pinned_entries)?;
+    let inventory = parse_pinned_inventory(&pinned_entries)?;
+    let claims = parse_pinned_claims(&pinned_entries)?;
+    let segment_rows = parse_pinned_segments(&pinned_entries)?;
+    let fs = mount_in_memory_cut_fs(&pinned_entries, limits.max_cut_files)?;
+
+    let scanned = scan_verified_cut(&fs, IN_MEMORY_CUT_ROOT, &cut_manifest).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("in-memory cut verification failed: {e}"),
+        )
+    })?;
+    let source_history = build_source_history_inventory_from_cut(
+        &fs,
+        IN_MEMORY_CUT_ROOT,
+        &inventory,
+        &cut_manifest,
+        overlay.relation(),
+    )
+    .map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::RequiresEvidence,
+            format!("source history inventory reconstruction failed: {e}"),
+        )
+    })?;
+
+    Ok(LoadedCarrierInputs {
+        query_ir,
+        query_ir_digest,
+        base_catalog_digest,
+        evidence_catalog_digest,
+        relation_catalog,
+        branch_schema,
+        numeric_profile: profiles.numeric_profile,
+        numeric_profile_digest: profiles.numeric_profile_digest,
+        resolution_profile_digest: profiles.resolution_profile_digest,
+        coverage_manifest,
+        trust_snapshot,
+        claims,
+        segment_rows,
+        overlay,
+        expected_baseline_receipt,
+        fs,
+        cut_manifest,
+        inventory,
+        cut_id: scanned.cut_id,
+        source_history,
+    })
+}
+
+/// Fixed, architecture-independent per-row accounting overhead for in-memory
+/// segment store budget checks (avoids 32-bit WASM vs 64-bit native divergence).
+const SEGMENT_ROW_OVERHEAD_BYTES: usize = 32;
+
+/// Fixed, architecture-independent per-field accounting overhead (`String` key +
+/// `CanonicalValue` enum header + `BTreeMap` node overhead).
+const SEGMENT_FIELD_OVERHEAD_BYTES: usize = 64;
+
+fn estimate_canonical_value_bytes(value: &CanonicalValue) -> Option<usize> {
+    let payload = match value {
+        CanonicalValue::Null | CanonicalValue::Bool(_) | CanonicalValue::Binary64Finite(_) => 8,
+        CanonicalValue::String(s) => s.len(),
+        CanonicalValue::ExactInt(i) => i.as_str().len(),
+        CanonicalValue::ExactRational(r) => r.num().len().checked_add(r.den().len())?,
+    };
+    SEGMENT_FIELD_OVERHEAD_BYTES.checked_add(payload)
+}
+
+fn estimate_segment_rows_bytes(rows: &[BTreeMap<String, CanonicalValue>]) -> Option<usize> {
+    let mut total: usize = 0;
+    for row in rows {
+        total = total.checked_add(SEGMENT_ROW_OVERHEAD_BYTES)?;
+        for (k, v) in row {
+            let entry_bytes = k.len().checked_add(estimate_canonical_value_bytes(v)?)?;
+            total = total.checked_add(entry_bytes)?;
+        }
+    }
+    Some(total)
+}
+
+struct SegmentRetentionTracker {
+    retained_rows: usize,
+    retained_bytes: usize,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl SegmentRetentionTracker {
+    fn new(limits: &WasmLimits) -> Self {
+        Self {
+            retained_rows: 0,
+            retained_bytes: 0,
+            max_rows: limits.max_rows,
+            max_bytes: limits
+                .bundle_limits
+                .max_carrier_bytes
+                .min(limits.max_request_bytes),
+        }
+    }
+
+    fn reserve(&mut self, add_rows: usize, add_bytes: usize) -> Result<(), WasmAdapterError> {
+        let next_rows = self.retained_rows.checked_add(add_rows).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained row count overflows max_rows ({})",
+                    self.max_rows
+                ),
+            )
+        })?;
+        if next_rows > self.max_rows {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained row count {next_rows} exceeds max_rows ({})",
+                    self.max_rows
+                ),
+            ));
+        }
+        let next_bytes = self.retained_bytes.checked_add(add_bytes).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained byte footprint overflows cap ({})",
+                    self.max_bytes
+                ),
+            )
+        })?;
+        if next_bytes > self.max_bytes {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained byte footprint {next_bytes} exceeds cap ({})",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.retained_rows = next_rows;
+        self.retained_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+fn register_bronze_segments(
+    store: &mut CutBoundSegmentStore,
+    loaded: &LoadedCarrierInputs,
+    first_non_empty_rows: Option<(&[BTreeMap<String, CanonicalValue>], usize)>,
+    tracker: &mut SegmentRetentionTracker,
+) -> Result<(), WasmAdapterError> {
+    let bronze_count = loaded
+        .coverage_manifest
+        .segments
+        .iter()
+        .filter(|seg| seg.layer == Layer::Bronze)
+        .count();
+    if bronze_count == 0 {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::RequiresEvidence,
+            "coverage manifest declares no Bronze segment for source history",
+        ));
+    }
+
+    if let Some((template_rows, template_bytes)) = first_non_empty_rows {
+        let total_bronze_rows = template_rows
+            .len()
+            .checked_mul(bronze_count)
+            .ok_or_else(|| {
+                WasmAdapterError::new(
+                    WasmErrorCode::BudgetExhausted,
+                    format!(
+                        "Bronze segment clone row count overflows max_rows ({})",
+                        tracker.max_rows
+                    ),
+                )
+            })?;
+        let total_bronze_bytes = template_bytes.checked_mul(bronze_count).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "Bronze segment clone byte footprint overflows cap ({})",
+                    tracker.max_bytes
+                ),
+            )
+        })?;
+        tracker.reserve(total_bronze_rows, total_bronze_bytes)?;
+    }
+
+    let bronze_digest = loaded
+        .source_history
+        .canonical_digest_hex()
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    for seg in &loaded.coverage_manifest.segments {
+        if seg.layer == Layer::Bronze {
+            let bronze_rows: Vec<SegmentRow> = first_non_empty_rows
+                .map(|(rows, _)| {
+                    rows.iter()
+                        .map(|values| SegmentRow {
+                            values: values.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            store
+                .register_verified_segment(&seg.segment_id, &bronze_digest, bronze_rows)
+                .map_err(|e| {
+                    WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string())
+                })?;
+        }
+    }
+    Ok(())
+}
+
+fn build_in_memory_segment_store(
+    loaded: &LoadedCarrierInputs,
+    limits: &WasmLimits,
+) -> Result<CutBoundSegmentStore, WasmAdapterError> {
+    let mut store = CutBoundSegmentStore::new(
+        PARLEY_PROVIDER_KIND,
+        loaded.overlay.namespace(),
+        &loaded.cut_id,
+    )
+    .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    let mut tracker = SegmentRetentionTracker::new(limits);
+    let mut first_non_empty_rows: Option<(&[BTreeMap<String, CanonicalValue>], usize)> = None;
+
+    for (seg_id, rows) in &loaded.segment_rows.segments {
+        let seg_bytes = estimate_segment_rows_bytes(rows).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment {seg_id:?} byte footprint overflows cap ({})",
+                    tracker.max_bytes
+                ),
+            )
+        })?;
+        tracker.reserve(rows.len(), seg_bytes)?;
+        if first_non_empty_rows.is_none() && !rows.is_empty() {
+            first_non_empty_rows = Some((rows.as_slice(), seg_bytes));
+        }
+        let seg_rows: Vec<SegmentRow> = rows
+            .iter()
+            .map(|values| SegmentRow {
+                values: values.clone(),
+            })
+            .collect();
+        let _ = store
+            .register_segment_rows(seg_id, seg_rows)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    }
+
+    register_bronze_segments(&mut store, loaded, first_non_empty_rows, &mut tracker)?;
+    Ok(store)
+}
+
+fn build_source_rehearsal_variant(
+    loaded: &LoadedCarrierInputs,
+    scope_digest: &str,
+) -> Result<OperationFootprintVariant, WasmAdapterError> {
+    let overlay_digest = compute_assertion_overlay_digest(&loaded.overlay)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let subject = EvidenceSubject {
+        provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
+        namespace: loaded.overlay.namespace().to_owned(),
+        native_cut_digest: loaded.cut_id.clone(),
+        resolver_version: loaded.coverage_manifest.subject.resolver_version.clone(),
+        catalog_digest: loaded.base_catalog_digest.clone(),
+        evidence_catalog_digest: Some(loaded.evidence_catalog_digest.clone()),
+        numeric_profile_id: loaded.numeric_profile.id().to_owned(),
+        numeric_profile_digest: loaded.numeric_profile_digest.clone(),
+        execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        scope_digest: scope_digest.to_owned(),
+    };
+    let resolved_baseline =
+        resolve_verified_cut(&loaded.fs, IN_MEMORY_CUT_ROOT, &loaded.cut_manifest).map_err(
+            |e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("in-memory baseline resolution failed: {e}"),
+                )
+            },
+        )?;
+    let competing_fact_ids = resolved_baseline
+        .rows
+        .iter()
+        .map(|r| r.fact_id.clone())
+        .collect();
+    let targets = loaded
+        .overlay
+        .targets()
+        .iter()
+        .map(|t| SourceRetractionTarget {
+            fact_id: t.fact_id().to_owned(),
+            run: t.run().to_owned(),
+            seq: t.seq(),
+        })
+        .collect();
+    Ok(OperationFootprintVariant::SourceRehearsal {
+        spec: SourceRehearsalSpec {
+            baseline_subject: subject,
+            scenario_id: loaded.overlay.scenario_id().to_owned(),
+            scenario_digest: overlay_digest,
+            explanation_version: DEFAULT_SOURCE_REHEARSAL_VERSION.to_owned(),
+            targets,
+            competing_fact_ids,
+        },
+    })
+}
+
+fn build_offline_verifier(
+    keys: &[crate::protocol::WasmVerifierKey],
+) -> Result<OfflineTrustVerifier, WasmAdapterError> {
+    let mut verifier = OfflineTrustVerifier::new();
+    for key in keys {
+        let _ = verifier
+            .register_key(&key.key_id, &key.algorithm, &key.secret_hex)
+            .map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::AdmissionRefused,
+                    format!("invalid verifier key {:?}: {e}", key.key_id),
+                )
+            })?;
+    }
+    Ok(verifier)
+}
+
+fn run_in_memory_admission(
+    loaded: &LoadedCarrierInputs,
+    request: &ReplayScenarioRequest,
+    limits: &WasmLimits,
+) -> Result<OperationAdmissionToken, WasmAdapterError> {
+    let verifier = build_offline_verifier(&request.verifier_keys)?;
+
+    let catalog_pair =
+        PinnedCatalogPair::new(&loaded.base_catalog_digest, &loaded.evidence_catalog_digest)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let scope_binding = ScopeBinding::new(&request.audience, &request.authorization_scope)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    let eval_time = UtcTimestamp::parse(&request.evaluation_time)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::InvalidRequest, e.to_string()))?;
+    let store = build_in_memory_segment_store(loaded, limits)?;
+    let variant = build_source_rehearsal_variant(loaded, scope_binding.scope_digest())?;
+
+    let authorization = CheckedAuthorization {
+        audience: request.audience.clone(),
+        grant: AudienceGrant::Entitled,
+        population_scope: request.authorization_scope.clone(),
+        authorized_relations: BTreeSet::from([loaded.overlay.relation().to_owned()]),
+        permitted_observations: BTreeSet::from([
+            ObservationKind::Values,
+            ObservationKind::RowMultiplicity,
+            ObservationKind::RowOrder,
+            ObservationKind::Lineage,
+            ObservationKind::ResolutionHistory,
+        ]),
+        disclosure_policy: request.disclosure_policy.into(),
+    };
+
+    let field_types: BTreeMap<(String, String), ken_compiler::SemanticType> = loaded
+        .branch_schema
+        .fields
+        .iter()
+        .map(|f| {
+            (
+                (loaded.overlay.relation().to_owned(), f.field_id.clone()),
+                f.semantic_type,
+            )
+        })
+        .collect();
+    let empty_disjoint = BTreeSet::new();
+    let trust_digest = trust_snapshot_digest_hex(&loaded.trust_snapshot)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    let solver_config = CoverageSolverConfig {
+        admission_policy_digest: "6".repeat(64),
+        trust_profile_digest: trust_digest,
+        proof_budget: ProofBudget::DEFAULT,
+        evidence_limits: EvidenceLimits::DEFAULT,
+    };
+    let req = OperationAdmissionRequest {
+        ir: &loaded.query_ir,
+        variant: &variant,
+        catalog: &loaded.relation_catalog,
+        catalog_pair: &catalog_pair,
+        field_types: &field_types,
+        evidence: OperationEvidenceBundle::SingleSubject {
+            manifest: &loaded.coverage_manifest,
+            claim_inputs: &loaded.claims,
+            content_adapter: &store,
+            source_history: Some(&loaded.source_history),
+        },
+        trust_snapshot: &loaded.trust_snapshot,
+        authorization: &authorization,
+        evaluation_time: eval_time,
+        live_revocation_verified: false,
+        disjointness_evidence: &[],
+        required_disjointness_fields: &empty_disjoint,
+        footprint_limits: FootprintLimits::DEFAULT,
+        domain_budget: DomainBudget::DEFAULT,
+        solver_config: &solver_config,
+    };
+
+    match admit_operation(&req, &verifier) {
+        OperationAdmissionOutcome::Admitted(token) => Ok(*token),
+        OperationAdmissionOutcome::RequiresEvidence {
+            reason,
+            disclosure_policy,
+            ..
+        } => {
+            let diag = reason.to_consumer_diagnostic(disclosure_policy);
+            Err(WasmAdapterError::with_refusal(
+                WasmErrorCode::RequiresEvidence,
+                "REQUIRES_EVIDENCE",
+                diag.message,
+            ))
+        }
+        OperationAdmissionOutcome::Rejected {
+            reason,
+            disclosure_policy,
+            ..
+        } => {
+            let diag = reason.to_consumer_diagnostic(disclosure_policy);
+            Err(WasmAdapterError::with_refusal(
+                WasmErrorCode::AdmissionRefused,
+                "ADMISSION_REJECTED",
+                diag.message,
+            ))
+        }
+    }
+}
+
+fn unwrap_branch_outcome(
+    outcome: BranchExecutionOutcome,
+) -> Result<ken_exec::ExecutedBranch, WasmAdapterError> {
+    match outcome {
+        BranchExecutionOutcome::Executed(executed) => Ok(*executed),
+        BranchExecutionOutcome::RequiresEvidence {
+            reason,
+            disclosure_policy,
+            ..
+        } => {
+            let diag = reason.to_consumer_diagnostic(disclosure_policy);
+            Err(WasmAdapterError::with_refusal(
+                WasmErrorCode::RequiresEvidence,
+                reason.code(),
+                diag.message,
+            ))
+        }
+        BranchExecutionOutcome::Rejected {
+            reason,
+            disclosure_policy,
+            ..
+        } => {
+            let code = match &reason {
+                BranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::BudgetExceeded { .. },
+                ) => WasmErrorCode::BudgetExhausted,
+                other if other.code() == "BUDGET_EXCEEDED" => WasmErrorCode::BudgetExhausted,
+                _ => WasmErrorCode::ScenarioRejected,
+            };
+            let diag = reason.to_consumer_diagnostic(disclosure_policy);
+            Err(WasmAdapterError::with_refusal(
+                code,
+                reason.code(),
+                diag.message,
+            ))
+        }
+        BranchExecutionOutcome::Failed {
+            error,
+            disclosure_policy,
+            ..
+        } => {
+            let code = match &error {
+                BranchExecError::Cancelled => WasmErrorCode::Cancelled,
+                BranchExecError::Exec(exec_err) => {
+                    WasmAdapterError::from_exec(exec_err.clone()).code
+                }
+                BranchExecError::InvalidSchema { .. } | BranchExecError::RowDecode { .. } | _ => {
+                    WasmErrorCode::ExecutionError
+                }
+            };
+            let diag = error.to_consumer_diagnostic(disclosure_policy);
+            Err(WasmAdapterError::with_refusal(
+                code,
+                error.code(),
+                diag.message,
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonicalFieldValueKey {
+    Null,
+    Bool(bool),
+    String(String),
+    ExactInt(String),
+    ExactRational(String, String),
+    Binary64Finite(u64),
+}
+
+type RowFieldKey = BTreeMap<String, CanonicalFieldValueKey>;
+
+fn row_field_key(row: &Row) -> RowFieldKey {
+    row.fields
+        .iter()
+        .map(|(k, v)| {
+            let key = match v {
+                Value::Null => CanonicalFieldValueKey::Null,
+                Value::Bool(b) => CanonicalFieldValueKey::Bool(*b),
+                Value::String(s) => CanonicalFieldValueKey::String(s.clone()),
+                Value::ExactInt(i) => CanonicalFieldValueKey::ExactInt(i.to_canonical_string()),
+                Value::ExactRational(r) => {
+                    CanonicalFieldValueKey::ExactRational(r.num_string(), r.den_string())
+                }
+                Value::Binary64Finite(f) => {
+                    let normalized = if *f == 0.0 { 0.0 } else { *f };
+                    CanonicalFieldValueKey::Binary64Finite(normalized.to_bits())
+                }
+            };
+            (k.clone(), key)
+        })
+        .collect()
+}
+
+fn contains_group(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Scan { .. } => false,
+        QueryNode::Group { .. } => true,
+        QueryNode::Filter { input, .. }
+        | QueryNode::Project { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => contains_group(input),
+    }
+}
+
+fn contains_group_or_project(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Scan { .. } => false,
+        QueryNode::Group { .. } | QueryNode::Project { .. } => true,
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => contains_group_or_project(input),
+    }
+}
+
+#[derive(Default)]
+struct QueryAttributionShape {
+    pre_group_filters: Vec<Expr>,
+    has_post_filter: bool,
+    has_inner_limit: bool,
+}
+
+fn inspect_query_attribution_shape(
+    node: &QueryNode,
+    below_group: bool,
+    shape: &mut QueryAttributionShape,
+) {
+    match node {
+        QueryNode::Scan { .. } => {}
+        QueryNode::Filter { input, predicate } => {
+            inspect_query_attribution_shape(input, below_group, shape);
+            if below_group && !contains_group_or_project(input) {
+                shape.pre_group_filters.push(predicate.clone());
+            } else if contains_group_or_project(input) {
+                shape.has_post_filter = true;
+            } else {
+                shape.pre_group_filters.push(predicate.clone());
+            }
+        }
+        QueryNode::Group { input, .. } => {
+            inspect_query_attribution_shape(input, true, shape);
+        }
+        QueryNode::Limit { input, .. } => {
+            // A Limit below Group (or a Limit with no Group below it when Silver-row
+            // additive/AVG/order-stat decomposition runs over all rows) changes the
+            // population seen by aggregation. Outer Limit strictly above Group stays
+            // valid for RankBoundary / AdditiveWithRankBoundary.
+            if below_group || !contains_group(input) {
+                shape.has_inner_limit = true;
+            }
+            inspect_query_attribution_shape(input, below_group, shape);
+        }
+        QueryNode::Project { input, .. } | QueryNode::Sort { input, .. } => {
+            inspect_query_attribution_shape(input, below_group, shape);
+        }
+    }
+}
+
+fn strategy_accepts_silver_predicate(strategy: &WasmDeltaStrategy) -> bool {
+    matches!(
+        strategy,
+        WasmDeltaStrategy::AdditiveSum { .. }
+            | WasmDeltaStrategy::AdditiveCount { .. }
+            | WasmDeltaStrategy::Avg { .. }
+            | WasmDeltaStrategy::OrderStat { .. }
+            | WasmDeltaStrategy::AdditiveWithRankBoundary { .. }
+    )
+}
+
+fn evaluate_silver_filter_keys(
+    loaded: &LoadedCarrierInputs,
+    executed: &ken_exec::ExecutedBranch,
+    pre_group_filters: &[Expr],
+    exec_ctx: &ExecContext,
+    limits: &WasmLimits,
+) -> Result<BTreeSet<RowFieldKey>, WasmAdapterError> {
+    let relation = loaded.overlay.relation();
+    let mut root = QueryNode::Scan {
+        relation: RelationRef {
+            layer: Layer::Silver,
+            name: relation.to_owned(),
+            schema_digest: None,
+        },
+    };
+    for pred in pre_group_filters {
+        root = QueryNode::Filter {
+            input: Box::new(root),
+            predicate: pred.clone(),
+        };
+    }
+    let filter_ir = QueryIr {
+        version: DATA_QUERY_IR_VERSION.to_owned(),
+        root,
+        parameters: loaded.query_ir.parameters.clone(),
+        numeric_profile: loaded.query_ir.numeric_profile.clone(),
+        execution_profile: loaded.query_ir.execution_profile.clone(),
+    };
+    let filter_ir_digest = query_ir_digest_hex(&filter_ir).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            format!("invalid WHERE filter predicate for branch delta attribution: {e}"),
+        )
+    })?;
+    let filter_plan = AdmittedPlan {
+        query_ir_digest: filter_ir_digest,
+        cut_digest: loaded.cut_id.clone(),
+        catalog_digest: loaded.base_catalog_digest.clone(),
+        obligations: Vec::new(),
+    };
+
+    let mut combined_rows = Vec::with_capacity(
+        executed
+            .baseline_silver_rows
+            .len()
+            .saturating_add(executed.branch_silver_rows.len()),
+    );
+    combined_rows.extend(executed.baseline_silver_rows.iter().cloned());
+    combined_rows.extend(executed.branch_silver_rows.iter().cloned());
+
+    let mut provider = InMemoryCutProvider::new();
+    provider.insert(&loaded.cut_id, relation, combined_rows);
+
+    let matched = execute_with_budget(
+        &filter_plan,
+        &filter_ir,
+        &provider,
+        exec_ctx,
+        limits.exact_budget,
+    )
+    .map_err(WasmAdapterError::from_exec)?;
+
+    Ok(matched.iter().map(row_field_key).collect())
+}
+
+fn build_delta_strategy<'a>(
+    strategy_wire: &'a WasmDeltaStrategy,
+    grain_refs: &'a [&'a str],
+    predicate: Option<&'a dyn Fn(&Row) -> bool>,
+) -> BranchDeltaStrategy<'a> {
+    match strategy_wire {
+        WasmDeltaStrategy::SilverDiffOnly { .. } => BranchDeltaStrategy::SilverDiffOnly {
+            grain_fields: grain_refs,
+        },
+        WasmDeltaStrategy::AdditiveSum {
+            group_field,
+            measure_field,
+            ..
+        } => BranchDeltaStrategy::AdditiveSum {
+            grain_fields: grain_refs,
+            group_field: group_field.as_str(),
+            measure_field: measure_field.as_str(),
+            predicate,
+        },
+        WasmDeltaStrategy::AdditiveCount { group_field, .. } => {
+            BranchDeltaStrategy::AdditiveCount {
+                grain_fields: grain_refs,
+                group_field: group_field.as_str(),
+                predicate,
+            }
+        }
+        WasmDeltaStrategy::Avg { measure_field, .. } => BranchDeltaStrategy::Avg {
+            grain_fields: grain_refs,
+            measure_field: measure_field.as_str(),
+            predicate,
+        },
+        WasmDeltaStrategy::OrderStat {
+            stat,
+            measure_field,
+            ..
+        } => BranchDeltaStrategy::OrderStat {
+            stat: (*stat).into(),
+            grain_fields: grain_refs,
+            measure_field: measure_field.as_str(),
+            predicate,
+        },
+        WasmDeltaStrategy::RankBoundary {
+            rank_field, limit, ..
+        } => BranchDeltaStrategy::RankBoundary {
+            grain_fields: grain_refs,
+            rank_field: rank_field.as_str(),
+            limit: *limit,
+        },
+        WasmDeltaStrategy::AdditiveWithRankBoundary {
+            group_field,
+            measure_field,
+            rank_field,
+            limit,
+            ..
+        } => BranchDeltaStrategy::AdditiveWithRankBoundary {
+            grain_fields: grain_refs,
+            group_field: group_field.as_str(),
+            measure_field: measure_field.as_str(),
+            rank_field: rank_field.as_str(),
+            limit: *limit,
+            predicate,
+        },
+        WasmDeltaStrategy::Unsupported { measure, reason } => BranchDeltaStrategy::Unsupported {
+            measure: measure.as_str(),
+            reason: reason.as_str(),
+        },
+    }
+}
+
+fn run_branch_attribution(
+    executed: &ken_exec::ExecutedBranch,
+    loaded: &LoadedCarrierInputs,
+    source_token: &OperationAdmissionToken,
+    parent_artifact_digest: &str,
+    strategy_wire: &WasmDeltaStrategy,
+    exec_ctx: &ExecContext,
+    limits: &WasmLimits,
+) -> Result<ken_delta::BranchAttribution, WasmAdapterError> {
+    let grain_refs_storage: Vec<&str> = match strategy_wire {
+        WasmDeltaStrategy::SilverDiffOnly { grain_fields }
+        | WasmDeltaStrategy::AdditiveSum { grain_fields, .. }
+        | WasmDeltaStrategy::AdditiveCount { grain_fields, .. }
+        | WasmDeltaStrategy::Avg { grain_fields, .. }
+        | WasmDeltaStrategy::OrderStat { grain_fields, .. }
+        | WasmDeltaStrategy::RankBoundary { grain_fields, .. }
+        | WasmDeltaStrategy::AdditiveWithRankBoundary { grain_fields, .. } => {
+            grain_fields.iter().map(String::as_str).collect()
+        }
+        WasmDeltaStrategy::Unsupported { .. } => Vec::new(),
+    };
+
+    let mut shape = QueryAttributionShape::default();
+    inspect_query_attribution_shape(&loaded.query_ir.root, false, &mut shape);
+    if shape.has_post_filter
+        && !matches!(
+            strategy_wire,
+            WasmDeltaStrategy::SilverDiffOnly { .. } | WasmDeltaStrategy::Unsupported { .. }
+        )
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            "post-group or post-projection filter predicate is unsupported for Silver-row delta decomposition",
+        ));
+    }
+    if shape.has_inner_limit && strategy_accepts_silver_predicate(strategy_wire) {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            "inner or pre-group LIMIT is unsupported for Silver-row delta decomposition",
+        ));
+    }
+
+    let matching_keys = if !shape.pre_group_filters.is_empty()
+        && strategy_accepts_silver_predicate(strategy_wire)
+    {
+        Some(evaluate_silver_filter_keys(
+            loaded,
+            executed,
+            &shape.pre_group_filters,
+            exec_ctx,
+            limits,
+        )?)
+    } else {
+        None
+    };
+
+    let pred_closure = matching_keys
+        .as_ref()
+        .map(|keys| move |row: &Row| keys.contains(&row_field_key(row)));
+    let predicate_ref: Option<&dyn Fn(&Row) -> bool> =
+        pred_closure.as_ref().map(|f| f as &dyn Fn(&Row) -> bool);
+
+    let strategy = build_delta_strategy(strategy_wire, &grain_refs_storage, predicate_ref);
+
+    let metadata = BranchReceiptMetadata {
+        invocation_id: "ken-wasm-deterministic".to_owned(),
+        physical_plan_id: "ken-wasm-in-memory".to_owned(),
+        elapsed_ms: 0,
+        cache_hit: false,
+        viewer_build: None,
+    };
+
+    let req = BranchAttributionRequest {
+        executed,
+        overlay: &loaded.overlay,
+        admission_token: source_token,
+        parent_artifact_digest,
+        evidence_catalog_digest: &loaded.evidence_catalog_digest,
+        resolution_profile_digest: &loaded.resolution_profile_digest,
+        strategy,
+        budget: limits.exact_budget,
+        metadata: &metadata,
+    };
+    attribute_executed_branch(&req).map_err(|e| {
+        let code = match &e {
+            ken_delta::BranchReceiptError::Delta(ken_delta::DeltaError::Exact(exact_err)) => {
+                WasmAdapterError::from_exact(exact_err).code
+            }
+            _ => WasmErrorCode::AttributionError,
+        };
+        WasmAdapterError::new(code, e.to_string())
+    })
+}
+
+fn get_singleton_role_bytes<'a>(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&'a str, &'a [u8]>,
+    role: BundleRoleV2,
+) -> Result<&'a [u8], WasmAdapterError> {
+    let entry = bundle
+        .manifest
+        .entries
+        .iter()
+        .find(|e| e.role == role)
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("carrier missing required role {:?}", role.as_str()),
+            )
+        })?;
+    files_by_path
+        .get(entry.path.as_str())
+        .copied()
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::CarrierNotOfflineComplete,
+                format!("carrier entry {:?} is not embedded locally", entry.path),
+            )
+        })
+}
+
+fn parse_singleton_role_json<T: serde::de::DeserializeOwned>(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+    role: BundleRoleV2,
+) -> Result<T, WasmAdapterError> {
+    let bytes = get_singleton_role_bytes(bundle, files_by_path, role)?;
+    let raw = std::str::from_utf8(bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("carrier entry for role {:?} is not UTF-8", role.as_str()),
+        )
+    })?;
+    let strict_val = decode_strict_json(raw.as_bytes()).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("strict JSON error in role {:?}: {e}", role.as_str()),
+        )
+    })?;
+    serde_json::from_value(strict_val).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("schema decode error in role {:?}: {e}", role.as_str()),
+        )
+    })
+}
+
+fn parse_pinned_cut_manifest(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<CutManifest, WasmAdapterError> {
+    let bytes = pinned
+        .get(CARRIER_CUT_MANIFEST_PATH)
+        .copied()
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("carrier missing pinned input {CARRIER_CUT_MANIFEST_PATH:?}"),
+            )
+        })?;
+    let s = std::str::from_utf8(bytes).map_err(|_| {
+        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "cut manifest not UTF-8")
+    })?;
+    parse_manifest_json(s).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("invalid cut manifest: {e}"),
+        )
+    })
+}
+
+fn parse_pinned_inventory(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<AuthoritativeInventory, WasmAdapterError> {
+    let bytes = pinned
+        .get(CARRIER_CUT_INVENTORY_PATH)
+        .copied()
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("carrier missing pinned input {CARRIER_CUT_INVENTORY_PATH:?}"),
+            )
+        })?;
+    let s = std::str::from_utf8(bytes).map_err(|_| {
+        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "inventory not UTF-8")
+    })?;
+    parse_authoritative_inventory_json(s).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("invalid authoritative inventory: {e}"),
+        )
+    })
+}
+
+fn parse_pinned_claims(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<BTreeMap<String, ClaimVerificationInput>, WasmAdapterError> {
+    let bytes = pinned.get(CARRIER_CLAIMS_PATH).copied().ok_or_else(|| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("carrier missing pinned input {CARRIER_CLAIMS_PATH:?}"),
+        )
+    })?;
+    let s = std::str::from_utf8(bytes).map_err(|_| {
+        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "claims JSON not UTF-8")
+    })?;
+    let strict_val = decode_strict_json(s.as_bytes()).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("strict JSON error in claims: {e}"),
+        )
+    })?;
+    let wire_map: BTreeMap<String, WasmClaimVerificationInput> = serde_json::from_value(strict_val)
+        .map_err(|e| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("invalid claims map: {e}"),
+            )
+        })?;
+    Ok(wire_map
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                ClaimVerificationInput {
+                    witness: v.witness,
+                    proof: v.proof.into(),
+                },
+            )
+        })
+        .collect())
+}
+
+fn parse_pinned_segments(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<CarrierSegmentRowsDoc, WasmAdapterError> {
+    let Some(bytes) = pinned.get(CARRIER_SEGMENTS_PATH).copied() else {
+        return Ok(CarrierSegmentRowsDoc {
+            segments: BTreeMap::new(),
+        });
+    };
+    let s = std::str::from_utf8(bytes).map_err(|_| {
+        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "segments JSON not UTF-8")
+    })?;
+    let strict_val = decode_strict_json(s.as_bytes()).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("strict JSON error in segments: {e}"),
+        )
+    })?;
+    serde_json::from_value(strict_val).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("invalid segments doc: {e}"),
+        )
+    })
+}
+
+fn mount_in_memory_cut_fs(
+    pinned: &BTreeMap<&str, &[u8]>,
+    max_cut_files: usize,
+) -> Result<MemoryFilesystem, WasmAdapterError> {
+    let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+    let mut file_count: usize = 0;
+
+    for (path, bytes) in pinned {
+        let Some(logical_rel) = path.strip_prefix(CARRIER_CUT_FILES_PREFIX) else {
+            continue;
+        };
+        file_count = file_count.saturating_add(1);
+        if file_count > max_cut_files {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::LimitExceeded,
+                format!("cut file count {file_count} exceeds max_cut_files {max_cut_files}"),
+            ));
+        }
+        let full_path = format!("{IN_MEMORY_CUT_ROOT}/{logical_rel}");
+        if let Some((parent, _)) = full_path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            fs.create_dir_all(parent, Access::Default).map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("failed to create in-memory dir {parent:?}: {e}"),
+                )
+            })?;
+        }
+        fs.create_new(&full_path, bytes, Access::Default)
+            .map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("failed to mount in-memory cut file {logical_rel:?}: {e}"),
+                )
+            })?;
+    }
+
+    Ok(fs)
+}
+
+/// Inputs used by [`build_scenario_carrier_v2_base64`] to construct a self-contained,
+/// offline-complete branch `.ken` v2 binary carrier containing both the completed parent
+/// baseline manifest (stored with shared blobs once) and all checked local inputs for
+/// offline WASM replay.
+pub struct ScenarioCarrierInputs {
+    /// Query IR JSON bytes.
+    pub query_ir_json: Vec<u8>,
+    /// Base catalog JSON bytes (`wesley-data-catalog/v2`).
+    pub base_catalog_json: Vec<u8>,
+    /// Evidence catalog JSON bytes (`ken.evidence-catalog/v1` bound to `base_catalog_json`).
+    pub evidence_catalog_json: Vec<u8>,
+    /// Numeric profile JSON bytes ([`CarrierNumericProfileDoc`]).
+    pub numeric_profile_json: Vec<u8>,
+    /// Execution profile JSON bytes ([`CarrierExecutionProfileDoc`]).
+    pub execution_profile_json: Vec<u8>,
+    /// Resolution profile JSON bytes ([`CarrierResolutionProfileDoc`]).
+    pub resolution_profile_json: Vec<u8>,
+    /// Coverage manifest JSON bytes.
+    pub coverage_manifest_json: Vec<u8>,
+    /// Trust snapshot JSON bytes.
+    pub trust_snapshot_json: Vec<u8>,
+    /// Parley-vous cut manifest JSON bytes.
+    pub cut_manifest_json: Vec<u8>,
+    /// Parley-vous authoritative inventory JSON bytes.
+    pub inventory_json: Vec<u8>,
+    /// Signed claims map JSON bytes (`BTreeMap<String, WasmClaimVerificationInput>`).
+    pub claims_json: Vec<u8>,
+    /// Optional segment rows JSON bytes ([`CarrierSegmentRowsDoc`]).
+    pub segments_json: Option<Vec<u8>>,
+    /// Raw Parley-vous cut files keyed by logical name (mounted under `inputs/cut/files/`).
+    pub cut_files: BTreeMap<String, Vec<u8>>,
+    /// Canonical `ken.assertion-overlay/v1` JSON bytes.
+    pub overlay_json: Vec<u8>,
+    /// Expected baseline `DerivationReceipt` JSON bytes.
+    pub baseline_receipt_json: Vec<u8>,
+    /// Placeholder or expected branch receipt commitment JSON bytes (withheld from evaluator).
+    pub branch_receipt_commitment_json: Vec<u8>,
+    /// Expected result commitment JSON bytes (withheld from evaluator).
+    pub expected_result_json: Vec<u8>,
+    /// Expected lineage commitment JSON bytes (withheld from evaluator).
+    pub expected_lineage_json: Vec<u8>,
+}
+
+fn embedded_entry(role: BundleRoleV2, path: &str, bytes: Vec<u8>) -> BundleEntryInputV2 {
+    BundleEntryInputV2::Embedded {
+        role,
+        path: path.to_owned(),
+        bytes,
+    }
+}
+
+fn collect_shared_carrier_entries(inputs: &mut ScenarioCarrierInputs) -> Vec<BundleEntryInputV2> {
+    let mut entries = vec![
+        embedded_entry(
+            BundleRoleV2::Query,
+            "query/query.ir.json",
+            std::mem::take(&mut inputs.query_ir_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::BaseCatalog,
+            "catalog/base.catalog.json",
+            std::mem::take(&mut inputs.base_catalog_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::EvidenceCatalog,
+            "catalog/evidence.catalog.json",
+            std::mem::take(&mut inputs.evidence_catalog_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::NumericProfile,
+            "profiles/numeric.json",
+            std::mem::take(&mut inputs.numeric_profile_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::ExecutionProfile,
+            "profiles/execution.json",
+            std::mem::take(&mut inputs.execution_profile_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::ResolutionProfile,
+            "profiles/resolution.json",
+            std::mem::take(&mut inputs.resolution_profile_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::CoverageManifest,
+            "evidence/coverage.manifest.json",
+            std::mem::take(&mut inputs.coverage_manifest_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::TrustSnapshot,
+            "evidence/trust.snapshot.json",
+            std::mem::take(&mut inputs.trust_snapshot_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::PinnedInput,
+            CARRIER_CUT_MANIFEST_PATH,
+            std::mem::take(&mut inputs.cut_manifest_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::PinnedInput,
+            CARRIER_CUT_INVENTORY_PATH,
+            std::mem::take(&mut inputs.inventory_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::PinnedInput,
+            CARRIER_CLAIMS_PATH,
+            std::mem::take(&mut inputs.claims_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::ExpectedResult,
+            "expected/result.json",
+            std::mem::take(&mut inputs.expected_result_json),
+        ),
+        embedded_entry(
+            BundleRoleV2::ExpectedLineage,
+            "expected/lineage.json",
+            std::mem::take(&mut inputs.expected_lineage_json),
+        ),
+    ];
+    if let Some(seg_bytes) = inputs.segments_json.take() {
+        entries.push(embedded_entry(
+            BundleRoleV2::PinnedInput,
+            CARRIER_SEGMENTS_PATH,
+            seg_bytes,
+        ));
+    }
+    for (logical_name, bytes) in std::mem::take(&mut inputs.cut_files) {
+        entries.push(BundleEntryInputV2::Embedded {
+            role: BundleRoleV2::PinnedInput,
+            path: format!("{CARRIER_CUT_FILES_PREFIX}{logical_name}"),
+            bytes,
+        });
+    }
+    entries
+}
+
+/// Packages checked local scenario inputs into a self-contained, offline-complete branch
+/// `.ken` v2 binary carrier (automatically synthesizing and embedding the completed parent
+/// baseline manifest with shared blobs stored once) and returns
+/// `(artifact_digest, carrier_bytes, carrier_base64)`.
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] if carrier construction or encoding violates `limits`.
+pub fn build_scenario_carrier_v2_base64(
+    mut inputs: ScenarioCarrierInputs,
+    limits: &WasmLimits,
+) -> Result<(String, Vec<u8>, String), WasmAdapterError> {
+    let shared_entries = collect_shared_carrier_entries(&mut inputs);
+    let parent_bundle = export_bundle_v2(
+        BundleKindV2::Baseline,
+        None,
+        shared_entries.clone(),
+        limits.bundle_limits,
+    )
+    .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let parent_manifest_bytes = encode_manifest_v2_jcs(&parent_bundle.manifest)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+
+    let mut branch_entries = shared_entries;
+    branch_entries.push(embedded_entry(
+        BundleRoleV2::AssertionOverlay,
+        "branch/overlay.json",
+        inputs.overlay_json,
+    ));
+    branch_entries.push(embedded_entry(
+        BundleRoleV2::BaselineReceipt,
+        "branch/baseline.receipt.json",
+        inputs.baseline_receipt_json,
+    ));
+    branch_entries.push(embedded_entry(
+        BundleRoleV2::BranchReceipt,
+        "branch/branch.receipt.json",
+        inputs.branch_receipt_commitment_json,
+    ));
+    branch_entries.push(embedded_entry(
+        BundleRoleV2::ParentManifest,
+        "parent/manifest.json",
+        parent_manifest_bytes,
+    ));
+
+    let parent = Some(ParentRefV2 {
+        parent_artifact_digest: parent_bundle.manifest.artifact_digest,
+    });
+    let bundle = export_bundle_v2(
+        BundleKindV2::Branch,
+        parent,
+        branch_entries,
+        limits.bundle_limits,
+    )
+    .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let _caps = verify_bundle_v2(&bundle, limits.bundle_limits)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let carrier_bytes = encode_carrier_v2(&bundle, limits.bundle_limits)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let carrier_b64 = encode_base64(&carrier_bytes);
+    Ok((bundle.manifest.artifact_digest, carrier_bytes, carrier_b64))
+}
