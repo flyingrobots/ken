@@ -865,6 +865,12 @@ impl ProtectedHistoryLedger {
     pub const fn watermarks(&self) -> &BTreeMap<String, DomainWatermark> {
         &self.watermarks
     }
+
+    /// Returns the minimum expected overlap-index generation recorded on this ledger, if any.
+    #[must_use]
+    pub const fn min_expected_overlap_generation(&self) -> Option<u64> {
+        self.min_expected_overlap_generation
+    }
 }
 
 /// Optional prior watermark expectation checked during history resolution to detect

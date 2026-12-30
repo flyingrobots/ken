@@ -109,6 +109,7 @@ pub struct ReleaseEvaluationOutcome {
     decision: ReleaseDecision,
     history_snapshot: Option<Box<ProtectedHistorySnapshot>>,
     residual_report: Option<Box<ResidualClassReport>>,
+    candidate_release_summary: Option<super::super::classifier::PriorReleaseSummary>,
 }
 
 impl ReleaseEvaluationOutcome {
@@ -138,6 +139,15 @@ impl ReleaseEvaluationOutcome {
     #[must_use]
     pub fn residual_report(&self) -> Option<&ResidualClassReport> {
         self.residual_report.as_deref()
+    }
+
+    /// Extracted `U02` linkage summary for the evaluated candidate, recorded onto
+    /// committed exposures so future `U02` checks observe cross-release linkages.
+    #[must_use]
+    pub const fn candidate_release_summary(
+        &self,
+    ) -> Option<&super::super::classifier::PriorReleaseSummary> {
+        self.candidate_release_summary.as_ref()
     }
 
     /// Delivery authority state (always [`DeliveryAuthorityState::Uncommitted`]).
@@ -199,6 +209,12 @@ pub fn evaluate_release(
 
     let phase = determine_phase(resolved_policy, &disclosure, history_ok, staging_ok);
     let verdict = determine_verdict(&state, phase);
+    let candidate_release_summary = Some(
+        super::super::classifier::PriorReleaseSummary::from_inventory(
+            &request.request_id,
+            disclosure.inventory(),
+        ),
+    );
     let decision = assemble_decision(
         request,
         resolved_policy,
@@ -215,6 +231,7 @@ pub fn evaluate_release(
         decision,
         history_snapshot,
         residual_report,
+        candidate_release_summary,
     })
 }
 

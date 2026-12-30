@@ -456,10 +456,49 @@ impl TrustedPolicyRegistry {
         self.trusted_issuers.contains(issuer)
     }
 
+    /// Returns all currently trusted policy issuer identifiers in canonical order.
+    #[must_use]
+    pub const fn trusted_issuers(&self) -> &BTreeSet<String> {
+        &self.trusted_issuers
+    }
+
+    /// Returns all registered policies keyed canonically by `(policy_id, revision)`.
+    #[must_use]
+    pub const fn policies(&self) -> &BTreeMap<(String, u64), ReleasePolicy> {
+        &self.policies
+    }
+
+    /// Adds a trusted policy issuer identifier if non-empty and free of NUL bytes.
+    pub fn add_trusted_issuer(&mut self, issuer: impl Into<String>) -> bool {
+        let issuer = issuer.into();
+        if issuer.trim().is_empty() || issuer.contains('\0') {
+            return false;
+        }
+        self.trusted_issuers.insert(issuer)
+    }
+
     /// Revokes trust in `issuer`; previously registered policies from `issuer`
     /// will evaluate to `Deny(UntrustedIssuer)`.
     pub fn revoke_issuer(&mut self, issuer: &str) -> bool {
         self.trusted_issuers.remove(issuer)
+    }
+
+    /// Registers or explicitly replaces a validated [`ReleasePolicy`] from a trusted
+    /// issuer for `(policy_id, revision)` (used by the transactional store when a
+    /// policy owner updates or revokes grants on an existing revision).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyRegistryError::UntrustedIssuer`] if the policy's issuer is not trusted.
+    pub fn upsert_policy(&mut self, policy: ReleasePolicy) -> Result<(), PolicyRegistryError> {
+        if !self.is_trusted_issuer(policy.issuer()) {
+            return Err(PolicyRegistryError::UntrustedIssuer {
+                issuer: policy.issuer().to_owned(),
+            });
+        }
+        let key = (policy.policy_id().to_owned(), policy.revision());
+        self.policies.insert(key, policy);
+        Ok(())
     }
 
     /// Registers a validated [`ReleasePolicy`] if its issuer is trusted.
