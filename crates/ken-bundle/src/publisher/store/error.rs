@@ -51,6 +51,11 @@ pub enum IntegrityViolation {
         /// Decision digest lacking its delivery intent.
         decision_id: String,
     },
+    /// A committed `Allow` decision lacked its required `authorization_snapshot` binding.
+    AllowDecisionMissingAuthorizationSnapshot {
+        /// Decision digest lacking `authorization_snapshot`.
+        decision_id: String,
+    },
     /// A committed `Deny` or `Review` decision unexpectedly carried exposures or delivery intents.
     RefusalDecisionHasEffects {
         /// Refusal decision digest.
@@ -150,6 +155,22 @@ pub enum IntegrityViolation {
     OrphanDeliveryAttempt {
         /// Unknown delivery intent identifier referenced in delivery attempts.
         intent_id: String,
+    },
+    /// A persisted delivery intent carried an invalid lifecycle state or numeric invariant.
+    InvalidDeliveryIntentState {
+        /// Affected delivery intent identifier.
+        intent_id: String,
+        /// Specific numeric or lifecycle invariant violation detail.
+        detail: String,
+    },
+    /// A persisted delivery attempt audit record violated identity, attempt-number, or byte-count invariants.
+    InvalidDeliveryAttemptRecord {
+        /// Affected delivery intent identifier.
+        intent_id: String,
+        /// Zero-based index of the invalid attempt record in the intent's attempt log.
+        attempt_index: usize,
+        /// Specific invariant violation detail.
+        detail: String,
     },
 }
 
@@ -331,6 +352,14 @@ pub enum StoreError {
         from: DeliveryIntentState,
         /// Attempted next state.
         to: DeliveryIntentState,
+    },
+    /// Supplied delivery attempt or audit record violated identity, attempt-number, or byte-count invariants.
+    #[error("invalid delivery attempt record for {intent_id:?}: {detail}")]
+    InvalidDeliveryAttempt {
+        /// Affected delivery intent identifier.
+        intent_id: String,
+        /// Specific invariant violation detail.
+        detail: String,
     },
     /// Deterministic fault injected at a specific commit statement during crash testing.
     #[error("injected fault at {crash_point_id} ({statement:?}): {detail}")]

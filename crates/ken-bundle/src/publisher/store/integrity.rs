@@ -21,7 +21,159 @@ use super::super::history::{
 use super::codec::{DecodedStoreState, HeadPayload, TxPayload, decode_envelope};
 use super::error::{IntegrityViolation, StoreError};
 use super::fs_ops::{list_sorted_filenames, read_bounded_file};
-use super::records::{RecoveryReport, STORE_TX_DOMAIN, StoreLimits};
+use super::records::{
+    DeliveryAttemptKind, DeliveryAttemptRecord, DeliveryIntentRecord, DeliveryIntentState,
+    RecoveryReport, STORE_TX_DOMAIN, StoreLimits,
+};
+
+/// Validates numeric lifecycle invariants for `state` against its committed `intent`.
+pub(crate) fn validate_delivery_intent_state(
+    intent: &DeliveryIntentRecord,
+    state: &DeliveryIntentState,
+) -> Result<(), String> {
+    let expected_bytes = u64::try_from(intent.final_byte_len()).unwrap_or(u64::MAX);
+    match state {
+        DeliveryIntentState::Delivered {
+            attempt_count,
+            bytes_delivered,
+        } => {
+            if *attempt_count == 0 {
+                return Err("Delivered state requires attempt_count >= 1".to_owned());
+            }
+            if *bytes_delivered != expected_bytes {
+                return Err(format!(
+                    "Delivered state requires bytes_delivered == {expected_bytes}, observed {bytes_delivered}"
+                ));
+            }
+            Ok(())
+        }
+        DeliveryIntentState::InProgress {
+            attempt_count,
+            bytes_written,
+        } => {
+            if *attempt_count == 0 {
+                return Err("InProgress state requires attempt_count >= 1".to_owned());
+            }
+            if *bytes_written > expected_bytes {
+                return Err(format!(
+                    "InProgress state requires bytes_written <= {expected_bytes}, observed {bytes_written}"
+                ));
+            }
+            Ok(())
+        }
+        DeliveryIntentState::Pending
+        | DeliveryIntentState::BlockedOnReauthorization { .. }
+        | DeliveryIntentState::AmbiguousCommit { .. } => Ok(()),
+    }
+}
+
+/// Validates identity, attempt-number, byte-count, and state invariants on a
+/// [`DeliveryAttemptRecord`] relative to its committed [`DeliveryIntentRecord`].
+pub(crate) fn validate_delivery_attempt_record(
+    intent: &DeliveryIntentRecord,
+    record: &DeliveryAttemptRecord,
+) -> Result<(), String> {
+    let expected_bytes = u64::try_from(intent.final_byte_len()).unwrap_or(u64::MAX);
+    if record.intent_id != intent.intent_id() {
+        return Err(format!(
+            "attempt intent_id {:?} disagreed with committed intent_id {:?}",
+            record.intent_id,
+            intent.intent_id()
+        ));
+    }
+    if record.request_id != intent.request_id() {
+        return Err(format!(
+            "attempt request_id {:?} disagreed with committed request_id {:?}",
+            record.request_id,
+            intent.request_id()
+        ));
+    }
+    if record.destination != intent.destination() {
+        return Err(format!(
+            "attempt destination {:?} disagreed with committed destination {:?}",
+            record.destination,
+            intent.destination()
+        ));
+    }
+    if record.bytes_written_this_attempt > expected_bytes {
+        return Err(format!(
+            "attempt bytes_written_this_attempt {} exceeded committed final_byte_len {expected_bytes}",
+            record.bytes_written_this_attempt
+        ));
+    }
+
+    match record.kind {
+        DeliveryAttemptKind::Started => {
+            if record.attempt_number == 0 {
+                return Err("Started attempt requires attempt_number >= 1".to_owned());
+            }
+            if record.bytes_written_this_attempt != 0 {
+                return Err(format!(
+                    "Started attempt requires bytes_written_this_attempt == 0, observed {}",
+                    record.bytes_written_this_attempt
+                ));
+            }
+        }
+        DeliveryAttemptKind::PartialTransfer | DeliveryAttemptKind::AmbiguousSinkOutcome => {
+            if record.attempt_number == 0 {
+                return Err(format!(
+                    "{:?} attempt requires attempt_number >= 1",
+                    record.kind
+                ));
+            }
+        }
+        DeliveryAttemptKind::Delivered => {
+            if record.attempt_number == 0 {
+                return Err("Delivered attempt requires attempt_number >= 1".to_owned());
+            }
+            if record.bytes_written_this_attempt != expected_bytes {
+                return Err(format!(
+                    "Delivered attempt requires bytes_written_this_attempt == {expected_bytes}, observed {}",
+                    record.bytes_written_this_attempt
+                ));
+            }
+        }
+        DeliveryAttemptKind::BlockedOnReauthorization
+        | DeliveryAttemptKind::BlockedAmbiguousCommit
+        | DeliveryAttemptKind::FlaggedAmbiguousCommit
+        | DeliveryAttemptKind::ReconciledAmbiguousCommit => {
+            if record.attempt_number != 0 {
+                return Err(format!(
+                    "{:?} record requires attempt_number == 0, observed {}",
+                    record.kind, record.attempt_number
+                ));
+            }
+            if record.bytes_written_this_attempt != 0 {
+                return Err(format!(
+                    "{:?} record requires bytes_written_this_attempt == 0, observed {}",
+                    record.kind, record.bytes_written_this_attempt
+                ));
+            }
+        }
+    }
+
+    validate_delivery_intent_state(intent, &record.state_before)
+        .map_err(|detail| format!("invalid state_before: {detail}"))?;
+    validate_delivery_intent_state(intent, &record.state_after)
+        .map_err(|detail| format!("invalid state_after: {detail}"))?;
+    Ok(())
+}
+
+/// Computes the highest recorded transfer attempt number across `intent.state()` and `attempts`.
+pub(crate) fn highest_transfer_attempt_for_intent(
+    intent: &DeliveryIntentRecord,
+    attempts: &[DeliveryAttemptRecord],
+) -> u64 {
+    let from_state = match intent.state() {
+        DeliveryIntentState::InProgress { attempt_count, .. }
+        | DeliveryIntentState::Delivered { attempt_count, .. } => *attempt_count,
+        DeliveryIntentState::Pending
+        | DeliveryIntentState::BlockedOnReauthorization { .. }
+        | DeliveryIntentState::AmbiguousCommit { .. } => 0,
+    };
+    let from_log = attempts.iter().map(|a| a.attempt_number).max().unwrap_or(0);
+    from_state.max(from_log)
+}
 
 /// Formats the canonical sealed transaction filename for `generation`.
 pub(crate) fn tx_filename(generation: u64) -> String {
@@ -305,6 +457,13 @@ fn verify_decisions(
 
         match entry.decision.verdict() {
             ReleaseVerdict::Allow => {
+                if entry.decision.authorization_snapshot().is_none() {
+                    violations.insert(
+                        IntegrityViolation::AllowDecisionMissingAuthorizationSnapshot {
+                            decision_id: dec_id.clone(),
+                        },
+                    );
+                }
                 if exp_count == 0 || entry.exposure_ids.is_empty() {
                     violations.insert(IntegrityViolation::AllowDecisionMissingExposure {
                         decision_id: dec_id.clone(),
@@ -355,6 +514,29 @@ fn verify_delivery_intents(
                     intent_id: intent_id.clone(),
                 });
             }
+        }
+        if let Err(detail) = validate_delivery_intent_state(intent, intent.state()) {
+            violations.insert(IntegrityViolation::InvalidDeliveryIntentState {
+                intent_id: intent_id.clone(),
+                detail,
+            });
+        }
+        let max_logged_attempt = state.delivery_attempts.get(intent_id).map_or(0, |recs| {
+            recs.iter().map(|r| r.attempt_number).max().unwrap_or(0)
+        });
+        match intent.state() {
+            DeliveryIntentState::InProgress { attempt_count, .. }
+            | DeliveryIntentState::Delivered { attempt_count, .. }
+                if *attempt_count < max_logged_attempt =>
+            {
+                violations.insert(IntegrityViolation::InvalidDeliveryIntentState {
+                    intent_id: intent_id.clone(),
+                    detail: format!(
+                        "intent state attempt_count {attempt_count} fell below highest logged attempt {max_logged_attempt}"
+                    ),
+                });
+            }
+            _ => {}
         }
         let allow_decision_ok = state
             .decisions
@@ -420,11 +602,21 @@ fn verify_delivery_attempts(
     state: &DecodedStoreState,
     violations: &mut BTreeSet<IntegrityViolation>,
 ) {
-    for intent_id in state.delivery_attempts.keys() {
-        if !state.delivery_intents.contains_key(intent_id) {
+    for (intent_id, records) in &state.delivery_attempts {
+        let Some(intent) = state.delivery_intents.get(intent_id) else {
             violations.insert(IntegrityViolation::OrphanDeliveryAttempt {
                 intent_id: intent_id.clone(),
             });
+            continue;
+        };
+        for (attempt_index, record) in records.iter().enumerate() {
+            if let Err(detail) = validate_delivery_attempt_record(intent, record) {
+                violations.insert(IntegrityViolation::InvalidDeliveryAttemptRecord {
+                    intent_id: intent_id.clone(),
+                    attempt_index,
+                    detail,
+                });
+            }
         }
     }
 }

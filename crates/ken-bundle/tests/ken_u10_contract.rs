@@ -27,17 +27,21 @@ mod ken_u10_contract {
         CandidateCellComponent, CandidateCellRole, CandidateQuerySpec, CatalogPairBinding,
         CellResolutionRequest, CheckedCellContributions, CommitAndDeliverOutcome,
         CommitCandidateInput, CommitOutcome, CommitStatement, ContributionBounds,
-        ContributionRecord, DeliveryAttemptKind, DeliveryError, DeliveryHandoffOutcome,
+        ContributionRecord, DELIVERY_INTENT_DOMAIN, DISCLOSURE_RULE_VERSION, DOMAIN_HEAD_DOMAIN,
+        DeliveryAttemptKind, DeliveryAttemptRecord, DeliveryError, DeliveryHandoffOutcome,
         DeliveryIntentState, DeliveryRequestIdentity, DisclosureClassifier, DisclosureContext,
-        EffectiveInterval, ExactContributionBounds, ExpectedDeliverySubject, FaultPlan,
-        FieldClassification, GrantEffect, HandoffRequest, HistoryAvailability, HistoryQueryRequest,
-        HistoryResolutionOutcome, HistoryWatermarkCheck, InstrumentedSink, OverlapEdge,
-        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode, ProtectionUnitSpec,
-        PublicReleaseStatus, PublisherDeliveryWorker, PublisherStore, QueryAccessState,
-        RELEASE_BLOCKED_CODE, ReauthorizationBlockReason, ReconciledIntentClassification,
-        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode,
-        ReleasePolicy, ReleasePolicySpec, ReleaseVerdict, RendererApproval,
-        RestrictedAggregateRules, RestrictedCompositionInput, SeparationEvidence,
+        EXPOSURE_RECORD_DOMAIN, EffectiveInterval, ExactContributionBounds,
+        ExpectedDeliverySubject, FaultPlan, FieldClassification, GrantEffect, HandoffRequest,
+        HistoryAvailability, HistoryQueryRequest, HistoryResolutionOutcome, HistoryWatermarkCheck,
+        InstrumentedSink, IntegrityViolation, OverlapEdge, OverlapIndex, OverlapIndexSpec,
+        OverlapResolution, PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC,
+        PreaggregationMode, ProtectionUnitSpec, PublicReleaseStatus, PublisherDeliveryWorker,
+        PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE, RELEASE_DECISION_DOMAIN,
+        RELEASE_DECISION_SUBJECT_DOMAIN, RELEASE_DECISION_VERSION, ReauthorizationBlockReason,
+        ReconciledIntentClassification, ReleaseAuthRequest, ReleaseAuthorizer,
+        ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
+        ReleaseVerdict, RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput,
+        STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SeparationEvidence,
         SessionExportState, SinkFaultAction, SourceFanout, StagedCandidateInput, StagedCarrierKind,
         StagedPublicationCandidate, StagingLimits, StagingOutcome, StagingRequest, StagingTarget,
         StoreError, StoreInitConfig, SubjectMismatchKind, TrustedPolicyRegistry, UnitKeyValue,
@@ -48,12 +52,14 @@ mod ken_u10_contract {
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, PortableBundleV2,
         export_bundle_v2,
     };
+    use ken_canon::{canonicalize_value_jcs, domain_digest_hex};
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::{
         DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, ProjectedField, QueryIr,
         QueryNode, RelationRef, SemanticType,
     };
     use serde::Deserialize;
+    use serde_json::{Value as JsonValue, json};
     use sha2::{Digest, Sha256};
 
     const ISSUER_ID: &str = "ken.policy-owner.synthetic/v1";
@@ -233,12 +239,35 @@ mod ken_u10_contract {
         extra_deny_grant: Option<ReleaseGrant>,
         review_triggers: BTreeSet<String>,
     ) -> ReleasePolicy {
+        build_policy_with_min_distinct(
+            pair,
+            policy_id,
+            revision,
+            composition_domain,
+            audiences,
+            5,
+            extra_deny_grant,
+            review_triggers,
+        )
+    }
+
+    fn build_policy_with_min_distinct(
+        pair: &CheckedCatalogPair,
+        policy_id: &str,
+        revision: u64,
+        composition_domain: &str,
+        audiences: &[&str],
+        min_distinct_units: u64,
+        extra_deny_grant: Option<ReleaseGrant>,
+        review_triggers: BTreeSet<String>,
+    ) -> ReleasePolicy {
         let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
             .expect("catalog pair binding");
         let effective_interval =
             EffectiveInterval::new(INTERVAL_START, INTERVAL_END).expect("effective interval");
         let bounds = ContributionBounds::new(0, 50).expect("contribution bounds");
-        let restricted = RestrictedAggregateRules::new(5, bounds).expect("restricted rules");
+        let restricted =
+            RestrictedAggregateRules::new(min_distinct_units, bounds).expect("restricted rules");
 
         let mut grants = Vec::new();
         for audience in audiences {
@@ -2994,6 +3023,1401 @@ mod ken_u10_contract {
                 DeliveryError::IntentNotAmbiguous { .. }
             ));
             let _ = staged_short;
+        }
+
+        fn resign_state_and_head(root: &Path, generation: u64, mutator: &dyn Fn(&mut JsonValue)) {
+            let state_path = root
+                .join("state")
+                .join(format!("gen-{generation:020}.state"));
+            let mut state_env: JsonValue =
+                serde_json::from_slice(&fs::read(&state_path).expect("read state"))
+                    .expect("parse state");
+            mutator(state_env.get_mut("payload").expect("state payload"));
+            let new_state_digest =
+                domain_digest_hex(STORE_STATE_DOMAIN, &state_env["payload"]).expect("digest state");
+            state_env["envelopeDigest"] = JsonValue::String(new_state_digest.clone());
+            fs::write(
+                &state_path,
+                canonicalize_value_jcs(&state_env).expect("jcs state"),
+            )
+            .expect("write state");
+
+            let head_path = root.join("HEAD");
+            let mut head_env: JsonValue =
+                serde_json::from_slice(&fs::read(&head_path).expect("read HEAD"))
+                    .expect("parse HEAD");
+            head_env["payload"]["stateDigest"] = JsonValue::String(new_state_digest);
+            let new_head_digest =
+                domain_digest_hex(STORE_HEAD_DOMAIN, &head_env["payload"]).expect("digest head");
+            head_env["envelopeDigest"] = JsonValue::String(new_head_digest);
+            fs::write(
+                &head_path,
+                canonicalize_value_jcs(&head_env).expect("jcs head"),
+            )
+            .expect("write HEAD");
+        }
+
+        #[test]
+        fn f1_cas_rejects_stale_state_before_on_transition_and_audit_and_blocks_ambiguous_overwrite()
+         {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f1-cas-guards");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.f1",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.f1.cas", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store.clone());
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.f1.cas")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "f1-cas-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.f1.cas.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                delivery_intent, ..
+            } = store.evaluate_and_commit(&input_a).expect("commit A")
+            else {
+                panic!("expected CommittedAllow");
+            };
+            let intent_id = delivery_intent.intent_id().to_owned();
+            let byte_len = u64::try_from(delivery_intent.final_byte_len()).unwrap();
+
+            // 1) Worker 1 transitions Pending -> InProgress(1, 0) cleanly.
+            let in_prog_1 = DeliveryIntentState::InProgress {
+                attempt_count: 1,
+                bytes_written: 0,
+            };
+            let start_1 = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 1,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::Started,
+                state_before: DeliveryIntentState::Pending,
+                state_after: in_prog_1.clone(),
+                bytes_written_this_attempt: 0,
+                detail: "worker 1 start".to_owned(),
+            };
+            let _ = store
+                .record_delivery_transition(&intent_id, in_prog_1.clone(), start_1.clone())
+                .expect("first Pending -> InProgress(1) succeeds");
+
+            // 2) Stale worker 2 attempting Pending -> InProgress(1) MUST fail CAS!
+            let stale_err = store
+                .record_delivery_transition(&intent_id, in_prog_1.clone(), start_1)
+                .expect_err("stale state_before Pending must fail CAS");
+            assert!(
+                matches!(stale_err, StoreError::InvalidIntentTransition { .. }),
+                "expected InvalidIntentTransition for stale Pending CAS, got {stale_err:?}"
+            );
+
+            // 3) Same-attempt InProgress(1) -> InProgress(1) with Started(1) MUST fail!
+            let dup_start = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 1,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::Started,
+                state_before: in_prog_1.clone(),
+                state_after: in_prog_1.clone(),
+                bytes_written_this_attempt: 0,
+                detail: "duplicate attempt 1".to_owned(),
+            };
+            let dup_err = store
+                .record_delivery_transition(&intent_id, in_prog_1.clone(), dup_start)
+                .expect_err("InProgress(1) -> InProgress(1) Started(1) must fail");
+            assert!(
+                matches!(dup_err, StoreError::InvalidIntentTransition { .. }),
+                "expected InvalidIntentTransition for duplicate attempt_number, got {dup_err:?}"
+            );
+
+            // 4) Skipping attempt number InProgress(1) -> InProgress(3) with Started(3) MUST fail!
+            let in_prog_3 = DeliveryIntentState::InProgress {
+                attempt_count: 3,
+                bytes_written: 0,
+            };
+            let skip_start = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 3,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 3,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::Started,
+                state_before: in_prog_1.clone(),
+                state_after: in_prog_3.clone(),
+                bytes_written_this_attempt: 0,
+                detail: "skipped attempt 2".to_owned(),
+            };
+            let skip_err = store
+                .record_delivery_transition(&intent_id, in_prog_3, skip_start)
+                .expect_err("InProgress(1) -> InProgress(3) Started(3) must fail");
+            assert!(
+                matches!(skip_err, StoreError::InvalidIntentTransition { .. }),
+                "expected InvalidIntentTransition for skipped attempt_number, got {skip_err:?}"
+            );
+
+            // 5) Flag AmbiguousCommit; stale BlockedOnReauthorization and non-reconciliation transitions MUST fail!
+            let flagged = worker
+                .mark_ambiguous_commit(
+                    "req.u10.f1.cas.A",
+                    "concurrent ambiguity flagged",
+                    EVAL_EPOCH_SECS + 4,
+                )
+                .expect("mark ambiguous");
+            let ambig_state = flagged.state().clone();
+
+            let blocked_state = DeliveryIntentState::BlockedOnReauthorization {
+                reason: "stale reauth failure".to_owned(),
+            };
+            let stale_block = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 5,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::BlockedOnReauthorization,
+                state_before: in_prog_1.clone(),
+                state_after: blocked_state.clone(),
+                bytes_written_this_attempt: 0,
+                detail: "stale reauth block".to_owned(),
+            };
+            assert!(
+                matches!(
+                    store.record_delivery_transition(
+                        &intent_id,
+                        blocked_state.clone(),
+                        stale_block
+                    ),
+                    Err(StoreError::InvalidIntentTransition { .. })
+                ),
+                "stale BlockedOnReauthorization must not clear AmbiguousCommit"
+            );
+
+            // Even with matching state_before == AmbiguousCommit, BlockedOnReauthorization kind is forbidden!
+            let direct_block = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 6,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::BlockedOnReauthorization,
+                state_before: ambig_state.clone(),
+                state_after: blocked_state.clone(),
+                bytes_written_this_attempt: 0,
+                detail: "non-reconciliation exit from AmbiguousCommit".to_owned(),
+            };
+            assert!(
+                matches!(
+                    store.record_delivery_transition(&intent_id, blocked_state, direct_block),
+                    Err(StoreError::InvalidIntentTransition { .. })
+                ),
+                "AmbiguousCommit must only exit via ReconciledAmbiguousCommit"
+            );
+
+            // Even with matching state_before == AmbiguousCommit, Delivered kind is forbidden!
+            let deliv_state = DeliveryIntentState::Delivered {
+                attempt_count: 1,
+                bytes_delivered: byte_len,
+            };
+            let direct_deliv = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 1,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 7,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::Delivered,
+                state_before: ambig_state.clone(),
+                state_after: deliv_state.clone(),
+                bytes_written_this_attempt: byte_len,
+                detail: "direct Delivered out of AmbiguousCommit".to_owned(),
+            };
+            assert!(
+                matches!(
+                    store.record_delivery_transition(&intent_id, deliv_state, direct_deliv),
+                    Err(StoreError::InvalidIntentTransition { .. })
+                ),
+                "Delivered attempt must not overwrite AmbiguousCommit"
+            );
+
+            // 6) record_delivery_audit_event rejects stale state_before and mismatched state_after!
+            let stale_audit = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 8,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
+                state_before: DeliveryIntentState::Pending,
+                state_after: ambig_state.clone(),
+                bytes_written_this_attempt: 0,
+                detail: "stale state_before audit".to_owned(),
+            };
+            assert!(
+                store
+                    .record_delivery_audit_event(&intent_id, stale_audit)
+                    .is_err(),
+                "record_delivery_audit_event must reject stale state_before"
+            );
+
+            let mismatched_after_audit = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f1.cas.A".to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 9,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
+                state_before: ambig_state.clone(),
+                state_after: DeliveryIntentState::Pending,
+                bytes_written_this_attempt: 0,
+                detail: "mismatched state_after audit".to_owned(),
+            };
+            assert!(
+                store
+                    .record_delivery_audit_event(&intent_id, mismatched_after_audit)
+                    .is_err(),
+                "record_delivery_audit_event must reject mismatched state_after"
+            );
+
+            // State must still be AmbiguousCommit throughout all rejected mutations.
+            let snap = store.read_snapshot().expect("snap");
+            assert_eq!(
+                snap.delivery_intent(&intent_id).unwrap().state(),
+                &ambig_state
+            );
+        }
+
+        #[test]
+        fn f1_concurrent_admin_revocation_rollback_or_policy_update_never_violates_pre_handoff_linearizability()
+         {
+            use std::sync::{Arc, Barrier};
+            use std::thread;
+
+            #[derive(Clone, Copy)]
+            enum AdminOp {
+                DisablePublication,
+                RevokeIssuer,
+                TightenPolicy,
+            }
+
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy_allow = build_policy(
+                &pair,
+                "policy.u10.f1.race",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let policy_tighter = build_policy_with_min_distinct(
+                &pair,
+                "policy.u10.f1.race",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                10,
+                None,
+                BTreeSet::new(),
+            );
+
+            let queries = [public_projection_query("ds.u10.f1.race")];
+            let empty_labels = BTreeMap::new();
+            let auth_req = build_auth_request(
+                &pair,
+                &policy_allow,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy_allow,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            let ops = [
+                (AdminOp::DisablePublication, "disable_publication"),
+                (AdminOp::RevokeIssuer, "revoke_trusted_issuer"),
+                (AdminOp::TightenPolicy, "update_policy"),
+            ];
+
+            for (admin_op, expected_op_name) in ops {
+                for round in 0..6 {
+                    let tmp = TempStoreDir::new(&format!("f1-race-{expected_op_name}-{round}"));
+                    let store = init_enabled_store(
+                        tmp.path(),
+                        &format!("store.u10.f1.race.{round}"),
+                        &policy_allow,
+                        &fx.domains,
+                    );
+                    let staged_a = stage_candidate_for_store(
+                        &store,
+                        &pair,
+                        &policy_allow,
+                        &auth_req,
+                        &history_req,
+                        &queries[0],
+                        &format!("f1-race-{expected_op_name}-{round}"),
+                    );
+                    let input_a = build_commit_input(
+                        "req.u10.f1.race.A",
+                        "a.ken",
+                        &auth_req,
+                        &pair,
+                        &queries,
+                        &empty_labels,
+                        &history_req,
+                        &staged_a,
+                        Some(&restricted_a),
+                        &fx.worked_trace.cut_digest,
+                    );
+                    assert!(matches!(
+                        store.evaluate_and_commit(&input_a).expect("commit A"),
+                        CommitOutcome::CommittedAllow { .. }
+                    ));
+
+                    let barrier = Arc::new(Barrier::new(2));
+                    let admin_barrier = Arc::clone(&barrier);
+                    let admin_store = store.clone();
+                    let tighter_clone = policy_tighter.clone();
+
+                    let admin_handle = thread::spawn(move || {
+                        admin_barrier.wait();
+                        match admin_op {
+                            AdminOp::DisablePublication => {
+                                admin_store.disable_publication().expect("disable")
+                            }
+                            AdminOp::RevokeIssuer => admin_store
+                                .revoke_trusted_issuer(ISSUER_ID)
+                                .expect("revoke"),
+                            AdminOp::TightenPolicy => {
+                                admin_store.update_policy(tighter_clone).expect("update")
+                            }
+                        }
+                    });
+
+                    let worker = PublisherDeliveryWorker::new(store.clone());
+                    let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+                    barrier.wait();
+                    let outcome = worker
+                        .deliver_request(
+                            &HandoffRequest {
+                                request_id: "req.u10.f1.race.A".to_owned(),
+                                auth_request: &auth_req,
+                                expected_subject: ExpectedDeliverySubject {
+                                    staged_bytes: Some(staged_a.staged_bytes()),
+                                    ..ExpectedDeliverySubject::default()
+                                },
+                                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 10,
+                            },
+                            &mut sink,
+                        )
+                        .expect("deliver_request must not error under valid concurrent admin op");
+                    let admin_gen = admin_handle.join().expect("admin thread join");
+
+                    // Inspect sealed tx journal to verify linearizable commit ordering:
+                    // If any sink bytes were written, the delivery start transition MUST have
+                    // committed BEFORE admin_gen!
+                    let snap = store.read_snapshot().expect("snap");
+                    let mut start_gen: Option<u64> = None;
+                    for g in 1..=snap.generation() {
+                        let tx_path = tmp.path().join("tx").join(format!("gen-{g:020}.tx"));
+                        let tx_env: JsonValue =
+                            serde_json::from_slice(&fs::read(&tx_path).expect("read tx"))
+                                .expect("parse tx");
+                        let op = tx_env["payload"]["operation"].as_str().unwrap_or("");
+                        if op == "begin_reauthorized_delivery" || op == "record_delivery_transition"
+                        {
+                            // Check state at generation g to see if intent entered InProgress.
+                            let st_path =
+                                tmp.path().join("state").join(format!("gen-{g:020}.state"));
+                            let st_env: JsonValue =
+                                serde_json::from_slice(&fs::read(&st_path).expect("read state"))
+                                    .expect("parse state");
+                            let intents = st_env["payload"]["deliveryIntents"]
+                                .as_object()
+                                .expect("intents map");
+                            if intents
+                                .values()
+                                .any(|v| v["state"]["state"] == "in_progress")
+                            {
+                                start_gen.get_or_insert(g);
+                            }
+                        }
+                    }
+
+                    if sink.total_bytes_written() > 0 {
+                        let g_start = start_gen.expect("sink bytes written without InProgress tx");
+                        assert!(
+                            g_start < admin_gen,
+                            "{expected_op_name} round {round}: TOCTOU violation! admin op committed at gen {admin_gen} BEFORE InProgress committed at gen {g_start}, yet sink wrote {} bytes",
+                            sink.total_bytes_written()
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                outcome,
+                                DeliveryHandoffOutcome::BlockedReauthorization { .. }
+                            ),
+                            "{expected_op_name} round {round}: expected BlockedReauthorization when 0 bytes written, got {outcome:?}"
+                        );
+                        assert_eq!(snap.total_exposure_count(), 3);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn f2_numeric_and_identity_invariants_enforced_on_write_reconcile_and_recovery() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u10.f2",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let queries = [public_projection_query("ds.u10.f2")];
+            let empty_labels = BTreeMap::new();
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            // Part A: Write-time enforcement on transition_delivery_intent, record_delivery_transition,
+            // and record_delivery_audit_event, plus ConfirmDelivered attempt_count floor.
+            {
+                let tmp = TempStoreDir::new("f2-write-invariants");
+                let store = init_enabled_store(tmp.path(), "store.u10.f2.w", &policy, &fx.domains);
+                let worker = PublisherDeliveryWorker::new(store.clone());
+                let staged_a = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    "f2-write-a",
+                );
+                let input_a = build_commit_input(
+                    "req.u10.f2.A",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input_a).expect("commit A")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                let intent_id = delivery_intent.intent_id().to_owned();
+                let byte_len = u64::try_from(delivery_intent.final_byte_len()).unwrap();
+
+                // Invalid DeliveryIntentState on transition_delivery_intent:
+                for bad_state in [
+                    DeliveryIntentState::Delivered {
+                        attempt_count: 0,
+                        bytes_delivered: byte_len,
+                    },
+                    DeliveryIntentState::Delivered {
+                        attempt_count: 1,
+                        bytes_delivered: byte_len + 1,
+                    },
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 0,
+                        bytes_written: 0,
+                    },
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 1,
+                        bytes_written: byte_len + 1,
+                    },
+                ] {
+                    assert!(
+                        store
+                            .transition_delivery_intent(&intent_id, bad_state.clone())
+                            .is_err(),
+                        "transition_delivery_intent must reject invalid state {bad_state:?}"
+                    );
+                }
+
+                // Invalid DeliveryAttemptRecord fields on record_delivery_transition:
+                let valid_inprog = DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: 0,
+                };
+                let base_start = DeliveryAttemptRecord {
+                    intent_id: intent_id.clone(),
+                    request_id: "req.u10.f2.A".to_owned(),
+                    attempt_number: 1,
+                    recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                    destination: fx.destinations.primary.clone(),
+                    kind: DeliveryAttemptKind::Started,
+                    state_before: DeliveryIntentState::Pending,
+                    state_after: valid_inprog.clone(),
+                    bytes_written_this_attempt: 0,
+                    detail: "base".to_owned(),
+                };
+                let bad_attempts = [
+                    {
+                        let mut a = base_start.clone();
+                        a.intent_id = "intent.wrong".to_owned();
+                        a
+                    },
+                    {
+                        let mut a = base_start.clone();
+                        a.request_id = "req.wrong".to_owned();
+                        a
+                    },
+                    {
+                        let mut a = base_start.clone();
+                        a.destination = "dest.wrong".to_owned();
+                        a
+                    },
+                    {
+                        let mut a = base_start.clone();
+                        a.attempt_number = 0;
+                        a
+                    },
+                    {
+                        let mut a = base_start.clone();
+                        a.bytes_written_this_attempt = 1;
+                        a
+                    },
+                    {
+                        let mut a = base_start.clone();
+                        a.state_after = DeliveryIntentState::Pending;
+                        a
+                    },
+                ];
+                for bad in bad_attempts {
+                    assert!(
+                        store
+                            .record_delivery_transition(
+                                &intent_id,
+                                valid_inprog.clone(),
+                                bad.clone()
+                            )
+                            .is_err(),
+                        "record_delivery_transition must reject invalid attempt {bad:?}"
+                    );
+                }
+
+                // Invalid DeliveryAttemptRecord fields on record_delivery_audit_event:
+                let base_audit = DeliveryAttemptRecord {
+                    intent_id: intent_id.clone(),
+                    request_id: "req.u10.f2.A".to_owned(),
+                    attempt_number: 0,
+                    recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                    destination: fx.destinations.primary.clone(),
+                    kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
+                    state_before: DeliveryIntentState::Pending,
+                    state_after: DeliveryIntentState::Pending,
+                    bytes_written_this_attempt: 0,
+                    detail: "audit".to_owned(),
+                };
+                for bad_audit in [
+                    {
+                        let mut a = base_audit.clone();
+                        a.intent_id = "intent.wrong".to_owned();
+                        a
+                    },
+                    {
+                        let mut a = base_audit.clone();
+                        a.attempt_number = 1;
+                        a
+                    },
+                    {
+                        let mut a = base_audit.clone();
+                        a.bytes_written_this_attempt = 1;
+                        a
+                    },
+                ] {
+                    assert!(
+                        matches!(
+                            store.record_delivery_audit_event(&intent_id, bad_audit.clone()),
+                            Err(StoreError::InvalidDeliveryAttempt { .. })
+                        ),
+                        "record_delivery_audit_event must reject invalid audit record {bad_audit:?}"
+                    );
+                }
+
+                // ConfirmDelivered must reject attempt_count < highest_transfer_attempt!
+                let mut sink = InstrumentedSink::with_actions(
+                    &fx.destinations.primary,
+                    [
+                        SinkFaultAction::InterruptAfterBytes {
+                            bytes_to_write: 10,
+                            detail: "interrupt 1".to_owned(),
+                        },
+                        SinkFaultAction::InterruptAfterBytes {
+                            bytes_to_write: 20,
+                            detail: "interrupt 2".to_owned(),
+                        },
+                    ],
+                );
+                for ts_off in [10, 20] {
+                    let out = worker
+                        .deliver_request(
+                            &HandoffRequest {
+                                request_id: "req.u10.f2.A".to_owned(),
+                                auth_request: &auth_req,
+                                expected_subject: ExpectedDeliverySubject::default(),
+                                recorded_at_epoch_secs: EVAL_EPOCH_SECS + ts_off,
+                            },
+                            &mut sink,
+                        )
+                        .expect("interrupted attempt");
+                    assert!(matches!(
+                        out,
+                        DeliveryHandoffOutcome::InterruptedTransfer { .. }
+                    ));
+                }
+                let _ = worker
+                    .mark_ambiguous_commit(
+                        "req.u10.f2.A",
+                        "ambiguity after 2 attempts",
+                        EVAL_EPOCH_SECS + 30,
+                    )
+                    .expect("mark ambiguous");
+
+                // Attempt count 1 < highest_transfer_attempt (2) MUST fail!
+                let low_attempt_err = worker
+                    .reconcile_ambiguous_commit(
+                        "req.u10.f2.A",
+                        AmbiguousCommitResolution::ConfirmDelivered {
+                            attempt_count: 1,
+                            bytes_delivered: byte_len,
+                            audit_note: "understated attempt count".to_owned(),
+                        },
+                        EVAL_EPOCH_SECS + 31,
+                    )
+                    .expect_err(
+                        "ConfirmDelivered with attempt_count < highest_transfer_attempt must fail",
+                    );
+                assert!(
+                    matches!(
+                        low_attempt_err,
+                        DeliveryError::InvalidReconciliationResolution { .. }
+                    ),
+                    "expected InvalidReconciliationResolution, got {low_attempt_err:?}"
+                );
+
+                // Attempt count 2 == highest_transfer_attempt succeeds!
+                let confirmed = worker
+                    .reconcile_ambiguous_commit(
+                        "req.u10.f2.A",
+                        AmbiguousCommitResolution::ConfirmDelivered {
+                            attempt_count: 2,
+                            bytes_delivered: byte_len,
+                            audit_note: "confirmed after 2 attempts".to_owned(),
+                        },
+                        EVAL_EPOCH_SECS + 32,
+                    )
+                    .expect("ConfirmDelivered with attempt_count == 2 succeeds");
+                assert_eq!(
+                    confirmed.state(),
+                    &DeliveryIntentState::Delivered {
+                        attempt_count: 2,
+                        bytes_delivered: byte_len,
+                    }
+                );
+            }
+
+            // Part B: Read/recovery integrity enforcement on tampered DeliveryIntentState and DeliveryAttemptRecord.
+            {
+                let tmp = TempStoreDir::new("f2-read-tamper-state");
+                let store = init_enabled_store(tmp.path(), "store.u10.f2.r1", &policy, &fx.domains);
+                let staged_a = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    "f2-read-a",
+                );
+                let input_a = build_commit_input(
+                    "req.u10.f2.R1",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    generation,
+                    delivery_intent,
+                    ..
+                } = store.evaluate_and_commit(&input_a).expect("commit A")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                let intent_id = delivery_intent.intent_id().to_owned();
+                let byte_len = u64::try_from(delivery_intent.final_byte_len()).unwrap();
+
+                resign_state_and_head(tmp.path(), generation, &|payload| {
+                    payload["deliveryIntents"][&intent_id]["state"] = json!({
+                        "state": "delivered",
+                        "attempt_count": 0,
+                        "bytes_delivered": byte_len + 5
+                    });
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("tampered Delivered state must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::InvalidDeliveryIntentState { intent_id: id, .. }
+                                    if id == &intent_id
+                            ))
+                    ),
+                    "expected InvalidDeliveryIntentState on tampered Delivered state, got {err:?}"
+                );
+            }
+
+            {
+                let tmp = TempStoreDir::new("f2-read-tamper-attempt");
+                let store = init_enabled_store(tmp.path(), "store.u10.f2.r2", &policy, &fx.domains);
+                let worker = PublisherDeliveryWorker::new(store.clone());
+                let staged_a = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    "f2-read-attempt-a",
+                );
+                let input_a = build_commit_input(
+                    "req.u10.f2.R2",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+                let out = worker
+                    .commit_and_deliver(&input_a, &mut sink)
+                    .expect("deliver R2");
+                let intent_id = out.handoff().unwrap().intent().intent_id().to_owned();
+                let generation = store.read_snapshot().expect("snap").generation();
+
+                resign_state_and_head(tmp.path(), generation, &|payload| {
+                    payload["deliveryAttempts"][&intent_id][0]["destination"] =
+                        JsonValue::String("dest.forged".to_owned());
+                    payload["deliveryAttempts"][&intent_id][0]["attemptNumber"] = json!(0);
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("tampered DeliveryAttemptRecord must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::InvalidDeliveryAttemptRecord {
+                                    intent_id: id,
+                                    attempt_index: 0,
+                                    ..
+                                } if id == &intent_id
+                            ))
+                    ),
+                    "expected InvalidDeliveryAttemptRecord on tampered DeliveryAttemptRecord, got {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn f3_superseded_policy_digest_blocks_handoff_and_missing_auth_snapshot_fails_closed() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f3-policy-superseded");
+
+            // 1) Commit a 5-unit candidate under min_distinct_units = 5.
+            let policy_min5 = build_policy_with_min_distinct(
+                &pair,
+                "policy.u10.f3",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                5,
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.f3", &policy_min5, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store.clone());
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy_min5,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.f3")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy_min5,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy_min5,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "f3-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.f3.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow { .. } =
+                store.evaluate_and_commit(&input_a).expect("commit A")
+            else {
+                panic!("expected CommittedAllow");
+            };
+
+            // 2) Tighten min_distinct_units to 10 under the SAME (policy_id, revision)!
+            let policy_min10 = build_policy_with_min_distinct(
+                &pair,
+                "policy.u10.f3",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                10,
+                None,
+                BTreeSet::new(),
+            );
+            assert_ne!(policy_min5.policy_digest(), policy_min10.policy_digest());
+            store
+                .update_policy(policy_min10.clone())
+                .expect("tighten policy under same (policy_id, rev)");
+
+            // 3) deliver_request MUST block with BlockedReauthorization, 0 sink bytes, 100% retained exposures!
+            let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+            let out = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.f3.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject {
+                            staged_bytes: Some(staged_a.staged_bytes()),
+                            ..ExpectedDeliverySubject::default()
+                        },
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 10,
+                    },
+                    &mut sink,
+                )
+                .expect("deliver_request blocked by superseded policy");
+            assert!(
+                matches!(
+                    out,
+                    DeliveryHandoffOutcome::BlockedReauthorization {
+                        ref block_reason,
+                        public_status: PublicReleaseStatus::Blocked {
+                            code: RELEASE_BLOCKED_CODE
+                        },
+                        ..
+                    } if matches!(
+                        block_reason,
+                        ReauthorizationBlockReason::PolicySuperseded {
+                            committed_policy_digest,
+                            current_policy_digest,
+                        } if committed_policy_digest == policy_min5.policy_digest()
+                            && current_policy_digest.as_deref() == Some(policy_min10.policy_digest())
+                    )
+                ),
+                "expected BlockedReauthorization(PolicySuperseded), got {out:?}"
+            );
+            assert_eq!(out.bytes_written_this_attempt(), 0);
+            assert_eq!(sink.total_bytes_written(), 0);
+            assert_eq!(sink.call_count(), 0);
+            assert_eq!(
+                store.read_snapshot().expect("snap").total_exposure_count(),
+                3
+            );
+
+            // 4) Committed Allow decision lacking authorizationSnapshot must fail integrity verification!
+            let tmp2 = TempStoreDir::new("f3-missing-auth-snapshot");
+            let store2 =
+                init_enabled_store(tmp2.path(), "store.u10.f3.snap", &policy_min5, &fx.domains);
+            let CommitOutcome::CommittedAllow {
+                generation,
+                decision,
+                delivery_intent,
+                ..
+            } = store2.evaluate_and_commit(&input_a).expect("commit A2")
+            else {
+                panic!("expected CommittedAllow");
+            };
+            let old_dec_id = decision.decision_digest().to_owned();
+            let intent_id = delivery_intent.intent_id().to_owned();
+
+            resign_state_and_head(tmp2.path(), generation, &|payload| {
+                // Remove authorizationSnapshot and recompute valid digests so only verify_decisions catches it!
+                let mut dec = payload["decisions"]
+                    .as_object_mut()
+                    .expect("decisions map")
+                    .remove(&old_dec_id)
+                    .expect("old decision");
+                dec["authorizationSnapshot"] = JsonValue::Null;
+
+                let subject_payload = json!({
+                    "audience": dec["audience"],
+                    "authorizationSnapshot": JsonValue::Null,
+                    "coverageOutcome": dec["coverageOutcome"],
+                    "destination": dec["destination"],
+                    "disclosureInventoryDigest": dec["disclosureInventoryDigest"],
+                    "historySnapshotDigest": dec["historySnapshotDigest"],
+                    "orderedDomainHeadsRead": dec["orderedDomainHeadsRead"],
+                    "overlapIndexDigest": dec["overlapIndexDigest"],
+                    "overlapIndexGeneration": dec["overlapIndexGeneration"],
+                    "policyDigest": dec["policyDigest"],
+                    "policyId": dec["policyId"],
+                    "policyRevision": dec["policyRevision"],
+                    "principal": dec["principal"],
+                    "projectedIdentities": dec["projectedIdentities"],
+                    "purpose": dec["purpose"],
+                    "releaseMode": dec["releaseMode"],
+                    "requestId": dec["requestId"],
+                    "ruleVersion": DISCLOSURE_RULE_VERSION,
+                    "sourceIdentities": dec["sourceIdentities"],
+                    "stagedSubject": dec["stagedSubject"],
+                    "version": RELEASE_DECISION_SUBJECT_DOMAIN,
+                });
+                let new_subj_digest =
+                    domain_digest_hex(RELEASE_DECISION_SUBJECT_DOMAIN, &subject_payload)
+                        .expect("subj digest");
+                dec["decisionSubjectDigest"] = JsonValue::String(new_subj_digest.clone());
+
+                let dec_payload = json!({
+                    "audience": dec["audience"],
+                    "authorizationSnapshot": JsonValue::Null,
+                    "coverageOutcome": dec["coverageOutcome"],
+                    "decisionSubjectDigest": new_subj_digest,
+                    "denyReasons": dec["denyReasons"],
+                    "destination": dec["destination"],
+                    "disclosureInventoryDigest": dec["disclosureInventoryDigest"],
+                    "historySnapshotDigest": dec["historySnapshotDigest"],
+                    "orderedDomainHeadsRead": dec["orderedDomainHeadsRead"],
+                    "outcome": dec["verdict"],
+                    "overlapIndexDigest": dec["overlapIndexDigest"],
+                    "overlapIndexGeneration": dec["overlapIndexGeneration"],
+                    "phase": dec["phase"],
+                    "policyDigest": dec["policyDigest"],
+                    "policyId": dec["policyId"],
+                    "policyRevision": dec["policyRevision"],
+                    "principal": dec["principal"],
+                    "projectedIdentities": dec["projectedIdentities"],
+                    "purpose": dec["purpose"],
+                    "releaseMode": dec["releaseMode"],
+                    "requestId": dec["requestId"],
+                    "residualPartitionDigest": dec["residualPartitionDigest"],
+                    "reviewReasons": dec["reviewReasons"],
+                    "ruleVersion": DISCLOSURE_RULE_VERSION,
+                    "sourceIdentities": dec["sourceIdentities"],
+                    "stagedSubject": dec["stagedSubject"],
+                    "version": RELEASE_DECISION_VERSION,
+                });
+                let new_dec_id =
+                    domain_digest_hex(RELEASE_DECISION_DOMAIN, &dec_payload).expect("dec digest");
+                dec["decisionDigest"] = JsonValue::String(new_dec_id.clone());
+                payload["decisions"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(new_dec_id.clone(), dec);
+
+                // Update delivery intent decisionId + intentDigest.
+                let intent = &mut payload["deliveryIntents"][&intent_id];
+                intent["decisionId"] = JsonValue::String(new_dec_id.clone());
+                let intent_body = json!({
+                    "applicableDomains": intent["applicableDomains"],
+                    "artifactDigest": intent["artifactDigest"],
+                    "audience": intent["audience"],
+                    "carrierKind": intent["carrierKind"],
+                    "committedGeneration": intent["committedGeneration"],
+                    "decisionId": intent["decisionId"],
+                    "destination": intent["destination"],
+                    "distributionDigest": intent["distributionDigest"],
+                    "exposureIds": intent["exposureIds"],
+                    "finalByteDigest": intent["finalByteDigest"],
+                    "finalByteLen": intent["finalByteLen"],
+                    "intentId": intent["intentId"],
+                    "policyDigest": intent["policyDigest"],
+                    "policyId": intent["policyId"],
+                    "policyRevision": intent["policyRevision"],
+                    "principal": intent["principal"],
+                    "purpose": intent["purpose"],
+                    "releaseMode": intent["releaseMode"],
+                    "requestId": intent["requestId"],
+                    "stagedCandidateDigest": intent["stagedCandidateDigest"],
+                });
+                intent["intentDigest"] = JsonValue::String(
+                    domain_digest_hex(DELIVERY_INTENT_DOMAIN, &intent_body).expect("intent digest"),
+                );
+
+                // Update request binding decisionId.
+                payload["requestBindings"]["req.u10.f3.A"]["decisionId"] =
+                    JsonValue::String(new_dec_id.clone());
+
+                // Update exposures & partition head digests + watermarks.
+                let parts = payload["ledger"]["partitions"]
+                    .as_object_mut()
+                    .expect("partitions");
+                let mut new_heads = BTreeMap::new();
+                for (dom, part) in parts.iter_mut() {
+                    let mut head_digest = domain_digest_hex(
+                        DOMAIN_HEAD_DOMAIN,
+                        &json!({ "domainId": dom, "sequence": 0, "kind": "genesis" }),
+                    )
+                    .expect("genesis");
+                    for exp in part["exposures"].as_array_mut().expect("exposures") {
+                        if exp["decisionId"] == old_dec_id {
+                            exp["decisionId"] = JsonValue::String(new_dec_id.clone());
+                        }
+                        let exp_digest =
+                            domain_digest_hex(EXPOSURE_RECORD_DOMAIN, exp).expect("exp digest");
+                        let seq = exp["sequence"].as_u64().unwrap();
+                        head_digest = domain_digest_hex(
+                            DOMAIN_HEAD_DOMAIN,
+                            &json!({
+                                "domainId": dom,
+                                "prevHeadDigest": head_digest,
+                                "sequence": seq,
+                                "exposureDigest": exp_digest,
+                            }),
+                        )
+                        .expect("chain head");
+                    }
+                    part["claimedHeadDigest"] = JsonValue::String(head_digest.clone());
+                    new_heads.insert(dom.clone(), head_digest);
+                }
+                if let Some(wms) = payload["ledger"]["watermarks"].as_object_mut() {
+                    for (dom, wm) in wms.iter_mut() {
+                        if let Some(hd) = new_heads.get(dom) {
+                            wm["expectedHeadDigest"] = JsonValue::String(hd.clone());
+                        }
+                    }
+                }
+            });
+
+            let err = PublisherStore::open(tmp2.path()).expect_err(
+                "committed Allow decision missing authorizationSnapshot must fail closed",
+            );
+            assert!(
+                matches!(
+                    err,
+                    StoreError::IntegrityCheckFailed { ref violations }
+                        if violations.iter().any(|v| matches!(
+                            v,
+                            IntegrityViolation::AllowDecisionMissingAuthorizationSnapshot { .. }
+                        ))
+                ),
+                "expected AllowDecisionMissingAuthorizationSnapshot, got {err:?}"
+            );
+        }
+
+        #[test]
+        fn f4_inspect_uncommitted_trailing_commits_verifies_integrity_and_envelope_identity() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u10.f4",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let queries = [public_projection_query("ds.u10.f4")];
+            let empty_labels = BTreeMap::new();
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            // 1) Corrupted store fails closed on inspect_uncommitted_trailing_commits!
+            {
+                let tmp = TempStoreDir::new("f4-corrupt-inspect");
+                let store =
+                    init_enabled_store(tmp.path(), "store.u10.f4.corrupt", &policy, &fx.domains);
+                let staged_a = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    "f4-corrupt-a",
+                );
+                let input_a = build_commit_input(
+                    "req.u10.f4.corrupt",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input_a).expect("commit A")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                // Corrupt the committed blob on disk.
+                let blob_path = tmp
+                    .path()
+                    .join("blobs")
+                    .join(format!("{}.blob", delivery_intent.final_byte_digest()));
+                fs::write(&blob_path, b"corrupted").expect("corrupt blob");
+
+                let err = store.inspect_uncommitted_trailing_commits().expect_err(
+                    "corrupted store must fail closed on inspect_uncommitted_trailing_commits",
+                );
+                assert!(
+                    matches!(err, StoreError::IntegrityCheckFailed { .. }),
+                    "expected IntegrityCheckFailed, got {err:?}"
+                );
+            }
+
+            // 2) Foreign store_id and wrong inner generation trailing .tx envelopes report valid_envelope: false!
+            {
+                let tmp = TempStoreDir::new("f4-spoofed-trailing");
+                let store =
+                    init_enabled_store(tmp.path(), "store.u10.f4.real", &policy, &fx.domains);
+                let committed_gen = store.read_snapshot().expect("snap").generation();
+
+                let write_sealed_tx = |filename_gen: u64, tx_store_id: &str, inner_gen: u64| {
+                    let payload = json!({
+                        "storeId": tx_store_id,
+                        "generation": inner_gen,
+                        "prevGeneration": committed_gen,
+                        "prevStateDigest": null,
+                        "prevTxDigest": null,
+                        "operation": "commit_allow",
+                        "requestId": "req.spoofed",
+                        "decisionId": "dec.spoofed",
+                        "deliveryIntentId": "intent.spoofed",
+                        "advancedDomains": []
+                    });
+                    let digest = domain_digest_hex(STORE_TX_DOMAIN, &payload).expect("tx digest");
+                    let env = json!({
+                        "magic": PUBLISHER_STORE_MAGIC,
+                        "formatVersion": PUBLISHER_STORE_FORMAT_VERSION,
+                        "domain": STORE_TX_DOMAIN,
+                        "payload": payload,
+                        "envelopeDigest": digest,
+                    });
+                    let path = tmp
+                        .path()
+                        .join("tx")
+                        .join(format!("gen-{filename_gen:020}.tx"));
+                    fs::write(&path, canonicalize_value_jcs(&env).expect("jcs")).expect("write tx");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                            .expect("chmod 0600");
+                    }
+                };
+
+                // Foreign store_id with matching generation.
+                write_sealed_tx(committed_gen + 1, "store.foreign.evil", committed_gen + 1);
+                // Matching store_id with mismatched inner generation.
+                write_sealed_tx(committed_gen + 2, "store.u10.f4.real", committed_gen + 99);
+
+                let trailing = store
+                    .inspect_uncommitted_trailing_commits()
+                    .expect("inspect trailing");
+                assert_eq!(trailing.len(), 2);
+                for entry in &trailing {
+                    assert!(
+                        !entry.valid_envelope,
+                        "spoofed trailing tx must have valid_envelope == false: {entry:?}"
+                    );
+                    assert_eq!(entry.operation, None);
+                    assert_eq!(entry.request_id, None);
+                    assert_eq!(entry.decision_id, None);
+                    assert_eq!(entry.delivery_intent_id, None);
+                }
+
+                // Also confirm open_and_reconcile & reconcile_pending_deliveries see the exact same consistent snapshot.
+                let (reopened, report) =
+                    PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("reconcile");
+                assert_eq!(
+                    report.committed_generation,
+                    report.store_recovery.committed_generation
+                );
+                assert_eq!(report.uncommitted_trailing_commits, trailing);
+
+                let report2 = reopened
+                    .reconcile_pending_deliveries()
+                    .expect("reconcile_pending_deliveries");
+                assert_eq!(
+                    report2.committed_generation,
+                    report2.store_recovery.committed_generation
+                );
+                assert_eq!(report2.uncommitted_trailing_commits, trailing);
+            }
         }
     }
 }

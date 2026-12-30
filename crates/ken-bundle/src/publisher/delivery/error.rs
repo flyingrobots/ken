@@ -52,6 +52,14 @@ pub enum ReauthorizationBlockReason {
         /// Sorted privileged review reasons from live authority evaluation.
         reasons: Vec<AuthReason>,
     },
+    /// Live policy document for `(policy_id, policy_revision)` changed since commit,
+    /// superseding the committed canonical policy digest.
+    PolicySuperseded {
+        /// Canonical policy digest bound into the committed delivery intent.
+        committed_policy_digest: String,
+        /// Current live policy digest observed during pre-handoff reauthorization, if any.
+        current_policy_digest: Option<String>,
+    },
 }
 
 /// Typed errors returned by [`super::PublisherDeliveryWorker`] and delivery identity operations.
