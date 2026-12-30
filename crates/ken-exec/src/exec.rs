@@ -287,7 +287,20 @@ pub fn execute_linear(
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Internal error returned by checked evaluation distinguishing ambiguous runtime
+/// lineage ties from ordinary execution errors without altering public [`ExecError`].
+pub(crate) enum CheckedEvalError {
+    Exec(ExecError),
+    AmbiguousLineageTie { detail: String },
+}
+
+impl From<ExecError> for CheckedEvalError {
+    fn from(err: ExecError) -> Self {
+        Self::Exec(err)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_node(
     node: &QueryNode,
     cut_digest: &str,
@@ -297,11 +310,62 @@ pub(crate) fn eval_node(
     tracker: &mut ExactTracker,
     allow_group: bool,
 ) -> Result<Vec<Row>, ExecError> {
+    match eval_node_inner(
+        node,
+        cut_digest,
+        numeric_profile,
+        provider,
+        ctx,
+        tracker,
+        allow_group,
+        false,
+    ) {
+        Ok(rows) => Ok(rows),
+        Err(CheckedEvalError::Exec(err)) => Err(err),
+        Err(CheckedEvalError::AmbiguousLineageTie { detail }) => {
+            Err(ExecError::TypeMismatch { detail })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_node_checked(
+    node: &QueryNode,
+    cut_digest: &str,
+    numeric_profile: &str,
+    provider: &dyn CutProvider,
+    ctx: &ExecContext,
+    tracker: &mut ExactTracker,
+    check_lineage_ties: bool,
+) -> Result<Vec<Row>, CheckedEvalError> {
+    eval_node_inner(
+        node,
+        cut_digest,
+        numeric_profile,
+        provider,
+        ctx,
+        tracker,
+        true,
+        check_lineage_ties,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_node_inner(
+    node: &QueryNode,
+    cut_digest: &str,
+    numeric_profile: &str,
+    provider: &dyn CutProvider,
+    ctx: &ExecContext,
+    tracker: &mut ExactTracker,
+    allow_group: bool,
+    check_lineage_ties: bool,
+) -> Result<Vec<Row>, CheckedEvalError> {
     ctx.check_cancelled()?;
     match node {
-        QueryNode::Scan { relation } => provider.scan(relation, cut_digest, ctx),
+        QueryNode::Scan { relation } => Ok(provider.scan(relation, cut_digest, ctx)?),
         QueryNode::Filter { input, predicate } => {
-            let rows = eval_node(
+            let rows = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -309,6 +373,7 @@ pub(crate) fn eval_node(
                 ctx,
                 tracker,
                 allow_group,
+                check_lineage_ties,
             )?;
             let mut out = Vec::new();
             for row in rows {
@@ -320,7 +385,7 @@ pub(crate) fn eval_node(
             Ok(out)
         }
         QueryNode::Project { input, fields } => {
-            let rows = eval_node(
+            let rows = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -328,6 +393,7 @@ pub(crate) fn eval_node(
                 ctx,
                 tracker,
                 allow_group,
+                check_lineage_ties,
             )?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
@@ -342,7 +408,7 @@ pub(crate) fn eval_node(
             Ok(out)
         }
         QueryNode::Sort { input, keys } => {
-            let mut rows = eval_node(
+            let mut rows = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -350,6 +416,7 @@ pub(crate) fn eval_node(
                 ctx,
                 tracker,
                 allow_group,
+                check_lineage_ties,
             )?;
             let mut keyed = Vec::with_capacity(rows.len());
             for row in rows.drain(..) {
@@ -364,10 +431,31 @@ pub(crate) fn eval_node(
             keyed.sort_by(|(a_vals, a_tie, _), (b_vals, b_tie, _)| {
                 compare_sort_tuples(a_vals, b_vals, keys).then_with(|| a_tie.cmp(b_tie))
             });
+            if check_lineage_ties {
+                for pair in keyed.windows(2) {
+                    let (a_vals, a_tie, a_row) = &pair[0];
+                    let (b_vals, b_tie, b_row) = &pair[1];
+                    if compare_sort_tuples(a_vals, b_vals, keys) == Ordering::Equal
+                        && a_tie == b_tie
+                    {
+                        let ev_a: BTreeSet<&str> =
+                            a_row.evidence_refs.iter().map(String::as_str).collect();
+                        let ev_b: BTreeSet<&str> =
+                            b_row.evidence_refs.iter().map(String::as_str).collect();
+                        if ev_a != ev_b {
+                            return Err(CheckedEvalError::AmbiguousLineageTie {
+                                detail: format!(
+                                    "ambiguous lineage tie on identical sort and tie keys ({a_tie}) with distinct evidence references"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
             Ok(keyed.into_iter().map(|(_, _, r)| r).collect())
         }
         QueryNode::Limit { input, count } => {
-            let rows = eval_node(
+            let rows = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -375,6 +463,7 @@ pub(crate) fn eval_node(
                 ctx,
                 tracker,
                 allow_group,
+                check_lineage_ties,
             )?;
             let limit = usize::try_from(*count).unwrap_or(usize::MAX);
             Ok(rows.into_iter().take(limit).collect())
@@ -385,9 +474,9 @@ pub(crate) fn eval_node(
             measures,
         } => {
             if !allow_group {
-                return Err(ExecError::UnsupportedOperator { op: "group" });
+                return Err(ExecError::UnsupportedOperator { op: "group" }.into());
             }
-            let rows = eval_node(
+            let rows = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -395,8 +484,16 @@ pub(crate) fn eval_node(
                 ctx,
                 tracker,
                 true,
+                check_lineage_ties,
             )?;
-            crate::aggregate::eval_group(rows, keys, measures, numeric_profile, tracker, ctx)
+            Ok(crate::aggregate::eval_group(
+                rows,
+                keys,
+                measures,
+                numeric_profile,
+                tracker,
+                ctx,
+            )?)
         }
     }
 }

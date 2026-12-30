@@ -1,0 +1,375 @@
+//! Deliberately incomplete accepted-plan negative controls and promotion gate (`F10`: `EF06`, `EF09`).
+//!
+//! Per `flyingrobots/ken#92`:
+//! - Inserts deliberately incomplete accepted plans as negative controls to prove the
+//!   independent oracle, runtime trace containment checker, and ddmin minimizer catch them.
+//! - **Risk invariant:** If ANY negative control passes uncaught, promotion MUST halt even if
+//!   100% of generated cases pass.
+
+use std::collections::BTreeSet;
+
+use ken_compiler::evidence::ObservationKind;
+use ken_compiler::{Layer, RelationRef, parse_sql_to_ir};
+use ken_exec::{ExecContext, InMemoryCutProvider, Row, execute_query};
+use serde::{Deserialize, Serialize};
+
+use crate::footprint_conformance::corpus::{
+    CUT_BASE, F10FailureRecord, F10WorldEnv, daily_row, derive_canonical_footprint_for_control,
+    ken_day_domain, minimize_f10_failure, rank_row, trial_row,
+};
+use crate::footprint_conformance::oracle::{
+    CompletionDeterminacyVerdict, OracleEvalOutcome, check_completion_determinacy,
+    compare_exec_rows_with_oracle, evaluate_oracle_query,
+};
+use crate::footprint_conformance::trace::{
+    FieldRestrictedCutProvider, TracingCutProvider, check_row_trace_contained_in_footprint,
+    independent_exec_row_matches_domain,
+};
+
+/// Result of running one deliberately defective accepted-plan negative control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct F10NegativeControlOutcome {
+    /// Stable negative-control identifier.
+    pub control_id: String,
+    /// Human-readable description of the injected defect.
+    pub injected_defect: String,
+    /// `true` iff the F10 oracle / trace checker caught the injected defect.
+    pub caught: bool,
+    /// Minimized failure record retained when caught (`None` only if control escaped!).
+    pub minimized_evidence: Option<F10FailureRecord>,
+}
+
+/// Runs all five mandatory negative controls and shrinks every caught failure via ddmin.
+///
+/// # Errors
+///
+/// Returns an error only if test-harness setup itself fails.
+pub fn run_f10_negative_controls(seed: u64) -> Result<Vec<F10NegativeControlOutcome>, String> {
+    let env = F10WorldEnv::new()?;
+    Ok(vec![
+        control_missing_middle_day(&env, seed)?,
+        control_missing_unprojected_filter_field(&env, seed)?,
+        control_preview_missing_competitor(&env, seed)?,
+        control_ambiguous_lineage_tie(&env, seed)?,
+        control_missing_sufficient_stats_cohort(seed)?,
+    ])
+}
+
+/// Negative control 1: deliberately accepts a 3-day query using a footprint that omits the middle day.
+fn control_missing_middle_day(
+    env: &F10WorldEnv,
+    seed: u64,
+) -> Result<F10NegativeControlOutcome, String> {
+    let ir = parse_sql_to_ir(
+        "SELECT repo, SUM(views) AS views FROM daily_metrics \
+         WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' \
+         GROUP BY repo",
+    )
+    .map_err(|e| e.to_string())?;
+    let obs = vec![ObservationKind::Values];
+
+    // Full history has 5 rows (2 extra unrelated rows + 3 days) so ddmin visibly shrinks!
+    let full_history = vec![
+        daily_row("2026-01-01", "flyingrobots/echo", 10, Some(1), "ev-noise-1"),
+        daily_row("2026-01-01", "flyingrobots/ken", 240, Some(10), "ev-d1"),
+        daily_row("2026-01-02", "flyingrobots/ken", 90, Some(5), "ev-d2"),
+        daily_row("2026-01-03", "flyingrobots/ken", 70, Some(2), "ev-d3"),
+        daily_row(
+            "2026-01-04",
+            "flyingrobots/wesley",
+            50,
+            Some(2),
+            "ev-noise-2",
+        ),
+    ];
+
+    // Deliberately incomplete accepted footprint: covers day 1 and day 3, omitting middle day 2!
+    let mut bad_fp = derive_canonical_footprint_for_control(env, &ir, &obs)?;
+    let d1_domain = ken_day_domain("flyingrobots/ken", "2026-01-01", "2026-01-02");
+    if let Some(first_req) = bad_fp.requirements.first_mut() {
+        first_req.domain = d1_domain;
+    }
+    let alt_id = bad_fp
+        .alternatives
+        .first()
+        .map(|a| a.alternative_id.clone())
+        .unwrap_or_default();
+
+    let minimized = minimize_f10_failure(
+        seed,
+        "neg_ctrl_missing_middle_day",
+        &full_history,
+        &obs,
+        64,
+        |candidate| {
+            // Check whether any row matching the query escapes the deliberately incomplete footprint.
+            let exec_rows: Vec<Row> = candidate
+                .iter()
+                .filter_map(|r| r.to_exec_row().ok())
+                .collect();
+            let matching_rows: Vec<Row> = exec_rows
+                .iter()
+                .filter(|r| {
+                    let dom = ken_day_domain("flyingrobots/ken", "2026-01-01", "2026-01-04");
+                    independent_exec_row_matches_domain(r, &dom)
+                })
+                .cloned()
+                .collect();
+            let rel = RelationRef {
+                layer: Layer::Silver,
+                name: "daily_metrics".to_owned(),
+                schema_digest: None,
+            };
+            let report = check_row_trace_contained_in_footprint(
+                &bad_fp,
+                &alt_id,
+                &[(rel, exec_rows)],
+                &BTreeSet::from(["day".to_owned(), "repo".to_owned(), "views".to_owned()]),
+                &matching_rows,
+            );
+            if report.contained {
+                None
+            } else {
+                report.first_differing_dependency
+            }
+        },
+    );
+
+    Ok(F10NegativeControlOutcome {
+        control_id: "neg_ctrl_missing_middle_day".to_owned(),
+        injected_defect:
+            "deliberately incomplete accepted plan omits middle day 2026-01-02 from footprint"
+                .to_owned(),
+        caught: minimized.is_some(),
+        minimized_evidence: minimized,
+    })
+}
+
+/// Negative control 2: deliberately drops unprojected `WHERE` predicate column `clones` from footprint.
+fn control_missing_unprojected_filter_field(
+    env: &F10WorldEnv,
+    seed: u64,
+) -> Result<F10NegativeControlOutcome, String> {
+    let ir = parse_sql_to_ir(
+        "SELECT day, repo, views FROM daily_metrics WHERE clones >= 5 ORDER BY views DESC",
+    )
+    .map_err(|e| e.to_string())?;
+    let obs = vec![ObservationKind::Values, ObservationKind::RowOrder];
+
+    let full_history = vec![
+        daily_row("2026-01-01", "flyingrobots/ken", 240, Some(10), "ev-d1"),
+        daily_row("2026-01-02", "flyingrobots/ken", 90, Some(1), "ev-d2"),
+        daily_row("2026-01-03", "flyingrobots/echo", 120, Some(8), "ev-d3"),
+    ];
+
+    // Deliberately drop `clones` from footprint requirements!
+    let mut bad_fp = derive_canonical_footprint_for_control(env, &ir, &obs)?;
+    for req in &mut bad_fp.requirements {
+        req.fields.retain(|f| f.field_id != "clones");
+    }
+    let allowed: BTreeSet<String> = bad_fp
+        .requirements
+        .iter()
+        .flat_map(|r| r.fields.iter().map(|f| f.field_id.clone()))
+        .collect();
+    let plan = ken_compiler::AdmittedPlan {
+        query_ir_digest: "ir-neg-field".to_owned(),
+        cut_digest: CUT_BASE.to_owned(),
+        catalog_digest: "cat-neg".to_owned(),
+        obligations: Vec::new(),
+    };
+    let ctx = ExecContext::with_scopes(["daily_metrics"]);
+
+    let minimized = minimize_f10_failure(
+        seed,
+        "neg_ctrl_missing_unprojected_filter_field",
+        &full_history,
+        &obs,
+        64,
+        |candidate| {
+            let exec_rows: Vec<Row> = candidate
+                .iter()
+                .filter_map(|r| r.to_exec_row().ok())
+                .collect();
+            let mut mem = InMemoryCutProvider::new();
+            mem.insert(CUT_BASE, "daily_metrics", exec_rows);
+            let restricted = FieldRestrictedCutProvider::new(&mem, allowed.clone());
+            let tracer = TracingCutProvider::new(restricted);
+            match execute_query(&plan, &ir, &tracer, &ctx) {
+                Err(err) => Some(format!("unprojected filter field escaped footprint: {err}")),
+                Ok(_) => None,
+            }
+        },
+    );
+
+    Ok(F10NegativeControlOutcome {
+        control_id: "neg_ctrl_missing_unprojected_filter_field".to_owned(),
+        injected_defect:
+            "deliberately incomplete accepted footprint drops unprojected WHERE field `clones`"
+                .to_owned(),
+        caught: minimized.is_some(),
+        minimized_evidence: minimized,
+    })
+}
+
+/// Negative control 3: deliberately accepts a 1-row preview for `ORDER BY views DESC LIMIT 1`.
+fn control_preview_missing_competitor(
+    _env: &F10WorldEnv,
+    seed: u64,
+) -> Result<F10NegativeControlOutcome, String> {
+    let ir = parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1")
+        .map_err(|e| e.to_string())?;
+    let obs = vec![
+        ObservationKind::Values,
+        ObservationKind::RowOrder,
+        ObservationKind::Lineage,
+    ];
+
+    let preview = vec![
+        rank_row("alpha", 15, "core", "ev-alpha"),
+        rank_row("noise", 1, "core", "ev-noise"),
+    ];
+
+    let minimized = minimize_f10_failure(
+        seed,
+        "neg_ctrl_preview_missing_competitor",
+        &preview,
+        &obs,
+        64,
+        |candidate| {
+            let mut with_competitor = candidate.to_vec();
+            with_competitor.push(rank_row("gamma", 25, "core", "ev-gamma"));
+            let completions = vec![
+                ("preview_only", candidate.to_vec()),
+                ("with_hidden_competitor", with_competitor),
+            ];
+            match check_completion_determinacy(&ir, &obs, &completions) {
+                Ok(CompletionDeterminacyVerdict::Incomplete {
+                    diverging_completion,
+                    first_difference,
+                }) => Some(format!(
+                    "preview missing competitor diverged under {diverging_completion}: {first_difference}"
+                )),
+                _ => None,
+            }
+        },
+    );
+
+    Ok(F10NegativeControlOutcome {
+        control_id: "neg_ctrl_preview_missing_competitor".to_owned(),
+        injected_defect: "deliberately accepted 1-row preview omits a higher-ranked competitor"
+            .to_owned(),
+        caught: minimized.is_some(),
+        minimized_evidence: minimized,
+    })
+}
+
+/// Negative control 4: deliberately accepts a non-total-order query with a lineage tie.
+fn control_ambiguous_lineage_tie(
+    _env: &F10WorldEnv,
+    seed: u64,
+) -> Result<F10NegativeControlOutcome, String> {
+    let ir = parse_sql_to_ir("SELECT views FROM repo_rank ORDER BY views DESC LIMIT 1")
+        .map_err(|e| e.to_string())?;
+    let obs = vec![
+        ObservationKind::Values,
+        ObservationKind::RowOrder,
+        ObservationKind::Lineage,
+    ];
+
+    let history = vec![
+        rank_row("filler-low", 5, "core", "ev-low"),
+        rank_row("alpha", 100, "core", "ev-alpha"),
+        rank_row("beta", 100, "core", "ev-beta"),
+        rank_row("filler-mid", 50, "core", "ev-mid"),
+    ];
+
+    let minimized = minimize_f10_failure(
+        seed,
+        "neg_ctrl_ambiguous_lineage_tie",
+        &history,
+        &obs,
+        64,
+        |candidate| match evaluate_oracle_query(&ir, candidate, &obs) {
+            Ok(OracleEvalOutcome::AmbiguousLineageTie {
+                tied_fields,
+                left_evidence,
+                right_evidence,
+            }) => Some(format!(
+                "ambiguous lineage tie on {{{tied_fields}}} between {left_evidence:?} and {right_evidence:?}"
+            )),
+            _ => None,
+        },
+    );
+
+    Ok(F10NegativeControlOutcome {
+        control_id: "neg_ctrl_ambiguous_lineage_tie".to_owned(),
+        injected_defect: "deliberately accepted non-total-order top-1 hides lineage tie between ev-alpha and ev-beta".to_owned(),
+        caught: minimized.is_some(),
+        minimized_evidence: minimized,
+    })
+}
+
+/// Negative control 5: deliberately accepts a sufficient-statistics plan missing cohort `c2`.
+fn control_missing_sufficient_stats_cohort(seed: u64) -> Result<F10NegativeControlOutcome, String> {
+    let ir = parse_sql_to_ir(
+        "SELECT AVG(success) AS avg_success, SUM(success) AS total_success \
+         FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+    )
+    .map_err(|e| e.to_string())?;
+    let obs = vec![ObservationKind::Values];
+
+    let full_rows = vec![
+        trial_row("c1", "t1", "g1", Some(1), "ev-t1"),
+        trial_row("c1", "t2", "g1", Some(0), "ev-t2"),
+        trial_row("c2", "t3", "g1", Some(1), "ev-t3"),
+        trial_row("c2", "t4", "g1", Some(1), "ev-t4"),
+    ];
+
+    let plan = ken_compiler::AdmittedPlan {
+        query_ir_digest: "ir-neg-coh".to_owned(),
+        cut_digest: CUT_BASE.to_owned(),
+        catalog_digest: "cat-neg".to_owned(),
+        obligations: Vec::new(),
+    };
+    let ctx = ExecContext::with_scopes(["ab_trials"]);
+
+    let minimized = minimize_f10_failure(
+        seed,
+        "neg_ctrl_missing_cohort_c2",
+        &full_rows,
+        &obs,
+        64,
+        |candidate| {
+            // Simulate a buggy accepted sufficient-stats plan that only read cohort `c1` (omitting `c2`).
+            let c1_only: Vec<Row> = candidate
+                .iter()
+                .filter(|r| {
+                    r.fields.get("cohort")
+                        == Some(&crate::footprint_conformance::oracle::OracleValue::String {
+                            value: "c1".to_owned(),
+                        })
+                })
+                .filter_map(|r| r.to_exec_row().ok())
+                .collect();
+            let mut mem = InMemoryCutProvider::new();
+            mem.insert(CUT_BASE, "ab_trials", c1_only);
+            let partial_out = execute_query(&plan, &ir, &mem, &ctx).ok()?;
+            let Ok(OracleEvalOutcome::Deterministic(oracle_full)) =
+                evaluate_oracle_query(&ir, candidate, &obs)
+            else {
+                return None;
+            };
+            compare_exec_rows_with_oracle(&partial_out, &oracle_full, &obs).err()
+        },
+    );
+
+    Ok(F10NegativeControlOutcome {
+        control_id: "neg_ctrl_missing_cohort_c2".to_owned(),
+        injected_defect: "deliberately accepted sufficient-statistics plan omits cohort c2"
+            .to_owned(),
+        caught: minimized.is_some(),
+        minimized_evidence: minimized,
+    })
+}
