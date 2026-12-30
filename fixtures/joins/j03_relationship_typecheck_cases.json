@@ -1,0 +1,468 @@
+{
+  "fixture": "j03_relationship_typecheck_cases",
+  "spec": "RFC-11 §J03, §J05-J06; ADR-0002; V02",
+  "catalogs": {
+    "singleKeyBase": "vectors/evidence_catalog_v1_customer_order_base.json",
+    "singleKeyCompanion": "vectors/evidence_catalog_v1_customer_order_companion.json",
+    "singleKeyCompanionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39",
+    "multitenantBase": "fixtures/joins/j03_multitenant_catalog_base_v2.json",
+    "multitenantCompanion": "fixtures/joins/j03_multitenant_catalog_companion_v1.json",
+    "multitenantCompanionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692"
+  },
+  "cases": [
+    {
+      "id": "golden_forward_left_purchase",
+      "catalog": "singleKey",
+      "expectedOutcome": "ready_for_coverage",
+      "expectedExecutionStatus": "requires_evidence",
+      "expectedCoverageCalls": 1,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "purchase", "kind": "left", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "left",
+          "relationship": "purchase",
+          "direction": "forward",
+          "equalityPairs": [{ "leftField": "buyer", "rightField": "id" }],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+        }
+      }
+    },
+    {
+      "id": "golden_reverse_anti_purchase",
+      "catalog": "singleKey",
+      "expectedOutcome": "ready_for_coverage",
+      "expectedExecutionStatus": "requires_evidence",
+      "expectedCoverageCalls": 1,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "purchase", "kind": "anti", "direction": "reverse" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "project",
+          "fields": [
+            {
+              "alias": "customer_id",
+              "expr": { "op": "join_field", "side": "left", "field_id": "id", "semantic_type": "string" },
+              "semanticType": "string"
+            }
+          ],
+          "input": {
+            "op": "join",
+            "kind": "anti",
+            "relationship": "purchase",
+            "direction": "reverse",
+            "equalityPairs": [{ "leftField": "id", "rightField": "buyer" }],
+            "left": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } },
+            "right": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } }
+          }
+        }
+      }
+    },
+    {
+      "id": "golden_multitenant_forward_inner_left_sum",
+      "catalog": "multitenant",
+      "expectedOutcome": "ready_for_coverage",
+      "expectedExecutionStatus": "requires_evidence",
+      "expectedCoverageCalls": 1,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "tenant_purchase", "kind": "inner", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "group",
+          "keys": [
+            {
+              "alias": "buyer_region",
+              "expr": { "op": "join_field", "side": "right", "field_id": "region", "semantic_type": "string" }
+            }
+          ],
+          "measures": [
+            {
+              "alias": "total_cents",
+              "op": "SUM",
+              "expr": { "op": "join_field", "side": "left", "field_id": "cents", "semantic_type": "exact_int" },
+              "semanticType": "exact_int"
+            }
+          ],
+          "input": {
+            "op": "join",
+            "kind": "inner",
+            "relationship": "tenant_purchase",
+            "direction": "forward",
+            "equalityPairs": [
+              { "leftField": "tenant_id", "rightField": "tenant_id" },
+              { "leftField": "buyer", "rightField": "id" }
+            ],
+            "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+            "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+          }
+        }
+      }
+    },
+    {
+      "id": "boundary_reverse_inner_refused",
+      "catalog": "singleKey",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "reverse_direction_not_allowed",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "purchase", "kind": "anti", "direction": "reverse" },
+        { "relationship": "purchase", "kind": "inner", "direction": "reverse" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "inner",
+          "relationship": "purchase",
+          "direction": "reverse",
+          "equalityPairs": [{ "leftField": "id", "rightField": "buyer" }],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } }
+        }
+      }
+    },
+    {
+      "id": "boundary_missing_tenant_component",
+      "catalog": "multitenant",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "missing_join_key_components",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "tenant_purchase", "kind": "left", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "left",
+          "relationship": "tenant_purchase",
+          "direction": "forward",
+          "equalityPairs": [{ "leftField": "buyer", "rightField": "id" }],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+        }
+      }
+    },
+    {
+      "id": "boundary_flipped_tuple_order",
+      "catalog": "multitenant",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "join_key_order_mismatch",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "tenant_purchase", "kind": "inner", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "inner",
+          "relationship": "tenant_purchase",
+          "direction": "forward",
+          "equalityPairs": [
+            { "leftField": "buyer", "rightField": "id" },
+            { "leftField": "tenant_id", "rightField": "tenant_id" }
+          ],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+        }
+      }
+    },
+    {
+      "id": "boundary_mismatched_tenant_domain_same_storage_type",
+      "catalog": "multitenant",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "identity_domain_mismatch",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "tenant_purchase", "kind": "inner", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "inner",
+          "relationship": "tenant_purchase",
+          "direction": "forward",
+          "equalityPairs": [
+            { "leftField": "other_tenant_id", "rightField": "tenant_id" },
+            { "leftField": "buyer", "rightField": "id" }
+          ],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+        }
+      }
+    },
+    {
+      "id": "boundary_cross_provider_input",
+      "catalog": "singleKey",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "cross_provider_join",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "purchase", "kind": "left", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "external-warehouse",
+        "namespace": "storeA",
+        "nativeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "left",
+          "relationship": "purchase",
+          "direction": "forward",
+          "equalityPairs": [{ "leftField": "buyer", "rightField": "id" }],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+        }
+      }
+    },
+    {
+      "id": "boundary_floating_join_key",
+      "catalog": "multitenant",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "floating_join_key",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "score_link", "kind": "inner", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692",
+        "numericProfile": "ken.binary64.finite/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "join",
+          "kind": "inner",
+          "relationship": "score_link",
+          "direction": "forward",
+          "equalityPairs": [{ "leftField": "buyer_score", "rightField": "score_id" }],
+          "left": { "op": "scan", "relation": { "layer": "silver", "name": "MetricOrder" } },
+          "right": { "op": "scan", "relation": { "layer": "silver", "name": "MetricCustomer" } }
+        }
+      }
+    },
+    {
+      "id": "boundary_repeated_customer_balance_sum",
+      "catalog": "multitenant",
+      "expectedOutcome": "refused",
+      "expectedRefusal": "right_side_measure_rollup_forbidden",
+      "expectedExecutionStatus": "rejected",
+      "expectedCoverageCalls": 0,
+      "expectedProviderScans": 0,
+      "authorized": [
+        { "relationship": "tenant_purchase", "kind": "left", "direction": "forward" }
+      ],
+      "leftSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "rightSubject": {
+        "providerKind": "parley-vous",
+        "namespace": "tenantA",
+        "nativeCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "resolverVersion": "ken.resolver/v1"
+      },
+      "ir": {
+        "version": "data-query-ir/v2",
+        "companionDigest": "f6df4b52c075e07082ff9e8919afb882b5fadf83e09fa63803459b9dba04e692",
+        "numericProfile": "bunny.exact/v1",
+        "executionProfile": "ken.exec/v2",
+        "parameters": {},
+        "root": {
+          "op": "group",
+          "keys": [
+            {
+              "alias": "buyer_region",
+              "expr": { "op": "join_field", "side": "right", "field_id": "region", "semantic_type": "string" }
+            }
+          ],
+          "measures": [
+            {
+              "alias": "inflated_balance",
+              "op": "SUM",
+              "expr": { "op": "join_field", "side": "right", "field_id": "balance", "semantic_type": "exact_int" },
+              "semanticType": "exact_int"
+            }
+          ],
+          "input": {
+            "op": "join",
+            "kind": "left",
+            "relationship": "tenant_purchase",
+            "direction": "forward",
+            "equalityPairs": [
+              { "leftField": "tenant_id", "rightField": "tenant_id" },
+              { "leftField": "buyer", "rightField": "id" }
+            ],
+            "left": { "op": "scan", "relation": { "layer": "silver", "name": "Order" } },
+            "right": { "op": "scan", "relation": { "layer": "silver", "name": "Customer" } }
+          }
+        }
+      }
+    }
+  ]
+}
