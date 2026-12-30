@@ -1421,4 +1421,92 @@ mod tests {
         both_tightened.html.max_document_bytes = exact_len;
         assert_eq!(both_tightened.effective_max_document_bytes(), exact_len - 1);
     }
+
+    #[test]
+    fn html_cr1_update_facts_on_reset_resets_question_coverage_without_clearing_carrier_capabilities()
+     {
+        let reset_start = READER_JS
+            .find("function updateFactsOnReset(matchLabel, operationLabel) {")
+            .unwrap_or_else(|| panic!("updateFactsOnReset missing from reader.js"));
+        let reset_end_rel = READER_JS[reset_start..]
+            .find("\n  }\n")
+            .unwrap_or_else(|| panic!("updateFactsOnReset closing brace missing from reader.js"));
+        let reset_body = &READER_JS[reset_start..reset_start + reset_end_rel];
+
+        assert!(
+            reset_body.contains("covQuestionEl"),
+            "updateFactsOnReset must reset request-specific covQuestionEl; body:\n{reset_body}"
+        );
+        assert!(
+            reset_body.contains("data-ken-cov-status") && reset_body.contains("\"pending\""),
+            "updateFactsOnReset must invalidate covQuestionEl data-ken-cov-status back to pending; body:\n{reset_body}"
+        );
+        assert!(
+            reset_body
+                .to_ascii_lowercase()
+                .contains("fresh admission required"),
+            "updateFactsOnReset must restore fresh-admission-required text on covQuestionEl; body:\n{reset_body}"
+        );
+        for carrier_el in ["covBaselineEl", "covFilterEl", "covRetractEl"] {
+            assert!(
+                !reset_body.contains(carrier_el),
+                "updateFactsOnReset must keep carrier-wide capability {carrier_el} separate; body:\n{reset_body}"
+            );
+        }
+
+        // Verify all three reset lifecycle paths invoke updateFactsOnReset.
+        for fn_sig in [
+            "function startReaderOperation(actionRequest, options) {",
+            "function cancelReplay(reason) {",
+            "function enterUnavailable(reason) {",
+        ] {
+            let fn_start = READER_JS
+                .find(fn_sig)
+                .unwrap_or_else(|| panic!("{fn_sig} missing from reader.js"));
+            let snippet = &READER_JS[fn_start..(fn_start + 1200).min(READER_JS.len())];
+            assert!(
+                snippet.contains("updateFactsOnReset("),
+                "{fn_sig} must call updateFactsOnReset"
+            );
+        }
+    }
+
+    #[test]
+    fn html_cr2_worker_creation_tracks_and_revokes_blob_url_before_and_on_constructor_failure() {
+        let start_op = READER_JS
+            .find("function startReaderOperation(actionRequest, options) {")
+            .unwrap_or_else(|| panic!("startReaderOperation missing from reader.js"));
+        let start_replay = READER_JS[start_op..]
+            .find("function startReplay(options) {")
+            .unwrap_or_else(|| panic!("startReplay missing from reader.js"));
+        let op_body = &READER_JS[start_op..start_op + start_replay];
+
+        let create_url_pos = op_body
+            .find("URL.createObjectURL(blob)")
+            .unwrap_or_else(|| panic!("URL.createObjectURL(blob) missing from reader.js"));
+        let track_url_pos = op_body
+            .find("liveBlobUrls.add(blobUrl)")
+            .unwrap_or_else(|| panic!("liveBlobUrls.add(blobUrl) missing from reader.js"));
+        let new_worker_pos = op_body
+            .find("new Worker(blobUrl)")
+            .unwrap_or_else(|| panic!("new Worker(blobUrl) missing from reader.js"));
+        assert!(
+            create_url_pos < track_url_pos && track_url_pos < new_worker_pos,
+            "liveBlobUrls.add(blobUrl) must happen after URL.createObjectURL(blob) and BEFORE new Worker(blobUrl)"
+        );
+
+        let catch_pos = op_body
+            .find("} catch (spawnErr) {")
+            .unwrap_or_else(|| panic!("catch (spawnErr) missing from reader.js"));
+        let catch_body = &op_body[catch_pos..];
+        let unavailable_pos = catch_body
+            .find("enterUnavailable(")
+            .unwrap_or_else(|| panic!("enterUnavailable missing from catch (spawnErr)"));
+        let before_unavailable = &catch_body[..unavailable_pos];
+        assert!(
+            before_unavailable.contains("terminateWorkerHandle(null, ")
+                || before_unavailable.contains("URL.revokeObjectURL("),
+            "catch (spawnErr) must revoke any created blobUrl before calling enterUnavailable; saw:\n{catch_body}"
+        );
+    }
 }

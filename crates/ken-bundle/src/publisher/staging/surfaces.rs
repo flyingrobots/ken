@@ -451,7 +451,7 @@ pub(crate) fn measure_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Resu
     Ok(peak)
 }
 
-/// Inspects a JSON bundle entry payload with bounded depth and semantic surface tagging.
+/// Inspects a JSON or JSONL bundle entry payload with bounded depth and semantic surface tagging.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inspect_json_entry_bytes(
     bytes: &[u8],
@@ -476,31 +476,120 @@ pub(crate) fn inspect_json_entry_bytes(
         });
         return;
     }
-    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
-        if looks_like_html_carrier(bytes) {
-            inspect_nested_html_bytes(
-                bytes,
-                entry_path,
-                entry_path,
+    let base_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
+        SurfaceCategory::NestedFile
+    } else {
+        SurfaceCategory::BundlePayload
+    };
+
+    if let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) {
+        walk_json_value(
+            &val,
+            role,
+            entry_path,
+            base_surface,
+            carrier_nesting_depth,
+            inventory_depth,
+            false,
+            0,
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
+        return;
+    }
+
+    if inspect_jsonl_or_fallback(
+        bytes,
+        role,
+        entry_path,
+        base_surface,
+        carrier_nesting_depth,
+        inventory_depth,
+        renderer,
+        matcher,
+        limits,
+        budget,
+        regions,
+    ) {
+        return;
+    }
+
+    if should_fail_closed_malformed_json(bytes, role, entry_path) {
+        budget.push_deny(StagingBlockReason::MalformedStagedCarrier {
+            detail: format!("malformed JSON/JSONL entry at {entry_path}"),
+        });
+    }
+}
+
+/// Attempts bounded JSONL / multi-record JSON stream inspection before raw-text fallback.
+///
+/// Returns `true` when the entire payload was parsed as valid JSONL/JSON stream records,
+/// handled as a nested HTML carrier, empty/whitespace-only, or halted on a `Review`
+/// budget/depth limit. Returns `false` when unparseable content remained after inspecting
+/// all parseable records and raw-text fallback surfaces.
+#[allow(clippy::too_many_arguments)]
+fn inspect_jsonl_or_fallback(
+    bytes: &[u8],
+    role: BundleRoleV2,
+    entry_path: &str,
+    base_surface: SurfaceCategory,
+    carrier_nesting_depth: usize,
+    inventory_depth: usize,
+    renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
+) -> bool {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return true;
+    }
+
+    let mut stream = serde_json::Deserializer::from_slice(bytes).into_iter::<JsonValue>();
+    let mut parsed_records: usize = 0;
+    let mut last_good_offset: usize = 0;
+    let mut stream_failed = false;
+
+    while let Some(item) = stream.next() {
+        if !budget.tick() {
+            return true;
+        }
+        if let Ok(val) = item {
+            let record_loc = format!("{entry_path}[record {parsed_records}]");
+            parsed_records = parsed_records.saturating_add(1);
+            last_good_offset = stream.byte_offset();
+            walk_json_value(
+                &val,
+                role,
+                &record_loc,
+                base_surface,
                 carrier_nesting_depth,
                 inventory_depth,
+                false,
+                0,
                 renderer,
                 matcher,
                 limits,
                 budget,
                 regions,
             );
-            return;
-        }
-        let text = String::from_utf8_lossy(bytes);
-        let surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
-            SurfaceCategory::NestedFile
         } else {
-            SurfaceCategory::BundlePayload
-        };
-        inspect_text_surface(&text, surface, entry_path, matcher, budget);
-        inspect_possible_base64_nested_carrier(
-            &text,
+            stream_failed = true;
+            break;
+        }
+    }
+
+    if !stream_failed && parsed_records > 0 {
+        return true;
+    }
+
+    if parsed_records == 0 && looks_like_html_carrier(bytes) {
+        inspect_nested_html_bytes(
+            bytes,
+            entry_path,
             entry_path,
             carrier_nesting_depth,
             inventory_depth,
@@ -510,28 +599,146 @@ pub(crate) fn inspect_json_entry_bytes(
             budget,
             regions,
         );
-        return;
-    };
-    let base_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
-        SurfaceCategory::NestedFile
-    } else {
-        SurfaceCategory::BundlePayload
-    };
-    walk_json_value(
-        &val,
+        return true;
+    }
+
+    inspect_jsonl_lines_fallback(
+        bytes,
+        last_good_offset,
+        parsed_records,
         role,
         entry_path,
         base_surface,
         carrier_nesting_depth,
         inventory_depth,
-        false,
-        0,
         renderer,
         matcher,
         limits,
         budget,
         regions,
-    );
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_jsonl_lines_fallback(
+    bytes: &[u8],
+    last_good_offset: usize,
+    parsed_records: usize,
+    role: BundleRoleV2,
+    entry_path: &str,
+    base_surface: SurfaceCategory,
+    carrier_nesting_depth: usize,
+    inventory_depth: usize,
+    renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
+) -> bool {
+    let remaining = bytes.get(last_good_offset..).unwrap_or(bytes);
+    let mut any_line_parsed = false;
+    for (line_idx, raw_line) in remaining.split(|&b| b == b'\n').enumerate() {
+        if !budget.tick() {
+            return true;
+        }
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Err(actual_depth) = measure_json_nesting_depth(trimmed, limits.max_json_depth) {
+            budget.push_review(StagingBlockReason::NestingDepthExceeded {
+                limit_kind: "json_depth",
+                limit: limits.max_json_depth,
+                actual: actual_depth,
+            });
+            return true;
+        }
+        let line_no = line_idx.saturating_add(1);
+        let line_loc = format!("{entry_path}[line {line_no}]");
+        if let Ok(val) = serde_json::from_slice::<JsonValue>(trimmed) {
+            any_line_parsed = true;
+            walk_json_value(
+                &val,
+                role,
+                &line_loc,
+                base_surface,
+                carrier_nesting_depth,
+                inventory_depth,
+                false,
+                0,
+                renderer,
+                matcher,
+                limits,
+                budget,
+                regions,
+            );
+        } else if looks_like_html_carrier(trimmed) {
+            inspect_nested_html_bytes(
+                trimmed,
+                &line_loc,
+                &line_loc,
+                carrier_nesting_depth,
+                inventory_depth,
+                renderer,
+                matcher,
+                limits,
+                budget,
+                regions,
+            );
+        } else {
+            let line_text = String::from_utf8_lossy(trimmed);
+            inspect_text_surface(&line_text, base_surface, &line_loc, matcher, budget);
+            inspect_possible_base64_nested_carrier(
+                &line_text,
+                &line_loc,
+                carrier_nesting_depth,
+                inventory_depth,
+                renderer,
+                matcher,
+                limits,
+                budget,
+                regions,
+            );
+        }
+    }
+
+    if parsed_records == 0 && !any_line_parsed {
+        let full_text = String::from_utf8_lossy(bytes);
+        inspect_text_surface(&full_text, base_surface, entry_path, matcher, budget);
+        inspect_possible_base64_nested_carrier(
+            &full_text,
+            entry_path,
+            carrier_nesting_depth,
+            inventory_depth,
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
+    }
+
+    false
+}
+
+fn has_json_or_jsonl_extension(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl"))
+}
+
+fn should_fail_closed_malformed_json(bytes: &[u8], role: BundleRoleV2, entry_path: &str) -> bool {
+    let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if matches!(first_non_ws, Some(b'{' | b'[')) {
+        return true;
+    }
+    if has_json_or_jsonl_extension(entry_path) {
+        return true;
+    }
+    !matches!(
+        role,
+        BundleRoleV2::PinnedInput | BundleRoleV2::BaselineInput | BundleRoleV2::Auxiliary
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,16 +809,7 @@ fn walk_json_value(
             }
         }
         JsonValue::Object(map) => {
-            let is_literal_node = role == BundleRoleV2::Query
-                && (map
-                    .get("op")
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(|k| k.eq_ignore_ascii_case("literal"))
-                    || map
-                        .get("kind")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(|k| k.eq_ignore_ascii_case("literal"))
-                    || map.contains_key("Literal"));
+            let is_literal_node = is_query_literal_object(role, map);
             for (key, child) in map {
                 if !budget.tick() {
                     return;
@@ -623,7 +821,7 @@ fn walk_json_value(
                 let child_in_literal = in_query_literal
                     || is_literal_node
                     || (role == BundleRoleV2::Query
-                        && (key == "literal" || key == "Literal" || key == "parameters"));
+                        && matches!(key.as_str(), "literal" | "Literal" | "parameters"));
                 walk_json_value(
                     child,
                     role,
@@ -641,7 +839,75 @@ fn walk_json_value(
                 );
             }
         }
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {
+            inspect_json_scalar_leaf(
+                value,
+                role,
+                location,
+                surface,
+                carrier_nesting_depth,
+                in_query_literal,
+                matcher,
+                budget,
+            );
+        }
+    }
+}
+
+fn is_query_literal_object(role: BundleRoleV2, map: &serde_json::Map<String, JsonValue>) -> bool {
+    role == BundleRoleV2::Query
+        && (map
+            .get("op")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("literal"))
+            || map
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("literal"))
+            || map.contains_key("Literal"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_json_scalar_leaf(
+    value: &JsonValue,
+    role: BundleRoleV2,
+    location: &str,
+    surface: SurfaceCategory,
+    carrier_nesting_depth: usize,
+    in_query_literal: bool,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) {
+    let effective_surface =
+        effective_json_leaf_surface(role, surface, carrier_nesting_depth, in_query_literal);
+    match value {
+        JsonValue::Null => {
+            inspect_text_surface("null", effective_surface, location, matcher, budget);
+        }
+        JsonValue::Bool(b) => {
+            let literal = if *b { "true" } else { "false" };
+            inspect_text_surface(literal, effective_surface, location, matcher, budget);
+        }
+        JsonValue::Number(n) => {
+            let number_text = n.to_string();
+            inspect_text_surface(&number_text, effective_surface, location, matcher, budget);
+        }
+        JsonValue::String(_) | JsonValue::Array(_) | JsonValue::Object(_) => {}
+    }
+}
+
+const fn effective_json_leaf_surface(
+    role: BundleRoleV2,
+    surface: SurfaceCategory,
+    carrier_nesting_depth: usize,
+    in_query_literal: bool,
+) -> SurfaceCategory {
+    if carrier_nesting_depth > 0 || matches!(role, BundleRoleV2::ParentManifest) {
+        SurfaceCategory::NestedFile
+    } else if in_query_literal {
+        SurfaceCategory::QueryLiteral
+    } else {
+        surface
     }
 }
 
@@ -660,13 +926,8 @@ fn inspect_json_string_leaf(
     budget: &mut StagingBudget,
     regions: &mut Vec<StagedByteRegion>,
 ) {
-    let effective_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
-        SurfaceCategory::NestedFile
-    } else if in_query_literal {
-        SurfaceCategory::QueryLiteral
-    } else {
-        surface
-    };
+    let effective_surface =
+        effective_json_leaf_surface(role, surface, carrier_nesting_depth, in_query_literal);
     inspect_text_surface(s, effective_surface, location, matcher, budget);
     inspect_possible_base64_nested_carrier(
         s,
@@ -1040,7 +1301,7 @@ fn handle_html_tag_surface(
             detail: "<template> element is forbidden in staged publications".to_owned(),
         });
     }
-    if attrs.iter().any(|(k, _)| k == "hidden") && !is_nested_html {
+    if attrs.iter().any(|attr| attr.lower_name == "hidden") && !is_nested_html {
         budget.push_deny(StagingBlockReason::HiddenAlternateRepresentation {
             location: format!("html.{tag_name}@{lt}"),
             detail: "hidden attribute element is forbidden in staged publications".to_owned(),
@@ -1070,7 +1331,7 @@ fn scan_script_body_surface(
     html: &str,
     lt: usize,
     tag_end: usize,
-    attrs: &[(String, String)],
+    attrs: &[HtmlTagAttribute],
     state: &mut HtmlSurfaceScanState,
     matcher: &MarkerMatcher,
     budget: &mut StagingBudget,
@@ -1078,12 +1339,12 @@ fn scan_script_body_surface(
     state.script_count = state.script_count.saturating_add(1);
     let script_id = attrs
         .iter()
-        .find(|(k, _)| k == "id")
-        .map(|(_, v)| v.as_str());
+        .find(|attr| attr.lower_name == "id")
+        .map(|attr| attr.value.as_str());
     let script_type = attrs
         .iter()
-        .find(|(k, _)| k == "type")
-        .map(|(_, v)| v.as_str());
+        .find(|attr| attr.lower_name == "type")
+        .map(|attr| attr.value.as_str());
     let close_end = find_close_tag_ci(html, tag_end, "</script>");
     let body_end = close_end.map_or(html.len(), |(s, _)| s);
     let next_pos = close_end.map_or(html.len(), |(_, e)| e);
@@ -1135,12 +1396,12 @@ fn scan_script_body_surface(
     next_pos
 }
 
-fn is_verified_inert_payload_script(attrs: &[(String, String)]) -> bool {
+fn is_verified_inert_payload_script(attrs: &[HtmlTagAttribute]) -> bool {
     let attr = |name: &str| {
         attrs
             .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+            .find(|a| a.lower_name == name)
+            .map(|a| a.value.as_str())
     };
     attr("id") == Some(crate::html::HTML_PAYLOAD_ELEMENT_ID)
         && attr("type") == Some(crate::html::HTML_PAYLOAD_MIME_TYPE)
@@ -1150,13 +1411,14 @@ fn is_verified_inert_payload_script(attrs: &[(String, String)]) -> bool {
             == Some(crate::html::HTML_PAYLOAD_ENCODING_BASE64)
 }
 
-fn is_executable_nested_script(attrs: &[(String, String)]) -> bool {
-    if attrs.iter().any(|(k, _)| k == "src") {
+fn is_executable_nested_script(attrs: &[HtmlTagAttribute]) -> bool {
+    if attrs.iter().any(|attr| attr.lower_name == "src") {
         return true;
     }
-    let Some((_, raw_type)) = attrs.iter().find(|(k, _)| k == "type") else {
+    let Some(type_attr) = attrs.iter().find(|attr| attr.lower_name == "type") else {
         return true;
     };
+    let raw_type = &type_attr.value;
     let essence = raw_type
         .split(';')
         .next()
@@ -1251,35 +1513,49 @@ fn is_approved_script_slot(
     }
 }
 
+struct HtmlTagAttribute {
+    raw_name: String,
+    lower_name: String,
+    value: String,
+}
+
 fn inspect_html_tag_attributes(
     tag_name: &str,
-    attrs: &[(String, String)],
+    attrs: &[HtmlTagAttribute],
     is_nested_html: bool,
     matcher: &MarkerMatcher,
     budget: &mut StagingBudget,
 ) {
-    for (name, value) in attrs {
-        let surface = if is_nested_html {
+    for attr in attrs {
+        let attr_location = format!("html.<{tag_name}>@{}", attr.lower_name);
+        let name_surface = if is_nested_html {
             SurfaceCategory::NestedFile
-        } else if matches!(
-            name.as_str(),
-            "title" | "data-tooltip" | "data-hover" | "aria-description" | "alt" | "data-title"
-        ) {
-            SurfaceCategory::Tooltip
-        } else if matches!(name.as_str(), "href" | "src" | "action") {
-            SurfaceCategory::Path
-        } else if tag_name == "meta" && name == "content" {
-            SurfaceCategory::Metadata
         } else {
             SurfaceCategory::HtmlAttribute
         };
         inspect_text_surface(
-            value,
-            surface,
-            &format!("html.<{tag_name}>@{name}"),
+            &attr.raw_name,
+            name_surface,
+            &attr_location,
             matcher,
             budget,
         );
+
+        let value_surface = if is_nested_html {
+            SurfaceCategory::NestedFile
+        } else if matches!(
+            attr.lower_name.as_str(),
+            "title" | "data-tooltip" | "data-hover" | "aria-description" | "alt" | "data-title"
+        ) {
+            SurfaceCategory::Tooltip
+        } else if matches!(attr.lower_name.as_str(), "href" | "src" | "action") {
+            SurfaceCategory::Path
+        } else if tag_name == "meta" && attr.lower_name == "content" {
+            SurfaceCategory::Metadata
+        } else {
+            SurfaceCategory::HtmlAttribute
+        };
+        inspect_text_surface(&attr.value, value_surface, &attr_location, matcher, budget);
     }
 }
 
@@ -1320,7 +1596,7 @@ fn extract_tag_name(raw: &str) -> String {
         .collect()
 }
 
-fn extract_tag_attributes(tag: &str) -> Vec<(String, String)> {
+fn extract_tag_attributes(tag: &str) -> Vec<HtmlTagAttribute> {
     let mut attrs = Vec::new();
     let bytes = tag.as_bytes();
     let mut i = 1usize;
@@ -1350,7 +1626,8 @@ fn extract_tag_attributes(tag: &str) -> Vec<(String, String)> {
         {
             i = i.saturating_add(1);
         }
-        let name = tag.get(name_start..i).unwrap_or("").to_ascii_lowercase();
+        let raw_name = tag.get(name_start..i).unwrap_or("").to_owned();
+        let lower_name = raw_name.to_ascii_lowercase();
         while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i = i.saturating_add(1);
         }
@@ -1384,8 +1661,12 @@ fn extract_tag_attributes(tag: &str) -> Vec<(String, String)> {
                 tag.get(val_start..i).unwrap_or("").clone_into(&mut value);
             }
         }
-        if !name.is_empty() {
-            attrs.push((name, value));
+        if !raw_name.is_empty() {
+            attrs.push(HtmlTagAttribute {
+                raw_name,
+                lower_name,
+                value,
+            });
         }
     }
     attrs

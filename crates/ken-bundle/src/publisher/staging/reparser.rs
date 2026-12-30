@@ -1339,7 +1339,12 @@ fn inspect_embedded_entry_payload(
         .iter()
         .copied()
         .find(|b| !b.is_ascii_whitespace());
-    if matches!(trimmed_start, Some(b'{' | b'[' | b'"')) {
+    let json_extension = std::path::Path::new(&entry.path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl"));
+    if matches!(trimmed_start, Some(b'{' | b'[' | b'"'))
+        || (trimmed_start.is_some() && json_extension && !looks_like_html_carrier(data_slice))
+    {
         inspect_json_entry_bytes(
             data_slice,
             entry.role,

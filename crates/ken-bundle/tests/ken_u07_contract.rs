@@ -5175,6 +5175,443 @@ mod ken_u07_contract {
             );
         }
 
+        #[test]
+        fn boundary_cr3_jsonl_pinned_input_unicode_escaped_marker_and_malformed_json_fail_closed() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let markers = all_synthetic_markers(&u07.synthetic_markers);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let renderer = renderer_for_ken(&u07.policy_templates);
+
+            // Unicode-escape the first character of the synthetic marker so raw byte scan misses it.
+            let marker = &u07.synthetic_markers.fallback;
+            let first_ch = marker.chars().next().expect("non-empty marker");
+            let rest = &marker[first_ch.len_utf8()..];
+            let escaped_marker = format!("\\u{:04X}{rest}", u32::from(first_ch));
+
+            // 1. Multi-line JSONL with unicode-escaped marker on line 1 followed by second record.
+            let jsonl_first = format!("{{\"leak\":\"{escaped_marker}\"}}\n{{\"ok\":1}}\n");
+            let bundle_first = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/history.jsonl",
+                jsonl_first.into_bytes(),
+                Vec::new(),
+            );
+            let out_first = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_first,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage jsonl marker line 1");
+            assert_eq!(
+                out_first.verdict(),
+                ReleaseVerdict::Deny,
+                "JSONL unicode-escaped marker on line 1 must be denied; deny={:?} review={:?}",
+                out_first.deny_reasons(),
+                out_first.review_reasons()
+            );
+            assert!(
+                out_first.deny_reasons().iter().any(|r| matches!(
+                    r,
+                    StagingBlockReason::ProtectedMarkerDetected {
+                        surface: SurfaceCategory::BundlePayload,
+                        violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                        ..
+                    }
+                )),
+                "expected BundlePayload SyntheticProtectedMarker on JSONL record 1, got {:?}",
+                out_first.deny_reasons()
+            );
+
+            // 2. Multi-line JSONL with clean record on line 1 and unicode-escaped marker on line 2.
+            let jsonl_second = format!("{{\"ok\":1}}\n{{\"leak\":\"{escaped_marker}\"}}\n");
+            let bundle_second = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/history_line2.jsonl",
+                jsonl_second.into_bytes(),
+                Vec::new(),
+            );
+            let out_second = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_second,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage jsonl marker line 2");
+            assert_eq!(out_second.verdict(), ReleaseVerdict::Deny);
+            assert!(
+                out_second.deny_reasons().iter().any(|r| matches!(
+                    r,
+                    StagingBlockReason::ProtectedMarkerDetected {
+                        surface: SurfaceCategory::BundlePayload,
+                        violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                        ..
+                    }
+                )),
+                "expected BundlePayload SyntheticProtectedMarker on JSONL record 2, got {:?}",
+                out_second.deny_reasons()
+            );
+
+            // 3. Clean multi-line JSONL stages cleanly (no false positives).
+            let bundle_clean = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/clean_history.jsonl",
+                b"{\"id\":1,\"ok\":true}\n{\"id\":2,\"ok\":false}\n".to_vec(),
+                Vec::new(),
+            );
+            let out_clean = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_clean,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage clean jsonl");
+            assert_eq!(
+                out_clean.verdict(),
+                ReleaseVerdict::Allow,
+                "clean multi-line JSONL must stage cleanly; deny={:?} review={:?}",
+                out_clean.deny_reasons(),
+                out_clean.review_reasons()
+            );
+
+            // 4. Truncated/malformed JSON-like payload fails closed instead of silently falling back.
+            let truncated = format!("{{\"ok\":1}}\n{{\"leak\":\"{escaped_marker}\"");
+            let bundle_truncated = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/truncated.jsonl",
+                truncated.into_bytes(),
+                Vec::new(),
+            );
+            let out_truncated = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_truncated,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage truncated jsonl");
+            assert_eq!(
+                out_truncated.verdict(),
+                ReleaseVerdict::Deny,
+                "truncated JSONL must fail closed; deny={:?} review={:?}",
+                out_truncated.deny_reasons(),
+                out_truncated.review_reasons()
+            );
+            assert!(
+                out_truncated
+                    .deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::MalformedStagedCarrier { .. })),
+                "expected MalformedStagedCarrier for truncated JSONL, got {:?}",
+                out_truncated.deny_reasons()
+            );
+        }
+
+        #[test]
+        fn boundary_cr4_json_scalar_literal_protected_markers_caught_and_ordinary_literals_allowed()
+        {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let renderer = renderer_for_ken(&u07.policy_templates);
+
+            // 1. Numeric protected marker inside JSON object must be caught.
+            let num_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/scalar_num.json",
+                br#"{"secret_account_id":918273645,"ok":true}"#.to_vec(),
+                Vec::new(),
+            );
+            let num_markers = BTreeSet::from(["918273645".to_owned()]);
+            let out_num = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &num_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: num_markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage numeric scalar marker");
+            assert_eq!(
+                out_num.verdict(),
+                ReleaseVerdict::Deny,
+                "numeric JSON scalar matching protected marker must be denied; deny={:?}",
+                out_num.deny_reasons()
+            );
+            assert!(
+                out_num.deny_reasons().iter().any(|r| matches!(
+                    r,
+                    StagingBlockReason::ProtectedMarkerDetected {
+                        surface: SurfaceCategory::BundlePayload,
+                        violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                        ..
+                    }
+                )),
+                "expected SyntheticProtectedMarker for numeric literal, got {:?}",
+                out_num.deny_reasons()
+            );
+
+            // 2. Boolean protected marker inside JSON object must be caught.
+            let bool_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/scalar_bool.json",
+                br#"{"flag":false}"#.to_vec(),
+                Vec::new(),
+            );
+            let bool_markers = BTreeSet::from(["false".to_owned()]);
+            let out_bool = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bool_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: bool_markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage boolean scalar marker");
+            assert_eq!(out_bool.verdict(), ReleaseVerdict::Deny);
+            assert!(
+                out_bool.deny_reasons().iter().any(|r| matches!(
+                    r,
+                    StagingBlockReason::ProtectedMarkerDetected {
+                        surface: SurfaceCategory::BundlePayload,
+                        violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                        ..
+                    }
+                )),
+                "expected SyntheticProtectedMarker for boolean literal, got {:?}",
+                out_bool.deny_reasons()
+            );
+
+            // 3. Null protected marker inside JSON array must be caught.
+            let null_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/scalar_null.json",
+                br#"{"items":[null]}"#.to_vec(),
+                Vec::new(),
+            );
+            let null_markers = BTreeSet::from(["null".to_owned()]);
+            let out_null = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &null_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: null_markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage null scalar marker");
+            assert_eq!(out_null.verdict(), ReleaseVerdict::Deny);
+            assert!(
+                out_null.deny_reasons().iter().any(|r| matches!(
+                    r,
+                    StagingBlockReason::ProtectedMarkerDetected {
+                        surface: SurfaceCategory::BundlePayload,
+                        violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                        ..
+                    }
+                )),
+                "expected SyntheticProtectedMarker for null literal, got {:?}",
+                out_null.deny_reasons()
+            );
+
+            // 4. Ordinary JSON scalars matching no protected marker remain allowed.
+            let ordinary_markers = BTreeSet::from(["999999999".to_owned()]);
+            let out_ok = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &num_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: ordinary_markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage ordinary json scalars");
+            assert_eq!(
+                out_ok.verdict(),
+                ReleaseVerdict::Allow,
+                "ordinary JSON scalars must remain allowed; deny={:?} review={:?}",
+                out_ok.deny_reasons(),
+                out_ok.review_reasons()
+            );
+        }
+
+        #[test]
+        fn boundary_cr5_html_uppercase_attribute_name_protected_marker_caught_top_level_and_nested()
+        {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let query = payroll_query_ir();
+            let attr_marker = "SYNTH_UPPER_ATTR_TOKEN";
+            let markers = BTreeSet::from([attr_marker.to_owned()]);
+
+            // 1. Top-level inert HTML with uppercase protected marker in attribute name.
+            let dec_html = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.inert_html_output_shape,
+                &u07.policy_templates.inert_html_template,
+            );
+            let clean_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/cells.json",
+                br#"{"cells":[]}"#.to_vec(),
+                Vec::new(),
+            );
+            let shell = inert_shell_from_fixture(&u07);
+            let rendered_html = render_html_carrier_v2(
+                &clean_bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                HtmlCarrierLimits::default(),
+            )
+            .expect("render inert html")
+            .html_bytes;
+            let html_str = String::from_utf8(rendered_html).expect("utf8 html");
+            let tampered_html =
+                html_str.replacen("<main", &format!("<main data-{attr_marker}=\"1\""), 1);
+            assert_ne!(tampered_html, html_str, "expected <main tag in inert HTML");
+
+            let out_top = verify_and_stage_candidate_bytes(
+                tampered_html.as_bytes(),
+                &StagingRequest {
+                    policy: &policy,
+                    disclosure_decision: &dec_html,
+                    staged_projection: None,
+                    bundle: &clean_bundle,
+                    renderer: &renderer_for_inert_html(&u07.policy_templates),
+                    target: &StagingTarget::HtmlInertV1 {
+                        profile: HtmlCarrierProfile::V1,
+                        shell,
+                    },
+                    protected_markers: markers.clone(),
+                    limits: StagingLimits::default(),
+                },
+            )
+            .expect("verify tampered top-level html attribute name");
+            assert_eq!(out_top.verdict(), ReleaseVerdict::Deny);
+            assert!(
+                out_top.deny_reasons().iter().any(|r| matches!(
+                    r,
+                    StagingBlockReason::ProtectedMarkerDetected {
+                        surface: SurfaceCategory::HtmlAttribute,
+                        violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                        ..
+                    }
+                )),
+                "top-level HTML uppercase attribute name marker must be detected on HtmlAttribute; got {:?}",
+                out_top.deny_reasons()
+            );
+
+            // 2. Nested HTML (both valued attribute and boolean attribute) with uppercase marker in name.
+            let dec_ken = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let mut allow_renderer = renderer_for_ken(&u07.policy_templates);
+            allow_renderer.allow_nested_carriers = true;
+
+            for (label, nested_html) in [
+                (
+                    "valued_attr",
+                    format!(
+                        "<!doctype html><html><body><div data-{attr_marker}=\"ok\">clean</div></body></html>"
+                    ),
+                ),
+                (
+                    "boolean_attr",
+                    format!(
+                        "<!doctype html><html><body><div {attr_marker}>clean</div></body></html>"
+                    ),
+                ),
+            ] {
+                let outer = build_standalone_baseline_bundle(
+                    serde_json::to_vec(&query).expect("query"),
+                    "cut/nested_attr_name.html",
+                    nested_html.into_bytes(),
+                    Vec::new(),
+                );
+                let out_nested = stage_publication(&StagingRequest {
+                    policy: &policy,
+                    disclosure_decision: &dec_ken,
+                    staged_projection: None,
+                    bundle: &outer,
+                    renderer: &allow_renderer,
+                    target: &StagingTarget::KenBinaryV2,
+                    protected_markers: markers.clone(),
+                    limits: StagingLimits::default(),
+                })
+                .expect("stage nested html uppercase attr name");
+                assert_eq!(
+                    out_nested.verdict(),
+                    ReleaseVerdict::Deny,
+                    "{label}: nested HTML uppercase attribute name marker must be denied"
+                );
+                assert!(
+                    out_nested.deny_reasons().iter().any(|r| matches!(
+                        r,
+                        StagingBlockReason::ProtectedMarkerDetected {
+                            surface: SurfaceCategory::NestedFile,
+                            violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                            ..
+                        }
+                    )),
+                    "{label}: expected NestedFile SyntheticProtectedMarker, got {:?}",
+                    out_nested.deny_reasons()
+                );
+            }
+        }
+
         fn encode_std_base64(input: &[u8]) -> String {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
