@@ -21,16 +21,16 @@ mod ken_t05_contract {
 
     use ken_bundle::{
         BUNDLE_FORMAT_VERSION, BUNDLE_V2_FORMAT_VERSION, BUNDLE_V2_MANIFEST_DOMAIN,
-        BundleEntryInputV2, BundleKindV2, BundleLimits, BundleLimitsV2, BundleManifest,
-        BundleManifestV2, BundleRoleV2, BundleV2Error, BundleVersion, CARRIER_HEADER_LEN,
-        CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, EntryResolutionV2, ParentRefV2, PortableBundleV2,
-        VersionedBundle, VersionedManifest, decode_carrier_v2, decode_carrier_v2_reader,
-        encode_carrier_v2, encode_manifest_v2_jcs, export_bundle, export_bundle_v2,
-        import_bundle_to_dir, import_bundle_v2_to_dir, inspect_carrier_version,
-        inspect_manifest_version, load_and_verify_from_dir, load_and_verify_v2_from_dir,
-        load_and_verify_versioned_from_dir, parse_manifest_v2_bytes, parse_versioned_manifest,
-        read_carrier_v2_from_path, verify_bundle, verify_bundle_v2, verify_versioned_bundle,
-        write_carrier_v2_to_path,
+        BundleEntryInputV2, BundleEntryV2, BundleKindV2, BundleLimits, BundleLimitsV2,
+        BundleManifest, BundleManifestV2, BundleRoleV2, BundleV2Error, BundleVersion,
+        CARRIER_HEADER_LEN, CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, EntryAvailabilityV2,
+        EntryResolutionV2, ParentRefV2, PortableBundleV2, VersionedBundle, VersionedManifest,
+        decode_carrier_v2, decode_carrier_v2_reader, encode_carrier_v2, encode_manifest_v2_jcs,
+        export_bundle, export_bundle_v2, import_bundle_to_dir, import_bundle_v2_to_dir,
+        inspect_carrier_version, inspect_manifest_version, load_and_verify_from_dir,
+        load_and_verify_v2_from_dir, load_and_verify_versioned_from_dir, parse_manifest_v2_bytes,
+        parse_versioned_manifest, read_carrier_v2_from_path, verify_bundle, verify_bundle_v2,
+        verify_versioned_bundle, write_carrier_v2_to_path,
     };
     use ken_canon::domain_digest_hex;
     use serde::Deserialize;
@@ -1038,6 +1038,209 @@ mod ken_t05_contract {
                 export_bundle_v2(BundleKindV2::Branch, None, baseline_entry_inputs(), limits),
                 Err(BundleV2Error::MissingParentRef)
             ));
+        }
+
+        /// Builds a baseline `PortableBundleV2` directly (bypassing `export_bundle_v2`)
+        /// with extra embedded entries in valid canonical order, roleMap, and artifactDigest
+        /// so `verify_bundle_v2` and `parse_manifest_v2_bytes` can be tested independently.
+        fn craft_baseline_with_extra_embedded(
+            extra: &[(BundleRoleV2, &str, &[u8])],
+            limits: BundleLimitsV2,
+        ) -> PortableBundleV2 {
+            let mut bundle = export_sample_baseline(limits);
+            let mut bytes_by_path: BTreeMap<String, Vec<u8>> = bundle.files.into_iter().collect();
+            for &(role, path, bytes) in extra {
+                bundle.manifest.entries.push(BundleEntryV2 {
+                    role,
+                    path: path.to_owned(),
+                    size_bytes: u64::try_from(bytes.len()).expect("len fits u64"),
+                    sha256: sha256_hex(bytes),
+                    availability: EntryAvailabilityV2::Embedded,
+                });
+                bytes_by_path.insert(path.to_owned(), bytes.to_vec());
+            }
+            bundle.manifest.entries.sort_by(|a, b| {
+                (a.role.as_str(), a.path.as_str()).cmp(&(b.role.as_str(), b.path.as_str()))
+            });
+            bundle.manifest.role_map.pinned_inputs = bundle
+                .manifest
+                .entries
+                .iter()
+                .filter(|e| e.role == BundleRoleV2::PinnedInput)
+                .map(|e| e.path.clone())
+                .collect();
+            recompute_manifest_artifact_digest(&mut bundle.manifest);
+            bundle.files = bundle
+                .manifest
+                .entries
+                .iter()
+                .map(|e| {
+                    let bytes = bytes_by_path
+                        .remove(&e.path)
+                        .expect("embedded bytes present");
+                    (e.path.clone(), bytes)
+                })
+                .collect();
+            bundle
+        }
+
+        fn assert_prefix_conflict_rejected(
+            expected_prefix: &str,
+            expected_descendant: &str,
+            extras: &[(BundleRoleV2, &str, &[u8])],
+            limits: BundleLimitsV2,
+        ) {
+            let expected_err = BundleV2Error::PathPrefixConflict {
+                path: expected_prefix.to_owned(),
+                descendant: expected_descendant.to_owned(),
+            };
+
+            let mut inputs = baseline_entry_inputs();
+            for &(role, path, bytes) in extras {
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role,
+                    path: path.to_owned(),
+                    bytes: bytes.to_vec(),
+                });
+            }
+            assert_eq!(
+                export_bundle_v2(BundleKindV2::Baseline, None, inputs, limits),
+                Err(expected_err.clone()),
+                "export must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+
+            let crafted = craft_baseline_with_extra_embedded(extras, limits);
+            assert_eq!(
+                verify_bundle_v2(&crafted, limits),
+                Err(expected_err.clone()),
+                "verify must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+
+            let manifest_bytes =
+                encode_manifest_v2_jcs(&crafted.manifest).expect("encode crafted manifest");
+            assert_eq!(
+                parse_manifest_v2_bytes(&manifest_bytes, limits),
+                Err(expected_err.clone()),
+                "parse_manifest_v2_bytes must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+
+            let dir = scratch_dir("cr4-prefix-conflict");
+            assert_eq!(
+                import_bundle_v2_to_dir(&crafted, &dir, limits),
+                Err(expected_err),
+                "import_bundle_v2_to_dir must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+            assert!(
+                fs::read_dir(&dir)
+                    .expect("read scratch dir")
+                    .next()
+                    .is_none(),
+                "rejected bundle must not write partial files into extraction dir"
+            );
+            fs::remove_dir_all(&dir).expect("cleanup scratch dir");
+        }
+
+        /// Regression (`ken_t05_contract::boundary`, CR-4): File/directory path prefix
+        /// conflicts (such as `"node"` + `"node/child"`, including with intervening
+        /// ASCII entries like `"node.json"` or nested paths like `"dir/node"` +
+        /// `"dir/node/deep/child"`) fail both export and verification, while non-prefix
+        /// sibling controls (`"node"` + `"node_other/child"` and `"node"` + `"other/child"`)
+        /// succeed across export, verification, and directory round-trip.
+        #[test]
+        fn file_directory_path_prefix_conflicts_fail_export_and_verification() {
+            let limits = BundleLimitsV2::default();
+
+            assert_prefix_conflict_rejected(
+                "node",
+                "node/child",
+                &[
+                    (BundleRoleV2::Auxiliary, "node", b"file-at-node"),
+                    (
+                        BundleRoleV2::PinnedInput,
+                        "node/child",
+                        b"{\"factId\":\"c1\"}\n",
+                    ),
+                ],
+                limits,
+            );
+            assert_prefix_conflict_rejected(
+                "node",
+                "node/child",
+                &[
+                    (BundleRoleV2::Auxiliary, "node", b"file-at-node"),
+                    (BundleRoleV2::Auxiliary, "node.json", b"{}"),
+                    (BundleRoleV2::Auxiliary, "node-alt", b"alt"),
+                    (
+                        BundleRoleV2::PinnedInput,
+                        "node/child",
+                        b"{\"factId\":\"c2\"}\n",
+                    ),
+                ],
+                limits,
+            );
+            assert_prefix_conflict_rejected(
+                "dir/node",
+                "dir/node/deep/child",
+                &[
+                    (BundleRoleV2::Auxiliary, "dir/node", b"file-at-dir-node"),
+                    (
+                        BundleRoleV2::PinnedInput,
+                        "dir/node/deep/child",
+                        b"{\"factId\":\"c3\"}\n",
+                    ),
+                ],
+                limits,
+            );
+
+            // External vs embedded prefix conflict is also rejected.
+            let mut ext_conflict_inputs = baseline_entry_inputs();
+            ext_conflict_inputs.push(BundleEntryInputV2::External {
+                role: BundleRoleV2::Auxiliary,
+                path: "node".to_owned(),
+                locator: "https://archive.example/node".to_owned(),
+                size_bytes: 4,
+                sha256: sha256_hex(b"node"),
+            });
+            ext_conflict_inputs.push(BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "node/child".to_owned(),
+                bytes: b"{\"factId\":\"ext-conflict\"}\n".to_vec(),
+            });
+            assert_eq!(
+                export_bundle_v2(BundleKindV2::Baseline, None, ext_conflict_inputs, limits),
+                Err(BundleV2Error::PathPrefixConflict {
+                    path: "node".to_owned(),
+                    descendant: "node/child".to_owned(),
+                })
+            );
+
+            // Controls: non-prefix sibling paths succeed across export, verify, and dir round-trip.
+            for (file_path, other_path) in [("node", "node_other/child"), ("node", "other/child")] {
+                let mut inputs = baseline_entry_inputs();
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::Auxiliary,
+                    path: file_path.to_owned(),
+                    bytes: b"file-at-node".to_vec(),
+                });
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: other_path.to_owned(),
+                    bytes: b"{\"factId\":\"ok\"}\n".to_vec(),
+                });
+                let bundle = export_bundle_v2(BundleKindV2::Baseline, None, inputs, limits)
+                    .expect("control non-prefix paths must export");
+                let caps = verify_bundle_v2(&bundle, limits)
+                    .expect("control non-prefix paths must verify");
+                assert!(caps.offline_complete);
+
+                let dir = scratch_dir("cr4-prefix-control");
+                let manifest = import_bundle_v2_to_dir(&bundle, &dir, limits)
+                    .expect("control non-prefix paths must extract cleanly");
+                let reloaded = load_and_verify_v2_from_dir(&dir, &manifest, limits)
+                    .expect("control non-prefix paths must reload cleanly");
+                assert_eq!(reloaded, bundle);
+                fs::remove_dir_all(&dir).expect("cleanup control dir");
+            }
         }
 
         /// Acceptance (`ken_t05_contract::boundary`): Undeclared embedded bytes,
