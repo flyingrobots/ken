@@ -1009,6 +1009,15 @@ fn map_ir_v2_error(err: IrV2Error) -> JoinTypeCheckError {
         IrV2Error::DuplicateAlias { context, alias } => {
             JoinTypeCheckError::AmbiguousAlias { context, alias }
         }
+        IrV2Error::ReverseDirectionNotAllowed {
+            relationship,
+            kind,
+            direction,
+        } => JoinTypeCheckError::ReverseDirectionNotAllowed {
+            relationship,
+            kind,
+            direction,
+        },
         other => JoinTypeCheckError::IrV2(other),
     }
 }
