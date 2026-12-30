@@ -64,6 +64,7 @@
 //! ```
 
 pub mod authority;
+pub mod child_gate;
 pub mod classifier;
 pub mod decision;
 pub mod delivery;
@@ -83,6 +84,17 @@ pub use authority::{
     PublicReleaseStatus, QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthDecision,
     ReleaseAuthRequest, ReleaseAuthorizer, ReleaseVerdict, SessionExportState,
     TrustedPolicyRegistry, authorize_before_staging,
+};
+pub use child_gate::{
+    AggregateOnlyAuditSummary, AggregateOnlyChildRequest, AggregateOnlyRebuildError,
+    AggregateOnlyRebuildOutcome, CHILD_CARRIER_INVENTORY_DOMAIN, CHILD_CARRIER_INVENTORY_VERSION,
+    ChildCandidateCarrier, ChildCarrierInventory, ChildInheritedEvidenceEntry,
+    ChildParentLinkPolicy, ChildPublishOutcome, ChildPublishRequest, ChildReleaseBindingError,
+    ChildRetryRequest, ChildShellBinding, ChildStableReferences, CommittedChildAudit,
+    ManagedChildPublisher, RebuiltAggregateOnlyChild, inspect_child_carrier_inventory,
+    rebuild_aggregate_only_child, replayable_child_allowed_roles,
+    verify_aggregate_only_carrier_clean, verify_committed_child_release,
+    verify_detached_child_decision,
 };
 pub use classifier::{
     AuxiliaryAssociation, CandidateQuerySpec, DisclosureClassifier, DisclosureContext,

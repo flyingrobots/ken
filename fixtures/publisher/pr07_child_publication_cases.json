@@ -1,0 +1,119 @@
+{
+  "fixtureVersion": "ken.pr07-child-publication-fixture/v1",
+  "probe": "PR07",
+  "card": "T14",
+  "description": "Synthetic PR07 child publication gate cases: independent detached ken.release-decision/v1 over binary .ken and .html child carriers, clean aggregate-only child rebuild over a fresh public cut, salary-isolating replayable child refusal, pending Review refusal, post-approval shell and parent-link substitution refusal, parent-approval reuse refusal, offline-reader zero-authority refusal, concurrent overlapping-audience race, and mid-write interruption atomic recovery.",
+  "policy": {
+    "policyId": "policy.pr07.child-publication",
+    "policyRevision": 1,
+    "issuerId": "ken.policy-owner.synthetic/v1",
+    "providerNamespace": "parley.synthetic",
+    "scope": "ClinicRoster",
+    "authorizedParentLinkRelationship": "child_parent_link",
+    "evaluatedAtEpochSecs": 1775000000,
+    "intervalStartEpochSecs": 1770000000,
+    "intervalEndEpochSecs": 1790000000
+  },
+  "identities": {
+    "principal": "analyst.alice",
+    "submitterId": "publisher.child.worker",
+    "publicAudience": "audience.pr07.public",
+    "partnerAudienceA": "audience.pr07.partner-a",
+    "partnerAudienceB": "audience.pr07.partner-b",
+    "publicDestination": "dest.pr07.public-cdn",
+    "partnerDestinationA": "dest.pr07.partner-a",
+    "partnerDestinationB": "dest.pr07.partner-b",
+    "publicDomain": "domain.public.global",
+    "partnerDomainA": "comp.pr07.partner-a",
+    "partnerDomainB": "comp.pr07.partner-b",
+    "publicRefusalCode": "RELEASE_BLOCKED"
+  },
+  "approvedChildScenario": {
+    "scenarioId": "sc.pr07.approved-child",
+    "baseCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "scopeDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "title": "Synthetic Approved Child Investigation",
+    "staticSummary": "Hypothetical approved child investigation summary.",
+    "substitutedShellTitle": "Tampered Substituted HTML Shell Title",
+    "substitutedShellSummary": "Substituted post-approval HTML fallback summary.",
+    "privateBranchNote": "SYNTH-PR07-PRIVATE-BRANCH-NOTE-MUST-NEVER-LEAK"
+  },
+  "aggregateOnlyRebuild": {
+    "publicRelation": "PublicChildSummary",
+    "assessmentId": "assess.pr07.aggregate-only.1",
+    "privateScenarioId": "sc.pr07.private-branch-hidden",
+    "privateBranchNote": "SYNTH-PR07-AGG-PRIVATE-NOTE-001",
+    "privateCutDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "cells": [
+      {
+        "cohort": "north",
+        "totalMinorUnits": "250"
+      },
+      {
+        "cohort": "south",
+        "totalMinorUnits": "310"
+      }
+    ]
+  },
+  "salaryIsolationTrace": {
+    "cutDigest": "4444444444444444444444444444444444444444444444444444444444444444",
+    "measureName": "salary_minor_units",
+    "timeBasis": "FISCAL_2026_Q2",
+    "unitDomain": "domain.employee",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "100",
+    "units": [
+      { "unit": "emp-01", "contribution": "20" },
+      { "unit": "emp-02", "contribution": "20" },
+      { "unit": "emp-03", "contribution": "25" },
+      { "unit": "emp-04", "contribution": "25" },
+      { "unit": "emp-05", "contribution": "25" },
+      { "unit": "emp-06", "contribution": "25" },
+      { "unit": "emp-07", "contribution": "25" },
+      { "unit": "emp-08", "contribution": "25" },
+      { "unit": "emp-09", "contribution": "30" },
+      { "unit": "emp-10", "contribution": "30" }
+    ],
+    "parentUnitIndices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "childUnitIndices": [0, 1, 2, 3, 4, 5, 6, 7, 8],
+    "isolatedUnit": "emp-10",
+    "isolatedSalary": "30",
+    "parentExpectedSum": "250",
+    "childExpectedSum": "220"
+  },
+  "pendingReviewScenario": {
+    "scenarioId": "sc.pr07.restored-winner-review",
+    "detail": "overlay restored earlier assertion winner outside frozen contribution basis"
+  },
+  "concurrentRaceTrace": {
+    "cutDigest": "5555555555555555555555555555555555555555555555555555555555555555",
+    "measureName": "bonus_minor_units",
+    "timeBasis": "FISCAL_2026_Q2",
+    "unitDomain": "domain.employee",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "50",
+    "units": [
+      { "unit": "emp-01", "contribution": "20" },
+      { "unit": "emp-02", "contribution": "20" },
+      { "unit": "emp-03", "contribution": "20" },
+      { "unit": "emp-04", "contribution": "20" },
+      { "unit": "emp-05", "contribution": "20" },
+      { "unit": "emp-06", "contribution": "30" },
+      { "unit": "emp-07", "contribution": "30" },
+      { "unit": "emp-08", "contribution": "30" },
+      { "unit": "emp-09", "contribution": "30" },
+      { "unit": "emp-10", "contribution": "30" },
+      { "unit": "emp-11", "contribution": "17" }
+    ],
+    "parentIndices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    "childBIndices": [0, 1, 2, 3, 4],
+    "childCIndices": [5, 6, 7, 8, 9],
+    "raceRounds": 6,
+    "stressSeed": 14072026
+  },
+  "midWriteRetryCutFractions": [0, 1, 2, 3]
+}

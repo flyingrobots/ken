@@ -1,0 +1,601 @@
+//! Aggregate-only child rebuild path over a fresh approved public cut with zero
+//! private parent references or branch receipts (`RFC 13` §4–§5, `RFC 12` §3, `PR07`, `T14`).
+
+use std::collections::BTreeSet;
+
+use ken_exec::CheckedExecutionResult;
+use ken_numeric::ExactBudget;
+use thiserror::Error;
+
+use crate::carrier::decode_carrier_v2;
+use crate::html::{HtmlCarrierProfile, extract_carrier_bytes_from_html};
+use crate::v2::{BundleKindV2, PortableBundleV2};
+
+use super::super::authority::{PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseVerdict};
+use super::super::classifier::DisclosureDecision;
+use super::super::policy::{AnalysisLimits, ReleaseMode, ReleasePolicy};
+use super::super::projection::{
+    IndependentSummaryAssessment, PrivateBranchProvenance, ProjectionError, ProjectionOutcome,
+    ProjectionRequest, ProjectionSpec, PublicationTarget, StagedProjection, build_projected_claim,
+};
+use super::super::staging::{
+    RendererApproval, StagedCarrierKind, StagedPublicationCandidate, StagingError, StagingLimits,
+    StagingOutcome, StagingRequest, StagingTarget, build_bundle_v2_from_staged_projection,
+    stage_publication,
+};
+
+/// Structural parent/branch wire markers that must NEVER appear anywhere inside an
+/// aggregate-only child carrier (`RFC 13` §4, `PR07`).
+const FORBIDDEN_AGGREGATE_ONLY_WIRE_TOKENS: [&str; 7] = [
+    "branchReceipt",
+    "ken.branch-receipt/v1",
+    "assertionOverlay",
+    "ken.assertion-overlay/v1",
+    "parentManifest",
+    "parentArtifactDigest",
+    "authorizedParent",
+];
+
+/// Request to rebuild a clean aggregate-only child distribution over a fresh approved
+/// public cut, omitting all private parent references and branch receipts (`PR07`, `T14`).
+#[derive(Debug, Clone)]
+pub struct AggregateOnlyChildRequest<'a> {
+    /// Verified private `F07` checked execution result for the child's aggregate query.
+    pub private_source: &'a CheckedExecutionResult,
+    /// Independent `U02` disclosure decision authorizing the standalone aggregate summary.
+    pub summary_disclosure_decision: &'a DisclosureDecision,
+    /// Bound validated `ken.release-policy/v1`.
+    pub policy: &'a ReleasePolicy,
+    /// Effective release mode governed by policy.
+    pub release_mode: ReleaseMode,
+    /// Positive allowlist of approved public labels, aggregate measures, and replay query.
+    pub projection_spec: ProjectionSpec,
+    /// Private branch provenance retained strictly inside the trusted publisher mapping.
+    pub private_branch_provenance: PrivateBranchProvenance,
+    /// Private parent v2 `artifactDigest` (must never appear in the emitted carrier).
+    pub private_parent_artifact_digest: String,
+    /// Optional private `ken.scenario/v1` digest (must never appear in the emitted carrier).
+    pub private_scenario_digest: Option<String>,
+    /// Optional private `ken.branch-receipt/v1` digest (must never appear in the emitted carrier).
+    pub private_branch_receipt_digest: Option<String>,
+    /// Trusted audit identifier for this independent summary assessment.
+    pub assessment_id: String,
+    /// Optional `U04` residual membership-class partition digest supporting this summary.
+    pub residual_partition_digest: Option<String>,
+    /// Pinned renderer, template, and allowed role approval.
+    pub renderer: &'a RendererApproval,
+    /// Target carrier format (`.ken` binary, inert `.html`, or offline-reader `.html`).
+    pub target: &'a StagingTarget,
+    /// Additional synthetic or policy-protected markers scanned across every surface.
+    pub protected_markers: BTreeSet<String>,
+    /// Bounded analysis limits enforced during fresh-cut projection and replay.
+    pub analysis_limits: AnalysisLimits,
+    /// Bounded staging and reparsing limits.
+    pub staging_limits: StagingLimits,
+    /// Exact numeric budget enforced during fresh-cut replay.
+    pub exec_budget: ExactBudget,
+}
+
+/// Private audit summary confirming an aggregate-only child contains zero parent
+/// references or branch receipts (`PR07`, `T14`).
+///
+/// Intentionally omits `serde::Serialize`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateOnlyAuditSummary {
+    /// Fresh public `ken.projected-aggregate-cut/v1` digest.
+    pub projected_cut_digest: String,
+    /// Fresh public `ken.projected-claim/v1` digest.
+    pub projected_claim_digest: String,
+    /// Clean `BundleKindV2::Baseline` `artifactDigest` of the rebuilt aggregate-only child.
+    pub child_artifact_digest: String,
+    /// Target carrier format family.
+    pub carrier_kind: StagedCarrierKind,
+    /// Exact byte length of the rebuilt staged carrier.
+    pub final_byte_len: usize,
+    /// Lowercase 64-hex SHA-256 digest of the rebuilt staged carrier.
+    pub final_file_sha256: String,
+    /// Trusted-side private derivation mapping digest retained solely inside the publisher.
+    pub private_mapping_digest: String,
+    /// Confirmed `true` after verifying zero private parent references exist in the carrier.
+    pub verified_zero_parent_references: bool,
+    /// Confirmed `true` after verifying zero branch receipts or overlays exist in the carrier.
+    pub verified_zero_branch_receipts: bool,
+}
+
+/// Private staged aggregate-only child rebuilt over a fresh approved public cut (`PR07`, `T14`).
+///
+/// Intentionally omits `serde::Serialize` and carries zero publication authority until
+/// committed through [`super::ManagedChildPublisher`].
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct RebuiltAggregateOnlyChild {
+    pub(crate) staged_projection: StagedProjection,
+    pub(crate) bundle: PortableBundleV2,
+    pub(crate) staged_candidate: StagedPublicationCandidate,
+    pub(crate) forbidden_provenance_markers: BTreeSet<String>,
+    pub(crate) audit_summary: AggregateOnlyAuditSummary,
+}
+
+impl RebuiltAggregateOnlyChild {
+    /// Borrows the underlying `U06` [`StagedProjection`] holding the fresh public cut and
+    /// trusted-side private derivation mapping.
+    #[must_use]
+    pub const fn staged_projection(&self) -> &StagedProjection {
+        &self.staged_projection
+    }
+
+    /// Borrows the clean `BundleKindV2::Baseline` bundle (zero parent ref, zero branch roles).
+    #[must_use]
+    pub const fn bundle(&self) -> &PortableBundleV2 {
+        &self.bundle
+    }
+
+    /// Borrows the `U07` immutable [`StagedPublicationCandidate`] for the rebuilt carrier.
+    #[must_use]
+    pub const fn staged_candidate(&self) -> &StagedPublicationCandidate {
+        &self.staged_candidate
+    }
+
+    /// Returns the exact staged carrier bytes.
+    #[must_use]
+    pub fn staged_bytes(&self) -> &[u8] {
+        self.staged_candidate.staged_bytes()
+    }
+
+    /// Borrows the private audit summary confirming zero parent/branch leakage.
+    #[must_use]
+    pub const fn audit_summary(&self) -> &AggregateOnlyAuditSummary {
+        &self.audit_summary
+    }
+
+    /// Returns the private provenance markers confirmed absent from every emitted byte.
+    #[must_use]
+    pub const fn forbidden_provenance_markers(&self) -> &BTreeSet<String> {
+        &self.forbidden_provenance_markers
+    }
+}
+
+/// Outcome of [`rebuild_aggregate_only_child`].
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum AggregateOnlyRebuildOutcome {
+    /// Clean aggregate-only child rebuilt over a fresh cut with zero parent/branch artifacts.
+    Rebuilt(Box<RebuiltAggregateOnlyChild>),
+    /// Rebuild blocked by projection, disclosure, or staging checks; zero bytes emitted.
+    Blocked {
+        /// Blocking verdict (`Deny` or `Review`).
+        verdict: ReleaseVerdict,
+        /// Uniform unprivileged refusal status (`RELEASE_BLOCKED`).
+        public_status: PublicReleaseStatus,
+        /// Privileged diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Structural or leak-detection error during aggregate-only child rebuild (`PR07`, `T14`).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AggregateOnlyRebuildError {
+    /// Underlying `U06` projection error.
+    #[error("aggregate-only projection failed: {0}")]
+    Projection(#[from] ProjectionError),
+    /// Underlying `U07` staging error.
+    #[error("aggregate-only staging failed: {0}")]
+    Staging(#[from] StagingError),
+    /// Invalid rebuild input coordinate.
+    #[error("invalid aggregate-only rebuild input ({field}): {detail}")]
+    InvalidInput {
+        /// Offending field name.
+        field: &'static str,
+        /// Actionable detail.
+        detail: String,
+    },
+    /// Defense-in-depth scan detected a private parent reference, branch receipt, or overlay.
+    #[error("aggregate-only carrier contained forbidden parent or branch artifact: {detail}")]
+    LeakDetected {
+        /// Specific artifact or byte surface where the leak was detected.
+        detail: String,
+    },
+}
+
+/// Rebuilds a clean aggregate-only child over a fresh approved public cut without private
+/// parent references or branch receipts (`RFC 13` §4, `PR07`, `T14`).
+///
+/// # Errors
+///
+/// Returns [`AggregateOnlyRebuildError`] on invalid inputs, underlying projection/staging
+/// structural errors, or defense-in-depth leak detection.
+pub fn rebuild_aggregate_only_child(
+    request: &AggregateOnlyChildRequest<'_>,
+) -> Result<AggregateOnlyRebuildOutcome, AggregateOnlyRebuildError> {
+    validate_aggregate_only_request(request)?;
+
+    let staged_projection = match build_independent_summary_projection(request)? {
+        Ok(proj) => proj,
+        Err(blocked) => return Ok(blocked),
+    };
+
+    let bundle =
+        build_bundle_v2_from_staged_projection(&staged_projection, request.staging_limits.bundle)?;
+    let forbidden_markers = collect_forbidden_provenance_markers(request, &staged_projection);
+
+    let staging_outcome = stage_publication(&StagingRequest {
+        policy: request.policy,
+        disclosure_decision: request.summary_disclosure_decision,
+        staged_projection: Some(&staged_projection),
+        bundle: &bundle,
+        renderer: request.renderer,
+        target: request.target,
+        protected_markers: forbidden_markers.clone(),
+        limits: request.staging_limits,
+    })?;
+
+    let staged_candidate = match staging_outcome {
+        StagingOutcome::Staged(cand) => *cand,
+        StagingOutcome::Blocked {
+            verdict,
+            deny_reasons,
+            review_reasons,
+        } => {
+            return Ok(AggregateOnlyRebuildOutcome::Blocked {
+                verdict,
+                public_status: PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE,
+                },
+                detail: format!(
+                    "aggregate-only staging blocked (deny={deny_reasons:?}, review={review_reasons:?})"
+                ),
+            });
+        }
+    };
+
+    verify_aggregate_only_carrier_clean(
+        &bundle,
+        staged_candidate.staged_bytes(),
+        request.target.carrier_kind(),
+        &forbidden_markers,
+        request.staging_limits,
+    )?;
+
+    let audit_summary =
+        build_aggregate_only_audit_summary(&staged_projection, &bundle, &staged_candidate);
+    Ok(AggregateOnlyRebuildOutcome::Rebuilt(Box::new(
+        RebuiltAggregateOnlyChild {
+            staged_projection,
+            bundle,
+            staged_candidate,
+            forbidden_provenance_markers: forbidden_markers,
+            audit_summary,
+        },
+    )))
+}
+
+fn validate_aggregate_only_request(
+    request: &AggregateOnlyChildRequest<'_>,
+) -> Result<(), AggregateOnlyRebuildError> {
+    if request.private_parent_artifact_digest.trim().is_empty() {
+        return Err(AggregateOnlyRebuildError::InvalidInput {
+            field: "privateParentArtifactDigest",
+            detail: "private_parent_artifact_digest must be non-empty".to_owned(),
+        });
+    }
+    if request.assessment_id.trim().is_empty() {
+        return Err(AggregateOnlyRebuildError::InvalidInput {
+            field: "assessmentId",
+            detail: "assessment_id must be non-empty".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_independent_summary_projection(
+    request: &AggregateOnlyChildRequest<'_>,
+) -> Result<Result<StagedProjection, AggregateOnlyRebuildOutcome>, AggregateOnlyRebuildError> {
+    let proj_req = ProjectionRequest {
+        private_source: request.private_source,
+        disclosure_decision: request.summary_disclosure_decision,
+        release_mode: request.release_mode,
+        spec: request.projection_spec.clone(),
+        target: PublicationTarget::IndependentSummary {
+            assessment: IndependentSummaryAssessment {
+                assessment_id: request.assessment_id.clone(),
+                summary_disclosure_decision: request.summary_disclosure_decision,
+                residual_partition_digest: request.residual_partition_digest.clone(),
+            },
+        },
+        branch_provenance: Some(request.private_branch_provenance.clone()),
+        limits: request.analysis_limits,
+        exec_budget: request.exec_budget,
+    };
+
+    match build_projected_claim(&proj_req)? {
+        ProjectionOutcome::Staged(proj) => Ok(Ok(*proj)),
+        ProjectionOutcome::Blocked {
+            verdict,
+            public_status,
+            deny_reasons,
+            review_reasons,
+        } => Ok(Err(AggregateOnlyRebuildOutcome::Blocked {
+            verdict,
+            public_status,
+            detail: format!(
+                "aggregate-only projection blocked (deny={deny_reasons:?}, review={review_reasons:?})"
+            ),
+        })),
+    }
+}
+
+fn build_aggregate_only_audit_summary(
+    staged_projection: &StagedProjection,
+    bundle: &PortableBundleV2,
+    staged_candidate: &StagedPublicationCandidate,
+) -> AggregateOnlyAuditSummary {
+    let claim = staged_projection.projected_claim();
+    AggregateOnlyAuditSummary {
+        projected_cut_digest: claim.projected_cut.projected_cut_digest.clone(),
+        projected_claim_digest: claim.claim_digest.clone(),
+        child_artifact_digest: bundle.artifact_digest().to_owned(),
+        carrier_kind: staged_candidate.carrier_kind(),
+        final_byte_len: staged_candidate.final_byte_len(),
+        final_file_sha256: staged_candidate.final_file_sha256().to_owned(),
+        private_mapping_digest: staged_projection
+            .private_mapping()
+            .mapping_digest()
+            .to_owned(),
+        verified_zero_parent_references: true,
+        verified_zero_branch_receipts: true,
+    }
+}
+
+/// Independently verifies that an aggregate-only child bundle and carrier bytes contain
+/// zero parent artifact references, zero branch-only roles, zero branch receipts/overlays,
+/// and zero occurrences of any forbidden private provenance marker (`PR07`, `T14`).
+///
+/// # Errors
+///
+/// Returns [`AggregateOnlyRebuildError::LeakDetected`] if any forbidden artifact or digest
+/// is present anywhere in the bundle manifest, top-level carrier, or extracted `.ken` bytes.
+pub fn verify_aggregate_only_carrier_clean(
+    bundle: &PortableBundleV2,
+    carrier_bytes: &[u8],
+    carrier_kind: StagedCarrierKind,
+    forbidden_markers: &BTreeSet<String>,
+    limits: StagingLimits,
+) -> Result<(), AggregateOnlyRebuildError> {
+    verify_bundle_has_zero_parent_or_branch_roles(bundle, "top_level_bundle")?;
+    scan_bytes_for_forbidden_artifacts(carrier_bytes, "top_level_carrier", forbidden_markers)?;
+
+    let inner_ken_bytes: Vec<u8> = match carrier_kind {
+        StagedCarrierKind::KenBinaryV2 => carrier_bytes.to_vec(),
+        StagedCarrierKind::HtmlInertV1 | StagedCarrierKind::HtmlOfflineReaderV1 => {
+            let extracted =
+                extract_carrier_bytes_from_html(carrier_bytes, HtmlCarrierProfile::V1, limits.html)
+                    .map_err(|err| AggregateOnlyRebuildError::LeakDetected {
+                        detail: format!("failed extracting embedded .ken from HTML carrier: {err}"),
+                    })?;
+            scan_bytes_for_forbidden_artifacts(
+                &extracted.carrier_bytes,
+                "html_embedded_ken",
+                forbidden_markers,
+            )?;
+            extracted.carrier_bytes
+        }
+    };
+
+    let decoded_inner = decode_carrier_v2(&inner_ken_bytes, limits.bundle).map_err(|err| {
+        AggregateOnlyRebuildError::LeakDetected {
+            detail: format!("failed decoding aggregate-only .ken carrier: {err}"),
+        }
+    })?;
+    verify_bundle_has_zero_parent_or_branch_roles(&decoded_inner, "decoded_inner_bundle")?;
+    Ok(())
+}
+
+fn verify_bundle_has_zero_parent_or_branch_roles(
+    bundle: &PortableBundleV2,
+    surface: &'static str,
+) -> Result<(), AggregateOnlyRebuildError> {
+    if bundle.manifest.kind != BundleKindV2::Baseline {
+        return Err(AggregateOnlyRebuildError::LeakDetected {
+            detail: format!(
+                "{surface}: expected Baseline kind for aggregate-only rebuild, found {:?}",
+                bundle.manifest.kind
+            ),
+        });
+    }
+    if let Some(parent) = &bundle.manifest.parent {
+        return Err(AggregateOnlyRebuildError::LeakDetected {
+            detail: format!(
+                "{surface}: aggregate-only bundle carried forbidden parent reference {}",
+                parent.parent_artifact_digest
+            ),
+        });
+    }
+    for entry in &bundle.manifest.entries {
+        if entry.role.is_branch_only() {
+            return Err(AggregateOnlyRebuildError::LeakDetected {
+                detail: format!(
+                    "{surface}: aggregate-only bundle carried forbidden branch-only role {:?} at {:?}",
+                    entry.role, entry.path
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn scan_bytes_for_forbidden_artifacts(
+    bytes: &[u8],
+    surface: &'static str,
+    forbidden_markers: &BTreeSet<String>,
+) -> Result<(), AggregateOnlyRebuildError> {
+    for token in FORBIDDEN_AGGREGATE_ONLY_WIRE_TOKENS {
+        if contains_subslice(bytes, token.as_bytes()) {
+            return Err(AggregateOnlyRebuildError::LeakDetected {
+                detail: format!("{surface}: detected forbidden parent/branch token {token:?}"),
+            });
+        }
+    }
+    for marker in forbidden_markers {
+        if !marker.is_empty() && contains_subslice(bytes, marker.as_bytes()) {
+            return Err(AggregateOnlyRebuildError::LeakDetected {
+                detail: format!("{surface}: detected leaked private provenance marker"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn collect_forbidden_provenance_markers(
+    request: &AggregateOnlyChildRequest<'_>,
+    staged_projection: &StagedProjection,
+) -> BTreeSet<String> {
+    let mut markers = request.protected_markers.clone();
+    insert_non_empty(&mut markers, &request.private_parent_artifact_digest);
+    if let Some(ref s) = request.private_scenario_digest {
+        insert_non_empty(&mut markers, s);
+    }
+    if let Some(ref s) = request.private_branch_receipt_digest {
+        insert_non_empty(&mut markers, s);
+    }
+
+    let bp = &request.private_branch_provenance;
+    insert_non_empty(&mut markers, &bp.parent_cut_digest);
+    insert_non_empty(&mut markers, &bp.parent_derivation_digest);
+    insert_non_empty(&mut markers, &bp.scenario_id);
+    if let Some(ref s) = bp.overlay_digest {
+        insert_non_empty(&mut markers, s);
+    }
+    if let Some(ref s) = bp.rehearsal_digest {
+        insert_non_empty(&mut markers, s);
+    }
+    if let Some(ref s) = bp.branch_note {
+        insert_non_empty(&mut markers, s);
+    }
+
+    let mapping = staged_projection.private_mapping();
+    insert_non_empty(&mut markers, mapping.original_cut_digest());
+    insert_non_empty(&mut markers, mapping.original_derivation_digest());
+    for r in mapping.original_lineage_refs() {
+        insert_non_empty(&mut markers, r);
+    }
+    markers
+}
+
+fn insert_non_empty(set: &mut BTreeSet<String>, value: &str) {
+    if !value.trim().is_empty() {
+        set.insert(value.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::{BundleEntryInputV2, BundleLimitsV2, BundleRoleV2, export_bundle_v2};
+
+    fn minimal_baseline_bundle() -> PortableBundleV2 {
+        let entries = vec![
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::Query,
+                path: "query/q.json".to_owned(),
+                bytes: br#"{"query":"agg"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaseCatalog,
+                path: "catalog/base.json".to_owned(),
+                bytes: br#"{"base":1}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::EvidenceCatalog,
+                path: "catalog/ev.json".to_owned(),
+                bytes: br#"{"ev":1}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::NumericProfile,
+                path: "profiles/num.json".to_owned(),
+                bytes: br#"{"num":"exact"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExecutionProfile,
+                path: "profiles/exec.json".to_owned(),
+                bytes: br#"{"exec":"v1"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::CoverageManifest,
+                path: "cov/m.json".to_owned(),
+                bytes: br#"{"cov":1}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "cut/c.json".to_owned(),
+                bytes: br#"{"rows":[]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedResult,
+                path: "expected/r.json".to_owned(),
+                bytes: br#"{"rows":[]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedLineage,
+                path: "expected/l.json".to_owned(),
+                bytes: br#"{"refs":[]}"#.to_vec(),
+            },
+        ];
+        export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export minimal baseline")
+    }
+
+    #[test]
+    fn aggregate_only_clean_verifier_catches_leaked_branch_tokens_and_private_digests() {
+        let bundle = minimal_baseline_bundle();
+        let clean_ken =
+            crate::carrier::encode_carrier_v2(&bundle, BundleLimitsV2::default()).expect("encode");
+        let markers = BTreeSet::from(["7".repeat(64)]);
+        verify_aggregate_only_carrier_clean(
+            &bundle,
+            &clean_ken,
+            StagedCarrierKind::KenBinaryV2,
+            &markers,
+            StagingLimits::default(),
+        )
+        .expect("clean baseline passes");
+
+        let mut with_branch_token = clean_ken.clone();
+        with_branch_token.extend_from_slice(b"ken.branch-receipt/v1");
+        assert!(matches!(
+            verify_aggregate_only_carrier_clean(
+                &bundle,
+                &with_branch_token,
+                StagedCarrierKind::KenBinaryV2,
+                &markers,
+                StagingLimits::default(),
+            ),
+            Err(AggregateOnlyRebuildError::LeakDetected { .. })
+        ));
+
+        let mut with_private_digest = clean_ken;
+        with_private_digest.extend_from_slice("7".repeat(64).as_bytes());
+        assert!(matches!(
+            verify_aggregate_only_carrier_clean(
+                &bundle,
+                &with_private_digest,
+                StagedCarrierKind::KenBinaryV2,
+                &markers,
+                StagingLimits::default(),
+            ),
+            Err(AggregateOnlyRebuildError::LeakDetected { .. })
+        ));
+    }
+}
