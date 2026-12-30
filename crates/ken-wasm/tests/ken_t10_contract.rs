@@ -43,8 +43,8 @@ mod ken_t10_contract {
     };
     use ken_canon::domain_digest_hex;
     use ken_compiler::evidence::{
-        CanonicalValue, CompletenessKind, ContentRef, FieldKeySet, PopulationDomain,
-        SegmentDescriptor, TypedFieldRef,
+        CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind,
+        FieldKeySet, PopulationDomain, SegmentDescriptor, TypedFieldRef,
     };
     use ken_compiler::operations::{
         NativeAssertionRef, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
@@ -793,13 +793,17 @@ mod ken_t10_contract {
         )
     }
 
-    fn build_pr01_carrier(
+    fn build_pr01_carrier_with_coverage_override<F>(
         namespace: &str,
         relation: &str,
         files: &[FixtureFile],
         complete_history: bool,
         restricted_canaries: &[String],
-    ) -> BuiltPr01Carrier {
+        override_coverage: F,
+    ) -> BuiltPr01Carrier
+    where
+        F: FnOnce(&mut Vec<SegmentDescriptor>, &mut Vec<CoverageClaim>),
+    {
         let (fs, capture_inputs, cut_files) = mount_pr01_cut(files);
         let cut_manifest = capture_manifest(&fs, namespace, &capture_inputs).expect("capture");
         let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
@@ -808,7 +812,7 @@ mod ken_t10_contract {
         let (expected_result_digest, expected_lineage_refs, derivation_digest) =
             execute_pr01_baseline(&resolved, relation, &ir, &base_digest, &branch_schema);
 
-        let (segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+        let (mut segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
             namespace,
             relation,
             branch_schema: &branch_schema,
@@ -819,6 +823,25 @@ mod ken_t10_contract {
             complete_history,
             restricted_canaries,
         });
+        let mut coverage_claims = Vec::new();
+        override_coverage(&mut segments, &mut coverage_claims);
+
+        let coverage_manifest_val = if coverage_claims.is_empty() {
+            json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": segments,
+            })
+        } else {
+            json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": segments,
+                "coverageClaims": coverage_claims,
+            })
+        };
 
         let profile_digest =
             profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
@@ -839,13 +862,8 @@ mod ken_t10_contract {
                 resolver_version: RESOLVER_VERSION.to_owned(),
             })
             .expect("res profile json"),
-            coverage_manifest_json: serde_json::to_vec(&json!({
-                "format": "ken.coverage-manifest/v1",
-                "namespace": namespace,
-                "cutDigest": resolved.cut_id,
-                "segments": segments,
-            }))
-            .expect("coverage manifest json"),
+            coverage_manifest_json: serde_json::to_vec(&coverage_manifest_val)
+                .expect("coverage manifest json"),
             cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
                 .expect("cut manifest jcs")
                 .into_bytes(),
@@ -877,6 +895,23 @@ mod ken_t10_contract {
             carrier_b64,
             bundle,
         }
+    }
+
+    fn build_pr01_carrier(
+        namespace: &str,
+        relation: &str,
+        files: &[FixtureFile],
+        complete_history: bool,
+        restricted_canaries: &[String],
+    ) -> BuiltPr01Carrier {
+        build_pr01_carrier_with_coverage_override(
+            namespace,
+            relation,
+            files,
+            complete_history,
+            restricted_canaries,
+            |_, _| {},
+        )
     }
 
     fn invoke_reader_op(
@@ -1636,6 +1671,421 @@ mod ken_t10_contract {
             );
 
             let _ = fs::remove_dir_all(&dir);
+        }
+
+        fn assert_ask_question_requires_evidence(res: &EvaluateReaderOperationResult, case: &str) {
+            assert_eq!(
+                res.evidence_coverage_status,
+                ReaderCoverageStatus::RequiresEvidence,
+                "{case}: expected RequiresEvidence"
+            );
+            assert_eq!(res.rows, Vec::new(), "{case}: expected zero rows");
+            assert!(
+                res.result_digest.is_none(),
+                "{case}: expected result_digest: None"
+            );
+            assert!(
+                res.safe_reason.is_some(),
+                "{case}: expected disclosure-safe reason"
+            );
+            assert!(
+                res.request_footprint_digest.is_some(),
+                "{case}: expected derived footprint digest on coverage refusal"
+            );
+        }
+
+        #[test]
+        fn ask_question_refuses_sufficient_statistics_silver_segment() {
+            let fx = load_fixture().complete_history_pr01;
+            let built = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |segments, _| {
+                    let silver = segments
+                        .iter_mut()
+                        .find(|s| s.layer == Layer::Silver)
+                        .expect("silver segment");
+                    silver.completeness_kind = CompletenessKind::SufficientStatistics;
+                },
+            );
+
+            let (_, res) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(&res, "SufficientStatistics silver segment");
+        }
+
+        #[test]
+        fn ask_question_refuses_external_unresolved_silver_segment() {
+            let fx = load_fixture().complete_history_pr01;
+            let built = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |segments, _| {
+                    let silver = segments
+                        .iter_mut()
+                        .find(|s| s.layer == Layer::Silver)
+                        .expect("silver segment");
+                    silver.content_ref = ContentRef::ExternalUnresolved {
+                        uri: "https://example.invalid/silver/items.parquet".to_owned(),
+                    };
+                },
+            );
+
+            let (_, res) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(&res, "ExternalUnresolved silver segment");
+        }
+
+        #[test]
+        fn ask_question_refuses_silver_segment_missing_demanded_value_field() {
+            let fx = load_fixture().complete_history_pr01;
+            let built = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |segments, _| {
+                    let silver = segments
+                        .iter_mut()
+                        .find(|s| s.layer == Layer::Silver)
+                        .expect("silver segment");
+                    silver.fields.retain(|f| f.field_id != "value");
+                },
+            );
+
+            let (_, res) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(&res, "silver segment missing demanded value");
+        }
+
+        #[test]
+        fn ask_question_refuses_silver_segment_with_mismatched_field_semantic_type() {
+            let fx = load_fixture().complete_history_pr01;
+            let built = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |segments, _| {
+                    let silver = segments
+                        .iter_mut()
+                        .find(|s| s.layer == Layer::Silver)
+                        .expect("silver segment");
+                    let value_field = silver
+                        .fields
+                        .iter_mut()
+                        .find(|f| f.field_id == "value")
+                        .expect("value field");
+                    value_field.semantic_type = SemanticType::String;
+                },
+            );
+
+            let (_, res) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res,
+                "silver segment with mismatched semantic_type for value",
+            );
+        }
+
+        #[test]
+        fn ask_question_enforces_coverage_claim_establishment_when_claims_present() {
+            let fx = load_fixture().complete_history_pr01;
+            let silver_id = format!("seg-{}-silver", fx.namespace);
+            let witness_digest = "a".repeat(64);
+
+            // 1. Unestablished claim for Silver segment -> RequiresEvidence.
+            let unestablished = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims| {
+                    claims.push(CoverageClaim {
+                        claim_id: "claim-silver-unestablished".to_owned(),
+                        segment_id: silver_id.clone(),
+                        witness_digest: None,
+                        establishment_kind: EstablishmentKind::Unestablished,
+                    });
+                },
+            );
+            let (_, res_unestablished) = invoke_reader_op(
+                &unestablished.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res_unestablished,
+                "Unestablished coverage claim for silver segment",
+            );
+
+            // 2. Non-empty coverage_claims with no claim for Silver segment -> RequiresEvidence.
+            let unrelated_claim = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims| {
+                    claims.push(CoverageClaim {
+                        claim_id: "claim-bronze-only".to_owned(),
+                        segment_id: format!("seg-{}-bronze", fx.namespace),
+                        witness_digest: Some(witness_digest.clone()),
+                        establishment_kind: EstablishmentKind::Reconstructed,
+                    });
+                },
+            );
+            let (_, res_unrelated) = invoke_reader_op(
+                &unrelated_claim.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res_unrelated,
+                "non-empty coverageClaims missing claim for silver segment",
+            );
+
+            // 3. Reconstructed and Attested claims for Silver segment -> Established.
+            for kind in [
+                EstablishmentKind::Reconstructed,
+                EstablishmentKind::Attested,
+            ] {
+                let established = build_pr01_carrier_with_coverage_override(
+                    &fx.namespace,
+                    &fx.relation,
+                    &fx.files,
+                    true,
+                    &[],
+                    |_, claims| {
+                        claims.push(CoverageClaim {
+                            claim_id: "claim-silver-ok".to_owned(),
+                            segment_id: silver_id.clone(),
+                            witness_digest: Some(witness_digest.clone()),
+                            establishment_kind: kind,
+                        });
+                    },
+                );
+                let (_, res_ok) = invoke_reader_op(
+                    &established.carrier_b64,
+                    ReaderActionRequest::AskQuestion {
+                        sql: fx.supported_question_sql.clone(),
+                    },
+                );
+                assert_eq!(
+                    res_ok.evidence_coverage_status,
+                    ReaderCoverageStatus::Established,
+                    "expected Established for claim kind {kind:?}"
+                );
+                assert_eq!(
+                    extract_group_totals(&res_ok.rows),
+                    fx.expected_supported_question_totals
+                );
+            }
+        }
+
+        const DELTA_LABEL_HARNESS_JS: &str = r#"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const readerSrc = fs.readFileSync(process.argv[1], "utf8");
+
+function makeEl(id) {
+  const attrs = Object.create(null);
+  return {
+    id,
+    attrs,
+    children: [],
+    hidden: false,
+    _text: "",
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v); if (this._text === "") this.children = []; },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    appendChild(child) { this.children.push(child); },
+    addEventListener() {}
+  };
+}
+
+const byId = Object.create(null);
+for (const id of [
+  "ken-replay-badge", "ken-live-announcer", "ken-status-detail",
+  "ken-hypothetical-banner", "ken-results-heading", "ken-delta-list",
+  "ken-results-thead", "ken-results-tbody", "ken-results-empty",
+  "ken-fact-operation", "ken-fact-transport", "ken-fact-coverage",
+  "ken-fact-footprint", "ken-fact-match", "ken-fact-auth",
+  "ken-fact-scenario", "ken-fact-profile", "ken-fact-result-digest",
+  "ken-fact-lineage", "ken-cov-baseline", "ken-cov-filter",
+  "ken-cov-retract", "ken-cov-question", "ken-investigation-payload",
+  "ken-wasm-engine", "ken-worker-source"
+]) {
+  byId[id] = makeEl(id);
+}
+byId["ken-investigation-payload"].textContent = "AQID";
+byId["ken-wasm-engine"].textContent = "AQID";
+byId["ken-worker-source"].textContent = "";
+
+const autoMeta = { getAttribute: () => "false" };
+const doc = {
+  title: "Test Reader",
+  documentElement: makeEl("html"),
+  getElementById: (id) => byId[id] || null,
+  createElement: (tag) => makeEl(tag),
+  querySelectorAll: () => [],
+  querySelector: (sel) => (sel.includes("ken-auto-replay") ? autoMeta : null),
+  addEventListener() {}
+};
+
+let nextResponse = null;
+class FakeWorker {
+  postMessage(msg) {
+    const resp = nextResponse;
+    Promise.resolve().then(() => {
+      if (this.onmessage) {
+        this.onmessage({
+          data: {
+            runId: msg.runId,
+            kind: "result",
+            responseText: JSON.stringify({ status: "ok", result: resp }),
+            telemetry: {}
+          }
+        });
+      }
+    });
+  }
+  terminate() {}
+}
+
+const sandbox = {
+  document: doc,
+  window: {},
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  TextEncoder,
+  Uint8Array,
+  Blob: class { constructor(parts) { this.parts = parts; } },
+  URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} },
+  Worker: FakeWorker,
+  WebAssembly: { compile: () => Promise.resolve({}) },
+  setTimeout,
+  clearTimeout
+};
+sandbox.window = sandbox;
+vm.runInNewContext(readerSrc, sandbox);
+
+function makeResult(operationKind, operationLabel) {
+  return {
+    operationKind,
+    operationLabel,
+    isCounterfactual: true,
+    hypotheticalLabel: "Hypothetical · " + operationLabel,
+    requestFootprintDigest: "f".repeat(64),
+    offlineComplete: true,
+    evidenceCoverageStatus: "established",
+    evidenceCoverageSummary: "ok",
+    replayMatch: "notProvided",
+    numericProfileId: "ken.exact/v1",
+    numericProfileDigest: "0".repeat(64),
+    availableOperations: [],
+    filterableGroups: ["g1", "g2"],
+    retractableTargets: [],
+    rows: [],
+    resultDigest: "e".repeat(64),
+    lineageRefs: [],
+    deltaSummary: [
+      { group: "g1", baseline: "15", current: null, delta: null, status: "absent" },
+      { group: "g2", baseline: "20", current: "20", delta: "0", status: "unchanged" }
+    ]
+  };
+}
+
+async function run() {
+  nextResponse = makeResult("retractSourceAssertion", "Retract source assertion");
+  sandbox.window.__kenReader.retractSource();
+  await new Promise((r) => setTimeout(r, 20));
+  const retractItems = byId["ken-delta-list"].children.map((c) => c.textContent);
+
+  nextResponse = makeResult("filterResultRows", "Filter result rows");
+  sandbox.window.__kenReader.filterGroup("g1");
+  await new Promise((r) => setTimeout(r, 20));
+  const filterItems = byId["ken-delta-list"].children.map((c) => c.textContent);
+
+  process.stdout.write(JSON.stringify({ retractItems, filterItems }));
+}
+run();
+"#;
+
+        #[test]
+        fn reader_delta_list_labels_absent_groups_by_operation_kind() {
+            if !node_available() {
+                assert!(
+                    !require_browser_runtime(),
+                    "KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
+                );
+                return;
+            }
+            let reader_js = repo_root().join("crates/ken-bundle/src/html/assets/reader.js");
+            let out = Command::new("node")
+                .args(["-e", DELTA_LABEL_HARNESS_JS])
+                .arg(&reader_js)
+                .output()
+                .expect("run node delta label harness");
+            assert!(
+                out.status.success(),
+                "node delta label harness failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: JsonValue =
+                serde_json::from_slice(&out.stdout).expect("parse harness output");
+            let retract_items: Vec<String> =
+                serde_json::from_value(parsed["retractItems"].clone()).expect("retractItems array");
+            let filter_items: Vec<String> =
+                serde_json::from_value(parsed["filterItems"].clone()).expect("filterItems array");
+
+            assert!(
+                retract_items
+                    .iter()
+                    .any(|s| s == "group g1: 15 -> absent (retracted)"),
+                "expected retracted label for retractSourceAssertion, got {retract_items:?}"
+            );
+            assert!(
+                retract_items.iter().all(|s| !s.contains("(filtered)")),
+                "retractSourceAssertion must not label absent groups as (filtered), got {retract_items:?}"
+            );
+            assert!(
+                filter_items
+                    .iter()
+                    .any(|s| s == "group g1: 15 -> absent (filtered)"),
+                "expected filtered label for filterResultRows, got {filter_items:?}"
+            );
+            assert!(
+                filter_items.iter().all(|s| !s.contains("(retracted)")),
+                "filterResultRows must not label absent groups as (retracted), got {filter_items:?}"
+            );
         }
     }
 }

@@ -20,10 +20,12 @@ use std::sync::atomic::AtomicBool;
 use ken_bundle::{BundleKindV2, BundleRoleV2, PortableBundleV2, verify_bundle_v2};
 use ken_canon::{decode_strict_json, domain_digest_hex};
 use ken_compiler::domain::{
-    DischargeVerdict, DomainBudget, SliceSpec, check_slice_discharge, solve_query_demand,
+    DischargeVerdict, DomainBudget, ScanDemand, SliceSpec, check_slice_discharge,
+    solve_query_demand,
 };
 use ken_compiler::evidence::{
-    CompletenessKind, EvidenceSubject, ObservationKind, SegmentDescriptor,
+    CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind, EvidenceSubject,
+    ObservationKind, SegmentDescriptor,
 };
 use ken_compiler::footprint::{FootprintLimits, FootprintRequest};
 use ken_compiler::operations::{
@@ -95,6 +97,8 @@ const SAFE_MSG_QUESTION_SCHEMA_MISMATCH: &str =
 struct ReaderCoverageManifestView {
     #[serde(default)]
     segments: Vec<SegmentDescriptor>,
+    #[serde(default)]
+    coverage_claims: Vec<CoverageClaim>,
 }
 
 /// Verified in-memory context shared across all offline reader operations on a carrier.
@@ -108,6 +112,7 @@ struct ReaderCarrierContext {
     baseline: ExecutedInvestigation,
     baseline_match: ReplayMatchStatus,
     segments: Vec<SegmentDescriptor>,
+    coverage_claims: Vec<CoverageClaim>,
     inventory: Option<AuthoritativeInventory>,
     source_history: Option<SourceHistoryInventory>,
     has_complete_bronze_history: bool,
@@ -215,7 +220,9 @@ fn load_reader_carrier_context(
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
     let baseline_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &baseline)?;
 
-    let segments = parse_coverage_segments(&bundle, &files_by_path);
+    let coverage_manifest = parse_coverage_manifest_view(&bundle, &files_by_path);
+    let segments = coverage_manifest.segments;
+    let coverage_claims = coverage_manifest.coverage_claims;
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
@@ -246,6 +253,7 @@ fn load_reader_carrier_context(
         baseline,
         baseline_match,
         segments,
+        coverage_claims,
         inventory,
         source_history,
         has_complete_bronze_history,
@@ -275,16 +283,16 @@ fn collect_pinned_entries<'a>(
         .collect()
 }
 
-fn parse_coverage_segments(
+fn parse_coverage_manifest_view(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
-) -> Vec<SegmentDescriptor> {
+) -> ReaderCoverageManifestView {
     parse_singleton_role_json::<ReaderCoverageManifestView>(
         bundle,
         files_by_path,
         BundleRoleV2::CoverageManifest,
     )
-    .map_or_else(|_| Vec::new(), |v| v.segments)
+    .unwrap_or_default()
 }
 
 fn parse_optional_source_history(
@@ -1058,6 +1066,61 @@ fn check_question_relation_and_layer(
     Ok(())
 }
 
+fn silver_segment_discharges_demand(
+    ctx: &ReaderCarrierContext,
+    seg: &SegmentDescriptor,
+    scan_demand: &ScanDemand,
+) -> bool {
+    if seg.layer != Layer::Silver || seg.relation != ctx.relation {
+        return false;
+    }
+    if !matches!(
+        seg.completeness_kind,
+        CompletenessKind::CompleteRange
+            | CompletenessKind::CompleteRelation
+            | CompletenessKind::CompleteKeySet
+            | CompletenessKind::EmptyCompleteRange
+    ) {
+        return false;
+    }
+    if !matches!(seg.content_ref, ContentRef::Local { .. }) {
+        return false;
+    }
+    let fields_covered = scan_demand.fields.iter().all(|demanded| {
+        seg.fields.iter().any(|provided| {
+            provided.field_id == demanded.field_id
+                && provided.semantic_type == demanded.semantic_type
+        })
+    });
+    if !fields_covered {
+        return false;
+    }
+    let claim_established = ctx.coverage_claims.is_empty()
+        || ctx.coverage_claims.iter().any(|claim| {
+            claim.segment_id == seg.segment_id
+                && matches!(
+                    claim.establishment_kind,
+                    EstablishmentKind::Reconstructed | EstablishmentKind::Attested
+                )
+        });
+    if !claim_established {
+        return false;
+    }
+    matches!(
+        check_slice_discharge(
+            scan_demand,
+            &SliceSpec {
+                relation: seg.relation.clone(),
+                layer: seg.layer,
+                domain: seg.domain.clone(),
+                temporal_axis: seg.temporal_axis.clone(),
+            },
+            &ctx.loaded.relation_catalog,
+        ),
+        Ok(DischargeVerdict::Discharged)
+    )
+}
+
 fn admit_question_ir(
     ctx: &ReaderCarrierContext,
     sql: &str,
@@ -1128,23 +1191,10 @@ fn admit_question_ir(
         ));
     };
 
-    let discharged = ctx.segments.iter().any(|seg| {
-        seg.layer == Layer::Silver
-            && seg.relation == ctx.relation
-            && matches!(
-                check_slice_discharge(
-                    &demand_norm.scan_demand,
-                    &SliceSpec {
-                        relation: seg.relation.clone(),
-                        layer: seg.layer,
-                        domain: seg.domain.clone(),
-                        temporal_axis: seg.temporal_axis.clone(),
-                    },
-                    &ctx.loaded.relation_catalog
-                ),
-                Ok(DischargeVerdict::Discharged)
-            )
-    });
+    let discharged = ctx
+        .segments
+        .iter()
+        .any(|seg| silver_segment_discharges_demand(ctx, seg, &demand_norm.scan_demand));
     if !discharged {
         return Err(refuse_question(
             ctx,
