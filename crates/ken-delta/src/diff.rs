@@ -228,6 +228,48 @@ pub fn explain_silver_delta(
 ) -> Result<DeltaReport, DeltaError> {
     validate_delta_contract(from, to)?;
 
+    let transitions = diff_silver_rows(from_rows, to_rows, grain_fields)?;
+
+    let is_zero_delta = transitions.is_empty();
+    let digest_transitions: Vec<_> = transitions
+        .iter()
+        .map(|t| {
+            json!({
+                "afterEvidence": t.after_evidence,
+                "beforeEvidence": t.before_evidence,
+                "grainKey": t.grain_key,
+                "kind": t.kind.tag(),
+            })
+        })
+        .collect();
+    let payload = json!({
+        "fromDerivationDigest": from.derivation_digest,
+        "toDerivationDigest": to.derivation_digest,
+        "transitions": digest_transitions,
+        "version": EXPLAIN_DELTA_VERSION,
+    });
+    let delta_digest = domain_digest_hex(EXPLAIN_DELTA_DOMAIN, &payload)?;
+
+    Ok(DeltaReport {
+        version: EXPLAIN_DELTA_VERSION.to_owned(),
+        delta_digest,
+        from_cut_digest: from.cut_digest.clone(),
+        to_cut_digest: to.cut_digest.clone(),
+        from_derivation_digest: from.derivation_digest.clone(),
+        to_derivation_digest: to.derivation_digest.clone(),
+        is_zero_delta,
+        transitions,
+    })
+}
+
+/// Computes canonical per-grain Silver transitions between two resolved row slices
+/// without requiring observed [`DerivationReceipt`] headers (shared with counterfactual
+/// branch attribution, `RFC 13 §3`).
+pub(crate) fn diff_silver_rows(
+    from_rows: &[Row],
+    to_rows: &[Row],
+    grain_fields: &[&str],
+) -> Result<Vec<GrainTransition>, DeltaError> {
     let before_map = index_by_grain("from", from_rows, grain_fields)?;
     let after_map = index_by_grain("to", to_rows, grain_fields)?;
 
@@ -284,37 +326,7 @@ pub fn explain_silver_delta(
             (None, None) => {}
         }
     }
-
-    let is_zero_delta = transitions.is_empty();
-    let digest_transitions: Vec<_> = transitions
-        .iter()
-        .map(|t| {
-            json!({
-                "afterEvidence": t.after_evidence,
-                "beforeEvidence": t.before_evidence,
-                "grainKey": t.grain_key,
-                "kind": t.kind.tag(),
-            })
-        })
-        .collect();
-    let payload = json!({
-        "fromDerivationDigest": from.derivation_digest,
-        "toDerivationDigest": to.derivation_digest,
-        "transitions": digest_transitions,
-        "version": EXPLAIN_DELTA_VERSION,
-    });
-    let delta_digest = domain_digest_hex(EXPLAIN_DELTA_DOMAIN, &payload)?;
-
-    Ok(DeltaReport {
-        version: EXPLAIN_DELTA_VERSION.to_owned(),
-        delta_digest,
-        from_cut_digest: from.cut_digest.clone(),
-        to_cut_digest: to.cut_digest.clone(),
-        from_derivation_digest: from.derivation_digest.clone(),
-        to_derivation_digest: to.derivation_digest.clone(),
-        is_zero_delta,
-        transitions,
-    })
+    Ok(transitions)
 }
 
 pub(crate) fn index_by_grain<'a>(
