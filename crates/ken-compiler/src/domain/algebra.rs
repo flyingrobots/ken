@@ -602,13 +602,24 @@ pub fn check_slice_discharge(
         ));
     }
 
+    for (field_id, slice_axis) in &slice_axes {
+        if let Some(demand_axis) = demand.axes.get(field_id) {
+            demand_axis.spec.require_compatible(&slice_axis.spec)?;
+        }
+    }
+
+    if matches!(
+        demand.satisfiability,
+        DemandSatisfiability::Unsatisfiable { .. }
+    ) {
+        return Ok(DischargeVerdict::Discharged);
+    }
+
     if slice.domain.unrestricted {
         return Ok(DischargeVerdict::Discharged);
     }
 
-    if demand.domain.unrestricted
-        && matches!(demand.satisfiability, DemandSatisfiability::Satisfiable)
-    {
+    if demand.domain.unrestricted {
         let first_field = slice_axes
             .keys()
             .next()
@@ -622,9 +633,10 @@ pub fn check_slice_discharge(
         ));
     }
 
+    let normalized_demand = parse_domain_axes(&demand.domain, rel_meta, &field_types)?;
+
     for (field_id, slice_axis) in &slice_axes {
-        let demand_axis = demand
-            .axes
+        let demand_axis = normalized_demand
             .get(field_id)
             .cloned()
             .unwrap_or_else(|| AxisDomain::unrestricted(slice_axis.spec.clone()));
@@ -653,6 +665,22 @@ pub fn check_slice_discharge(
     Ok(DischargeVerdict::Discharged)
 }
 
+fn parse_domain_axes(
+    domain: &PopulationDomain,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<&str, SemanticType>,
+) -> Result<BTreeMap<String, AxisDomain>, DomainError> {
+    let mut inferred_role = domain.temporal_role;
+    let mut axes: BTreeMap<String, AxisDomain> = BTreeMap::new();
+
+    parse_domain_equalities(domain, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_domain_key_sets(domain, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_domain_intervals(domain, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_domain_null_constraints(domain, rel_meta, field_types, &mut axes)?;
+
+    Ok(axes)
+}
+
 fn parse_slice_axes(
     slice: &SliceSpec,
     rel_meta: &RelationMeta,
@@ -677,10 +705,38 @@ fn parse_slice_axes(
     let mut inferred_role = resolve_slice_temporal_axis(slice, rel_meta)?;
     let mut axes: BTreeMap<String, AxisDomain> = BTreeMap::new();
 
-    parse_slice_equalities(slice, rel_meta, field_types, &mut axes, &mut inferred_role)?;
-    parse_slice_key_sets(slice, rel_meta, field_types, &mut axes, &mut inferred_role)?;
-    parse_slice_intervals(slice, rel_meta, field_types, &mut axes, &mut inferred_role)?;
-    parse_slice_null_constraints(slice, rel_meta, field_types, &mut axes)?;
+    parse_domain_equalities(
+        &slice.domain,
+        rel_meta,
+        field_types,
+        &mut axes,
+        &mut inferred_role,
+    )?;
+    parse_domain_key_sets(
+        &slice.domain,
+        rel_meta,
+        field_types,
+        &mut axes,
+        &mut inferred_role,
+    )?;
+    parse_domain_intervals(
+        &slice.domain,
+        rel_meta,
+        field_types,
+        &mut axes,
+        &mut inferred_role,
+    )?;
+    parse_domain_null_constraints(&slice.domain, rel_meta, field_types, &mut axes)?;
+
+    for (field_id, axis) in &axes {
+        if axis.is_empty() {
+            return Err(DomainError::InvalidSlice {
+                reason: format!(
+                    "contradictory slice constraints on field `{field_id}` yield an empty domain"
+                ),
+            });
+        }
+    }
 
     Ok((axes, inferred_role))
 }
@@ -715,14 +771,14 @@ fn resolve_slice_temporal_axis(
     Ok(inferred_role)
 }
 
-fn parse_slice_equalities(
-    slice: &SliceSpec,
+fn parse_domain_equalities(
+    domain: &PopulationDomain,
     rel_meta: &RelationMeta,
     field_types: &BTreeMap<&str, SemanticType>,
     axes: &mut BTreeMap<String, AxisDomain>,
     inferred_role: &mut Option<TemporalRole>,
 ) -> Result<(), DomainError> {
-    for eq in &slice.domain.equalities {
+    for eq in &domain.equalities {
         let spec = slice_axis_spec(rel_meta, &eq.field_id, field_types)?;
         validate_slice_value(&eq.field_id, spec.semantic_type, &eq.value, "equality")?;
         record_slice_role(inferred_role, &spec)?;
@@ -732,14 +788,14 @@ fn parse_slice_equalities(
     Ok(())
 }
 
-fn parse_slice_key_sets(
-    slice: &SliceSpec,
+fn parse_domain_key_sets(
+    domain: &PopulationDomain,
     rel_meta: &RelationMeta,
     field_types: &BTreeMap<&str, SemanticType>,
     axes: &mut BTreeMap<String, AxisDomain>,
     inferred_role: &mut Option<TemporalRole>,
 ) -> Result<(), DomainError> {
-    for ks in &slice.domain.key_sets {
+    for ks in &domain.key_sets {
         if ks.values.is_empty() {
             return Err(DomainError::InvalidSlice {
                 reason: format!("empty key_set for field `{}`", ks.field_id),
@@ -756,14 +812,14 @@ fn parse_slice_key_sets(
     Ok(())
 }
 
-fn parse_slice_intervals(
-    slice: &SliceSpec,
+fn parse_domain_intervals(
+    domain: &PopulationDomain,
     rel_meta: &RelationMeta,
     field_types: &BTreeMap<&str, SemanticType>,
     axes: &mut BTreeMap<String, AxisDomain>,
     inferred_role: &mut Option<TemporalRole>,
 ) -> Result<(), DomainError> {
-    for iv in &slice.domain.intervals {
+    for iv in &domain.intervals {
         if iv.lower_inclusive.is_none() && iv.upper_exclusive.is_none() {
             return Err(DomainError::InvalidSlice {
                 reason: format!("interval for `{}` must declare a bound", iv.field_id),
@@ -801,13 +857,13 @@ fn parse_slice_intervals(
     Ok(())
 }
 
-fn parse_slice_null_constraints(
-    slice: &SliceSpec,
+fn parse_domain_null_constraints(
+    domain: &PopulationDomain,
     rel_meta: &RelationMeta,
     field_types: &BTreeMap<&str, SemanticType>,
     axes: &mut BTreeMap<String, AxisDomain>,
 ) -> Result<(), DomainError> {
-    for nc in &slice.domain.null_constraints {
+    for nc in &domain.null_constraints {
         let spec = slice_axis_spec(rel_meta, &nc.field_id, field_types)?;
         let dom = match nc.constraint {
             NullConstraintKind::IsNull => AxisDomain::only_null(spec),
