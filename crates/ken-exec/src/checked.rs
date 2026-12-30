@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-use crate::exec::{CutProvider, ExecContext, ExecError, Row, eval_node};
+use crate::exec::{CheckedEvalError, CutProvider, ExecContext, ExecError, Row, eval_node_checked};
 use crate::receipt::{
     DerivationReceipt, ExecutionMetadata, emit_derivation_receipt_parts, verify_derivation_receipt,
 };
@@ -292,19 +292,30 @@ pub fn execute_checked(
         scans: AtomicUsize::new(0),
     };
 
+    let check_lineage_ties = request.checked.requested_observations().iter().any(|o| {
+        matches!(
+            o,
+            ObservationKind::Lineage | ObservationKind::PerGrainExplanation
+        )
+    });
     let mut tracker = ExactTracker::new(request.budget);
-    let rows = match eval_node(
+    let rows = match eval_node_checked(
         &request.ir.root,
         &request.checked.subject().native_cut_digest,
         &request.ir.numeric_profile,
         &guarded,
         request.exec_ctx,
         &mut tracker,
-        true,
+        check_lineage_ties,
     ) {
         Ok(rows) => rows,
-        Err(ExecError::Cancelled) => return Err(CheckedExecError::Cancelled),
-        Err(other) => return Err(CheckedExecError::Exec(other)),
+        Err(CheckedEvalError::Exec(ExecError::Cancelled)) => {
+            return Err(CheckedExecError::Cancelled);
+        }
+        Err(CheckedEvalError::Exec(other)) => return Err(CheckedExecError::Exec(other)),
+        Err(CheckedEvalError::AmbiguousLineageTie { detail }) => {
+            return Err(CheckedExecError::RuntimeDivergence { detail });
+        }
     };
 
     if request.exec_ctx.is_cancelled() {

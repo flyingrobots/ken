@@ -1307,6 +1307,25 @@ fn run_checked_prechecks(
         )));
     }
 
+    if rewrite_analysis.normalization.analysis.has_unordered_limit {
+        return Err(Box::new(rejected_outcome(
+            CheckedRefusalReason::FootprintError {
+                detail: "unordered LIMIT without a deterministic Sort or Group order cannot certify a particular subset"
+                    .to_owned(),
+            },
+            policy,
+        )));
+    }
+
+    if let Err(detail) =
+        check_total_order_for_lineage(inputs.ir, inputs.catalog, inputs.requested_observations)
+    {
+        return Err(Box::new(rejected_outcome(
+            CheckedRefusalReason::FootprintError { detail },
+            policy,
+        )));
+    }
+
     let candidate_sufficient_stats_plan = match rewrite_analysis.rewrite {
         SufficientStatsRewriteOutcome::Eligible(plan) => Some(*plan),
         SufficientStatsRewriteOutcome::Refused(_) => None,
@@ -2230,6 +2249,92 @@ fn extract_scan_relation(node: &QueryNode) -> &RelationRef {
         | QueryNode::Project { input, .. }
         | QueryNode::Sort { input, .. }
         | QueryNode::Limit { input, .. } => extract_scan_relation(input),
+    }
+}
+
+struct OrderKeySummary {
+    unique_key: Option<BTreeSet<String>>,
+    sort_without_unique_key: bool,
+}
+
+fn check_total_order_for_lineage(
+    ir: &QueryIr,
+    catalog: &BTreeMap<String, RelationMeta>,
+    requested_observations: &[ObservationKind],
+) -> Result<(), String> {
+    let requests_lineage = requested_observations.iter().any(|o| {
+        matches!(
+            o,
+            ObservationKind::Lineage | ObservationKind::PerGrainExplanation
+        )
+    });
+    if !requests_lineage {
+        return Ok(());
+    }
+    let summary = analyze_order_keys(&ir.root, catalog);
+    if summary.sort_without_unique_key {
+        return Err(
+            "non-total order cannot certify deterministic lineage for tied rows (grain or group key was dropped before Sort/Limit)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn analyze_order_keys(
+    node: &QueryNode,
+    catalog: &BTreeMap<String, RelationMeta>,
+) -> OrderKeySummary {
+    match node {
+        QueryNode::Scan { relation } => {
+            let unique_key = catalog
+                .get(&relation.name)
+                .map(|m| m.grain.iter().cloned().collect());
+            OrderKeySummary {
+                unique_key,
+                sort_without_unique_key: false,
+            }
+        }
+        QueryNode::Filter { input, .. } | QueryNode::Limit { input, .. } => {
+            analyze_order_keys(input, catalog)
+        }
+        QueryNode::Group { input, keys, .. } => {
+            let child = analyze_order_keys(input, catalog);
+            let group_keys: BTreeSet<String> = keys.iter().map(|k| k.alias.clone()).collect();
+            OrderKeySummary {
+                unique_key: Some(group_keys),
+                sort_without_unique_key: child.sort_without_unique_key,
+            }
+        }
+        QueryNode::Project { input, fields } => {
+            let child = analyze_order_keys(input, catalog);
+            let mapped = child.unique_key.and_then(|keys| {
+                if keys.is_empty() {
+                    return Some(BTreeSet::new());
+                }
+                let mut preserved = BTreeSet::new();
+                for k in &keys {
+                    let alias = fields.iter().find_map(|f| match &f.expr {
+                        Expr::Field { field_id, .. } if field_id == k => Some(f.alias.clone()),
+                        Expr::AggregateRef { alias, .. } if alias == k => Some(f.alias.clone()),
+                        _ => None,
+                    })?;
+                    preserved.insert(alias);
+                }
+                Some(preserved)
+            });
+            OrderKeySummary {
+                unique_key: mapped,
+                sort_without_unique_key: child.sort_without_unique_key,
+            }
+        }
+        QueryNode::Sort { input, .. } => {
+            let mut child = analyze_order_keys(input, catalog);
+            if child.unique_key.is_none() {
+                child.sort_without_unique_key = true;
+            }
+            child
+        }
     }
 }
 

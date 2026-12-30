@@ -12,6 +12,7 @@
 
 pub mod adversarial;
 pub mod differential;
+pub mod footprint_conformance;
 pub mod r#gen;
 pub mod shrink;
 
@@ -25,6 +26,23 @@ pub use differential::{
     DiffError, DifferentialReport, run_f2a_differential_corpus, verify_append_after_cut,
     verify_cut_relocation, verify_exact_outside_sqlite_range, verify_input_permutation,
     verify_sqlite_parity_detects_mutations, verify_sqlite_shared_subset,
+};
+pub use footprint_conformance::{
+    CaseRunOutcome, CompletionDeterminacyVerdict, DependencyContainmentReport, ExpectedAdmission,
+    F10_SUITE_VERSION, F10CaseCounts, F10ConformanceConfig, F10ConformanceReport,
+    F10CoverageSummary, F10FailureRecord, F10NegativeControlOutcome, F10SeedManifest,
+    FieldRestrictedCutProvider, LogicalDependency, LogicalDependencyKind, OracleAssertion,
+    OracleAssertionKind, OracleEvalOutcome, OracleFactResolution, OracleObservationProjection,
+    OracleResolvedHistory, OracleRow, OracleValue, RuntimeTraceLog, SmallWorldCase,
+    SmallWorldSegment, TraceEvent, TracedCohortRecord, TracingCutProvider,
+    TracingSufficientStatsProvider, check_cohort_trace_contained_in_footprint,
+    check_completion_determinacy, check_row_trace_contained_in_footprint,
+    compare_exec_rows_with_oracle, diff_observation_projections, evaluate_oracle_query,
+    evaluate_promotion_gate, generate_seeded_small_world_cases, hand_enumerated_cases,
+    independent_exec_row_matches_domain, independent_oracle_row_matches_domain,
+    minimize_f10_failure, project_oracle_observations, resolve_oracle_history,
+    run_f10_conformance_suite, run_f10_negative_controls, run_small_world_case, summarize_exec_row,
+    verify_f08_operation_conformance, verify_runner_up_becomes_first_after_retraction,
 };
 pub use r#gen::{
     FIXTURE_DOMAIN, FIXTURE_FORMAT, FixtureBundle, FixtureConfig, GENERATOR_NAME,
