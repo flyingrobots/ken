@@ -12,7 +12,7 @@
 mod codec;
 pub mod engine;
 pub mod error;
-mod fs_ops;
+pub(crate) mod fs_ops;
 mod integrity;
 pub mod records;
 

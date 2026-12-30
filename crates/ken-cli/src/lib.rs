@@ -16,5 +16,6 @@
 
 pub mod ask;
 pub mod compare;
+pub mod publish;
 pub mod reader;
 pub mod verify;
