@@ -1,0 +1,249 @@
+{
+  "format": "ken.test-fixture.v03-aligned-match-coverage/v1",
+  "probe": "J04",
+  "issue": "flyingrobots/ken#122",
+  "spec": "RFC-11 §J04; ADR-0002; V03",
+  "description": "Aligned match coverage verification cases for bounded Silver equijoins: RFC 11 Customers (A, B, C) and Orders ((1, A, 100), (2, A, 200), (3, null, 300)), full and key-scoped witnesses with zero multiplicities, proven empty left no-right-scan shortcut, missing zero-match key RequiresEvidence, same-timestamp cut mismatch Rejected, duplicate forward target Rejected, issuer/scope/branch/predicate/window replay matrix, and +1 distinct-key and witness-byte budget exceedance.",
+  "catalogs": {
+    "base": "vectors/evidence_catalog_v1_customer_order_base.json",
+    "companion": "vectors/evidence_catalog_v1_customer_order_companion.json",
+    "baseDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+    "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39"
+  },
+  "dataset": {
+    "customers": [
+      { "id": "A", "region": "us-east" },
+      { "id": "B", "region": "us-west" },
+      { "id": "C", "region": "eu-west" }
+    ],
+    "orders": [
+      { "id": "1", "buyer": "A", "cents": 100 },
+      { "id": "2", "buyer": "A", "cents": 200 },
+      { "id": "3", "buyer": null, "cents": 300 }
+    ],
+    "duplicateCustomers": [
+      { "id": "A", "region": "us-east" },
+      { "id": "A", "region": "us-west" },
+      { "id": "B", "region": "us-west" },
+      { "id": "C", "region": "eu-west" }
+    ]
+  },
+  "subjects": {
+    "cutA": "1111111111111111111111111111111111111111111111111111111111111111",
+    "cutB": "2222222222222222222222222222222222222222222222222222222222222222",
+    "sharedCutTimestamp": "2026-06-15T12:00:00Z",
+    "providerKind": "parley-vous",
+    "namespace": "storeA",
+    "altNamespace": "storeB",
+    "resolverVersion": "ken.resolver/v1",
+    "altResolverVersion": "ken.resolver/v2",
+    "branchMain": "branch:main",
+    "branchRehearsal": "branch:rehearsal-order2-restored"
+  },
+  "goldenCases": [
+    {
+      "id": "j04_reverse_anti_full_right_witness",
+      "coverageMode": "full_right_relation",
+      "expectedStatus": "established",
+      "expectedDemandedKeys": [["A"], ["B"], ["C"]],
+      "expectedMultiplicities": { "A": 2, "B": 0, "C": 0 },
+      "expectedProducerLeftScans": 1,
+      "expectedProducerRightScans": 1,
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_reverse_anti_key_scoped_witness",
+      "coverageMode": "key_scoped_multiplicities",
+      "expectedStatus": "established",
+      "expectedDemandedKeys": [["A"], ["B"], ["C"]],
+      "expectedMultiplicities": { "A": 2, "B": 0, "C": 0 },
+      "expectedProducerLeftScans": 1,
+      "expectedProducerRightScans": 1,
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_proven_empty_left_no_right_scan",
+      "coverageMode": "empty_left_no_scan",
+      "expectedStatus": "established",
+      "expectedDemandedKeys": [],
+      "expectedMultiplicities": {},
+      "expectedProducerLeftScans": 1,
+      "expectedProducerRightScans": 0,
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_filtered_empty_left_no_right_scan",
+      "coverageMode": "empty_left_no_scan",
+      "expectedStatus": "established",
+      "expectedDemandedKeys": [],
+      "expectedMultiplicities": {},
+      "expectedProducerLeftScans": 1,
+      "expectedProducerRightScans": 0,
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_forward_left_null_buyer_excluded_from_k",
+      "coverageMode": "key_scoped_multiplicities",
+      "expectedStatus": "established",
+      "expectedDemandedKeys": [["A"]],
+      "expectedMultiplicities": { "A": 1 },
+      "expectedProducerLeftScans": 1,
+      "expectedProducerRightScans": 1,
+      "expectedAdmissionScans": 0
+    }
+  ],
+  "witnessMatrix": [
+    {
+      "id": "j04_omit_zero_match_key_b",
+      "category": "coverage_gap",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "requires_evidence",
+      "expectedReasonCode": "MISSING_DEMANDED_KEYS",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_only_valid_witness_for_a",
+      "category": "coverage_gap",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "requires_evidence",
+      "expectedReasonCode": "MISSING_DEMANDED_KEYS",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_missing_match_witness",
+      "category": "coverage_gap",
+      "issuerCheck": "none",
+      "expectedStatus": "requires_evidence",
+      "expectedReasonCode": "MISSING_MATCH_WITNESS",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_missing_proof_nonempty_issuer_alone",
+      "category": "issuer_check",
+      "issuerCheck": "no_cryptographic_proof",
+      "expectedStatus": "requires_evidence",
+      "expectedReasonCode": "MATCH_WITNESS_REQUIRES_EVIDENCE",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_unknown_issuer_authority",
+      "category": "issuer_check",
+      "issuerCheck": "unknown_authority",
+      "expectedStatus": "requires_evidence",
+      "expectedReasonCode": "MATCH_WITNESS_REQUIRES_EVIDENCE",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_revoked_issuer_authority",
+      "category": "issuer_check",
+      "issuerCheck": "revoked_authority",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "MATCH_WITNESS_REJECTED",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_mismatched_cut_same_timestamp",
+      "category": "alignment",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "MISALIGNED_CUT",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_duplicate_forward_target",
+      "category": "cardinality",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "FORWARD_CARDINALITY_VIOLATION",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_scope",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "BINDING_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_namespace",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "ORDERED_SUBJECT_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_branch",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "ORDERED_SUBJECT_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_resolver",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "ORDERED_SUBJECT_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_right_predicate",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "PREDICATE_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_key_domain",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "KEY_DOMAIN_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_catalog_pair",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "BINDING_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_replayed_under_changed_obligation_id",
+      "category": "binding_replay",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "OBLIGATION_ID_MISMATCH",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_expired_effective_window",
+      "category": "validity_window",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "requires_evidence",
+      "expectedReasonCode": "STALE_EFFECTIVE_WINDOW",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_distinct_key_limit_exceeded_by_one",
+      "category": "budget",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "LIMIT_EXCEEDED",
+      "expectedAdmissionScans": 0
+    },
+    {
+      "id": "j04_witness_bytes_limit_exceeded_by_one",
+      "category": "budget",
+      "issuerCheck": "valid_attested_issuer",
+      "expectedStatus": "rejected",
+      "expectedReasonCode": "LIMIT_EXCEEDED",
+      "expectedAdmissionScans": 0
+    }
+  ]
+}

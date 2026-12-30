@@ -10,14 +10,18 @@ use std::collections::BTreeMap;
 
 use crate::domain::algebra::{AxisDomain, AxisSpec, IntervalBound, NonNullDomain};
 use crate::domain::order::{
-    DiscreteAxis, canonical_values_equal, compare_canonical_values, step_next_discrete,
+    DiscreteAxis, canonical_values_equal, compare_canonical_values, is_valid_iso_day,
+    step_next_discrete,
 };
 use crate::evidence::{
     CanonicalValue, FieldEquality, FieldInterval, FieldNullConstraint, NullConstraintKind,
     PopulationDomain, TemporalAxis, TypedFieldRef,
 };
 use crate::ir::SemanticType;
-use crate::typecheck::{FieldMeta, RelationMeta, TemporalRole};
+use crate::typecheck::{FieldMeta, MeasureLaw, RelationMeta, TemporalRole};
+
+/// Maximum valid canonical ISO-8601 calendar day (`YYYY-MM-DD`).
+const MAX_CALENDAR_DAY: &str = "9999-12-31";
 
 /// Explicit bounds for endpoint partitioning and Cartesian cell generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +199,14 @@ pub struct AtomicCell {
     pub cell_index: usize,
     /// Per-split-axis atomic pieces (sorted by UTF-8 `field_id`).
     pub atoms: BTreeMap<String, AxisAtom>,
-    /// Canonical RFC 10 [`PopulationDomain`] representing this exact cell.
+    /// Canonical RFC 10 [`PopulationDomain`] representing this cell (exact when
+    /// [`Self::domain_is_exact`] is `true`, otherwise a conservative half-open superset of
+    /// [`Self::atoms`]).
     pub domain: PopulationDomain,
+    /// Whether [`Self::domain`] represents [`Self::atoms`] exactly (`true`) or is a conservative
+    /// half-open superset because a dense open-lower (`After(v)`) or non-singleton closed-upper
+    /// cut point cannot be expressed in RFC 10 `[lowerInclusive, upperExclusive)` intervals.
+    pub domain_is_exact: bool,
     /// Field identifier if this cell represents a `NULL` branch atom (for gap classification).
     pub null_branch_field: Option<String>,
 }
@@ -237,6 +247,17 @@ pub(crate) fn parse_population_domain(
             reason: "unrestricted domain must not declare predicate constraints".to_owned(),
         });
     }
+    if !domain.unrestricted
+        && domain.equalities.is_empty()
+        && domain.key_sets.is_empty()
+        && domain.intervals.is_empty()
+        && domain.null_constraints.is_empty()
+    {
+        return Err(PartitionFailure::MalformedDomain {
+            reason: "non-unrestricted domain must declare at least one predicate constraint"
+                .to_owned(),
+        });
+    }
 
     let mut inferred_role = domain.temporal_role;
     if let Some(axis) = temporal_axis {
@@ -253,54 +274,10 @@ pub(crate) fn parse_population_domain(
     }
 
     let mut axes: BTreeMap<String, AxisDomain> = BTreeMap::new();
-    for eq in &domain.equalities {
-        let spec = resolve_axis_spec(rel_meta, &eq.field_id, field_types, Some(&eq.value))?;
-        if let Some(role) = spec.temporal_role {
-            record_role(&mut inferred_role, role)?;
-        }
-        let dom = AxisDomain::equality(spec, eq.value.clone());
-        merge_parsed_axis(&mut axes, dom)?;
-    }
-    for ks in &domain.key_sets {
-        let sample = ks.values.first();
-        let spec = resolve_axis_spec(rel_meta, &ks.field_id, field_types, sample)?;
-        if let Some(role) = spec.temporal_role {
-            record_role(&mut inferred_role, role)?;
-        }
-        let dom = AxisDomain::key_set(spec, ks.values.clone());
-        merge_parsed_axis(&mut axes, dom)?;
-    }
-    for iv in &domain.intervals {
-        let sample = iv.lower_inclusive.as_ref().or(iv.upper_exclusive.as_ref());
-        let spec = resolve_axis_spec(rel_meta, &iv.field_id, field_types, sample)?;
-        if let Some(role) = spec.temporal_role {
-            record_role(&mut inferred_role, role)?;
-        }
-        validate_half_open_bounds(iv, &spec)?;
-        let lower = iv.lower_inclusive.clone().map(|v| IntervalBound {
-            value: v,
-            inclusive: true,
-        });
-        let upper = iv.upper_exclusive.clone().map(|v| IntervalBound {
-            value: v,
-            inclusive: false,
-        });
-        let dom = AxisDomain::interval(spec, lower, upper);
-        if dom.is_empty() {
-            return Err(PartitionFailure::MalformedDomain {
-                reason: format!("interval on `{}` is empty or inverted", iv.field_id),
-            });
-        }
-        merge_parsed_axis(&mut axes, dom)?;
-    }
-    for nc in &domain.null_constraints {
-        let spec = resolve_axis_spec(rel_meta, &nc.field_id, field_types, None)?;
-        let dom = match nc.constraint {
-            NullConstraintKind::IsNull => AxisDomain::only_null(spec),
-            NullConstraintKind::IsNotNull => AxisDomain::not_null(spec),
-        };
-        merge_parsed_axis(&mut axes, dom)?;
-    }
+    parse_equalities(domain, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_key_sets(domain, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_intervals(domain, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_null_constraints(domain, rel_meta, field_types, &mut axes)?;
 
     for (field_id, axis) in &axes {
         if axis.is_empty() {
@@ -317,6 +294,124 @@ pub(crate) fn parse_population_domain(
     })
 }
 
+fn parse_equalities(
+    domain: &PopulationDomain,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<String, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+    inferred_role: &mut Option<TemporalRole>,
+) -> Result<(), PartitionFailure> {
+    for eq in &domain.equalities {
+        let spec = resolve_axis_spec(rel_meta, &eq.field_id, field_types)?;
+        validate_domain_value(&spec, &eq.value, "equality")?;
+        if let Some(role) = spec.temporal_role {
+            record_role(inferred_role, role)?;
+        }
+        let dom = AxisDomain::equality(spec, eq.value.clone());
+        if dom.is_empty() {
+            return Err(PartitionFailure::MalformedDomain {
+                reason: format!("equality on `{}` produced an empty domain", eq.field_id),
+            });
+        }
+        merge_parsed_axis(axes, dom)?;
+    }
+    Ok(())
+}
+
+fn parse_key_sets(
+    domain: &PopulationDomain,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<String, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+    inferred_role: &mut Option<TemporalRole>,
+) -> Result<(), PartitionFailure> {
+    for ks in &domain.key_sets {
+        if ks.values.is_empty() {
+            return Err(PartitionFailure::MalformedDomain {
+                reason: format!("empty key_set for field `{}`", ks.field_id),
+            });
+        }
+        let spec = resolve_axis_spec(rel_meta, &ks.field_id, field_types)?;
+        for val in &ks.values {
+            validate_domain_value(&spec, val, "key_set member")?;
+        }
+        if let Some(role) = spec.temporal_role {
+            record_role(inferred_role, role)?;
+        }
+        let dom = AxisDomain::key_set(spec, ks.values.clone());
+        if dom.is_empty() {
+            return Err(PartitionFailure::MalformedDomain {
+                reason: format!("key_set on `{}` produced an empty domain", ks.field_id),
+            });
+        }
+        merge_parsed_axis(axes, dom)?;
+    }
+    Ok(())
+}
+
+fn parse_intervals(
+    domain: &PopulationDomain,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<String, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+    inferred_role: &mut Option<TemporalRole>,
+) -> Result<(), PartitionFailure> {
+    for iv in &domain.intervals {
+        if iv.lower_inclusive.is_none() && iv.upper_exclusive.is_none() {
+            return Err(PartitionFailure::MalformedDomain {
+                reason: format!(
+                    "interval on `{}` must declare at least one bound",
+                    iv.field_id
+                ),
+            });
+        }
+        let spec = resolve_axis_spec(rel_meta, &iv.field_id, field_types)?;
+        if let Some(lo) = &iv.lower_inclusive {
+            validate_domain_value(&spec, lo, "interval lower bound")?;
+        }
+        if let Some(hi) = &iv.upper_exclusive {
+            validate_domain_value(&spec, hi, "interval upper bound")?;
+        }
+        if let Some(role) = spec.temporal_role {
+            record_role(inferred_role, role)?;
+        }
+        validate_half_open_bounds(iv, &spec)?;
+        let lower = iv.lower_inclusive.clone().map(|v| IntervalBound {
+            value: v,
+            inclusive: true,
+        });
+        let upper = iv.upper_exclusive.clone().map(|v| IntervalBound {
+            value: v,
+            inclusive: false,
+        });
+        let dom = AxisDomain::interval(spec, lower, upper);
+        if dom.is_empty() {
+            return Err(PartitionFailure::MalformedDomain {
+                reason: format!("interval on `{}` is empty or inverted", iv.field_id),
+            });
+        }
+        merge_parsed_axis(axes, dom)?;
+    }
+    Ok(())
+}
+
+fn parse_null_constraints(
+    domain: &PopulationDomain,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<String, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+) -> Result<(), PartitionFailure> {
+    for nc in &domain.null_constraints {
+        let spec = resolve_axis_spec(rel_meta, &nc.field_id, field_types)?;
+        let dom = match nc.constraint {
+            NullConstraintKind::IsNull => AxisDomain::only_null(spec),
+            NullConstraintKind::IsNotNull => AxisDomain::not_null(spec),
+        };
+        merge_parsed_axis(axes, dom)?;
+    }
+    Ok(())
+}
+
 /// Converts a [`NonNullDomain`] into its canonical sorted list of disjoint [`CutSpan`]s.
 pub(crate) fn non_null_to_cut_spans(
     non_null: &NonNullDomain,
@@ -324,19 +419,20 @@ pub(crate) fn non_null_to_cut_spans(
 ) -> Result<Vec<CutSpan>, PartitionFailure> {
     match non_null {
         NonNullDomain::Empty => Ok(Vec::new()),
-        NonNullDomain::Any => {
-            if discrete == DiscreteAxis::Bool {
-                Ok(vec![CutSpan {
-                    lower: CutPoint::At(CanonicalValue::Bool(false)),
-                    upper: CutPoint::After(CanonicalValue::Bool(true)),
-                }])
-            } else {
-                Ok(vec![CutSpan {
-                    lower: CutPoint::NegInf,
-                    upper: CutPoint::PosInf,
-                }])
-            }
-        }
+        NonNullDomain::Any => match discrete {
+            DiscreteAxis::Bool => Ok(vec![CutSpan {
+                lower: CutPoint::At(CanonicalValue::Bool(false)),
+                upper: CutPoint::After(CanonicalValue::Bool(true)),
+            }]),
+            DiscreteAxis::CalendarDay => Ok(vec![CutSpan {
+                lower: CutPoint::NegInf,
+                upper: CutPoint::After(CanonicalValue::String(MAX_CALENDAR_DAY.to_owned())),
+            }]),
+            DiscreteAxis::Dense | DiscreteAxis::ExactInt => Ok(vec![CutSpan {
+                lower: CutPoint::NegInf,
+                upper: CutPoint::PosInf,
+            }]),
+        },
         NonNullDomain::Interval(iv) => {
             let lower = match &iv.lower {
                 None => {
@@ -350,13 +446,13 @@ pub(crate) fn non_null_to_cut_spans(
                 Some(b) => CutPoint::after(b.value.clone(), discrete),
             };
             let upper = match &iv.upper {
-                None => {
-                    if discrete == DiscreteAxis::Bool {
-                        CutPoint::After(CanonicalValue::Bool(true))
-                    } else {
-                        CutPoint::PosInf
+                None => match discrete {
+                    DiscreteAxis::Bool => CutPoint::After(CanonicalValue::Bool(true)),
+                    DiscreteAxis::CalendarDay => {
+                        CutPoint::After(CanonicalValue::String(MAX_CALENDAR_DAY.to_owned()))
                     }
-                }
+                    DiscreteAxis::Dense | DiscreteAxis::ExactInt => CutPoint::PosInf,
+                },
                 Some(b) if !b.inclusive => CutPoint::At(b.value.clone()),
                 Some(b) => CutPoint::after(b.value.clone(), discrete),
             };
@@ -395,7 +491,7 @@ pub(crate) fn segment_intersects_requirement(
         let spec = match (req.axes.get(field_id), seg.axes.get(field_id)) {
             (Some(r), _) => r.spec.clone(),
             (None, Some(s)) => s.spec.clone(),
-            (None, None) => resolve_axis_spec(rel_meta, field_id, field_types, None)?,
+            (None, None) => resolve_axis_spec(rel_meta, field_id, field_types)?,
         };
         let r_axis = req.axis_or_unrestricted(field_id, &spec);
         let s_axis = seg.axis_or_unrestricted(field_id, &spec);
@@ -462,6 +558,7 @@ pub(crate) fn partition_requirement_domain(
             cell_index: 0,
             atoms: BTreeMap::new(),
             domain: req_domain.clone(),
+            domain_is_exact: true,
             null_branch_field: None,
         };
         return Ok((vec![cell], 0));
@@ -528,11 +625,13 @@ pub(crate) fn partition_requirement_domain(
             .iter()
             .find(|(_, a)| matches!(a, AxisAtom::Null))
             .map(|(f, _)| f.clone());
-        let domain = build_cell_population_domain(req_domain, &atoms);
+        let (domain, domain_is_exact) =
+            build_cell_population_domain(req_domain, &atoms, &split_specs);
         cells.push(AtomicCell {
             cell_index: idx,
             atoms,
             domain,
+            domain_is_exact,
             null_branch_field,
         });
     }
@@ -668,6 +767,20 @@ pub(crate) fn field_types_from_refs(fields: &[TypedFieldRef]) -> BTreeMap<String
         .collect()
 }
 
+/// Merges requirement field types with additional typed fields declared on a candidate segment.
+pub(crate) fn merged_field_types(
+    base: &BTreeMap<String, SemanticType>,
+    extra: &[TypedFieldRef],
+) -> BTreeMap<String, SemanticType> {
+    let mut merged = base.clone();
+    for field in extra {
+        merged
+            .entry(field.field_id.clone())
+            .or_insert(field.semantic_type);
+    }
+    merged
+}
+
 fn axis_covers_atom(axis: &AxisDomain, atom: &AxisAtom) -> Result<bool, PartitionFailure> {
     match atom {
         AxisAtom::Null => Ok(axis.allows_null),
@@ -765,7 +878,8 @@ fn build_axis_atoms(
 fn build_cell_population_domain(
     base: &PopulationDomain,
     atoms: &BTreeMap<String, AxisAtom>,
-) -> PopulationDomain {
+    split_specs: &BTreeMap<String, AxisSpec>,
+) -> (PopulationDomain, bool) {
     let mut equalities: Vec<FieldEquality> = base
         .equalities
         .iter()
@@ -790,6 +904,7 @@ fn build_cell_population_domain(
         .filter(|n| !atoms.contains_key(&n.field_id))
         .cloned()
         .collect();
+    let mut domain_is_exact = true;
 
     for (field_id, atom) in atoms {
         match atom {
@@ -799,35 +914,21 @@ fn build_cell_population_domain(
                     constraint: NullConstraintKind::IsNull,
                 });
             }
-            AxisAtom::CutSpan { lower, upper } => match (lower, upper) {
-                (CutPoint::At(lo), CutPoint::After(hi)) if canonical_values_equal(lo, hi) => {
-                    equalities.push(FieldEquality {
-                        field_id: field_id.clone(),
-                        value: lo.clone(),
-                    });
-                }
-                (CutPoint::NegInf, CutPoint::PosInf) => {
-                    null_constraints.push(FieldNullConstraint {
-                        field_id: field_id.clone(),
-                        constraint: NullConstraintKind::IsNotNull,
-                    });
-                }
-                _ => {
-                    let lower_inclusive = match lower {
-                        CutPoint::At(v) | CutPoint::After(v) => Some(v.clone()),
-                        CutPoint::NegInf | CutPoint::PosInf => None,
-                    };
-                    let upper_exclusive = match upper {
-                        CutPoint::At(v) | CutPoint::After(v) => Some(v.clone()),
-                        CutPoint::NegInf | CutPoint::PosInf => None,
-                    };
-                    intervals.push(FieldInterval {
-                        field_id: field_id.clone(),
-                        lower_inclusive,
-                        upper_exclusive,
-                    });
-                }
-            },
+            AxisAtom::CutSpan { lower, upper } => {
+                let discrete = split_specs
+                    .get(field_id)
+                    .map_or(DiscreteAxis::Dense, |spec| spec.discrete_axis);
+                let span_exact = lower_cut_span_to_domain(
+                    field_id,
+                    lower,
+                    upper,
+                    discrete,
+                    &mut equalities,
+                    &mut intervals,
+                    &mut null_constraints,
+                );
+                domain_is_exact &= span_exact;
+            }
         }
     }
 
@@ -840,18 +941,21 @@ fn build_cell_population_domain(
         && intervals.is_empty()
         && null_constraints.is_empty();
 
-    PopulationDomain {
-        equalities,
-        key_sets,
-        intervals,
-        null_constraints,
-        temporal_role: if unrestricted {
-            None
-        } else {
-            base.temporal_role
+    (
+        PopulationDomain {
+            equalities,
+            key_sets,
+            intervals,
+            null_constraints,
+            temporal_role: if unrestricted {
+                None
+            } else {
+                base.temporal_role
+            },
+            unrestricted,
         },
-        unrestricted,
-    }
+        domain_is_exact,
+    )
 }
 
 fn validate_half_open_bounds(iv: &FieldInterval, spec: &AxisSpec) -> Result<(), PartitionFailure> {
@@ -926,39 +1030,170 @@ fn lookup_field<'a>(
         })
 }
 
+/// Lowers an exact cut span `[lower, upper)` to RFC 10 [`PopulationDomain`] constraints.
+///
+/// Returns `true` when the emitted RFC 10 constraint represents `[lower, upper)` on `discrete`
+/// exactly, or `false` when it is a conservative half-open superset (for example, a dense
+/// open-lower span `(k, z)` lowered as `[k, z)` because RFC 10 intervals only support
+/// `lowerInclusive` and `upperExclusive`). Exact cut bounds remain preserved in [`AtomicCell`].
+fn lower_cut_span_to_domain(
+    field_id: &str,
+    lower: &CutPoint,
+    upper: &CutPoint,
+    discrete: DiscreteAxis,
+    equalities: &mut Vec<FieldEquality>,
+    intervals: &mut Vec<FieldInterval>,
+    null_constraints: &mut Vec<FieldNullConstraint>,
+) -> bool {
+    let norm_lower = match lower {
+        CutPoint::After(v) => {
+            step_next_discrete(v, discrete).map_or_else(|| lower.clone(), CutPoint::At)
+        }
+        other => other.clone(),
+    };
+    let norm_upper = match upper {
+        CutPoint::After(v) => {
+            step_next_discrete(v, discrete).map_or_else(|| upper.clone(), CutPoint::At)
+        }
+        other => other.clone(),
+    };
+
+    match (&norm_lower, &norm_upper) {
+        (CutPoint::At(lo), CutPoint::After(hi)) if canonical_values_equal(lo, hi) => {
+            equalities.push(FieldEquality {
+                field_id: field_id.to_owned(),
+                value: lo.clone(),
+            });
+            true
+        }
+        (CutPoint::At(CanonicalValue::Bool(false)), CutPoint::At(CanonicalValue::Bool(true)))
+            if discrete == DiscreteAxis::Bool =>
+        {
+            equalities.push(FieldEquality {
+                field_id: field_id.to_owned(),
+                value: CanonicalValue::Bool(false),
+            });
+            true
+        }
+        (CutPoint::NegInf, CutPoint::PosInf)
+        | (
+            CutPoint::At(CanonicalValue::Bool(false)) | CutPoint::NegInf,
+            CutPoint::After(CanonicalValue::Bool(true)),
+        ) => {
+            null_constraints.push(FieldNullConstraint {
+                field_id: field_id.to_owned(),
+                constraint: NullConstraintKind::IsNotNull,
+            });
+            true
+        }
+        (CutPoint::NegInf, CutPoint::After(CanonicalValue::String(day)))
+            if discrete == DiscreteAxis::CalendarDay && day == MAX_CALENDAR_DAY =>
+        {
+            null_constraints.push(FieldNullConstraint {
+                field_id: field_id.to_owned(),
+                constraint: NullConstraintKind::IsNotNull,
+            });
+            true
+        }
+        _ => {
+            let lower_exact = !matches!(norm_lower, CutPoint::After(_));
+            let upper_exact = match &norm_upper {
+                CutPoint::At(_) | CutPoint::PosInf => true,
+                CutPoint::After(CanonicalValue::String(day))
+                    if discrete == DiscreteAxis::CalendarDay && day == MAX_CALENDAR_DAY =>
+                {
+                    true
+                }
+                CutPoint::After(CanonicalValue::Bool(true)) if discrete == DiscreteAxis::Bool => {
+                    true
+                }
+                CutPoint::After(_) | CutPoint::NegInf => false,
+            };
+            let lower_inclusive = match &norm_lower {
+                CutPoint::At(v) | CutPoint::After(v) => Some(v.clone()),
+                CutPoint::NegInf | CutPoint::PosInf => None,
+            };
+            // Never lower an inclusive/after upper cut point to an exclusive `upper_exclusive`,
+            // which would silently drop the boundary value (e.g. CalendarDay("9999-12-31") or a
+            // dense closed upper point). Exact cell bounds are preserved in `AtomicCell`.
+            let upper_exclusive = match &norm_upper {
+                CutPoint::At(v) => Some(v.clone()),
+                CutPoint::After(_) | CutPoint::NegInf | CutPoint::PosInf => None,
+            };
+            if lower_inclusive.is_none() && upper_exclusive.is_none() {
+                null_constraints.push(FieldNullConstraint {
+                    field_id: field_id.to_owned(),
+                    constraint: NullConstraintKind::IsNotNull,
+                });
+            } else {
+                intervals.push(FieldInterval {
+                    field_id: field_id.to_owned(),
+                    lower_inclusive,
+                    upper_exclusive,
+                });
+            }
+            lower_exact && upper_exact
+        }
+    }
+}
+
+fn validate_domain_value(
+    spec: &AxisSpec,
+    value: &CanonicalValue,
+    context: &str,
+) -> Result<(), PartitionFailure> {
+    if matches!(value, CanonicalValue::Null) {
+        return Err(PartitionFailure::MalformedDomain {
+            reason: format!(
+                "{context} on `{}` must not be NULL; use nullConstraints",
+                spec.field_id
+            ),
+        });
+    }
+    value
+        .validate_against_schema(spec.semantic_type, false, context)
+        .map_err(|err| PartitionFailure::MalformedDomain {
+            reason: format!(
+                "{context} on `{}` violates semantic type {:?}: {err}",
+                spec.field_id, spec.semantic_type
+            ),
+        })?;
+    if spec.discrete_axis == DiscreteAxis::CalendarDay {
+        let valid_day = matches!(value, CanonicalValue::String(day) if is_valid_iso_day(day));
+        if !valid_day {
+            return Err(PartitionFailure::MalformedDomain {
+                reason: format!(
+                    "{context} on CalendarDay field `{}` must be a valid ISO-8601 YYYY-MM-DD date",
+                    spec.field_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn resolve_axis_spec(
     rel_meta: &RelationMeta,
     field_id: &str,
     field_types: &BTreeMap<String, SemanticType>,
-    sample: Option<&CanonicalValue>,
 ) -> Result<AxisSpec, PartitionFailure> {
     let meta = lookup_field(rel_meta, field_id)?;
     let ty = field_types
         .get(field_id)
         .copied()
-        .unwrap_or_else(|| infer_semantic_type(meta, sample));
+        .unwrap_or_else(|| default_semantic_type(meta));
     Ok(AxisSpec::from_field_meta(meta, ty))
 }
 
-fn infer_semantic_type(meta: &FieldMeta, sample: Option<&CanonicalValue>) -> SemanticType {
-    if let Some(val) = sample {
-        match val {
-            CanonicalValue::Bool(_) => return SemanticType::Bool,
-            CanonicalValue::ExactInt(_) => return SemanticType::ExactInt,
-            CanonicalValue::ExactRational(_) => return SemanticType::ExactRational,
-            CanonicalValue::Binary64Finite(_) => return SemanticType::Binary64Finite,
-            CanonicalValue::String(_) if meta.unit == "timestamp" => {
-                return SemanticType::Timestamp;
-            }
-            CanonicalValue::String(_) | CanonicalValue::Null => {}
-        }
-    }
-    if meta.unit == "timestamp" {
-        SemanticType::Timestamp
-    } else if meta.unit == "count" {
-        SemanticType::ExactInt
-    } else if meta.unit == "ratio" {
+fn default_semantic_type(meta: &FieldMeta) -> SemanticType {
+    if meta.law == MeasureLaw::Ratio || meta.unit == "ratio" {
         SemanticType::ExactRational
+    } else if meta.unit == "timestamp" {
+        SemanticType::Timestamp
+    } else if meta.law == MeasureLaw::Sum || meta.unit == "count" {
+        SemanticType::ExactInt
+    } else if meta.unit == "bool" || meta.quantity_kind == "Boolean" {
+        SemanticType::Bool
     } else {
         SemanticType::String
     }
@@ -975,4 +1210,135 @@ const fn charge_step(used: &mut usize, delta: usize, max: usize) -> Result<(), P
     }
     *used = next;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use crate::evidence::FieldKeySet;
+    use crate::typecheck::MeasureLaw;
+
+    use super::*;
+
+    fn test_relation() -> RelationMeta {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "repo".to_owned(),
+            FieldMeta {
+                field_id: "repo".to_owned(),
+                quantity_kind: "RepoId".to_owned(),
+                unit: "id".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::NonAdditive,
+                additive_across: BTreeSet::new(),
+            },
+        );
+        fields.insert(
+            "score".to_owned(),
+            FieldMeta {
+                field_id: "score".to_owned(),
+                quantity_kind: "Score".to_owned(),
+                unit: "score".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::NonAdditive,
+                additive_across: BTreeSet::new(),
+            },
+        );
+        fields.insert(
+            "day".to_owned(),
+            FieldMeta {
+                field_id: "day".to_owned(),
+                quantity_kind: "CalendarDay".to_owned(),
+                unit: "day".to_owned(),
+                currency: None,
+                temporal_role: Some(TemporalRole::EventTime),
+                law: MeasureLaw::NonAdditive,
+                additive_across: BTreeSet::new(),
+            },
+        );
+        RelationMeta {
+            name: "test_rel".to_owned(),
+            grain: vec!["repo".to_owned(), "day".to_owned()],
+            fields,
+        }
+    }
+
+    #[test]
+    fn parse_population_domain_rejects_nonfinite_float_nul_string_empty_key_set_and_empty_interval()
+    {
+        let rel = test_relation();
+        let types = BTreeMap::from([
+            ("repo".to_owned(), SemanticType::String),
+            ("score".to_owned(), SemanticType::Binary64Finite),
+            ("day".to_owned(), SemanticType::String),
+        ]);
+
+        let nonfinite = PopulationDomain {
+            equalities: vec![FieldEquality {
+                field_id: "score".to_owned(),
+                value: CanonicalValue::Binary64Finite(f64::NAN),
+            }],
+            key_sets: vec![],
+            intervals: vec![],
+            null_constraints: vec![],
+            temporal_role: None,
+            unrestricted: false,
+        };
+        assert!(matches!(
+            parse_population_domain(&nonfinite, None, &rel, &types),
+            Err(PartitionFailure::MalformedDomain { .. })
+        ));
+
+        let nul_str = PopulationDomain {
+            equalities: vec![FieldEquality {
+                field_id: "repo".to_owned(),
+                value: CanonicalValue::String("bad\0repo".to_owned()),
+            }],
+            key_sets: vec![],
+            intervals: vec![],
+            null_constraints: vec![],
+            temporal_role: None,
+            unrestricted: false,
+        };
+        assert!(matches!(
+            parse_population_domain(&nul_str, None, &rel, &types),
+            Err(PartitionFailure::MalformedDomain { .. })
+        ));
+
+        let empty_ks = PopulationDomain {
+            equalities: vec![],
+            key_sets: vec![FieldKeySet {
+                field_id: "repo".to_owned(),
+                values: vec![],
+            }],
+            intervals: vec![],
+            null_constraints: vec![],
+            temporal_role: None,
+            unrestricted: false,
+        };
+        assert!(matches!(
+            parse_population_domain(&empty_ks, None, &rel, &types),
+            Err(PartitionFailure::MalformedDomain { .. })
+        ));
+
+        let empty_iv = PopulationDomain {
+            equalities: vec![],
+            key_sets: vec![],
+            intervals: vec![FieldInterval {
+                field_id: "day".to_owned(),
+                lower_inclusive: None,
+                upper_exclusive: None,
+            }],
+            null_constraints: vec![],
+            temporal_role: Some(TemporalRole::EventTime),
+            unrestricted: false,
+        };
+        assert!(matches!(
+            parse_population_domain(&empty_iv, None, &rel, &types),
+            Err(PartitionFailure::MalformedDomain { .. })
+        ));
+    }
 }

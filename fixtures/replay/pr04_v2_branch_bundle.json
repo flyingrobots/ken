@@ -1,0 +1,100 @@
+{
+  "kind": "branch",
+  "parentArtifactDigest": "895a199081f1bc2607f066584ca22bfbdc5430a95e9a6080ba2806c0e6a52b11",
+  "entries": [
+    {
+      "role": "query",
+      "path": "query/query.ir.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"data-query-ir/v1\",\"relation\":\"items\"}"
+    },
+    {
+      "role": "baseCatalog",
+      "path": "catalog/base.catalog.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"format\":\"wesley-data-catalog/v2\",\"relations\":[\"items\"]}"
+    },
+    {
+      "role": "evidenceCatalog",
+      "path": "catalog/evidence.catalog.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"ken.evidence-catalog/v1\",\"relations\":[\"items\"]}"
+    },
+    {
+      "role": "numericProfile",
+      "path": "profiles/numeric.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"profile\":\"bunny.exact/v1\"}"
+    },
+    {
+      "role": "executionProfile",
+      "path": "profiles/execution.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"profile\":\"ken.exec/v1\"}"
+    },
+    {
+      "role": "coverageManifest",
+      "path": "evidence/coverage.manifest.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"ken.coverage-manifest/v1\",\"segments\":[]}"
+    },
+    {
+      "role": "pinnedInput",
+      "path": "inputs/cut-items.jsonl",
+      "availability": "embedded",
+      "contentUtf8": "{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"val\":10}\n{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"val\":15}\n"
+    },
+    {
+      "role": "expectedResult",
+      "path": "expected/branch-result.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"rows\":[{\"group\":\"g1\",\"sum\":10}]}"
+    },
+    {
+      "role": "expectedLineage",
+      "path": "expected/branch-lineage.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"rows\":[{\"ordinal\":0,\"refs\":[\"run-a:1\"]}]}"
+    },
+    {
+      "role": "resolutionProfile",
+      "path": "profiles/resolution.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"profile\":\"parley-vous.resolve/v1\"}"
+    },
+    {
+      "role": "assertionOverlay",
+      "path": "branch/overlay.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"ken.assertion-overlay/v1\",\"scenarioId\":\"retract-r1-2\"}"
+    },
+    {
+      "role": "baselineReceipt",
+      "path": "branch/baseline-receipt.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"rows\":[{\"group\":\"g1\",\"sum\":15}]}"
+    },
+    {
+      "role": "branchReceipt",
+      "path": "branch/branch-receipt.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"ken.branch-receipt/v1\",\"isCounterfactual\":true}"
+    },
+    {
+      "role": "parentManifest",
+      "path": "parent/manifest.v2.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"artifactDigest\":\"895a199081f1bc2607f066584ca22bfbdc5430a95e9a6080ba2806c0e6a52b11\",\"entries\":[{\"availability\":{\"kind\":\"embedded\"},\"path\":\"catalog/base.catalog.json\",\"role\":\"baseCatalog\",\"sha256\":\"52e522c1edd8b396f8303867ca72b4a453ee007ef341dd025294747312495039\",\"sizeBytes\":57},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"evidence/coverage.manifest.json\",\"role\":\"coverageManifest\",\"sha256\":\"8a5ee1bf64ad6a2d7af66af575f15458f876028063cef97bf6093ccaf7388ba8\",\"sizeBytes\":52},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"catalog/evidence.catalog.json\",\"role\":\"evidenceCatalog\",\"sha256\":\"86c1fbd6cac7ff67a459189858fb7e93b3c6f79c02402ee9bbdcdee151a1f4c4\",\"sizeBytes\":59},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"profiles/execution.json\",\"role\":\"executionProfile\",\"sha256\":\"d6e88ef54aaf8381432cb715fc7f0f9cf9f69d5da72efbf2c7843c86f61139de\",\"sizeBytes\":25},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"expected/lineage.json\",\"role\":\"expectedLineage\",\"sha256\":\"9118320b1a3cf330ee4be780aefa13da1ff4d2bfd81ebd10c5eb392a22a08b56\",\"sizeBytes\":43},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"expected/result.json\",\"role\":\"expectedResult\",\"sha256\":\"43a410fe4a4c11b5fbe78ba385ba10574c762bc1791b8affcd39917549ba741e\",\"sizeBytes\":34},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"profiles/numeric.json\",\"role\":\"numericProfile\",\"sha256\":\"394020c14c52527677fe006b6b9f49319501a516a8e556b386a3b32a07bef71c\",\"sizeBytes\":28},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"inputs/cut-items.jsonl\",\"role\":\"pinnedInput\",\"sha256\":\"a684eb885844722b80896c870c033bcfc8f1e135d3de982abe2aa4adda57566e\",\"sizeBytes\":94},{\"availability\":{\"kind\":\"embedded\"},\"path\":\"query/query.ir.json\",\"role\":\"query\",\"sha256\":\"abe455ff8b1cedf017cde586f695f4a30ef7294db466cc1025039239d01b980e\",\"sizeBytes\":49}],\"kind\":\"baseline\",\"offlineComplete\":true,\"roleMap\":{\"baseCatalog\":\"catalog/base.catalog.json\",\"coverageManifest\":\"evidence/coverage.manifest.json\",\"evidenceCatalog\":\"catalog/evidence.catalog.json\",\"executionProfile\":\"profiles/execution.json\",\"expectedLineage\":\"expected/lineage.json\",\"expectedResult\":\"expected/result.json\",\"numericProfile\":\"profiles/numeric.json\",\"pinnedInputs\":[\"inputs/cut-items.jsonl\"],\"query\":\"query/query.ir.json\"},\"version\":\"ken.investigation-bundle/v2\"}"
+    },
+    {
+      "role": "baselineInput",
+      "path": "parent/expected-lineage.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"rows\":[{\"ordinal\":0,\"refs\":[\"run-a:2\"]}]}"
+    }
+  ],
+  "expectedArtifactDigest": "1d24f2ca5f8f8e307b75792b0cd52a5624edd134b5bf23b6db38e3a0518ad105",
+  "expectedCarrierSha256": "824deacfbf2dc8bf127ce95d9e8dfbb93be21225d7b0a2201b7bc9e9c4efdfb3",
+  "expectedOfflineComplete": true,
+  "expectedParentReplayAvailable": true
+}

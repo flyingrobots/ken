@@ -23,11 +23,11 @@ use crate::containment::error::{
 };
 use crate::containment::partition::{
     AtomicCell, ParsedDomain, PartitionBudget, PartitionFailure, field_types_from_refs,
-    parse_population_domain, partition_requirement_domain, segment_covers_cell,
+    merged_field_types, parse_population_domain, partition_requirement_domain, segment_covers_cell,
     segment_intersects_requirement, segment_subset_of_requirement,
 };
-use crate::evidence::limits::EvidenceLimits;
-use crate::evidence::subject::validate_digest_hex;
+use crate::evidence::limits::{EvidenceLimits, SortWorkBudget};
+use crate::evidence::subject::{canonicalize_domain, validate_digest_hex};
 use crate::evidence::{
     AuthorityKind, COVERAGE_DECISION_DOMAIN, CompletenessKind, ContentRef, CoverageDecision,
     CoverageDecisionStatus, CoverageManifest, CoverageWitness, DecisionObligation,
@@ -40,7 +40,8 @@ use crate::sufficient_stats::is_values_only_observation;
 use crate::trust::{
     CheckedWitness, EvidenceVerifier, ExpectedWitnessBinding, ManifestVerificationRequest,
     PinnedCatalogPair, ScopeBinding, TrustSnapshot, UtcTimestamp, VerificationRequest,
-    WitnessGapReason, WitnessProof, WitnessVerificationOutcome, verify_manifest_witness,
+    WitnessGapReason, WitnessProof, WitnessVerificationOutcome, trust_snapshot_digest_hex,
+    verify_manifest_witness,
 };
 use crate::typecheck::RelationMeta;
 
@@ -169,60 +170,196 @@ pub struct VerifyAndSolveRequest<'a> {
 }
 
 /// Canonical single-supplier assignment for one mutually disjoint atomic partition cell.
+///
+/// All fields are private and no public constructor or `Deserialize` implementation exists;
+/// assignments are minted exclusively by the F06 containment solver inside an `Established`
+/// [`CoveragePlanProposal`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellAssignment {
-    /// Zero-based deterministic cell index in canonical partition order.
-    pub cell_index: usize,
-    /// Canonical RFC 10 population domain of this disjoint cell.
-    pub cell_domain: PopulationDomain,
-    /// Single selected canonical supplier segment ID (lowest UTF-8 ID among compatible covers).
-    pub supplier_segment_id: String,
-    /// Lowercase 64-hex digest of the verified `ken.coverage-witness/v1` backing the supplier.
-    pub supplier_witness_digest: String,
-    /// Lowercase 64-hex content digest of the supplier's local content payload.
-    pub supplier_content_digest: String,
-    /// Completeness kind provided by the selected supplier (`CompleteRange`, `EmptyCompleteRange`, etc.).
-    pub supplier_completeness_kind: CompletenessKind,
-    /// Canonical UTF-8 sorted list of compatible overlapping segments deduplicated on this cell.
-    pub redundant_segment_ids: Vec<String>,
+    cell_index: usize,
+    cell_domain: PopulationDomain,
+    atomic_cell: AtomicCell,
+    supplier_segment_id: String,
+    supplier_witness_digest: String,
+    supplier_content_digest: String,
+    supplier_completeness_kind: CompletenessKind,
+    redundant_segment_ids: Vec<String>,
+}
+
+impl CellAssignment {
+    /// Returns the zero-based deterministic cell index in canonical partition order.
+    #[must_use]
+    pub const fn cell_index(&self) -> usize {
+        self.cell_index
+    }
+
+    /// Borrows the canonical RFC 10 population domain of this disjoint cell.
+    #[must_use]
+    pub const fn cell_domain(&self) -> &PopulationDomain {
+        &self.cell_domain
+    }
+
+    /// Borrows the exact [`AtomicCell`] carrying open/closed/`After` cut points for evaluation.
+    #[must_use]
+    pub const fn atomic_cell(&self) -> &AtomicCell {
+        &self.atomic_cell
+    }
+
+    /// Returns the single selected canonical supplier segment ID (lowest UTF-8 ID among covers).
+    #[must_use]
+    pub fn supplier_segment_id(&self) -> &str {
+        &self.supplier_segment_id
+    }
+
+    /// Returns the lowercase 64-hex digest of the verified witness backing the supplier.
+    #[must_use]
+    pub fn supplier_witness_digest(&self) -> &str {
+        &self.supplier_witness_digest
+    }
+
+    /// Returns the lowercase 64-hex content digest of the supplier's local content payload.
+    #[must_use]
+    pub fn supplier_content_digest(&self) -> &str {
+        &self.supplier_content_digest
+    }
+
+    /// Returns the completeness kind provided by the selected supplier.
+    #[must_use]
+    pub const fn supplier_completeness_kind(&self) -> CompletenessKind {
+        self.supplier_completeness_kind
+    }
+
+    /// Returns the canonical UTF-8 sorted list of compatible overlapping segments deduplicated here.
+    #[must_use]
+    pub fn redundant_segment_ids(&self) -> &[String] {
+        &self.redundant_segment_ids
+    }
 }
 
 /// Discharged partition plan for one [`EvidenceRequirement`] inside a [`CoveragePlanProposal`].
+///
+/// All fields are private and no public constructor or `Deserialize` implementation exists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequirementCoveragePlan {
-    /// Lowercase 64-hex requirement identifier.
-    pub requirement_id: String,
-    /// Disjoint cell-to-supplier assignments covering the entire demanded domain.
-    pub assignments: Vec<CellAssignment>,
-    /// Canonical UTF-8 sorted accepted witness digests discharging this requirement.
-    pub accepted_witness_digests: Vec<String>,
+    requirement_id: String,
+    assignments: Vec<CellAssignment>,
+    accepted_witness_digests: Vec<String>,
+}
+
+impl RequirementCoveragePlan {
+    /// Returns the lowercase 64-hex requirement identifier.
+    #[must_use]
+    pub fn requirement_id(&self) -> &str {
+        &self.requirement_id
+    }
+
+    /// Returns the disjoint cell-to-supplier assignments covering the entire demanded domain.
+    #[must_use]
+    pub fn assignments(&self) -> &[CellAssignment] {
+        &self.assignments
+    }
+
+    /// Returns the canonical UTF-8 sorted accepted witness digests discharging this requirement.
+    #[must_use]
+    pub fn accepted_witness_digests(&self) -> &[String] {
+        &self.accepted_witness_digests
+    }
 }
 
 /// Safe intermediate plan proposal emitted **only** when every demanded cell is covered
 /// without a gap (`CoverageDecisionStatus::Established`).
 ///
-/// Carries no execution authority or provider scan handle (`#89` / `F07` owns dispatch).
+/// All fields are private and no public constructor or `Deserialize` implementation exists,
+/// matching [`CheckedWitness`], so external callers cannot forge a proposal and submit it to
+/// [`crate::containment::evaluate_proposal_rows`]. Carries no execution authority or provider
+/// scan handle (`#89` / `F07` owns dispatch).
+///
+/// ```compile_fail,E0451
+/// use ken_compiler::containment::CoveragePlanProposal;
+/// use ken_compiler::evidence::{EvidenceSubject, PlanStrategy};
+///
+/// fn forge(subject: EvidenceSubject) -> CoveragePlanProposal {
+///     CoveragePlanProposal {
+///         selected_alternative_id: "alt-forged".to_owned(),
+///         strategy: PlanStrategy::PartitionedCoverage,
+///         footprint_digest: "0".repeat(64),
+///         manifest_digest: "0".repeat(64),
+///         decision_digest: "0".repeat(64),
+///         subject,
+///         requirement_plans: Vec::new(),
+///         selected_segment_ids: Vec::new(),
+///         accepted_witness_digests: Vec::new(),
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub struct CoveragePlanProposal {
-    /// Selected plan alternative ID from `footprint.alternatives`.
-    pub selected_alternative_id: String,
-    /// Strategy of the selected plan alternative.
-    pub strategy: PlanStrategy,
-    /// Lowercase 64-hex digest of the bound `ken.evidence-footprint/v1`.
-    pub footprint_digest: String,
-    /// Lowercase 64-hex digest of the bound `ken.coverage-manifest/v1`.
-    pub manifest_digest: String,
-    /// Lowercase 64-hex digest of the bound `ken.coverage-decision/v1`.
-    pub decision_digest: String,
-    /// Verified semantic subject bound by footprint, manifest, and witnesses.
-    pub subject: EvidenceSubject,
-    /// Ordered per-requirement disjoint partition plans.
-    pub requirement_plans: Vec<RequirementCoveragePlan>,
-    /// Canonical UTF-8 sorted unique segment IDs selected across all assigned cells.
-    pub selected_segment_ids: Vec<String>,
-    /// Canonical UTF-8 sorted unique witness digests accepted across all assigned cells.
-    pub accepted_witness_digests: Vec<String>,
+    selected_alternative_id: String,
+    strategy: PlanStrategy,
+    footprint_digest: String,
+    manifest_digest: String,
+    decision_digest: String,
+    subject: EvidenceSubject,
+    requirement_plans: Vec<RequirementCoveragePlan>,
+    selected_segment_ids: Vec<String>,
+    accepted_witness_digests: Vec<String>,
+}
+
+impl CoveragePlanProposal {
+    /// Returns the selected plan alternative ID from `footprint.alternatives`.
+    #[must_use]
+    pub fn selected_alternative_id(&self) -> &str {
+        &self.selected_alternative_id
+    }
+
+    /// Returns the strategy of the selected plan alternative.
+    #[must_use]
+    pub const fn strategy(&self) -> PlanStrategy {
+        self.strategy
+    }
+
+    /// Returns the lowercase 64-hex digest of the bound `ken.evidence-footprint/v1`.
+    #[must_use]
+    pub fn footprint_digest(&self) -> &str {
+        &self.footprint_digest
+    }
+
+    /// Returns the lowercase 64-hex digest of the bound `ken.coverage-manifest/v1`.
+    #[must_use]
+    pub fn manifest_digest(&self) -> &str {
+        &self.manifest_digest
+    }
+
+    /// Returns the lowercase 64-hex digest of the bound `ken.coverage-decision/v1`.
+    #[must_use]
+    pub fn decision_digest(&self) -> &str {
+        &self.decision_digest
+    }
+
+    /// Borrows the verified semantic subject bound by footprint, manifest, and witnesses.
+    #[must_use]
+    pub const fn subject(&self) -> &EvidenceSubject {
+        &self.subject
+    }
+
+    /// Returns the ordered per-requirement disjoint partition plans.
+    #[must_use]
+    pub fn requirement_plans(&self) -> &[RequirementCoveragePlan] {
+        &self.requirement_plans
+    }
+
+    /// Returns the canonical UTF-8 sorted unique segment IDs selected across all assigned cells.
+    #[must_use]
+    pub fn selected_segment_ids(&self) -> &[String] {
+        &self.selected_segment_ids
+    }
+
+    /// Returns the canonical UTF-8 sorted unique witness digests accepted across all assigned cells.
+    #[must_use]
+    pub fn accepted_witness_digests(&self) -> &[String] {
+        &self.accepted_witness_digests
+    }
 }
 
 /// Outcome of the F06 containment solver (`Established`, `RequiresEvidence`, or `Rejected`).
@@ -352,6 +489,24 @@ pub fn verify_and_solve_coverage(
     verifier: &dyn EvidenceVerifier,
     content_adapter: &dyn SegmentContentAdapter,
 ) -> Result<CoverageSolveOutcome, ContainmentError> {
+    validate_evidence_footprint(request.footprint, &request.config.evidence_limits)?;
+    validate_coverage_manifest(request.manifest, &request.config.evidence_limits)?;
+    validate_config_digests(request.config)?;
+
+    if let Some(rejection) = verify_trust_snapshot_binding(request) {
+        let footprint_digest = footprint_digest_hex(request.footprint)?;
+        let manifest_digest = manifest_digest_hex(request.manifest)?;
+        let ctx = SolveContext {
+            footprint: request.footprint,
+            footprint_digest: &footprint_digest,
+            manifest_digest: &manifest_digest,
+            catalog: request.catalog,
+            content_adapter,
+            config: request.config,
+        };
+        return ctx.build_rejected(vec![rejection], ProofBudgetUsage::default());
+    }
+
     let seg_map: BTreeMap<&str, &SegmentDescriptor> = request
         .manifest
         .segments
@@ -361,24 +516,19 @@ pub fn verify_and_solve_coverage(
 
     let mut verified_claims = Vec::with_capacity(request.manifest.coverage_claims.len());
     for claim in &request.manifest.coverage_claims {
-        if claim.establishment_kind == EstablishmentKind::Unestablished {
-            verified_claims.push(VerifiedSegmentClaim {
-                claim_id: claim.claim_id.clone(),
-                segment_id: claim.segment_id.clone(),
-                verification: WitnessVerificationOutcome::RequiresEvidence {
-                    reasons: vec![WitnessGapReason::UnestablishedManifestClaim {
-                        claim_id: claim.claim_id.clone(),
-                    }],
-                },
-            });
-            continue;
-        }
         let Some(input) = request.claim_inputs.get(&claim.claim_id) else {
+            let reason = if claim.establishment_kind == EstablishmentKind::Unestablished {
+                WitnessGapReason::UnestablishedManifestClaim {
+                    claim_id: claim.claim_id.clone(),
+                }
+            } else {
+                WitnessGapReason::MissingVerificationEvidence
+            };
             verified_claims.push(VerifiedSegmentClaim {
                 claim_id: claim.claim_id.clone(),
                 segment_id: claim.segment_id.clone(),
                 verification: WitnessVerificationOutcome::RequiresEvidence {
-                    reasons: vec![WitnessGapReason::MissingVerificationEvidence],
+                    reasons: vec![reason],
                 },
             });
             continue;
@@ -436,6 +586,29 @@ pub fn verify_and_solve_coverage(
         content_adapter,
         request.config,
     )
+}
+
+fn verify_trust_snapshot_binding(request: &VerifyAndSolveRequest<'_>) -> Option<CoverageRejection> {
+    match trust_snapshot_digest_hex(request.trust_snapshot) {
+        Ok(actual_digest) if actual_digest == request.config.trust_profile_digest => None,
+        Ok(actual_digest) => Some(CoverageRejection {
+            requirement_id: None,
+            kind: CoverageRejectionKind::SubjectBindingMismatch {
+                field: "trustProfileDigest",
+            },
+            detail: format!(
+                "trust snapshot digest {actual_digest} disagrees with config.trust_profile_digest {}",
+                request.config.trust_profile_digest
+            ),
+        }),
+        Err(err) => Some(CoverageRejection {
+            requirement_id: None,
+            kind: CoverageRejectionKind::SubjectBindingMismatch {
+                field: "trustProfileDigest",
+            },
+            detail: format!("invalid trust snapshot for trustProfileDigest: {err}"),
+        }),
+    }
 }
 
 /// Pure F06 containment solver discharging `footprint` against `manifest` and F05-verified claims.
@@ -514,7 +687,7 @@ pub fn solve_coverage(
     }
 
     let (admissible_segments, unestablished_claims, claim_rejections) =
-        collect_admissible_segments(subject, manifest, verified_claims);
+        collect_admissible_segments(subject, manifest, verified_claims, config);
     if !claim_rejections.is_empty() {
         return ctx.build_rejected(claim_rejections, usage);
     }
@@ -850,9 +1023,22 @@ fn discharge_requirement(
     let relevant_unestablished = collect_unestablished_gaps(req, unestablished_claims);
 
     if classified.compatible.is_empty() {
-        if let Some(rejection) = check_non_compatible_rejections(req, &classified, &req_parsed) {
+        if let Some(rejections) = check_partial_only_contradictions(
+            ctx,
+            subject,
+            req,
+            &req_parsed,
+            &classified.partial_projections,
+            usage,
+        ) {
             return RequirementDischarge::Rejected {
-                rejections: vec![rejection],
+                rejections,
+                fatal_contradiction: true,
+            };
+        }
+        if let Some(rejections) = check_non_compatible_rejections(req, &classified, &req_parsed) {
+            return RequirementDischarge::Rejected {
+                rejections,
                 fatal_contradiction: false,
             };
         }
@@ -867,14 +1053,20 @@ fn discharge_requirement(
         &req_parsed,
         &classified.compatible,
         &classified.partial_projections,
+        &classified.temporal_mismatches,
         relevant_unestablished,
         usage,
     )
 }
 
+struct PartialCandidate<'a> {
+    candidate: PreparedCandidate<'a>,
+    covered_req_fields: BTreeSet<String>,
+}
+
 struct ClassifiedCandidates<'a> {
     compatible: Vec<PreparedCandidate<'a>>,
-    partial_projections: Vec<(&'a SegmentDescriptor, BTreeSet<String>)>,
+    partial_projections: Vec<PartialCandidate<'a>>,
     temporal_mismatches: Vec<CoverageRejection>,
     fatal_rejections: Vec<CoverageRejection>,
     sufficient_stats_rejections: Vec<CoverageRejection>,
@@ -911,6 +1103,14 @@ fn classify_candidates_for_requirement<'a>(
             .as_bytes()
             .cmp(b.admissible.segment.segment_id.as_bytes())
     });
+    out.partial_projections.sort_by(|a, b| {
+        a.candidate
+            .admissible
+            .segment
+            .segment_id
+            .as_bytes()
+            .cmp(b.candidate.admissible.segment.segment_id.as_bytes())
+    });
     out
 }
 
@@ -941,7 +1141,8 @@ fn classify_single_candidate<'a>(
         return;
     }
 
-    let seg_parsed = match parse_candidate_domain(req, seg, rel_meta, field_types) {
+    let seg_field_types = merged_field_types(field_types, &seg.fields);
+    let seg_parsed = match parse_candidate_domain(req, seg, rel_meta, &seg_field_types) {
         Ok(p) => p,
         Err(rej) => {
             out.fatal_rejections.push(*rej);
@@ -967,13 +1168,17 @@ fn classify_single_candidate<'a>(
         return;
     }
 
-    match segment_intersects_requirement(req_parsed, &seg_parsed, rel_meta, field_types) {
+    match segment_intersects_requirement(req_parsed, &seg_parsed, rel_meta, &seg_field_types) {
         Ok(true) if all_fields_present => {
             if req.kind == CompletenessKind::SufficientStatistics
                 && seg.completeness_kind == CompletenessKind::SufficientStatistics
             {
-                match segment_subset_of_requirement(&seg_parsed, req_parsed, rel_meta, field_types)
-                {
+                match segment_subset_of_requirement(
+                    &seg_parsed,
+                    req_parsed,
+                    rel_meta,
+                    &seg_field_types,
+                ) {
                     Ok(true) => {}
                     Ok(false) => {
                         out.sufficient_stats_rejections.push(CoverageRejection {
@@ -1008,10 +1213,16 @@ fn classify_single_candidate<'a>(
                 parsed: seg_parsed,
             });
         }
-        Ok(true) if !covered_req_fields.is_empty() => {
-            out.partial_projections.push((seg, covered_req_fields));
+        Ok(true) => {
+            out.partial_projections.push(PartialCandidate {
+                candidate: PreparedCandidate {
+                    admissible: adm,
+                    parsed: seg_parsed,
+                },
+                covered_req_fields,
+            });
         }
-        Ok(_) => {}
+        Ok(false) => {}
         Err(err) => out.fatal_rejections.push(CoverageRejection {
             requirement_id: Some(req.id.clone()),
             kind: CoverageRejectionKind::MalformedSegmentDomain {
@@ -1063,6 +1274,86 @@ fn parse_candidate_domain(
     })
 }
 
+fn check_partial_only_contradictions(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    req: &EvidenceRequirement,
+    req_parsed: &ParsedDomain,
+    partial_projections: &[PartialCandidate<'_>],
+    usage: &mut ProofBudgetUsage,
+) -> Option<Vec<CoverageRejection>> {
+    if partial_projections.is_empty() {
+        return None;
+    }
+    if let [only] = partial_projections
+        && only.candidate.admissible.segment.completeness_kind
+            != CompletenessKind::EmptyCompleteRange
+    {
+        return None;
+    }
+
+    let cells =
+        match partition_for_requirement(ctx, req, req_parsed, &[], partial_projections, usage) {
+            Ok(cells) => cells,
+            Err(rej) => return Some(vec![*rej]),
+        };
+
+    let mut hard_rejections = Vec::new();
+    let mut ignored_unavailable_gap = None;
+    for cell in &cells {
+        if let Err(rej) =
+            charge_solver_step(usage, ctx.config.proof_budget.max_proof_steps, &req.id)
+        {
+            hard_rejections.push(*rej);
+            return Some(hard_rejections);
+        }
+        let mut covering = Vec::new();
+        for partial in partial_projections {
+            match segment_covers_cell(&partial.candidate.parsed, req_parsed, cell) {
+                Ok(true) => covering.push(&partial.candidate),
+                Ok(false) => {}
+                Err(err) => hard_rejections.push(CoverageRejection {
+                    requirement_id: Some(req.id.clone()),
+                    kind: CoverageRejectionKind::MalformedSegmentDomain {
+                        segment_id: partial.candidate.admissible.segment.segment_id.clone(),
+                    },
+                    detail: format!("cell coverage check failed: {err:?}"),
+                }),
+            }
+        }
+        if let [only] = covering.as_slice() {
+            if let Some(rej) =
+                verify_single_supplier_empty_consistency(ctx, subject, req, only.admissible, cell)
+            {
+                hard_rejections.push(rej);
+            }
+        } else if covering.len() >= 2 {
+            verify_overlapping_pairs(
+                ctx,
+                subject,
+                req,
+                &covering,
+                cell,
+                usage,
+                &mut hard_rejections,
+                &mut ignored_unavailable_gap,
+            );
+        }
+        if hard_rejections
+            .iter()
+            .any(|r| matches!(r.kind, CoverageRejectionKind::ProofBudgetExceeded { .. }))
+        {
+            return Some(hard_rejections);
+        }
+    }
+
+    if hard_rejections.is_empty() {
+        None
+    } else {
+        Some(hard_rejections)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal cell discharge stage combining immutable context, requirement, candidates, and budget usage"
@@ -1074,11 +1365,19 @@ fn discharge_partitioned_cells(
     obligation_id: &str,
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
-    partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
-    mut gaps: Vec<CoverageGap>,
+    partial_projections: &[PartialCandidate<'_>],
+    temporal_mismatches: &[CoverageRejection],
+    relevant_unestablished: Vec<CoverageGap>,
     usage: &mut ProofBudgetUsage,
 ) -> RequirementDischarge {
-    let cells = match partition_for_requirement(ctx, req, req_parsed, candidates, usage) {
+    let cells = match partition_for_requirement(
+        ctx,
+        req,
+        req_parsed,
+        candidates,
+        partial_projections,
+        usage,
+    ) {
         Ok(cells) => cells,
         Err(rej) => {
             return RequirementDischarge::Rejected {
@@ -1089,6 +1388,7 @@ fn discharge_partitioned_cells(
     };
 
     let mut assignments = Vec::with_capacity(cells.len());
+    let mut cell_gaps = Vec::new();
     let mut hard_rejections = Vec::new();
     let mut accepted_witnesses = BTreeSet::new();
 
@@ -1107,13 +1407,20 @@ fn discharge_partitioned_cells(
             req,
             req_parsed,
             candidates,
+            partial_projections,
             cell,
             usage,
             &mut assignments,
-            &mut gaps,
+            &mut cell_gaps,
             &mut hard_rejections,
             &mut accepted_witnesses,
         );
+        if hard_rejections
+            .iter()
+            .any(|r| matches!(r.kind, CoverageRejectionKind::ProofBudgetExceeded { .. }))
+        {
+            break;
+        }
     }
 
     finalize_requirement_discharge(
@@ -1121,8 +1428,10 @@ fn discharge_partitioned_cells(
         obligation_id,
         candidates,
         partial_projections,
+        temporal_mismatches,
         assignments,
-        gaps,
+        cell_gaps,
+        relevant_unestablished,
         hard_rejections,
         accepted_witnesses,
     )
@@ -1133,9 +1442,18 @@ fn partition_for_requirement(
     req: &EvidenceRequirement,
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
+    partial_projections: &[PartialCandidate<'_>],
     usage: &mut ProofBudgetUsage,
 ) -> Result<Vec<AtomicCell>, Box<CoverageRejection>> {
-    let seg_domains: Vec<ParsedDomain> = candidates.iter().map(|c| c.parsed.clone()).collect();
+    let seg_domains: Vec<ParsedDomain> = candidates
+        .iter()
+        .map(|c| c.parsed.clone())
+        .chain(
+            partial_projections
+                .iter()
+                .map(|p| p.candidate.parsed.clone()),
+        )
+        .collect();
     let part_budget = PartitionBudget {
         max_endpoints_per_axis: ctx.config.proof_budget.max_endpoints_per_axis,
         max_partition_cells: ctx.config.proof_budget.max_partition_cells,
@@ -1184,6 +1502,7 @@ fn evaluate_cell_suppliers(
     req: &EvidenceRequirement,
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
+    partial_projections: &[PartialCandidate<'_>],
     cell: &AtomicCell,
     usage: &mut ProofBudgetUsage,
     assignments: &mut Vec<CellAssignment>,
@@ -1206,77 +1525,158 @@ fn evaluate_cell_suppliers(
         }
     }
 
-    let Some(&primary) = suppliers.first() else {
-        gaps.push(build_uncovered_cell_gap(req, cell));
-        return;
-    };
-
-    if suppliers.len() == 1 {
-        if let Some(rej) =
-            verify_single_supplier_empty_consistency(ctx, subject, req, primary.admissible, cell)
-        {
-            hard_rejections.push(rej);
-            return;
+    let mut all_covering: Vec<&PreparedCandidate<'_>> = suppliers.clone();
+    for partial in partial_projections {
+        match segment_covers_cell(&partial.candidate.parsed, req_parsed, cell) {
+            Ok(true) => all_covering.push(&partial.candidate),
+            Ok(false) => {}
+            Err(err) => hard_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::MalformedSegmentDomain {
+                    segment_id: partial.candidate.admissible.segment.segment_id.clone(),
+                },
+                detail: format!("cell coverage check failed: {err:?}"),
+            }),
         }
-        record_cell_assignment(
-            primary.admissible,
-            &[],
-            cell,
-            assignments,
-            accepted_witnesses,
-        );
-        return;
     }
+    all_covering.sort_by(|a, b| {
+        a.admissible
+            .segment
+            .segment_id
+            .as_bytes()
+            .cmp(b.admissible.segment.segment_id.as_bytes())
+    });
 
     if req.kind == CompletenessKind::SufficientStatistics {
-        for &other in &suppliers[1..] {
-            hard_rejections.push(CoverageRejection {
-                requirement_id: Some(req.id.clone()),
-                kind: CoverageRejectionKind::OverlappingSufficientStatistics {
-                    left_segment_id: primary.admissible.segment.segment_id.clone(),
-                    right_segment_id: other.admissible.segment.segment_id.clone(),
-                    overlap_domain: cell.domain.clone(),
-                },
-                detail: format!(
-                    "sufficient-statistics cohorts {:?} and {:?} overlap on cell {}; overlapping aggregates cannot be combined",
-                    primary.admissible.segment.segment_id,
-                    other.admissible.segment.segment_id,
-                    cell.cell_index
-                ),
-            });
+        if let Some(&primary) = suppliers.first() {
+            if suppliers.len() >= 2 {
+                for &other in &suppliers[1..] {
+                    hard_rejections.push(CoverageRejection {
+                        requirement_id: Some(req.id.clone()),
+                        kind: CoverageRejectionKind::OverlappingSufficientStatistics {
+                            left_segment_id: primary.admissible.segment.segment_id.clone(),
+                            right_segment_id: other.admissible.segment.segment_id.clone(),
+                            overlap_domain: cell.domain.clone(),
+                        },
+                        detail: format!(
+                            "sufficient-statistics cohorts {:?} and {:?} overlap on cell {}; overlapping aggregates cannot be combined",
+                            primary.admissible.segment.segment_id,
+                            other.admissible.segment.segment_id,
+                            cell.cell_index
+                        ),
+                    });
+                }
+                return;
+            }
+            if let Some(rej) = verify_single_supplier_empty_consistency(
+                ctx,
+                subject,
+                req,
+                primary.admissible,
+                cell,
+            ) {
+                hard_rejections.push(rej);
+                return;
+            }
+            if hard_rejections.is_empty() {
+                record_cell_assignment(
+                    primary.admissible,
+                    &[],
+                    cell,
+                    assignments,
+                    accepted_witnesses,
+                );
+            }
+        } else {
+            gaps.push(build_uncovered_cell_gap(req, cell));
         }
         return;
     }
 
     let mut cell_unavailable_gap: Option<CoverageGap> = None;
-    for &other in &suppliers[1..] {
-        match verify_overlap_agreement(
+    if let [only] = all_covering.as_slice() {
+        if let Some(rej) =
+            verify_single_supplier_empty_consistency(ctx, subject, req, only.admissible, cell)
+        {
+            hard_rejections.push(rej);
+            return;
+        }
+    } else if all_covering.len() >= 2 {
+        verify_overlapping_pairs(
             ctx,
             subject,
             req,
-            primary.admissible,
-            other.admissible,
+            &all_covering,
             cell,
             usage,
-        ) {
-            OverlapCheck::Agrees => {}
-            OverlapCheck::Rejected(rej) => hard_rejections.push(*rej),
-            OverlapCheck::Unavailable(gap) => cell_unavailable_gap = Some(*gap),
-        }
+            hard_rejections,
+            &mut cell_unavailable_gap,
+        );
     }
+
+    let Some(&primary) = suppliers.first() else {
+        gaps.push(build_uncovered_cell_gap(req, cell));
+        return;
+    };
 
     if let Some(gap) = cell_unavailable_gap {
         gaps.push(gap);
         return;
     }
     if hard_rejections.is_empty() {
+        let redundant = suppliers.get(1..).unwrap_or_default();
         record_cell_assignment(
             primary.admissible,
-            &suppliers[1..],
+            redundant,
             cell,
             assignments,
             accepted_witnesses,
         );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pairwise overlap verifier accumulating rejections and availability gaps"
+)]
+fn verify_overlapping_pairs(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    req: &EvidenceRequirement,
+    covering: &[&PreparedCandidate<'_>],
+    cell: &AtomicCell,
+    usage: &mut ProofBudgetUsage,
+    hard_rejections: &mut Vec<CoverageRejection>,
+    cell_unavailable_gap: &mut Option<CoverageGap>,
+) {
+    for (i, &left) in covering.iter().enumerate() {
+        let rest = covering.get(i.saturating_add(1)..).unwrap_or_default();
+        for &right in rest {
+            match verify_overlap_agreement(
+                ctx,
+                subject,
+                req,
+                left.admissible,
+                right.admissible,
+                cell,
+                usage,
+            ) {
+                OverlapCheck::Agrees => {}
+                OverlapCheck::Rejected(rej) => {
+                    let budget_exceeded =
+                        matches!(rej.kind, CoverageRejectionKind::ProofBudgetExceeded { .. });
+                    hard_rejections.push(*rej);
+                    if budget_exceeded {
+                        return;
+                    }
+                }
+                OverlapCheck::Unavailable(gap) => {
+                    if cell_unavailable_gap.is_none() {
+                        *cell_unavailable_gap = Some(*gap);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1287,6 +1687,14 @@ fn build_uncovered_cell_gap(req: &EvidenceRequirement, cell: &AtomicCell) -> Cov
                 field_id: null_field.clone(),
             },
             format!("uncovered NULL branch on field `{null_field}`"),
+        )
+    } else if !cell.domain_is_exact {
+        (
+            CoverageGapKind::MissingRangeCoverage,
+            format!(
+                "no verified supplier covers cell {} of relation `{}` (uncovered_domain is a conservative superset; inspect uncovered_cell for exact open bounds)",
+                cell.cell_index, req.relation
+            ),
         )
     } else {
         (
@@ -1303,6 +1711,7 @@ fn build_uncovered_cell_gap(req: &EvidenceRequirement, cell: &AtomicCell) -> Cov
         layer: req.layer,
         kind,
         uncovered_domain: Some(cell.domain.clone()),
+        uncovered_cell: Some(cell.clone()),
         detail,
     }
 }
@@ -1322,6 +1731,7 @@ fn record_cell_assignment(
     assignments.push(CellAssignment {
         cell_index: cell.cell_index,
         cell_domain: cell.domain.clone(),
+        atomic_cell: cell.clone(),
         supplier_segment_id: primary.segment.segment_id.clone(),
         supplier_witness_digest: primary.witness.witness_digest().to_owned(),
         supplier_content_digest: primary.content_digest.clone(),
@@ -1338,9 +1748,11 @@ fn finalize_requirement_discharge(
     req: &EvidenceRequirement,
     obligation_id: &str,
     candidates: &[PreparedCandidate<'_>],
-    partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
+    partial_projections: &[PartialCandidate<'_>],
+    temporal_mismatches: &[CoverageRejection],
     assignments: Vec<CellAssignment>,
-    gaps: Vec<CoverageGap>,
+    cell_gaps: Vec<CoverageGap>,
+    relevant_unestablished: Vec<CoverageGap>,
     hard_rejections: Vec<CoverageRejection>,
     accepted_witnesses: BTreeSet<String>,
 ) -> RequirementDischarge {
@@ -1358,13 +1770,21 @@ fn finalize_requirement_discharge(
         };
     }
 
-    if !gaps.is_empty() {
+    if !cell_gaps.is_empty() {
+        if !temporal_mismatches.is_empty() {
+            return RequirementDischarge::Rejected {
+                rejections: temporal_mismatches.to_vec(),
+                fatal_contradiction: false,
+            };
+        }
         if let Some(stitch_rej) = detect_projection_stitching(req, partial_projections) {
             return RequirementDischarge::Rejected {
                 rejections: vec![stitch_rej],
                 fatal_contradiction: false,
             };
         }
+        let mut gaps = cell_gaps;
+        gaps.extend(relevant_unestablished);
         let reason_code = gaps
             .first()
             .map_or("MISSING_RANGE_COVERAGE", |g| g.kind.reason_code())
@@ -1501,8 +1921,8 @@ fn verify_overlap_agreement(
     }
     usage.overlap_checks_used = next_checks;
 
-    // Fast path: identical domain, schema, completeness kind, and local content digest.
-    if primary.segment.domain == other.segment.domain
+    // Fast path: identical canonical domain, schema, completeness kind, and local content digest.
+    if primary.witness.witness().domain == other.witness.witness().domain
         && primary.segment.fields == other.segment.fields
         && primary.content_digest == other.content_digest
         && primary.segment.completeness_kind == other.segment.completeness_kind
@@ -1653,6 +2073,7 @@ fn fetch_overlap_rows(
                     segment_ids: vec![cand.segment.segment_id.clone()],
                 },
                 uncovered_domain: Some(cell.domain.clone()),
+                uncovered_cell: Some(cell.clone()),
                 detail: format!(
                     "cannot verify content agreement for overlapping segment {:?}: {detail}",
                     cand.segment.segment_id
@@ -1757,6 +2178,7 @@ fn collect_admissible_segments<'a>(
     subject: &EvidenceSubject,
     manifest: &'a CoverageManifest,
     verified_claims: &'a [VerifiedSegmentClaim],
+    config: &CoverageSolverConfig,
 ) -> (
     Vec<AdmissibleSegment<'a>>,
     Vec<UnestablishedClaimInfo>,
@@ -1779,6 +2201,8 @@ fn collect_admissible_segments<'a>(
         };
         classify_manifest_claim(
             subject,
+            manifest,
+            config,
             claim,
             seg,
             verified_by_claim.get(claim.claim_id.as_str()).copied(),
@@ -1850,8 +2274,14 @@ fn index_verified_claims<'a>(
     verified_by_claim
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal claim classifier binding manifest, config, claim, segment, and accumulators"
+)]
 fn classify_manifest_claim<'a>(
     subject: &EvidenceSubject,
+    manifest: &CoverageManifest,
+    config: &CoverageSolverConfig,
     claim: &crate::evidence::CoverageClaim,
     seg: &'a SegmentDescriptor,
     verified: Option<&'a VerifiedSegmentClaim>,
@@ -1859,14 +2289,38 @@ fn classify_manifest_claim<'a>(
     unestablished: &mut Vec<UnestablishedClaimInfo>,
     rejections: &mut Vec<CoverageRejection>,
 ) {
+    if let Some(vc) = verified
+        && let WitnessVerificationOutcome::Rejected { reasons } = &vc.verification
+    {
+        rejections.push(CoverageRejection {
+            requirement_id: None,
+            kind: CoverageRejectionKind::RejectedWitness {
+                claim_id: claim.claim_id.clone(),
+                segment_id: seg.segment_id.clone(),
+                reasons: reasons.clone(),
+            },
+            detail: format!(
+                "manifest claim {:?} for segment {:?} was rejected by witness verifier",
+                claim.claim_id, seg.segment_id
+            ),
+        });
+        return;
+    }
     if claim.establishment_kind == EstablishmentKind::Unestablished {
+        let reasons = match verified {
+            Some(VerifiedSegmentClaim {
+                verification: WitnessVerificationOutcome::RequiresEvidence { reasons },
+                ..
+            }) if !reasons.is_empty() => reasons.clone(),
+            _ => vec![WitnessGapReason::UnestablishedManifestClaim {
+                claim_id: claim.claim_id.clone(),
+            }],
+        };
         unestablished.push(UnestablishedClaimInfo {
             claim_id: claim.claim_id.clone(),
             relation: seg.relation.clone(),
             layer: seg.layer,
-            reasons: vec![WitnessGapReason::UnestablishedManifestClaim {
-                claim_id: claim.claim_id.clone(),
-            }],
+            reasons,
         });
         return;
     }
@@ -1903,7 +2357,9 @@ fn classify_manifest_claim<'a>(
             });
         }
         WitnessVerificationOutcome::Established(checked) => {
-            match verify_checked_witness_segment_binding(subject, claim, seg, checked) {
+            match verify_checked_witness_segment_binding(
+                subject, manifest, config, claim, seg, checked,
+            ) {
                 Ok(content_digest) => {
                     let candidate = AdmissibleSegment {
                         segment: seg,
@@ -1929,6 +2385,8 @@ fn classify_manifest_claim<'a>(
 
 fn verify_checked_witness_segment_binding(
     subject: &EvidenceSubject,
+    manifest: &CoverageManifest,
+    config: &CoverageSolverConfig,
     claim: &crate::evidence::CoverageClaim,
     seg: &SegmentDescriptor,
     checked: &CheckedWitness,
@@ -1949,22 +2407,52 @@ fn verify_checked_witness_segment_binding(
         }
     };
 
+    let establishment_matches = match (claim.establishment_kind, checked.authority_kind()) {
+        (EstablishmentKind::Reconstructed, AuthorityKind::Reconstructed)
+        | (EstablishmentKind::Attested, AuthorityKind::Attested) => true,
+        (
+            EstablishmentKind::Reconstructed
+            | EstablishmentKind::Attested
+            | EstablishmentKind::Unestablished,
+            AuthorityKind::Reconstructed | AuthorityKind::Attested,
+        ) => false,
+    };
+
     let wit = checked.witness();
+    let mut sort_budget = SortWorkBudget::new(config.evidence_limits.max_sort_work);
+    let domain_matches = match (
+        canonicalize_domain(
+            &seg.domain,
+            "segment.domain",
+            &config.evidence_limits,
+            &mut sort_budget,
+        ),
+        canonicalize_domain(
+            &wit.domain,
+            "witness.domain",
+            &config.evidence_limits,
+            &mut sort_budget,
+        ),
+    ) {
+        (Ok(seg_dom), Ok(wit_dom)) => seg_dom == wit_dom,
+        (Err(_), _) | (_, Err(_)) => false,
+    };
+
     let binding_ok = checked.subject() == subject
         && claim.witness_digest.as_deref() == Some(checked.witness_digest())
+        && checked.trust_snapshot_digest() == config.trust_profile_digest
+        && checked.verifier_profile_id() == manifest.verifier_profile_id
+        && establishment_matches
         && wit.check_result == WitnessCheckResult::Verified
         && wit.layer == seg.layer
         && wit.relation == seg.relation
         && wit.claim_kind == seg.completeness_kind
-        && wit.domain == seg.domain
+        && domain_matches
         && checked
             .covered_content_digests()
             .iter()
             .any(|d| d == &content_digest)
-        && match (&seg.temporal_axis, checked.temporal_axis()) {
-            (Some(s_ax), Some(w_ax)) => s_ax == w_ax,
-            _ => true,
-        };
+        && seg.temporal_axis.as_ref() == checked.temporal_axis();
 
     if !binding_ok {
         return Err(Box::new(CoverageRejection {
@@ -1974,7 +2462,7 @@ fn verify_checked_witness_segment_binding(
                 segment_id: seg.segment_id.clone(),
             },
             detail: format!(
-                "checked witness {:?} disagreed with segment {:?} or footprint subject",
+                "checked witness {:?} disagreed with segment {:?}, manifest, trust profile, or footprint subject",
                 checked.witness_digest(),
                 seg.segment_id
             ),
@@ -2130,35 +2618,39 @@ fn check_non_compatible_rejections(
     req: &EvidenceRequirement,
     classified: &ClassifiedCandidates<'_>,
     _req_parsed: &ParsedDomain,
-) -> Option<CoverageRejection> {
-    if let Some(first_temporal) = classified.temporal_mismatches.first() {
-        return Some(first_temporal.clone());
+) -> Option<Vec<CoverageRejection>> {
+    if !classified.temporal_mismatches.is_empty() {
+        return Some(classified.temporal_mismatches.clone());
     }
-    detect_projection_stitching(req, &classified.partial_projections)
+    detect_projection_stitching(req, &classified.partial_projections).map(|rej| vec![rej])
 }
 
 fn detect_projection_stitching(
     req: &EvidenceRequirement,
-    partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
+    partial_projections: &[PartialCandidate<'_>],
 ) -> Option<CoverageRejection> {
-    if partial_projections.is_empty() {
+    let contributing: Vec<&PartialCandidate<'_>> = partial_projections
+        .iter()
+        .filter(|p| !p.covered_req_fields.is_empty())
+        .collect();
+    if contributing.is_empty() {
         return None;
     }
     let req_field_set: BTreeSet<String> = req.fields.iter().map(|f| f.field_id.clone()).collect();
     let mut union_fields = BTreeSet::new();
     let mut seg_ids = BTreeSet::new();
-    for (seg, fields) in partial_projections {
-        union_fields.extend(fields.iter().cloned());
-        seg_ids.insert(seg.segment_id.clone());
+    for partial in &contributing {
+        union_fields.extend(partial.covered_req_fields.iter().cloned());
+        seg_ids.insert(partial.candidate.admissible.segment.segment_id.clone());
     }
     // Reject whenever multiple partial-projection segments would need stitching to cover req.fields.
-    if partial_projections.len() >= 2 && req_field_set.is_subset(&union_fields) {
+    if contributing.len() >= 2 && req_field_set.is_subset(&union_fields) {
         let missing_fields: Vec<String> = req_field_set
             .iter()
             .filter(|f| {
-                partial_projections
+                contributing
                     .iter()
-                    .any(|(_, seg_fields)| !seg_fields.contains(*f))
+                    .any(|p| !p.covered_req_fields.contains(*f))
             })
             .cloned()
             .collect();
@@ -2193,6 +2685,7 @@ fn collect_unestablished_gaps(
                 reasons: u.reasons.clone(),
             },
             uncovered_domain: None,
+            uncovered_cell: None,
             detail: format!(
                 "manifest claim {:?} on `{}` ({:?}) did not establish verified coverage",
                 u.claim_id, req.relation, req.layer
@@ -2249,6 +2742,7 @@ fn build_no_candidates_gap(
         layer: req.layer,
         kind,
         uncovered_domain: Some(req.domain.clone()),
+        uncovered_cell: None,
         detail,
     });
 

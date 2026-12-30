@@ -1,0 +1,48 @@
+{
+  "cutDigest": "cut-abc",
+  "catalogDigest": "cat-def",
+  "queryIrDigest": "ir-123",
+  "numericProfile": "bunny.exact/v1",
+  "executionProfile": "ken.exec/v1",
+  "expectedResultDigest": "res-456",
+  "lineageDigest": "lin-789",
+  "files": {
+    "catalog.json": "{\"format\":\"wesley-data-catalog/v2\"}",
+    "cut/events.jsonl": "{\"id\":1}\n",
+    "query.ir.json": "{\"version\":\"data-query-ir/v1\"}"
+  },
+  "externalRefs": [],
+  "expectedManifestDigest": "130ef64a2708e9403b9c088fba3a3c7891f3c078490cee3595f2b3a27821182b",
+  "expectedManifest": {
+    "catalogDigest": "cat-def",
+    "cutDigest": "cut-abc",
+    "entries": [
+      {
+        "external": false,
+        "path": "catalog.json",
+        "sha256": "ff3812ded0d98bfa2ced3bf58f153ada111b85ba3140902e87521b794a4bb2b4",
+        "sizeBytes": 35
+      },
+      {
+        "external": false,
+        "path": "cut/events.jsonl",
+        "sha256": "51bc513113548e062ada62b03efea153cae2abdf46b051c551c3e62a4dfb88cf",
+        "sizeBytes": 9
+      },
+      {
+        "external": false,
+        "path": "query.ir.json",
+        "sha256": "55f385ba7efeee9f8f7882b159b24ea0c2a0c6363657a40ec80c3e48d7395cfe",
+        "sizeBytes": 30
+      }
+    ],
+    "executionProfile": "ken.exec/v1",
+    "expectedResultDigest": "res-456",
+    "lineageDigest": "lin-789",
+    "numericProfile": "bunny.exact/v1",
+    "offlineComplete": true,
+    "queryIrDigest": "ir-123",
+    "version": "ken.investigation-bundle/v1",
+    "manifestDigest": "130ef64a2708e9403b9c088fba3a3c7891f3c078490cee3595f2b3a27821182b"
+  }
+}

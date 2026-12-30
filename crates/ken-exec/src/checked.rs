@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_canon::domain_digest_hex;
-use ken_compiler::evidence::{ObservationKind, PlanStrategy};
+use ken_compiler::evidence::{ObservationKind, OperationKind, PlanStrategy};
 use ken_compiler::trust::{PinnedCatalogPair, UtcTimestamp, WindowStatus};
 use ken_compiler::{
     AccessDenialKind, AudienceGrant, CheckedAuthorization, CheckedExecutionContext,
@@ -323,13 +323,16 @@ pub fn execute_checked(
     Ok(CheckedExecutionResult { rows, receipt })
 }
 
-/// Independently verifies a [`CheckedExecutionReceipt`] against `rows`, checking both the
-/// embedded [`DerivationReceipt`] and the canonical `ken.checked-execution-receipt/v1` digest.
+/// Independently verifies a [`CheckedExecutionReceipt`] against `rows`, checking the
+/// version, embedded [`DerivationReceipt`], structural invariants (exact v1 scan count,
+/// non-empty bindings, valid lowercase 64-hex SHA-256 digests), and the canonical
+/// `ken.checked-execution-receipt/v1` digest.
 ///
 /// # Errors
 ///
 /// Returns [`CheckedExecError::Exec`] with [`ExecError::ReceiptMismatch`] if the version,
-/// embedded derivation receipt, scan count, or checked receipt digest fails verification.
+/// embedded derivation receipt, structural invariants, or checked receipt digest fails
+/// verification.
 pub fn verify_checked_execution_receipt(
     receipt: &CheckedExecutionReceipt,
     rows: &[Row],
@@ -343,16 +346,82 @@ pub fn verify_checked_execution_receipt(
         }));
     }
     verify_derivation_receipt(&receipt.derivation_receipt, rows)?;
-    if receipt.provider_scan_count == 0 {
-        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
-            reason: "checked execution receipt must record at least one verified provider scan"
-                .to_owned(),
-        }));
-    }
+    validate_checked_receipt_structure(receipt)?;
     let expected_digest = compute_checked_receipt_digest(receipt)?;
     if receipt.checked_receipt_digest != expected_digest {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
             reason: "checked receipt digest does not match semantic bindings".to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+fn validate_checked_receipt_structure(
+    receipt: &CheckedExecutionReceipt,
+) -> Result<(), CheckedExecError> {
+    if receipt.provider_scan_count != 1 {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "checked execution receipt must record exactly 1 verified provider scan for v1 plans, found {}",
+                receipt.provider_scan_count
+            ),
+        }));
+    }
+    if receipt.accepted_witness_digests.is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt acceptedWitnessDigests must not be empty".to_owned(),
+        }));
+    }
+    if receipt.selected_segment_ids.is_empty()
+        || receipt
+            .selected_segment_ids
+            .iter()
+            .any(|id| id.trim().is_empty())
+    {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt selectedSegmentIds must be non-empty".to_owned(),
+        }));
+    }
+    if receipt.requested_observations.is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt requestedObservations must not be empty".to_owned(),
+        }));
+    }
+    if receipt.selected_alternative_id.trim().is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt selectedAlternativeId must not be empty".to_owned(),
+        }));
+    }
+    if receipt.audience.trim().is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt audience must not be empty".to_owned(),
+        }));
+    }
+
+    validate_sha256_hex(&receipt.context_binding_digest, "contextBindingDigest")?;
+    validate_sha256_hex(&receipt.footprint_digest, "footprintDigest")?;
+    validate_sha256_hex(&receipt.manifest_digest, "manifestDigest")?;
+    validate_sha256_hex(&receipt.decision_digest, "decisionDigest")?;
+    validate_sha256_hex(&receipt.trust_snapshot_digest, "trustSnapshotDigest")?;
+    validate_sha256_hex(&receipt.admission_policy_digest, "admissionPolicyDigest")?;
+    validate_sha256_hex(&receipt.scope_digest, "scopeDigest")?;
+    for (idx, digest) in receipt.accepted_witness_digests.iter().enumerate() {
+        validate_sha256_hex(digest, &format!("acceptedWitnessDigests[{idx}]"))?;
+    }
+
+    Ok(())
+}
+
+fn validate_sha256_hex(value: &str, field: &str) -> Result<(), CheckedExecError> {
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "checked execution receipt field {field} must be a lowercase 64-hex SHA-256 digest"
+            ),
         }));
     }
     Ok(())
@@ -370,6 +439,14 @@ pub(crate) fn revalidate_common_before_scan(
 ) -> Result<(), CheckedExecError> {
     if exec_ctx.is_cancelled() {
         return Err(CheckedExecError::Cancelled);
+    }
+
+    if checked.operation() != OperationKind::Query {
+        return Err(CheckedExecError::ContractMismatch {
+            field: "operation",
+            expected: format!("{:?}", OperationKind::Query),
+            observed: format!("{:?}", checked.operation()),
+        });
     }
 
     revalidate_authorization_and_scopes(checked, contracts, exec_ctx)?;
@@ -402,6 +479,17 @@ fn revalidate_authorization_and_scopes(
             reason: AccessDenialKind::ScopeBindingMismatch,
             detail: "dispatch audience or population scope disagreed with admitted context"
                 .to_owned(),
+        });
+    }
+
+    if auth.disclosure_policy != checked.disclosure_policy() {
+        return Err(CheckedExecError::AccessDenied {
+            reason: AccessDenialKind::ScopeBindingMismatch,
+            detail: format!(
+                "dispatch disclosurePolicy {:?} disagreed with admitted {:?}",
+                auth.disclosure_policy,
+                checked.disclosure_policy()
+            ),
         });
     }
 

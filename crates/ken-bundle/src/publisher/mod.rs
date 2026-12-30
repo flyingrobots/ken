@@ -69,6 +69,7 @@ pub mod history;
 pub mod inventory;
 mod linkage;
 pub mod policy;
+pub mod projection;
 pub mod residual_classes;
 pub mod unit_resolution;
 
@@ -104,6 +105,19 @@ pub use policy::{
     GrantEffect, IntervalStatus, PolicyError, RELEASE_POLICY_DOMAIN, RELEASE_POLICY_VERSION,
     RELEASE_SUBJECT_DOMAIN, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
     RestrictedAggregateRules, parse_release_policy_bytes, parse_release_policy_json,
+};
+pub use projection::{
+    ApprovedColumnSpec, AuthorizedPublicParentRef, ByteInventorySurface,
+    CANONICAL_PROJECTION_INVOCATION_ID, CANONICAL_PROJECTION_PHYSICAL_PLAN_ID, CheckedCellAnchor,
+    IndependentReplayReport, IndependentSummaryAssessment, PRIVATE_DERIVATION_MAPPING_DOMAIN,
+    PRIVATE_DERIVATION_MAPPING_VERSION, PROJECTED_CATALOG_DOMAIN, PROJECTED_CELL_DOMAIN,
+    PROJECTED_CLAIM_DOMAIN, PROJECTED_CLAIM_VERSION, PROJECTED_CUT_DOMAIN, PROJECTED_CUT_VERSION,
+    PROJECTION_BYTE_INVENTORY_DOMAIN, PUBLIC_CELL_REF_PREFIX, ParentLinkDisposition,
+    PrivateBranchMapping, PrivateBranchProvenance, PrivateCellMapping, PrivateDerivationMapping,
+    ProjectedAggregateCut, ProjectedCell, ProjectedClaim, ProjectedPublicationKind, ProjectedRow,
+    ProjectedScalar, ProjectionByteInventory, ProjectionError, ProjectionOutcome, ProjectionReason,
+    ProjectionRequest, ProjectionSpec, PublicColumnRole, PublicColumnSchema, PublicationTarget,
+    StagedProjection, build_projected_claim, replay_projected_claim, replay_projected_claim_bytes,
 };
 pub use residual_classes::{
     KnownUnitDisclosure, ModeledCell, ModeledCellRole, RESIDUAL_PARTITION_DOMAIN,

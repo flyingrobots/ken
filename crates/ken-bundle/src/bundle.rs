@@ -4,11 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path};
 
-use ken_canon::{CanonError, domain_digest_hex};
+use ken_canon::{CanonError, decode_strict_json, domain_digest_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::v2::{
+    BUNDLE_V2_FORMAT_VERSION, BundleLimitsV2, BundleManifestV2, BundleV2Error, PortableBundleV2,
+    load_and_verify_v2_from_dir, parse_manifest_v2_bytes, verify_bundle_v2,
+};
 
 /// Wire version tag for portable investigation bundles.
 pub const BUNDLE_FORMAT_VERSION: &str = "ken.investigation-bundle/v1";
@@ -520,4 +525,131 @@ fn compute_manifest_digest(
         "version": BUNDLE_FORMAT_VERSION,
     });
     Ok(domain_digest_hex(BUNDLE_MANIFEST_DOMAIN, &payload)?)
+}
+
+/// Supported portable investigation bundle format versions for explicit dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BundleVersion {
+    /// Legacy v1 transport bundle (`ken.investigation-bundle/v1`).
+    V1,
+    /// Role-bound v2 investigation bundle (`ken.investigation-bundle/v2`).
+    V2,
+}
+
+/// Version-dispatched manifest preserving v1 transport compatibility while making v2 opt-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionedManifest {
+    /// Legacy v1 manifest (`ken.investigation-bundle/v1`).
+    V1(Box<BundleManifest>),
+    /// Role-bound v2 manifest (`ken.investigation-bundle/v2`).
+    V2(Box<BundleManifestV2>),
+}
+
+/// Version-dispatched portable investigation bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionedBundle {
+    /// Legacy v1 transport bundle.
+    V1(Box<PortableBundle>),
+    /// Role-bound v2 investigation bundle.
+    V2(Box<PortableBundleV2>),
+}
+
+/// Inspects the `"version"` field of raw manifest JSON bytes under `max_manifest_bytes`
+/// without dispatching into v1 or v2 parsing yet.
+///
+/// # Errors
+///
+/// Returns [`BundleV2Error`] if the payload exceeds `max_manifest_bytes`, fails strict
+/// JSON decoding, omits `"version"`, or declares an unsupported version string.
+pub fn inspect_manifest_version(
+    manifest_json: &[u8],
+    max_manifest_bytes: usize,
+) -> Result<BundleVersion, BundleV2Error> {
+    if manifest_json.len() > max_manifest_bytes {
+        return Err(BundleV2Error::LimitExceeded {
+            kind: "manifest_bytes",
+            limit: max_manifest_bytes,
+            actual: manifest_json.len(),
+        });
+    }
+    let value = decode_strict_json(manifest_json)?;
+    let Some(version) = value.get("version").and_then(serde_json::Value::as_str) else {
+        return Err(BundleV2Error::ManifestParse(
+            "manifest object must contain string field \"version\"".to_owned(),
+        ));
+    };
+    match version {
+        BUNDLE_FORMAT_VERSION => Ok(BundleVersion::V1),
+        BUNDLE_V2_FORMAT_VERSION => Ok(BundleVersion::V2),
+        other => Err(BundleV2Error::UnsupportedVersion {
+            found: other.to_owned(),
+        }),
+    }
+}
+
+/// Parses raw manifest JSON bytes into a [`VersionedManifest`] by dispatching on `"version"`.
+///
+/// Preserves v1 manifest parsing while routing v2 through strict role-bound validation.
+///
+/// # Errors
+///
+/// Returns [`BundleV2Error`] on size limit violation, unsupported version, or schema failure.
+pub fn parse_versioned_manifest(
+    manifest_json: &[u8],
+    limits: BundleLimitsV2,
+) -> Result<VersionedManifest, BundleV2Error> {
+    match inspect_manifest_version(manifest_json, limits.max_manifest_bytes)? {
+        BundleVersion::V1 => {
+            let value = decode_strict_json(manifest_json)?;
+            let manifest: BundleManifest = serde_json::from_value(value)
+                .map_err(|e| BundleV2Error::ManifestParse(e.to_string()))?;
+            Ok(VersionedManifest::V1(Box::new(manifest)))
+        }
+        BundleVersion::V2 => Ok(VersionedManifest::V2(Box::new(parse_manifest_v2_bytes(
+            manifest_json,
+            limits,
+        )?))),
+    }
+}
+
+/// Verifies a [`VersionedBundle`] using the exact verifier for its format version.
+///
+/// # Errors
+///
+/// Returns [`BundleV2Error`] on any v1 or v2 verification failure.
+pub fn verify_versioned_bundle(
+    bundle: &VersionedBundle,
+    v1_limits: BundleLimits,
+    v2_limits: BundleLimitsV2,
+) -> Result<(), BundleV2Error> {
+    match bundle {
+        VersionedBundle::V1(b) => Ok(verify_bundle(b, v1_limits)?),
+        VersionedBundle::V2(b) => {
+            let _ = verify_bundle_v2(b, v2_limits)?;
+            Ok(())
+        }
+    }
+}
+
+/// Loads and verifies a relocated bundle directory by dispatching on `manifest_json`'s
+/// `"version"` field (`v1` preserves existing transport loading; `v2` enforces role-bound
+/// checks and symlink/undeclared-file rejection).
+///
+/// # Errors
+///
+/// Returns [`BundleV2Error`] on dispatch, manifest parsing, loading, or verification failure.
+pub fn load_and_verify_versioned_from_dir(
+    src_dir: &Path,
+    manifest_json: &[u8],
+    v1_limits: BundleLimits,
+    v2_limits: BundleLimitsV2,
+) -> Result<VersionedBundle, BundleV2Error> {
+    match parse_versioned_manifest(manifest_json, v2_limits)? {
+        VersionedManifest::V1(manifest) => Ok(VersionedBundle::V1(Box::new(
+            load_and_verify_from_dir(src_dir, &manifest, v1_limits)?,
+        ))),
+        VersionedManifest::V2(manifest) => Ok(VersionedBundle::V2(Box::new(
+            load_and_verify_v2_from_dir(src_dir, &manifest, v2_limits)?,
+        ))),
+    }
 }

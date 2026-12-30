@@ -54,6 +54,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod additive;
+pub mod coverage_adapter;
 pub mod cross_policy;
 pub mod diff;
 pub mod nonlinear;
@@ -61,6 +62,10 @@ pub mod nonlinear;
 pub use additive::{
     AdditiveDeltaReport, Contribution, ContributionKind, ContributionReason, GroupReconciliation,
     reconcile_additive_count, reconcile_additive_sum,
+};
+pub use coverage_adapter::{
+    CheckedDeltaError, CheckedDeltaReport, DeltaCoverageRequest, admit_explain_delta,
+    build_delta_operation_variant, explain_checked_silver_delta,
 };
 pub use cross_policy::{
     AttributionCategory, CROSS_POLICY_DELTA_DOMAIN, CROSS_POLICY_DELTA_VERSION, ContractDifference,

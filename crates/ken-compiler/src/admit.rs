@@ -28,9 +28,9 @@ use crate::containment::{
 };
 use crate::domain::DomainBudget;
 use crate::evidence::{
-    CompletenessKind, ContentRef, CoverageDecision, CoverageDecisionStatus, CoverageManifest,
-    EvidenceSubject, ObservationKind, OperationKind, PlanStrategy, PopulationDomain,
-    witness_digest_hex,
+    AuthorityKind, CompletenessKind, ContentRef, CoverageClaim, CoverageDecision,
+    CoverageDecisionStatus, CoverageManifest, EstablishmentKind, EvidenceSubject, ObservationKind,
+    OperationKind, PlanStrategy, PopulationDomain, SegmentDescriptor, witness_digest_hex,
 };
 use crate::footprint::{FootprintLimits, FootprintRequest};
 use crate::ir::{
@@ -806,19 +806,19 @@ impl CheckedExecutionContext {
     /// Selected plan alternative ID from the established footprint.
     #[must_use]
     pub fn selected_alternative_id(&self) -> &str {
-        &self.proposal.selected_alternative_id
+        self.proposal.selected_alternative_id()
     }
 
     /// Canonical UTF-8 sorted segment IDs selected to cover the plan.
     #[must_use]
     pub fn selected_segment_ids(&self) -> &[String] {
-        &self.proposal.selected_segment_ids
+        self.proposal.selected_segment_ids()
     }
 
     /// Canonical UTF-8 sorted accepted witness digests discharging the plan.
     #[must_use]
     pub fn accepted_witness_digests(&self) -> &[String] {
-        &self.proposal.accepted_witness_digests
+        self.proposal.accepted_witness_digests()
     }
 
     /// Lowercase 64-hex digest of the pinned `ken.trust-snapshot/v1` used at admission.
@@ -862,7 +862,7 @@ impl CheckedExecutionContext {
     /// `SufficientStatistics`, or `SourceReplay`).
     #[must_use]
     pub const fn selected_strategy(&self) -> PlanStrategy {
-        self.proposal.strategy
+        self.proposal.strategy()
     }
 
     /// Approved values-only exact sufficient-statistics rewrite plan iff
@@ -1153,6 +1153,7 @@ pub fn admit_checked_query_with_claims_and_rewrite(
     };
 
     if let Err(outcome) = verify_prechecked_claims_bindings(
+        request.manifest,
         request.verified_claims,
         &pre.validated_snapshot,
         request.catalog_pair,
@@ -1271,7 +1272,6 @@ fn run_checked_prechecks(
     let (query_ir_digest, scanned_relation) = check_ir_and_typecheck(inputs, policy)?;
     let (validated_snapshot, trust_snapshot_digest, snapshot_window) =
         check_contract_and_trust_bindings(inputs, policy)?;
-    let obligations = check_disjointness_obligations(inputs, policy)?;
 
     let mut fp_request = FootprintRequest::query(
         inputs.subject,
@@ -1312,6 +1312,7 @@ fn run_checked_prechecks(
         SufficientStatsRewriteOutcome::Refused(_) => None,
     };
 
+    let obligations = check_disjointness_obligations(inputs, policy)?;
     Ok(PrecheckArtifacts {
         query_ir_digest,
         scanned_relation,
@@ -1604,6 +1605,7 @@ fn check_disjointness_obligations(
 }
 
 fn verify_prechecked_claims_bindings(
+    manifest: &CoverageManifest,
     verified_claims: &[VerifiedSegmentClaim],
     snapshot: &TrustSnapshot,
     catalog_pair: &PinnedCatalogPair,
@@ -1611,6 +1613,17 @@ fn verify_prechecked_claims_bindings(
     trust_snapshot_digest: &str,
     policy: DiagnosticDisclosurePolicy,
 ) -> Result<(), Box<CheckedAdmissionOutcome>> {
+    let claim_map: BTreeMap<&str, &CoverageClaim> = manifest
+        .coverage_claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c))
+        .collect();
+    let segment_map: BTreeMap<&str, &SegmentDescriptor> = manifest
+        .segments
+        .iter()
+        .map(|s| (s.segment_id.as_str(), s))
+        .collect();
+
     for claim in verified_claims {
         if let Some(checked) = claim.verification.as_established() {
             if snapshot.is_issuer_revoked(checked.issuer_id()) {
@@ -1662,8 +1675,98 @@ fn verify_prechecked_claims_bindings(
                     policy,
                 )));
             }
+            verify_checked_claim_manifest_binding(
+                manifest,
+                &claim_map,
+                &segment_map,
+                claim,
+                checked,
+                policy,
+            )?;
         }
     }
+    Ok(())
+}
+
+fn verify_checked_claim_manifest_binding(
+    manifest: &CoverageManifest,
+    claim_map: &BTreeMap<&str, &CoverageClaim>,
+    segment_map: &BTreeMap<&str, &SegmentDescriptor>,
+    claim: &VerifiedSegmentClaim,
+    checked: &crate::trust::CheckedWitness,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<(), Box<CheckedAdmissionOutcome>> {
+    if manifest.verifier_profile_id != checked.verifier_profile_id() {
+        return Err(Box::new(rejected_outcome(
+            CheckedRefusalReason::ContractBindingMismatch {
+                field: "verifierProfileId",
+                detail: format!(
+                    "verified claim {:?} verifierProfileId {:?} disagreed with manifest {:?}",
+                    claim.claim_id,
+                    checked.verifier_profile_id(),
+                    manifest.verifier_profile_id
+                ),
+            },
+            policy,
+        )));
+    }
+
+    let manifest_claim = claim_map.get(claim.claim_id.as_str()).copied();
+    if let Some(mc) = manifest_claim {
+        let kind_matches = matches!(
+            (mc.establishment_kind, checked.authority_kind()),
+            (
+                EstablishmentKind::Reconstructed,
+                AuthorityKind::Reconstructed
+            ) | (EstablishmentKind::Attested, AuthorityKind::Attested)
+        );
+        if !kind_matches {
+            return Err(Box::new(rejected_outcome(
+                CheckedRefusalReason::ContractBindingMismatch {
+                    field: "establishmentKind",
+                    detail: format!(
+                        "verified claim {:?} authorityKind {:?} disagreed with manifest establishmentKind {:?}",
+                        claim.claim_id,
+                        checked.authority_kind(),
+                        mc.establishment_kind
+                    ),
+                },
+                policy,
+            )));
+        }
+    }
+
+    let target_segment_id =
+        manifest_claim.map_or(claim.segment_id.as_str(), |mc| mc.segment_id.as_str());
+    if let Some(segment) = segment_map.get(target_segment_id).copied() {
+        if segment.temporal_axis.as_ref() != checked.temporal_axis() {
+            return Err(Box::new(rejected_outcome(
+                CheckedRefusalReason::ContractBindingMismatch {
+                    field: "temporalAxis",
+                    detail: format!(
+                        "verified claim {:?} temporalAxis disagreed with manifest segment {:?}",
+                        claim.claim_id, segment.segment_id
+                    ),
+                },
+                policy,
+            )));
+        }
+        if segment.temporal_axis.as_ref().map(|a| a.temporal_role)
+            != checked.witness().domain.temporal_role
+        {
+            return Err(Box::new(rejected_outcome(
+                CheckedRefusalReason::ContractBindingMismatch {
+                    field: "temporalRole",
+                    detail: format!(
+                        "verified claim {:?} domain temporalRole disagreed with manifest segment {:?}",
+                        claim.claim_id, segment.segment_id
+                    ),
+                },
+                policy,
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -1865,7 +1968,7 @@ fn build_admitted_context(
     let validity_window = match compute_effective_validity_window(
         &pre.validated_snapshot,
         pre.snapshot_window,
-        &proposal.accepted_witness_digests,
+        proposal.accepted_witness_digests(),
         witness_index,
         evaluation_time,
     ) {
@@ -1883,7 +1986,7 @@ fn build_admitted_context(
         &pre.query_ir_digest,
         pre.footprint.operation,
         &requested_observations,
-        &proposal.subject,
+        proposal.subject(),
         catalog_pair,
         authorization,
         &pre.scanned_relation,
@@ -1908,8 +2011,8 @@ fn build_admitted_context(
         }
     };
 
-    let manifest_digest = proposal.manifest_digest.clone();
-    let subject = proposal.subject.clone();
+    let manifest_digest = proposal.manifest_digest().to_owned();
+    let subject = proposal.subject().clone();
 
     CheckedAdmissionOutcome::Admitted(Box::new(CheckedExecutionContext {
         binding_digest,
@@ -1961,8 +2064,8 @@ fn resolve_admitted_plan_bindings(
 > {
     if decision.status != CoverageDecisionStatus::Established
         || decision.footprint_digest != pre.footprint_digest
-        || proposal.decision_digest != decision_digest
-        || proposal.accepted_witness_digests.is_empty()
+        || proposal.decision_digest() != decision_digest
+        || proposal.accepted_witness_digests().is_empty()
     {
         return Err(Box::new(rejected_outcome(
             CheckedRefusalReason::ContractBindingMismatch {
@@ -1985,7 +2088,7 @@ fn resolve_admitted_plan_bindings(
         )));
     }
 
-    let sufficient_stats_plan = if proposal.strategy == PlanStrategy::SufficientStatistics {
+    let sufficient_stats_plan = if proposal.strategy() == PlanStrategy::SufficientStatistics {
         let Some(plan) = pre.candidate_sufficient_stats_plan.clone() else {
             return Err(Box::new(rejected_outcome(
                 CheckedRefusalReason::ContractBindingMismatch {
@@ -2003,7 +2106,7 @@ fn resolve_admitted_plan_bindings(
     };
 
     let selected_segment_bindings =
-        collect_selected_segment_bindings(&proposal.selected_segment_ids, manifest).map_err(
+        collect_selected_segment_bindings(proposal.selected_segment_ids(), manifest).map_err(
             |detail| {
                 Box::new(rejected_outcome(
                     CheckedRefusalReason::ContractBindingMismatch {
@@ -2082,16 +2185,17 @@ fn compute_checked_context_digest(
         .collect();
     permitted_observations.sort_unstable();
     let mut payload = json!({
-        "acceptedWitnessDigests": proposal.accepted_witness_digests,
+        "acceptedWitnessDigests": proposal.accepted_witness_digests(),
         "admissionPolicyDigest": admission_policy_digest,
         "admittedAt": admitted_at.to_canonical_string(),
         "audience": authorization.audience,
         "authorizedRelations": authorized_relations,
         "baseCatalogDigest": catalog_pair.base_catalog_digest(),
-        "decisionDigest": proposal.decision_digest,
+        "decisionDigest": proposal.decision_digest(),
+        "disclosurePolicy": authorization.disclosure_policy,
         "evidenceCatalogDigest": catalog_pair.evidence_catalog_digest(),
-        "footprintDigest": proposal.footprint_digest,
-        "manifestDigest": proposal.manifest_digest,
+        "footprintDigest": proposal.footprint_digest(),
+        "manifestDigest": proposal.manifest_digest(),
         "operation": operation,
         "permittedObservations": permitted_observations,
         "populationScope": authorization.population_scope,
@@ -2102,8 +2206,8 @@ fn compute_checked_context_digest(
             "name": scanned_relation.name,
             "schemaDigest": scanned_relation.schema_digest,
         },
-        "selectedAlternativeId": proposal.selected_alternative_id,
-        "selectedSegmentIds": proposal.selected_segment_ids,
+        "selectedAlternativeId": proposal.selected_alternative_id(),
+        "selectedSegmentIds": proposal.selected_segment_ids(),
         "subject": subject,
         "trustSnapshotDigest": trust_snapshot_digest,
         "validFrom": validity_window.valid_from().to_canonical_string(),

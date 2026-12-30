@@ -42,7 +42,9 @@ pub mod evidence;
 pub mod footprint;
 pub mod ir;
 pub mod ir_v2;
+pub mod join_coverage;
 pub mod join_typecheck;
+pub mod operations;
 pub mod sql;
 pub mod sufficient_stats;
 pub mod trust;
@@ -97,12 +99,45 @@ pub use ir_v2::{
     decode_versioned_query_ir_json_with_limits, query_ir_v2_digest_hex,
     query_ir_v2_digest_hex_with_limits, validate_ir_v2, validate_ir_v2_with_limits,
 };
+pub use join_coverage::{
+    CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
+    CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
+    DEFAULT_MAX_DISTINCT_KEYS, DEFAULT_MAX_JOIN_SCAN_ROWS, DEFAULT_MAX_WITNESS_BYTES,
+    JOIN_CHECKED_CONTEXT_DOMAIN, JOIN_DECISION_DOMAIN, JOIN_KEY_DEMAND_DOMAIN,
+    JOIN_MATCH_WITNESS_DOMAIN, JOIN_PREDICATE_BINDING_DOMAIN, JoinCoverageBudget,
+    JoinCoverageError, JoinCoverageGapReason, JoinCoverageRejectionReason, JoinDispatchError,
+    JoinEstablishedObligation, JoinEvidenceProducerAuth, JoinEvidenceProvider,
+    JoinKeyDomainBinding, JoinKeyMultiplicity, JoinKeyScalar, JoinKeyTuple, JoinMatchCoverageMode,
+    JoinMatchInventoryRecord, JoinMatchReconstructionProof, JoinMatchWitness,
+    JoinMatchWitnessProof, JoinProducerRequest, JoinProducerSigningMode, JoinProviderError,
+    JoinProviderScanEvent, JoinProviderScanMode, JoinProviderScanRequest, JoinSubjectBinding,
+    JoinWitnessVerifier, LeftInputEvidence, OfflineJoinWitnessVerifier, ProducedJoinEvidence,
+    ReconstructedLeftDemand, RightMatchEvidence, admit_join_checked,
+    canonical_join_match_witness_bytes, compute_demanded_keys_digest,
+    compute_local_predicates_digest, decode_join_match_witness_json, dispatch_checked_join,
+    eval_local_operand_filters, extract_key_tuple, join_match_witness_digest_hex,
+    produce_join_evidence, reconstruct_left_key_demand, revalidate_join_dispatch,
+    run_if_join_checked_admitted, validate_join_match_witness,
+};
 pub use join_typecheck::{
     AuthorizedJoin, JoinAuthorizationPolicy, JoinInputSubject, JoinObligationKind,
     JoinPendingObligation, JoinStaticAdmissionOutcome, JoinTypeCheckContext, JoinTypeCheckError,
     ResolvedJoinKeyPair, TypedJoinPlan, admit_join_static, admit_join_static_json,
     enter_coverage_analysis_if_typed, execution_gate_status, run_join_if_admitted,
     typecheck_query_ir_v2, typecheck_query_ir_v2_json,
+};
+pub use operations::{
+    DEFAULT_DELTA_EXPLANATION_VERSION, DEFAULT_SOURCE_REHEARSAL_VERSION,
+    DEFAULT_WHY_EXPLANATION_VERSION, DELTA_COMPARISON_SPEC_DOMAIN, DeltaComparisonSpec,
+    DeltaSubjectSlot, NativeAssertionRef, OPERATION_ADMISSION_TOKEN_DOMAIN,
+    OPERATION_BINDING_DOMAIN, OperationAdmissionOutcome, OperationAdmissionRequest,
+    OperationAdmissionToken, OperationCoverageMatrix, OperationError, OperationEvidenceBundle,
+    OperationFootprintAnalysis, OperationFootprintVariant, OperationMatrixEntry,
+    OperationRefusalReason, SOURCE_HISTORY_INVENTORY_DOMAIN, SOURCE_REHEARSAL_SPEC_DOMAIN,
+    SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget,
+    SourceRoleCoverageState, SourceRoleEntry, SubjectEvidenceInput, WHY_SELECTOR_DOMAIN,
+    WhySelector, admit_operation, check_delta_subject_compatibility, derive_operation_footprint,
+    evaluate_operation_matrix,
 };
 pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
 pub use sufficient_stats::{
