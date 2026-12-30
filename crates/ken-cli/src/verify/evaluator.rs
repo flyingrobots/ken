@@ -1362,7 +1362,8 @@ fn admit_under_current_authority(
     verifier: &OfflineTrustVerifier,
     current_trust_digest: &str,
 ) -> Result<(OperationAdmissionToken, bool), (&'static str, String)> {
-    let field_types = BTreeMap::new();
+    let field_types = field_types_from_catalog(&inputs.base_catalog, &inputs.relation)
+        .map_err(|detail| ("INVALID_RELATION_SCHEMA", detail))?;
     let disjoint = BTreeSet::new();
     let direct_req = OperationAdmissionRequest {
         ir: &inputs.ir,
@@ -1873,6 +1874,18 @@ fn catalog_v2_to_relation_meta(catalog: &CatalogV2) -> BTreeMap<String, Relation
         );
     }
     out
+}
+
+pub(crate) fn field_types_from_catalog(
+    catalog: &CatalogV2,
+    relation: &str,
+) -> Result<BTreeMap<(String, String), SemanticType>, String> {
+    let schema = relation_schema_from_catalog(catalog, relation)?;
+    Ok(schema
+        .fields
+        .into_iter()
+        .map(|f| ((relation.to_owned(), f.field_id), f.semantic_type))
+        .collect())
 }
 
 fn relation_schema_from_catalog(

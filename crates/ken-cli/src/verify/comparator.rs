@@ -6,7 +6,7 @@
 //! `ExpectedExplanation`, `BaselineReceipt`, `BranchReceipt`, `CoverageDecision`,
 //! and historical `TrustSnapshot`) only for independent verification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use ken_bundle::{
     BundleKindV2, BundleLimitsV2, BundleRoleV2, EntryResolutionV2, PortableBundleV2,
@@ -39,13 +39,82 @@ use ken_exec::{DerivationReceipt, Row, verify_replayed_baseline};
 
 use crate::verify::evaluator::{
     EvaluatedBranchOutput, EvaluatedInputs, IsolatedEvaluationOutput, build_checked_authorization,
-    build_offline_verifier, build_source_rehearsal_variant,
+    build_offline_verifier, build_source_rehearsal_variant, field_types_from_catalog,
+};
+use crate::verify::predicate::{
+    eval_silver_predicates, extract_silver_where_predicates, validate_and_check_silver_predicates,
 };
 use crate::verify::wire::decode_expected_result_json;
 use crate::verify::{
     HistoricalTrustFacts, HistoricalTrustMode, HistoricalTrustStatus, RecipientVerifyPolicy,
     ReplayFacts, SectionStatus, VerificationFailure,
 };
+
+/// Decoded state of an optional embedded `BundleRoleV2::CoverageDecision` entry.
+enum EmbeddedCoverageDecision {
+    /// No `CoverageDecision` entry was embedded in the bundle.
+    Absent,
+    /// Embedded `CoverageDecision` decoded strictly and carried `Status::Established`.
+    Valid {
+        /// Parsed coverage decision payload.
+        decision: Box<CoverageDecision>,
+        /// Independently computed canonical `ken.coverage-decision/v1` digest.
+        digest: String,
+    },
+    /// Embedded `CoverageDecision` failed UTF-8/JSON/schema decoding or was not `Established`.
+    Invalid {
+        /// Stable machine-readable failure code.
+        code: &'static str,
+        /// Actionable diagnostic detail.
+        detail: String,
+        /// Optional computed digest when schema decoded cleanly with a non-`Established` status.
+        digest: Option<String>,
+    },
+}
+
+fn inspect_embedded_coverage_decision(bundle: &PortableBundleV2) -> EmbeddedCoverageDecision {
+    let Some(bytes) = embedded_singleton_bytes(bundle, BundleRoleV2::CoverageDecision) else {
+        return EmbeddedCoverageDecision::Absent;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return EmbeddedCoverageDecision::Invalid {
+            code: "INVALID_COVERAGE_DECISION",
+            detail: "coverageDecision entry is not valid UTF-8".to_owned(),
+            digest: None,
+        };
+    };
+    let dec = match decode_coverage_decision_json(text) {
+        Ok(d) => d,
+        Err(err) => {
+            return EmbeddedCoverageDecision::Invalid {
+                code: "INVALID_COVERAGE_DECISION",
+                detail: err.to_string(),
+                digest: None,
+            };
+        }
+    };
+    let digest = match decision_digest_hex(&dec) {
+        Ok(d) => d,
+        Err(err) => {
+            return EmbeddedCoverageDecision::Invalid {
+                code: "INVALID_COVERAGE_DECISION",
+                detail: err.to_string(),
+                digest: None,
+            };
+        }
+    };
+    if dec.status != CoverageDecisionStatus::Established {
+        return EmbeddedCoverageDecision::Invalid {
+            code: "COVERAGE_DECISION_NOT_ESTABLISHED",
+            detail: "embedded coverageDecision status is not Established".to_owned(),
+            digest: Some(digest),
+        };
+    }
+    EmbeddedCoverageDecision::Valid {
+        decision: Box::new(dec),
+        digest,
+    }
+}
 
 /// Runs Stage E (separate historical coverage check) and Stage D (independent comparison
 /// of expected results, lineage, receipts, and explanations) against `eval`.
@@ -56,7 +125,8 @@ pub fn compare_and_verify_historical(
     policy: &RecipientVerifyPolicy,
     bundle_limits: BundleLimitsV2,
 ) -> (ReplayFacts, HistoricalTrustFacts) {
-    let historical = verify_historical_trust(bundle, eval, policy);
+    let embedded_decision = inspect_embedded_coverage_decision(bundle);
+    let historical = verify_historical_trust(bundle, eval, &embedded_decision, policy);
 
     if eval.coverage_facts.status != SectionStatus::Verified {
         return (skipped_replay_facts(), historical);
@@ -93,9 +163,15 @@ pub fn compare_and_verify_historical(
 
     let replay = match bundle.manifest.kind {
         BundleKindV2::Baseline => compare_baseline_commitments(bundle, eval, policy),
-        BundleKindV2::Branch => {
-            compare_branch_commitments(bundle, eval, inputs, &historical, policy, bundle_limits)
-        }
+        BundleKindV2::Branch => compare_branch_commitments(
+            bundle,
+            eval,
+            inputs,
+            &embedded_decision,
+            &historical,
+            policy,
+            bundle_limits,
+        ),
     };
 
     (replay, historical)
@@ -181,6 +257,7 @@ fn compare_branch_commitments(
     bundle: &PortableBundleV2,
     eval: &IsolatedEvaluationOutput,
     inputs: &EvaluatedInputs,
+    embedded_decision: &EmbeddedCoverageDecision,
     historical: &HistoricalTrustFacts,
     policy: &RecipientVerifyPolicy,
     bundle_limits: BundleLimitsV2,
@@ -296,6 +373,7 @@ fn compare_branch_commitments(
         branch_out,
         verified_baseline_receipt.as_ref(),
         claimed_explanation.as_ref(),
+        embedded_decision,
         historical,
         expected_parent_digest,
         &mut failures,
@@ -547,6 +625,54 @@ fn compare_expected_explanation(
             .unwrap_or_else(|| "group".to_owned())
     });
 
+    let needs_where_predicate = matches!(
+        claimed.measure_attribution,
+        BranchMeasureAttribution::AdditiveSum { .. }
+            | BranchMeasureAttribution::AdditiveCount { .. }
+            | BranchMeasureAttribution::Avg { .. }
+            | BranchMeasureAttribution::OrderStat { .. }
+            | BranchMeasureAttribution::AdditiveWithRankBoundary { .. }
+    );
+    let where_predicates = if needs_where_predicate {
+        match extract_silver_where_predicates(&inputs.ir.root) {
+            Ok(preds) => {
+                if let Err(detail) = validate_and_check_silver_predicates(
+                    &preds,
+                    &branch_out.executed.baseline_silver_rows,
+                    &branch_out.executed.branch_silver_rows,
+                    policy.exact_budget,
+                ) {
+                    failures.push(VerificationFailure {
+                        section: "replay".to_owned(),
+                        code: "EXPECTED_EXPLANATION_UNSUPPORTED_PREDICATE".to_owned(),
+                        detail,
+                    });
+                    return (Some(claimed), Some(claimed_digest));
+                }
+                preds
+            }
+            Err(detail) => {
+                failures.push(VerificationFailure {
+                    section: "replay".to_owned(),
+                    code: "EXPECTED_EXPLANATION_UNSUPPORTED_PREDICATE".to_owned(),
+                    detail,
+                });
+                return (Some(claimed), Some(claimed_digest));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let row_predicate_closure = |row: &Row| -> bool {
+        eval_silver_predicates(&where_predicates, row, policy.exact_budget).unwrap_or(false)
+    };
+    let row_predicate: Option<&dyn Fn(&Row) -> bool> = if where_predicates.is_empty() {
+        None
+    } else {
+        Some(&row_predicate_closure)
+    };
+
     let strategy = match &claimed.measure_attribution {
         BranchMeasureAttribution::SilverOnly => BranchDeltaStrategy::SilverDiffOnly {
             grain_fields: &grain_refs,
@@ -559,19 +685,19 @@ fn compare_expected_explanation(
             grain_fields: &grain_refs,
             group_field,
             measure_field,
-            predicate: None,
+            predicate: row_predicate,
         },
         BranchMeasureAttribution::AdditiveCount { group_field, .. } => {
             BranchDeltaStrategy::AdditiveCount {
                 grain_fields: &grain_refs,
                 group_field,
-                predicate: None,
+                predicate: row_predicate,
             }
         }
         BranchMeasureAttribution::Avg { measure_field, .. } => BranchDeltaStrategy::Avg {
             grain_fields: &grain_refs,
             measure_field,
-            predicate: None,
+            predicate: row_predicate,
         },
         BranchMeasureAttribution::OrderStat {
             measure_field,
@@ -586,7 +712,7 @@ fn compare_expected_explanation(
                 stat,
                 grain_fields: &grain_refs,
                 measure_field,
-                predicate: None,
+                predicate: row_predicate,
             }
         }
         BranchMeasureAttribution::RankBoundary { rank } => {
@@ -632,7 +758,7 @@ fn compare_expected_explanation(
                 measure_field,
                 rank_field: &rank_field_owned,
                 limit: rank.limit,
-                predicate: None,
+                predicate: row_predicate,
             }
         }
     };
@@ -700,6 +826,7 @@ fn verify_claimed_branch_receipt(
     branch_out: &EvaluatedBranchOutput,
     verified_baseline_receipt: Option<&DerivationReceipt>,
     claimed_explanation: Option<&BranchDeltaExplanation>,
+    embedded_decision: &EmbeddedCoverageDecision,
     historical: &HistoricalTrustFacts,
     expected_parent_digest: &str,
     failures: &mut Vec<VerificationFailure>,
@@ -738,21 +865,23 @@ fn verify_claimed_branch_receipt(
 
     // Determine expected coverageDecisionDigest using the airtight anti-smuggling rule:
     // 1. If Stage E verified the historical decision, BranchReceipt MUST match recomputed historical digest.
-    // 2. Else if current coverage decision equals claimed coverageDecisionDigest, verified under current authority.
-    // 3. Else if bundle witnesses all pinned the current trust snapshot, BranchReceipt MUST match current decision.
-    // 4. Else if bundle carries a CoverageDecision, BranchReceipt MUST match that claimed decision digest
-    //    (and if its trustProfileDigest equals current trust snapshot, MUST match current decision).
-    // 5. Else (historical snapshot missing & witnesses pinned elsewhere): keep checking all 22 other fields
-    //    strictly while marking branch_receipt_decision_verified = false (historical claim withheld).
+    // 2. Else if bundle embeds an invalid/corrupt or non-Established CoverageDecision, fail closed.
+    // 3. Else if bundle embeds a valid CoverageDecision whose trustProfileDigest equals the
+    //    current trust snapshot, BOTH embedded decision and BranchReceipt MUST match current decision.
+    // 4. Else if bundle embeds a valid historical CoverageDecision (distinct trustProfileDigest):
+    //    - if all witnesses pinned current trust snapshot, BranchReceipt MUST match current decision;
+    //    - otherwise BranchReceipt MUST match that embedded CoverageDecision digest (withheld).
+    // 5. Else (CoverageDecision absent): BranchReceipt MUST match current decision; never compare
+    //    `claimed.coverage_decision_digest` against itself.
     let current_decision_digest = eval
         .coverage_facts
         .current_decision_digest
         .as_deref()
         .unwrap_or_default();
+    let current_trust_digest = eval.coverage_facts.current_trust_snapshot_digest.as_str();
     let all_witnesses_pinned_current = !inputs.bundle_claim_inputs.is_empty()
         && inputs.bundle_claim_inputs.values().all(|ci| {
-            ci.witness.authority_ref.trust_snapshot_digest.as_deref()
-                == Some(eval.coverage_facts.current_trust_snapshot_digest.as_str())
+            ci.witness.authority_ref.trust_snapshot_digest.as_deref() == Some(current_trust_digest)
         });
 
     let (expected_decision_digest, decision_verified): (String, bool) = if let Some(
@@ -764,24 +893,65 @@ fn verify_claimed_branch_receipt(
             recomputed_hist.to_owned(),
             claimed.coverage_decision_digest == recomputed_hist,
         )
-    } else if claimed.coverage_decision_digest == current_decision_digest {
-        (current_decision_digest.to_owned(), true)
-    } else if all_witnesses_pinned_current {
-        (current_decision_digest.to_owned(), false)
-    } else if let Some(claimed_cov_dec_digest) = historical.claimed_decision_digest.as_deref() {
-        if claimed.coverage_decision_digest != claimed_cov_dec_digest {
-            failures.push(VerificationFailure {
-                    section: "replay".to_owned(),
-                    code: "BRANCH_RECEIPT_DECISION_MISMATCH".to_owned(),
-                    detail: format!(
-                        "branchReceipt.coverageDecisionDigest {} disagreed with bundle coverageDecision digest {}",
-                        claimed.coverage_decision_digest, claimed_cov_dec_digest
-                    ),
-                });
-        }
-        (claimed_cov_dec_digest.to_owned(), false)
     } else {
-        (claimed.coverage_decision_digest.clone(), false)
+        match embedded_decision {
+            EmbeddedCoverageDecision::Invalid { code, detail, .. } => {
+                failures.push(VerificationFailure {
+                    section: "replay".to_owned(),
+                    code: (*code).to_owned(),
+                    detail: detail.clone(),
+                });
+                (current_decision_digest.to_owned(), false)
+            }
+            EmbeddedCoverageDecision::Valid { decision, digest } => {
+                if decision.trust_profile_digest == current_trust_digest {
+                    if digest != current_decision_digest {
+                        failures.push(VerificationFailure {
+                            section: "replay".to_owned(),
+                            code: "CURRENT_TRUST_COVERAGE_DECISION_MISMATCH".to_owned(),
+                            detail: format!(
+                                "embedded coverageDecision ({digest}) pins current trust snapshot but disagreed with recomputed current decision ({current_decision_digest})"
+                            ),
+                        });
+                    }
+                    let matches_both = digest == current_decision_digest
+                        && claimed.coverage_decision_digest == current_decision_digest;
+                    (current_decision_digest.to_owned(), matches_both)
+                } else if all_witnesses_pinned_current {
+                    (
+                        current_decision_digest.to_owned(),
+                        claimed.coverage_decision_digest == current_decision_digest,
+                    )
+                } else {
+                    if claimed.coverage_decision_digest != *digest {
+                        failures.push(VerificationFailure {
+                            section: "replay".to_owned(),
+                            code: "BRANCH_RECEIPT_DECISION_MISMATCH".to_owned(),
+                            detail: format!(
+                                "branchReceipt.coverageDecisionDigest {} disagreed with bundle coverageDecision digest {digest}",
+                                claimed.coverage_decision_digest
+                            ),
+                        });
+                    }
+                    (digest.clone(), false)
+                }
+            }
+            EmbeddedCoverageDecision::Absent => {
+                if claimed.coverage_decision_digest == current_decision_digest {
+                    (current_decision_digest.to_owned(), true)
+                } else {
+                    failures.push(VerificationFailure {
+                        section: "replay".to_owned(),
+                        code: "MISSING_COVERAGE_DECISION".to_owned(),
+                        detail: format!(
+                            "branchReceipt.coverageDecisionDigest {} disagreed with current coverage decision ({current_decision_digest}) and bundle omits coverageDecision",
+                            claimed.coverage_decision_digest
+                        ),
+                    });
+                    (current_decision_digest.to_owned(), false)
+                }
+            }
+        }
     };
 
     let verify_inputs = BranchVerificationInputs {
@@ -842,6 +1012,7 @@ fn verify_claimed_branch_receipt(
 fn verify_historical_trust(
     bundle: &PortableBundleV2,
     eval: &IsolatedEvaluationOutput,
+    embedded_decision: &EmbeddedCoverageDecision,
     policy: &RecipientVerifyPolicy,
 ) -> HistoricalTrustFacts {
     let Some(inputs) = eval.inputs.as_ref() else {
@@ -857,21 +1028,33 @@ fn verify_historical_trust(
         };
     };
 
-    // Inspect claimed historical CoverageDecision (if embedded in the bundle).
-    let claimed_decision_parsed: Result<Option<(CoverageDecision, String)>, String> =
-        match embedded_singleton_bytes(bundle, BundleRoleV2::CoverageDecision) {
-            None => Ok(None),
-            Some(bytes) => match std::str::from_utf8(bytes) {
-                Err(_) => Err("coverageDecision entry is not valid UTF-8".to_owned()),
-                Ok(text) => match decode_coverage_decision_json(text) {
-                    Err(e) => Err(e.to_string()),
-                    Ok(dec) => match decision_digest_hex(&dec) {
-                        Err(e) => Err(e.to_string()),
-                        Ok(d) => Ok(Some((dec, d))),
-                    },
-                },
-            },
-        };
+    // Fail closed immediately whenever an embedded CoverageDecision is corrupt, non-Established,
+    // or pins the current trust snapshot while disagreeing with our recomputed current decision,
+    // regardless of whether TrustSnapshot is present or authorized.
+    match embedded_decision {
+        EmbeddedCoverageDecision::Invalid {
+            code,
+            detail,
+            digest,
+        } => {
+            return failed_historical(None, digest.clone(), None, code, detail);
+        }
+        EmbeddedCoverageDecision::Valid { decision, digest } => {
+            if decision.trust_profile_digest == eval.coverage_facts.current_trust_snapshot_digest
+                && let Some(curr_digest) = eval.coverage_facts.current_decision_digest.as_deref()
+                && digest != curr_digest
+            {
+                return failed_historical(
+                    None,
+                    Some(digest.clone()),
+                    Some(curr_digest.to_owned()),
+                    "CURRENT_TRUST_COVERAGE_DECISION_MISMATCH",
+                    "embedded coverageDecision pins current trust snapshot but disagreed with independently recomputed current decision",
+                );
+            }
+        }
+        EmbeddedCoverageDecision::Absent => {}
+    }
 
     let claimed_branch_decision_digest = if bundle.manifest.kind == BundleKindV2::Branch {
         embedded_singleton_bytes(bundle, BundleRoleV2::BranchReceipt)
@@ -881,10 +1064,10 @@ fn verify_historical_trust(
         None
     };
 
-    let claimed_decision_digest = match &claimed_decision_parsed {
-        Ok(Some((_, d))) => Some(d.clone()),
-        Ok(None) => claimed_branch_decision_digest.clone(),
-        Err(_) => None,
+    let claimed_decision_digest = match embedded_decision {
+        EmbeddedCoverageDecision::Valid { digest, .. } => Some(digest.clone()),
+        EmbeddedCoverageDecision::Absent => claimed_branch_decision_digest.clone(),
+        EmbeddedCoverageDecision::Invalid { digest, .. } => digest.clone(),
     };
 
     // Check presence of historical TrustSnapshot.
@@ -965,49 +1148,38 @@ fn verify_historical_trust(
     }
 
     // Now historical trust snapshot IS present AND authorized: validate claimed decision!
-    let (claimed_dec_opt, expected_hist_digest) = match claimed_decision_parsed {
-        Err(detail) => {
-            return failed_historical(
-                Some(hist_snap_digest),
-                None,
-                None,
-                "INVALID_HISTORICAL_COVERAGE_DECISION",
-                &detail,
-            );
+    let (claimed_dec_opt, expected_hist_digest) = match embedded_decision {
+        EmbeddedCoverageDecision::Invalid {
+            code,
+            detail,
+            digest,
+        } => {
+            return failed_historical(Some(hist_snap_digest), digest.clone(), None, code, detail);
         }
-        Ok(Some((dec, digest))) => {
-            if dec.status != CoverageDecisionStatus::Established {
+        EmbeddedCoverageDecision::Valid { decision, digest } => {
+            if decision.trust_profile_digest != hist_snap_digest {
                 return failed_historical(
                     Some(hist_snap_digest),
-                    Some(digest),
-                    None,
-                    "HISTORICAL_DECISION_NOT_ESTABLISHED",
-                    "claimed historical coverageDecision status is not Established",
-                );
-            }
-            if dec.trust_profile_digest != hist_snap_digest {
-                return failed_historical(
-                    Some(hist_snap_digest),
-                    Some(digest),
+                    Some(digest.clone()),
                     None,
                     "HISTORICAL_TRUST_PROFILE_MISMATCH",
                     "claimed coverageDecision.trustProfileDigest disagreed with historical trustSnapshot digest",
                 );
             }
             if let Some(ref br_dec) = claimed_branch_decision_digest
-                && br_dec != &digest
+                && br_dec != digest
             {
                 return failed_historical(
                     Some(hist_snap_digest),
-                    Some(digest),
+                    Some(digest.clone()),
                     None,
                     "HISTORICAL_DECISION_BRANCH_MISMATCH",
                     "claimed coverageDecision digest disagreed with branchReceipt.coverageDecisionDigest",
                 );
             }
-            (Some(dec), digest)
+            (Some(decision.as_ref().clone()), digest.clone())
         }
-        Ok(None) => match claimed_branch_decision_digest {
+        EmbeddedCoverageDecision::Absent => match claimed_branch_decision_digest {
             Some(digest) => (None, digest),
             None => {
                 return HistoricalTrustFacts {
@@ -1077,7 +1249,18 @@ fn verify_historical_trust(
 
     let include_source_history = bundle.manifest.kind == BundleKindV2::Branch;
     let auth = build_checked_authorization(policy);
-    let field_types = BTreeMap::new();
+    let field_types = match field_types_from_catalog(&inputs.base_catalog, &inputs.relation) {
+        Ok(ft) => ft,
+        Err(detail) => {
+            return failed_historical(
+                Some(hist_snap_digest),
+                Some(expected_hist_digest),
+                None,
+                "INVALID_RELATION_SCHEMA",
+                &detail,
+            );
+        }
+    };
     let disjoint = BTreeSet::new();
     let req = OperationAdmissionRequest {
         ir: &inputs.ir,

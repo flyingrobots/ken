@@ -292,26 +292,45 @@ fn decode_row_value(value: &JsonValue, tracker: &mut ExactTracker) -> Result<Val
         JsonValue::Null => Ok(Value::Null),
         JsonValue::Bool(b) => Ok(Value::Bool(*b)),
         JsonValue::String(s) => Ok(Value::String(s.clone())),
-        JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
-                    return Err(format!("untagged integer {i} outside IEEE-754 safe range"));
-                }
-                let bi = ExactBigInt::from_i128(i128::from(i), tracker)
-                    .map_err(|e| format!("exact int overflow: {e}"))?;
-                Ok(Value::ExactInt(bi))
-            } else if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    return Err("nonfinite float rejected".to_owned());
-                }
-                Ok(Value::Binary64Finite(if f == 0.0 { 0.0 } else { f }))
-            } else {
-                Err(format!("unsupported JSON number {n}"))
-            }
-        }
+        JsonValue::Number(n) => decode_binary64_number(n),
         JsonValue::Object(obj) => decode_tagged_object_value(obj, value, tracker),
         other @ JsonValue::Array(_) => Err(format!("unsupported expectedResult value {other}")),
     }
+}
+
+fn decode_binary64_number(n: &serde_json::Number) -> Result<Value, String> {
+    // `encode_row_value` and `ken_exec::receipt::encode_value` always tag `ExactInt` as
+    // `ken.int/v1` and `ExactRational` as `ken.rational/v1`; only `Binary64Finite` is
+    // encoded as a bare JSON number, and RFC 8785 JCS serializes integer-valued floats
+    // (e.g. `15.0`, `0.0`) without a fractional part (`15`, `0`).
+    if let Some(i) = n.as_i64() {
+        if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+            return Err(format!("untagged integer {i} outside IEEE-754 safe range"));
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "value is strictly within ±(2^53 - 1) so f64 representation is exact"
+        )]
+        return Ok(Value::Binary64Finite(i as f64));
+    }
+    if let Some(u) = n.as_u64() {
+        let max_safe = u64::try_from(MAX_SAFE_INT).unwrap_or(0);
+        if u > max_safe {
+            return Err(format!("untagged integer {u} outside IEEE-754 safe range"));
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "value is strictly within 0..=(2^53 - 1) so f64 representation is exact"
+        )]
+        return Ok(Value::Binary64Finite(u as f64));
+    }
+    let Some(f) = n.as_f64() else {
+        return Err(format!("unsupported JSON number {n}"));
+    };
+    if !f.is_finite() {
+        return Err("nonfinite float rejected".to_owned());
+    }
+    Ok(Value::Binary64Finite(if f == 0.0 { 0.0 } else { f }))
 }
 
 fn decode_tagged_object_value(
@@ -476,8 +495,10 @@ pub fn parse_verify_policy_json(
         authorized_snapshot_digests.insert(d);
     }
     let disclosure_policy = match wire.disclosure_policy {
-        Some(WireDisclosurePolicy::RedactedGeneric) => DiagnosticDisclosurePolicy::RedactedGeneric,
-        Some(WireDisclosurePolicy::FullInternal) | None => DiagnosticDisclosurePolicy::FullInternal,
+        Some(WireDisclosurePolicy::RedactedGeneric) | None => {
+            DiagnosticDisclosurePolicy::RedactedGeneric
+        }
+        Some(WireDisclosurePolicy::FullInternal) => DiagnosticDisclosurePolicy::FullInternal,
     };
 
     let admission_policy_digest = match wire.admission_policy_digest {
