@@ -201,6 +201,10 @@ pub(crate) enum StoredExposureModeling {
     UnrelatedToMeasure {
         attestation_id: String,
         attested_by: String,
+        measure_name: String,
+        unit_spec: ProtectionUnitSpec,
+        time_basis: String,
+        cut_digest: String,
     },
 }
 
@@ -877,9 +881,17 @@ fn encode_exposure_modeling(modeling: &PriorExposureModeling) -> StoredExposureM
         PriorExposureModeling::UnrelatedToMeasure {
             attestation_id,
             attested_by,
+            measure_name,
+            unit_spec,
+            time_basis,
+            cut_digest,
         } => StoredExposureModeling::UnrelatedToMeasure {
             attestation_id: attestation_id.clone(),
             attested_by: attested_by.clone(),
+            measure_name: measure_name.clone(),
+            unit_spec: unit_spec.clone(),
+            time_basis: time_basis.clone(),
+            cut_digest: cut_digest.clone(),
         },
     }
 }
@@ -943,9 +955,17 @@ fn decode_witness(
         StoredExposureModeling::UnrelatedToMeasure {
             attestation_id,
             attested_by,
+            measure_name,
+            unit_spec,
+            time_basis,
+            cut_digest,
         } => PriorExposureModeling::UnrelatedToMeasure {
             attestation_id,
             attested_by,
+            measure_name,
+            unit_spec,
+            time_basis,
+            cut_digest,
         },
     };
     let wit = PriorExposureWitness::new(stored.witness_id, stored.exposure_id, modeling)?;

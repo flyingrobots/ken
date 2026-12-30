@@ -26,21 +26,21 @@ mod ken_u09_contract {
         AnalysisLimits, AudienceRecord, BranchValueBasis, CandidateCellComponent,
         CandidateCellRole, CandidateQuerySpec, CatalogPairBinding, CellResolutionRequest,
         CheckedCellContributions, CommitCandidateInput, CommitConflictPolicy, CommitOutcome,
-        CommitStatement, ContributionBounds, ContributionRecord, DeliveryIntentState,
-        DisclosureClassifier, DisclosureContext, EffectiveInterval, ExactContributionBounds,
-        FaultPlan, FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
-        HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation, OverlapEdge,
-        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode, ProtectionUnitSpec,
-        PublicReleaseStatus, PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE,
-        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode,
-        ReleasePolicy, ReleasePolicySpec, ReleaseVerdict, RendererApproval,
-        RestrictedAggregateRules, RestrictedCompositionInput, STORE_HEAD_DOMAIN,
-        STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState, SnapshotConflictReason,
-        SourceFanout, StagedCandidateInput, StagedCarrierKind, StagedPublicationCandidate,
-        StagingBlockReason, StagingLimits, StagingOutcome, StagingRequest, StagingTarget,
-        StoreError, StoreInitConfig, StoreLimits, TrustedPolicyRegistry, UnitKeyValue, UnitMapping,
-        UnitResolutionOutcome, resolve_cell_contributions, resolve_history_snapshot,
-        stage_publication,
+        CommitStatement, ContributionBounds, ContributionRecord, DecisionReason,
+        DeliveryIntentState, DisclosureClassifier, DisclosureContext, EffectiveInterval,
+        ExactContributionBounds, FaultPlan, FieldClassification, GrantEffect, HistoryAvailability,
+        HistoryQueryRequest, HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation,
+        OverlapEdge, OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode,
+        PriorExposureModeling, ProtectionUnitSpec, PublicReleaseStatus, PublisherStore,
+        QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthRequest, ReleaseAuthorizer,
+        ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
+        ReleaseVerdict, RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput,
+        STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState,
+        SnapshotConflictReason, SourceFanout, StagedCandidateInput, StagedCarrierKind,
+        StagedPublicationCandidate, StagingBlockReason, StagingLimits, StagingOutcome,
+        StagingRequest, StagingTarget, StoreError, StoreInitConfig, StoreLimits,
+        TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
+        resolve_cell_contributions, resolve_history_snapshot, stage_publication,
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, PortableBundleV2,
@@ -3878,6 +3878,335 @@ mod ken_u09_contract {
                     CommitOutcome::CommittedAllow { ref trace, .. } if trace.attempts == 2
                 ),
                 "max_attempts: 2 must re-evaluate on attempt 2 and commit, got: {two_attempts:?}"
+            );
+        }
+
+        #[test]
+        fn unrelated_to_measure_witness_scope_fields_round_trip_and_bind_preflight_and_composition()
+        {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let unit_spec = ProtectionUnitSpec::new(
+                fx.worked_trace.unit_domain.clone(),
+                fx.worked_trace.unit_key_fields.clone(),
+            )
+            .expect("unit spec");
+            let alt_unit_spec = ProtectionUnitSpec::new(
+                fx.worked_trace.unit_domain.clone(),
+                vec!["alt_employee_id".to_owned()],
+            )
+            .expect("alt unit spec");
+
+            let matching_witness = PriorExposureModeling::UnrelatedToMeasure {
+                attestation_id: "att.u09.unrelated.matching".to_owned(),
+                attested_by: ISSUER_ID.to_owned(),
+                measure_name: fx.worked_trace.measure_name.clone(),
+                unit_spec: unit_spec.clone(),
+                time_basis: fx.worked_trace.time_basis.clone(),
+                cut_digest: fx.worked_trace.cut_digest.clone(),
+            };
+
+            let tmp = TempStoreDir::new("u09-unrelated-scope-roundtrip");
+            let policy = build_policy(
+                &pair,
+                "policy.u09.unrelated",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.unrelated.match",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index.clone(),
+                ),
+            )
+            .expect("init store");
+            store.enable_publication().expect("enable publication");
+
+            let pub_auth = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                "dest.public-cdn",
+            );
+            let pub_queries = [public_projection_query("ds.unrelated.pub")];
+            let pub_staged =
+                stage_candidate(&pair, &policy, &pub_auth, &pub_queries[0], "unrelated-pub");
+            let pub_hist = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "pub-unrelated.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let empty_labels = BTreeMap::new();
+            let mut pub_input = build_commit_input(
+                "req.u09.unrelated.pub",
+                "pub-unrelated.ken",
+                &pub_auth,
+                &pair,
+                &pub_queries,
+                &empty_labels,
+                &pub_hist,
+                &pub_staged,
+                None,
+                &fx.worked_trace.cut_digest,
+            );
+            pub_input.non_restricted_witness = Some(matching_witness.clone());
+
+            let snap = store.read_snapshot().expect("snapshot before preflight");
+            let preflight = store
+                .preflight_evaluate(&snap, &pub_input)
+                .expect("preflight public release with UnrelatedToMeasure witness");
+            assert_eq!(preflight.outcome().verdict(), ReleaseVerdict::Allow);
+
+            // Mutating any of the 4 scope fields must invalidate the preflight binding digest.
+            let mutated_witnesses = [
+                (
+                    "measure_name",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: "other_measure_minor_units".to_owned(),
+                        unit_spec: unit_spec.clone(),
+                        time_basis: fx.worked_trace.time_basis.clone(),
+                        cut_digest: fx.worked_trace.cut_digest.clone(),
+                    },
+                ),
+                (
+                    "unit_spec",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: fx.worked_trace.measure_name.clone(),
+                        unit_spec: alt_unit_spec,
+                        time_basis: fx.worked_trace.time_basis.clone(),
+                        cut_digest: fx.worked_trace.cut_digest.clone(),
+                    },
+                ),
+                (
+                    "time_basis",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: fx.worked_trace.measure_name.clone(),
+                        unit_spec: unit_spec.clone(),
+                        time_basis: "INGEST_TIME".to_owned(),
+                        cut_digest: fx.worked_trace.cut_digest.clone(),
+                    },
+                ),
+                (
+                    "cut_digest",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: fx.worked_trace.measure_name.clone(),
+                        unit_spec: unit_spec.clone(),
+                        time_basis: fx.worked_trace.time_basis.clone(),
+                        cut_digest: "9".repeat(64),
+                    },
+                ),
+            ];
+            for (field, mutated_witness) in mutated_witnesses {
+                let mut mutated_input = build_commit_input(
+                    "req.u09.unrelated.pub",
+                    "pub-unrelated.ken",
+                    &pub_auth,
+                    &pair,
+                    &pub_queries,
+                    &empty_labels,
+                    &pub_hist,
+                    &pub_staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                mutated_input.non_restricted_witness = Some(mutated_witness);
+                let res = store.commit_preflight(
+                    &preflight,
+                    &mutated_input,
+                    CommitConflictPolicy::FailOnConflict,
+                );
+                assert!(
+                    matches!(res, Err(StoreError::PreflightBindingMismatch { .. })),
+                    "mutating UnrelatedToMeasure.{field} must fail closed with PreflightBindingMismatch, got: {res:?}"
+                );
+            }
+
+            let commit_pub = store
+                .commit_preflight(&preflight, &pub_input, CommitConflictPolicy::FailOnConflict)
+                .expect("commit matching UnrelatedToMeasure public release");
+            assert!(
+                matches!(commit_pub, CommitOutcome::CommittedAllow { .. }),
+                "expected CommittedAllow for public release, got: {commit_pub:?}"
+            );
+
+            // Reopen from disk and confirm all 4 scope fields round-tripped with intact digest.
+            let reopened = PublisherStore::open(tmp.path()).expect("reopen store");
+            let report = reopened.verify_integrity().expect("verify integrity");
+            assert_eq!(report.verified_decision_count, 1);
+            assert!(report.verified_exposure_count >= 1);
+            let reopened_snap = reopened.read_snapshot().expect("reopened snapshot");
+            assert_eq!(
+                reopened_snap.witness_store().witnesses().len(),
+                report.verified_exposure_count,
+                "expected one persisted witness per committed exposure"
+            );
+            assert!(
+                !reopened_snap.witness_store().witnesses().is_empty(),
+                "expected non-zero persisted witnesses"
+            );
+            for persisted in reopened_snap.witness_store().witnesses().values() {
+                assert_eq!(
+                    persisted.modeling(),
+                    &matching_witness,
+                    "UnrelatedToMeasure must round-trip all 4 scope fields identically across reopen"
+                );
+            }
+
+            // Subsequent RestrictedAggregate release matching those 4 scope fields must Allow.
+            let rest_auth = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let rest_queries = [public_projection_query("ds.unrelated.rest")];
+            let rest_hist = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "rest-after-unrelated.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let rest_staged = stage_candidate_for_store(
+                &reopened,
+                &pair,
+                &policy,
+                &rest_auth,
+                &rest_hist,
+                &rest_queries[0],
+                "rest-after-unrelated",
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let rest_input = build_commit_input(
+                "req.u09.unrelated.rest",
+                "rest-after-unrelated.ken",
+                &rest_auth,
+                &pair,
+                &rest_queries,
+                &empty_labels,
+                &rest_hist,
+                &rest_staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let rest_outcome = reopened
+                .evaluate_and_commit(&rest_input)
+                .expect("commit restricted release after matching UnrelatedToMeasure");
+            assert!(
+                matches!(rest_outcome, CommitOutcome::CommittedAllow { .. }),
+                "expected CommittedAllow when persisted UnrelatedToMeasure scope matches, got: {rest_outcome:?}"
+            );
+
+            // Persisting a mismatched-scope UnrelatedToMeasure witness must survive reopen and
+            // block the subsequent RestrictedAggregate release with Review (ExposureWitnessMismatch).
+            let tmp_mismatch = TempStoreDir::new("u09-unrelated-scope-mismatch");
+            let mismatch_store = PublisherStore::initialize(
+                tmp_mismatch.path(),
+                StoreInitConfig::new(
+                    "store.u09.unrelated.mismatch",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init mismatch store");
+            mismatch_store
+                .enable_publication()
+                .expect("enable mismatch store");
+
+            let mismatched_witness = PriorExposureModeling::UnrelatedToMeasure {
+                attestation_id: "att.u09.unrelated.mismatched".to_owned(),
+                attested_by: ISSUER_ID.to_owned(),
+                measure_name: "different_measure_minor_units".to_owned(),
+                unit_spec,
+                time_basis: fx.worked_trace.time_basis.clone(),
+                cut_digest: fx.worked_trace.cut_digest.clone(),
+            };
+            let mut mismatch_pub_input = build_commit_input(
+                "req.u09.unrelated.mismatch.pub",
+                "pub-unrelated.ken",
+                &pub_auth,
+                &pair,
+                &pub_queries,
+                &empty_labels,
+                &pub_hist,
+                &pub_staged,
+                None,
+                &fx.worked_trace.cut_digest,
+            );
+            mismatch_pub_input.non_restricted_witness = Some(mismatched_witness);
+            let commit_mismatch_pub = mismatch_store
+                .evaluate_and_commit(&mismatch_pub_input)
+                .expect("commit mismatched-scope public release");
+            assert!(matches!(
+                commit_mismatch_pub,
+                CommitOutcome::CommittedAllow { .. }
+            ));
+
+            let reopened_mismatch =
+                PublisherStore::open(tmp_mismatch.path()).expect("reopen mismatch store");
+            let mismatch_report = reopened_mismatch
+                .verify_integrity()
+                .expect("verify integrity mismatch");
+            assert_eq!(mismatch_report.verified_decision_count, 1);
+            assert!(mismatch_report.verified_exposure_count >= 1);
+            let rest_staged_mismatch = stage_candidate_for_store(
+                &reopened_mismatch,
+                &pair,
+                &policy,
+                &rest_auth,
+                &rest_hist,
+                &rest_queries[0],
+                "rest-after-mismatched",
+            );
+            let rest_input_mismatch = build_commit_input(
+                "req.u09.unrelated.mismatch.rest",
+                "rest-after-unrelated.ken",
+                &rest_auth,
+                &pair,
+                &rest_queries,
+                &empty_labels,
+                &rest_hist,
+                &rest_staged_mismatch,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let blocked_outcome = reopened_mismatch
+                .evaluate_and_commit(&rest_input_mismatch)
+                .expect("evaluate restricted after mismatched UnrelatedToMeasure");
+            let CommitOutcome::CommittedRefusal { decision, .. } = blocked_outcome else {
+                panic!(
+                    "expected CommittedRefusal when persisted UnrelatedToMeasure scope disagrees, got: {blocked_outcome:?}"
+                );
+            };
+            assert_eq!(decision.verdict(), ReleaseVerdict::Review);
+            assert!(
+                decision
+                    .review_reasons()
+                    .iter()
+                    .any(|r| matches!(r, DecisionReason::ExposureWitnessMismatch { .. })),
+                "expected ExposureWitnessMismatch review reason, got: {:?}",
+                decision.review_reasons()
             );
         }
     }
