@@ -36,7 +36,9 @@ use super::fs_ops::{
     remove_stale_lock_file, sync_directory, verify_restricted_permissions,
     write_atomic_file_synced, write_file_synced,
 };
-use super::integrity::{state_filename, tx_filename, verify_store_integrity};
+use super::integrity::{
+    is_valid_intent_state_payload, state_filename, tx_filename, verify_store_integrity,
+};
 use super::records::{
     CommitCandidateInput, CommitConflictPolicy, CommitOutcome, CommitStatement,
     CommittedDecisionEntry, CommittedRequestBinding, DeliveryIntentRecord, DeliveryIntentState,
@@ -95,6 +97,9 @@ impl PublisherStore {
             delivery_intent_id: None,
             advanced_domains: BTreeSet::new(),
         };
+        let tx_path = root.join("tx").join(tx_filename(0));
+        let state_path = root.join("state").join(state_filename(0));
+        let head_path = root.join("HEAD");
         let (tx_bytes, tx_digest) = encode_envelope(STORE_TX_DOMAIN, &tx)?;
         let state_payload = encode_state_payload(&state);
         let (state_bytes, state_digest) = encode_envelope(STORE_STATE_DOMAIN, &state_payload)?;
@@ -106,22 +111,14 @@ impl PublisherStore {
         };
         let (head_bytes, _head_digest) = encode_envelope(STORE_HEAD_DOMAIN, &head)?;
 
+        enforce_record_size_limit(&tx_path, &tx_bytes, limits.max_record_bytes)?;
+        enforce_record_size_limit(&state_path, &state_bytes, limits.max_record_bytes)?;
+        enforce_record_size_limit(&head_path, &head_bytes, limits.max_record_bytes)?;
+
         let tmp_dir = root.join("tmp");
-        write_atomic_file_synced(
-            &tmp_dir.join("init.tx.tmp"),
-            &root.join("tx").join(tx_filename(0)),
-            &tx_bytes,
-        )?;
-        write_atomic_file_synced(
-            &tmp_dir.join("init.state.tmp"),
-            &root.join("state").join(state_filename(0)),
-            &state_bytes,
-        )?;
-        write_atomic_file_synced(
-            &tmp_dir.join("init.HEAD.tmp"),
-            &root.join("HEAD"),
-            &head_bytes,
-        )?;
+        write_atomic_file_synced(&tmp_dir.join("init.tx.tmp"), &tx_path, &tx_bytes)?;
+        write_atomic_file_synced(&tmp_dir.join("init.state.tmp"), &state_path, &state_bytes)?;
+        write_atomic_file_synced(&tmp_dir.join("init.HEAD.tmp"), &head_path, &head_bytes)?;
 
         verify_store_integrity(&root, &head, &state, limits, Vec::new())?;
         Ok(Self { root, limits })
@@ -493,7 +490,7 @@ impl PublisherStore {
                     intent_id: intent_id_owned,
                 });
             };
-            if !is_valid_intent_transition(&intent.state, &next_state) {
+            if !is_valid_intent_transition(&intent.state, &next_state, intent.final_byte_len) {
                 return Err(StoreError::InvalidIntentTransition {
                     intent_id: intent_id_owned,
                     from: intent.state.clone(),
@@ -576,7 +573,13 @@ impl PublisherStore {
             delivery_intent_id: None,
             advanced_domains: BTreeSet::new(),
         };
-        publish_generation(&self.root, &tx, &state, &format!("admin-{next_gen}"))?;
+        publish_generation(
+            &self.root,
+            &tx,
+            &state,
+            &format!("admin-{next_gen}"),
+            self.limits,
+        )?;
         Ok(next_gen)
     }
 
@@ -653,6 +656,7 @@ impl PublisherStore {
         if let Some(existing_outcome) =
             check_existing_request_binding(&state, candidate, &mut trace)?
         {
+            sync_directory(&self.root)?;
             return Ok(existing_outcome);
         }
 
@@ -995,6 +999,25 @@ impl PublisherStore {
     ) -> Result<(), StoreError> {
         let attempt = trace.attempts;
         let tmp_dir = self.root.join("tmp");
+        let tx_path = self.root.join("tx").join(tx_filename(tx.generation));
+        let state_path = self.root.join("state").join(state_filename(tx.generation));
+        let head_path = self.root.join("HEAD");
+
+        // Pre-encode and enforce max_record_bytes on all three envelopes before writing any
+        // of them so an oversized state/tx/HEAD never leaves partial files or alters HEAD.
+        let (tx_bytes, tx_digest) = encode_envelope(STORE_TX_DOMAIN, tx)?;
+        let state_payload = encode_state_payload(state);
+        let (state_bytes, state_digest) = encode_envelope(STORE_STATE_DOMAIN, &state_payload)?;
+        let new_head = HeadPayload {
+            store_id: state.store_id.clone(),
+            generation: tx.generation,
+            state_digest,
+            tx_digest,
+        };
+        let (head_bytes, _head_digest) = encode_envelope(STORE_HEAD_DOMAIN, &new_head)?;
+        enforce_record_size_limit(&tx_path, &tx_bytes, self.limits.max_record_bytes)?;
+        enforce_record_size_limit(&state_path, &state_bytes, self.limits.max_record_bytes)?;
+        enforce_record_size_limit(&head_path, &head_bytes, self.limits.max_record_bytes)?;
 
         // Statement 8: WriteTransactionRecord
         check_fault(
@@ -1002,10 +1025,9 @@ impl PublisherStore {
             CommitStatement::WriteTransactionRecord,
             FaultTiming::Before,
         )?;
-        let (tx_bytes, tx_digest) = encode_envelope(STORE_TX_DOMAIN, tx)?;
         write_atomic_file_synced(
             &tmp_dir.join(format!("{tx_tag}.tx.tmp")),
-            &self.root.join("tx").join(tx_filename(tx.generation)),
+            &tx_path,
             &tx_bytes,
         )?;
         push_trace(
@@ -1026,11 +1048,9 @@ impl PublisherStore {
             CommitStatement::WriteStateSnapshot,
             FaultTiming::Before,
         )?;
-        let state_payload = encode_state_payload(state);
-        let (state_bytes, state_digest) = encode_envelope(STORE_STATE_DOMAIN, &state_payload)?;
         write_atomic_file_synced(
             &tmp_dir.join(format!("{tx_tag}.state.tmp")),
-            &self.root.join("state").join(state_filename(tx.generation)),
+            &state_path,
             &state_bytes,
         )?;
         push_trace(
@@ -1051,16 +1071,9 @@ impl PublisherStore {
             CommitStatement::PublishHead,
             FaultTiming::Before,
         )?;
-        let new_head = HeadPayload {
-            store_id: state.store_id.clone(),
-            generation: tx.generation,
-            state_digest,
-            tx_digest,
-        };
-        let (head_bytes, _head_digest) = encode_envelope(STORE_HEAD_DOMAIN, &new_head)?;
         write_atomic_file_synced(
             &tmp_dir.join(format!("{tx_tag}.HEAD.tmp")),
-            &self.root.join("HEAD"),
+            &head_path,
             &head_bytes,
         )?;
         push_trace(
@@ -1641,26 +1654,37 @@ fn load_head_and_state(
     Ok((head, decoded))
 }
 
+fn enforce_record_size_limit(
+    dest_path: &Path,
+    bytes: &[u8],
+    max_record_bytes: u64,
+) -> Result<(), StoreError> {
+    let observed_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if observed_bytes > max_record_bytes {
+        return Err(StoreError::SizeLimitExceeded {
+            path: dest_path.to_path_buf(),
+            observed_bytes,
+            max_bytes: max_record_bytes,
+        });
+    }
+    Ok(())
+}
+
 fn publish_generation(
     root: &Path,
     tx: &TxPayload,
     state: &DecodedStoreState,
     tx_tag: &str,
+    limits: StoreLimits,
 ) -> Result<(), StoreError> {
     let tmp_dir = root.join("tmp");
+    let tx_path = root.join("tx").join(tx_filename(tx.generation));
+    let state_path = root.join("state").join(state_filename(tx.generation));
+    let head_path = root.join("HEAD");
+
     let (tx_bytes, tx_digest) = encode_envelope(STORE_TX_DOMAIN, tx)?;
-    write_atomic_file_synced(
-        &tmp_dir.join(format!("{tx_tag}.tx.tmp")),
-        &root.join("tx").join(tx_filename(tx.generation)),
-        &tx_bytes,
-    )?;
     let state_payload = encode_state_payload(state);
     let (state_bytes, state_digest) = encode_envelope(STORE_STATE_DOMAIN, &state_payload)?;
-    write_atomic_file_synced(
-        &tmp_dir.join(format!("{tx_tag}.state.tmp")),
-        &root.join("state").join(state_filename(tx.generation)),
-        &state_bytes,
-    )?;
     let new_head = HeadPayload {
         store_id: state.store_id.clone(),
         generation: tx.generation,
@@ -1668,9 +1692,24 @@ fn publish_generation(
         tx_digest,
     };
     let (head_bytes, _head_digest) = encode_envelope(STORE_HEAD_DOMAIN, &new_head)?;
+
+    enforce_record_size_limit(&tx_path, &tx_bytes, limits.max_record_bytes)?;
+    enforce_record_size_limit(&state_path, &state_bytes, limits.max_record_bytes)?;
+    enforce_record_size_limit(&head_path, &head_bytes, limits.max_record_bytes)?;
+
+    write_atomic_file_synced(
+        &tmp_dir.join(format!("{tx_tag}.tx.tmp")),
+        &tx_path,
+        &tx_bytes,
+    )?;
+    write_atomic_file_synced(
+        &tmp_dir.join(format!("{tx_tag}.state.tmp")),
+        &state_path,
+        &state_bytes,
+    )?;
     write_atomic_file_synced(
         &tmp_dir.join(format!("{tx_tag}.HEAD.tmp")),
-        &root.join("HEAD"),
+        &head_path,
         &head_bytes,
     )?;
     Ok(())
@@ -2201,6 +2240,9 @@ fn stage_immutable_blob(
     if dest_path.exists() {
         let existing = read_bounded_file(dest_path, limits.max_blob_bytes)?;
         if sha256_hex(&existing) == expected_sha256 && existing.len() == bytes.len() {
+            if let Some(parent) = dest_path.parent() {
+                sync_directory(parent)?;
+            }
             return Ok(());
         }
         return Err(StoreError::CorruptedRecord {
@@ -2220,36 +2262,64 @@ fn stage_immutable_blob(
     Ok(())
 }
 
-fn is_valid_intent_transition(from: &DeliveryIntentState, to: &DeliveryIntentState) -> bool {
-    match from {
-        DeliveryIntentState::Pending => matches!(
-            to,
+fn is_valid_intent_transition(
+    from: &DeliveryIntentState,
+    to: &DeliveryIntentState,
+    final_byte_len: usize,
+) -> bool {
+    if !is_valid_intent_state_payload(to, final_byte_len) {
+        return false;
+    }
+    match (from, to) {
+        (
+            DeliveryIntentState::InProgress {
+                attempt_count: prev_attempts,
+                bytes_written: prev_bytes,
+            },
+            DeliveryIntentState::InProgress {
+                attempt_count: next_attempts,
+                bytes_written: next_bytes,
+            },
+        ) => {
+            *next_attempts > *prev_attempts
+                || (*next_attempts == *prev_attempts && *next_bytes >= *prev_bytes)
+        }
+        (
+            DeliveryIntentState::InProgress {
+                attempt_count: prev_attempts,
+                ..
+            },
+            DeliveryIntentState::Delivered {
+                attempt_count: next_attempts,
+                ..
+            },
+        ) => *next_attempts >= *prev_attempts,
+        (
+            DeliveryIntentState::Pending,
             DeliveryIntentState::InProgress { .. }
-                | DeliveryIntentState::Delivered { .. }
-                | DeliveryIntentState::BlockedOnReauthorization { .. }
-                | DeliveryIntentState::AmbiguousCommit { .. }
-        ),
-        DeliveryIntentState::InProgress { .. } => matches!(
-            to,
+            | DeliveryIntentState::Delivered { .. }
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. },
+        )
+        | (
+            DeliveryIntentState::InProgress { .. },
             DeliveryIntentState::Pending
-                | DeliveryIntentState::InProgress { .. }
-                | DeliveryIntentState::Delivered { .. }
-                | DeliveryIntentState::BlockedOnReauthorization { .. }
-                | DeliveryIntentState::AmbiguousCommit { .. }
-        ),
-        DeliveryIntentState::BlockedOnReauthorization { .. } => matches!(
-            to,
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. },
+        )
+        | (
+            DeliveryIntentState::BlockedOnReauthorization { .. },
             DeliveryIntentState::Pending
-                | DeliveryIntentState::InProgress { .. }
-                | DeliveryIntentState::BlockedOnReauthorization { .. }
-        ),
-        DeliveryIntentState::AmbiguousCommit { .. } => matches!(
-            to,
+            | DeliveryIntentState::InProgress { .. }
+            | DeliveryIntentState::BlockedOnReauthorization { .. },
+        )
+        | (
+            DeliveryIntentState::AmbiguousCommit { .. },
             DeliveryIntentState::Pending
-                | DeliveryIntentState::BlockedOnReauthorization { .. }
-                | DeliveryIntentState::Delivered { .. }
-        ),
-        DeliveryIntentState::Delivered { .. } => false,
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::Delivered { .. },
+        ) => true,
+        _ => false,
     }
 }
 

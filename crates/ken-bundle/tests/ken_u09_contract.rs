@@ -33,17 +33,17 @@ mod ken_u09_contract {
         FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
         HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation, OverlapEdge,
         OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode,
-        PriorExposureModeling, ProtectionUnitSpec, PublicReleaseStatus, PublisherStore,
-        QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthRequest, ReleaseAuthorizer,
-        ReleaseCoverageBinding, ReleaseEvaluationError, ReleaseGrant, ReleaseMode, ReleasePolicy,
-        ReleasePolicySpec, ReleaseVerdict, RendererApproval, RestrictedAggregateRules,
-        RestrictedCompositionInput, STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, SeparationEvidence,
-        SessionExportState, SnapshotConflictReason, SourceFanout, StagedCandidateInput,
-        StagedCarrierKind, StagedPublicationCandidate, StagingBlockReason, StagingLimits,
-        StagingOutcome, StagingRequest, StagingTarget, StoreError, StoreInitConfig, StoreLimits,
-        TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionError,
-        UnitResolutionOutcome, resolve_cell_contributions, resolve_history_snapshot,
-        stage_publication,
+        PriorExposureModeling, ProtectedSnapshotDescriptor, ProtectionUnitSpec,
+        PublicReleaseStatus, PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE,
+        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseEvaluationError,
+        ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec, ReleaseVerdict,
+        RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput, STORE_HEAD_DOMAIN,
+        STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState, SnapshotConflictReason,
+        SourceFanout, StagedCandidateInput, StagedCarrierKind, StagedPublicationCandidate,
+        StagingBlockReason, StagingLimits, StagingOutcome, StagingRequest, StagingTarget,
+        StoreError, StoreInitConfig, StoreLimits, TrustedPolicyRegistry, UnitKeyValue, UnitMapping,
+        UnitResolutionError, UnitResolutionOutcome, resolve_cell_contributions,
+        resolve_history_snapshot, stage_publication,
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, PortableBundleV2,
@@ -5003,6 +5003,592 @@ mod ken_u09_contract {
                 ),
                 "expected StoreError::Evaluation(DuplicateCandidateCell), got: {collide_err:?}"
             );
+        }
+
+        #[test]
+        fn commit_preflight_rejects_tampered_at_least_snapshot_descriptor_with_same_snapshot_digest()
+         {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("cr1-at-least-snapshot-binding");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.cr1",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.cr1",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init store");
+            store.enable_publication().expect("enable publication");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.cr1")];
+            let empty_labels = BTreeMap::new();
+            let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], "cr1-a");
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            // Capture a real ProtectedSnapshotDescriptor from the live store snapshot.
+            let snap = store.read_snapshot().expect("read snapshot");
+            let base_hreq = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let HistoryResolutionOutcome::Resolved(hist_snap) =
+                resolve_history_snapshot(snap.overlap_index(), snap.ledger(), &base_hreq)
+                    .expect("resolve history")
+            else {
+                panic!("expected resolved history snapshot");
+            };
+            let orig_desc = hist_snap.descriptor().clone();
+            let hreq_with_desc = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::AtLeastSnapshot(Box::new(orig_desc.clone())),
+            );
+            let input_orig = build_commit_input(
+                "req.cr1.1",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &hreq_with_desc,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let preflight = store
+                .preflight_evaluate(&snap, &input_orig)
+                .expect("preflight with AtLeastSnapshot");
+            assert_eq!(preflight.outcome().verdict(), ReleaseVerdict::Allow);
+
+            // Tamper watermark-enforcing fields inside a deserialized ProtectedSnapshotDescriptor
+            // while keeping snapshotDigest byte-for-byte identical.
+            let orig_json = serde_json::to_value(&orig_desc).expect("serialize descriptor");
+            let mut tampered_gen_json = orig_json.clone();
+            tampered_gen_json["overlapIndexGeneration"] = json!(99);
+            let tampered_gen_desc: ProtectedSnapshotDescriptor =
+                serde_json::from_value(tampered_gen_json).expect("deserialize tampered gen desc");
+            assert_eq!(
+                tampered_gen_desc.snapshot_digest(),
+                orig_desc.snapshot_digest()
+            );
+
+            let hreq_tampered_gen = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::AtLeastSnapshot(Box::new(tampered_gen_desc)),
+            );
+            let input_tampered_gen = build_commit_input(
+                "req.cr1.1",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &hreq_tampered_gen,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let res_gen = store.commit_preflight(
+                &preflight,
+                &input_tampered_gen,
+                CommitConflictPolicy::FailOnConflict,
+            );
+            assert!(
+                matches!(res_gen, Err(StoreError::PreflightBindingMismatch { .. })),
+                "mutating ProtectedSnapshotDescriptor.overlapIndexGeneration with unchanged snapshotDigest must fail with PreflightBindingMismatch, got: {res_gen:?}"
+            );
+
+            let mut tampered_head_json = orig_json;
+            tampered_head_json["applicableDomainHeads"][&fx.domains.partner_a_domain]["headSequence"] =
+                json!(42);
+            let tampered_head_desc: ProtectedSnapshotDescriptor =
+                serde_json::from_value(tampered_head_json).expect("deserialize tampered head desc");
+            assert_eq!(
+                tampered_head_desc.snapshot_digest(),
+                orig_desc.snapshot_digest()
+            );
+
+            let hreq_tampered_head = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::AtLeastSnapshot(Box::new(tampered_head_desc)),
+            );
+            let input_tampered_head = build_commit_input(
+                "req.cr1.1",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &hreq_tampered_head,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let res_head = store.commit_preflight(
+                &preflight,
+                &input_tampered_head,
+                CommitConflictPolicy::FailOnConflict,
+            );
+            assert!(
+                matches!(res_head, Err(StoreError::PreflightBindingMismatch { .. })),
+                "mutating ProtectedSnapshotDescriptor.applicableDomainHeads with unchanged snapshotDigest must fail with PreflightBindingMismatch, got: {res_head:?}"
+            );
+        }
+
+        #[test]
+        fn envelope_writers_enforce_max_record_bytes_and_preserve_prior_head() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u09.cr2",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+
+            // (a) initialize must refuse when initial state exceeds max_record_bytes without writing HEAD.
+            {
+                let tmp_tiny = TempStoreDir::new("cr2-init-limit");
+                let mut cfg = StoreInitConfig::new(
+                    "store.u09.cr2.tiny",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index.clone(),
+                );
+                cfg.limits = StoreLimits {
+                    max_record_bytes: 512,
+                    ..StoreLimits::default()
+                };
+                let init_err = PublisherStore::initialize(tmp_tiny.path(), cfg)
+                    .expect_err("initialize must enforce max_record_bytes");
+                assert!(
+                    matches!(init_err, StoreError::SizeLimitExceeded { .. }),
+                    "expected SizeLimitExceeded from initialize, got: {init_err:?}"
+                );
+                assert!(
+                    !tmp_tiny.path().join("HEAD").exists(),
+                    "failed initialize must not publish HEAD"
+                );
+            }
+
+            // (b) Admin transaction (add_trusted_issuer with 16 KiB issuer under 8 KiB limit)
+            //     must return SizeLimitExceeded and keep the prior generation cleanly openable.
+            let tmp = TempStoreDir::new("cr2-admin-limit");
+            let tight_limits = StoreLimits {
+                max_record_bytes: 8 * 1024,
+                ..StoreLimits::default()
+            };
+            let mut cfg = StoreInitConfig::new(
+                "store.u09.cr2",
+                BTreeSet::from([ISSUER_ID.to_owned()]),
+                vec![policy.clone()],
+                index,
+            );
+            cfg.limits = tight_limits;
+            let store = PublisherStore::initialize(tmp.path(), cfg).expect("init under 8 KiB");
+            let oversized_issuer = format!("ken.policy-owner.{}/v1", "x".repeat(16 * 1024));
+            let admin_err = store
+                .add_trusted_issuer(oversized_issuer)
+                .expect_err("oversized admin state must fail with SizeLimitExceeded");
+            assert!(
+                matches!(admin_err, StoreError::SizeLimitExceeded { .. }),
+                "expected SizeLimitExceeded from add_trusted_issuer, got: {admin_err:?}"
+            );
+
+            // Reopen with the same tight limits: prior generation 0 must remain intact and valid.
+            let reopened = PublisherStore::open_with_limits(tmp.path(), tight_limits)
+                .expect("store must remain openable at prior generation after SizeLimitExceeded");
+            let report = reopened.verify_integrity().expect("integrity check");
+            assert_eq!(report.committed_generation, 0);
+            assert!(
+                report.uncommitted_trailing_files_detected.is_empty(),
+                "oversized write must not leave trailing uncommitted tx/state files"
+            );
+
+            // (c) Commit transaction exceeding max_record_bytes must also return SizeLimitExceeded
+            //     and preserve the prior generation untouched.
+            let gen_enabled = reopened
+                .enable_publication()
+                .expect("enable publication fits in 8 KiB");
+            assert_eq!(gen_enabled, 1);
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.cr2")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], "cr2-a");
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let big_req_id = format!("req.cr2.{}", "r".repeat(10 * 1024));
+            let input = build_commit_input(
+                &big_req_id,
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let commit_err = reopened
+                .evaluate_and_commit(&input)
+                .expect_err("oversized commit envelope must fail with SizeLimitExceeded");
+            assert!(
+                matches!(commit_err, StoreError::SizeLimitExceeded { .. }),
+                "expected SizeLimitExceeded from evaluate_and_commit, got: {commit_err:?}"
+            );
+
+            let reopened_after = PublisherStore::open_with_limits(tmp.path(), tight_limits)
+                .expect("reopen after rejected oversized commit");
+            let report_after = reopened_after.verify_integrity().expect("integrity check");
+            assert_eq!(report_after.committed_generation, 1);
+            assert!(
+                report_after.uncommitted_trailing_files_detected.is_empty(),
+                "oversized commit must not leave trailing tx/state files"
+            );
+        }
+
+        #[test]
+        fn delivery_intent_transitions_enforce_attempt_and_byte_count_invariants() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("cr3-intent-payload-invariants");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.cr3",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.cr3",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init store");
+            store.enable_publication().expect("enable publication");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.cr3")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "cr3.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], "cr3-a");
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input = build_commit_input(
+                "req.cr3.1",
+                "cr3.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                delivery_intent, ..
+            } = store.evaluate_and_commit(&input).expect("commit")
+            else {
+                panic!("expected CommittedAllow");
+            };
+            let intent_id = delivery_intent.intent_id();
+            let exact_len = u64::try_from(delivery_intent.final_byte_len()).expect("len fits u64");
+            assert!(exact_len > 64, "test requires non-empty committed bytes");
+
+            // Invalid payloads from Pending must fail closed.
+            for invalid in [
+                DeliveryIntentState::InProgress {
+                    attempt_count: 0,
+                    bytes_written: 0,
+                },
+                DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: exact_len + 1,
+                },
+                DeliveryIntentState::Delivered {
+                    attempt_count: 0,
+                    bytes_delivered: 0,
+                },
+                DeliveryIntentState::Delivered {
+                    attempt_count: 0,
+                    bytes_delivered: exact_len,
+                },
+                DeliveryIntentState::Delivered {
+                    attempt_count: 1,
+                    bytes_delivered: 0,
+                },
+                DeliveryIntentState::Delivered {
+                    attempt_count: 1,
+                    bytes_delivered: exact_len - 1,
+                },
+            ] {
+                let err = store
+                    .transition_delivery_intent(intent_id, invalid.clone())
+                    .expect_err(&format!("invalid state {invalid:?} must be rejected"));
+                assert!(
+                    matches!(err, StoreError::InvalidIntentTransition { .. }),
+                    "expected InvalidIntentTransition for {invalid:?}, got: {err:?}"
+                );
+            }
+
+            // Valid transition into InProgress (attempt 2, 64 bytes).
+            let _ = store
+                .transition_delivery_intent(
+                    intent_id,
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 2,
+                        bytes_written: 64,
+                    },
+                )
+                .expect("valid Pending -> InProgress");
+
+            // Regressed attempt_count, regressed bytes_written within same attempt, or
+            // Delivered with regressed attempt_count / wrong bytes_delivered must fail closed.
+            for invalid in [
+                DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: 64,
+                },
+                DeliveryIntentState::InProgress {
+                    attempt_count: 2,
+                    bytes_written: 32,
+                },
+                DeliveryIntentState::InProgress {
+                    attempt_count: 2,
+                    bytes_written: exact_len + 1,
+                },
+                DeliveryIntentState::Delivered {
+                    attempt_count: 1,
+                    bytes_delivered: exact_len,
+                },
+                DeliveryIntentState::Delivered {
+                    attempt_count: 2,
+                    bytes_delivered: 64,
+                },
+            ] {
+                let err = store
+                    .transition_delivery_intent(intent_id, invalid.clone())
+                    .expect_err(&format!(
+                        "regressed/invalid transition {invalid:?} must be rejected"
+                    ));
+                assert!(
+                    matches!(err, StoreError::InvalidIntentTransition { .. }),
+                    "expected InvalidIntentTransition for {invalid:?}, got: {err:?}"
+                );
+            }
+
+            // Advancing to a new attempt (attempt 3, bytes_written reset to 0) and then
+            // delivering the exact final_byte_len must succeed.
+            let _ = store
+                .transition_delivery_intent(
+                    intent_id,
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 3,
+                        bytes_written: 0,
+                    },
+                )
+                .expect("valid new attempt resets bytes_written to 0");
+            let delivered = store
+                .transition_delivery_intent(
+                    intent_id,
+                    DeliveryIntentState::Delivered {
+                        attempt_count: 3,
+                        bytes_delivered: exact_len,
+                    },
+                )
+                .expect("valid InProgress -> Delivered");
+            assert_eq!(
+                delivered.state(),
+                &DeliveryIntentState::Delivered {
+                    attempt_count: 3,
+                    bytes_delivered: exact_len,
+                }
+            );
+
+            // Integrity verification must also fail closed if stored state on disk violates
+            // attempt_count or bytes_delivered invariants.
+            let current_gen = store.read_snapshot().expect("snapshot").generation();
+            resign_store_state_and_head(tmp.path(), current_gen, |payload| {
+                payload["deliveryIntents"][intent_id]["state"] = json!({
+                    "state": "delivered",
+                    "attempt_count": 0,
+                    "bytes_delivered": 0,
+                });
+            });
+            let open_err = PublisherStore::open(tmp.path())
+                .expect_err("tampered delivery intent state must fail integrity check");
+            assert!(
+                matches!(
+                    open_err,
+                    StoreError::IntegrityCheckFailed { ref violations }
+                        if violations.iter().any(|v| matches!(
+                            v,
+                            IntegrityViolation::DeliveryIntentInvalidState { intent_id: id, .. }
+                                if id == intent_id
+                        ))
+                ),
+                "expected DeliveryIntentInvalidState violation, got: {open_err:?}"
+            );
+        }
+
+        #[test]
+        fn initialize_creates_missing_nested_root_with_restricted_permissions_and_preserves_existing_parent()
+         {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("cr6-nested-root");
+            let existing_outer = tmp.path().join("existing-outer");
+            fs::create_dir_all(&existing_outer).expect("create existing outer");
+
+            #[cfg(unix)]
+            let outer_mode_before = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&existing_outer, fs::Permissions::from_mode(0o755))
+                    .expect("set outer 0o755");
+                fs::metadata(&existing_outer)
+                    .expect("stat outer")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+
+            let nested_root = existing_outer
+                .join("missing-parent-1")
+                .join("missing-parent-2")
+                .join("store-root");
+            let policy = build_policy(
+                &pair,
+                "policy.u09.cr6",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                &nested_root,
+                StoreInitConfig::new(
+                    "store.u09.cr6",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy],
+                    index,
+                ),
+            )
+            .expect("initialize nested missing root");
+            store.verify_integrity().expect("verify nested store");
+
+            let reopened = PublisherStore::open(&nested_root).expect("reopen nested store");
+            reopened.verify_integrity().expect("reopened integrity");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let outer_mode_after = fs::metadata(&existing_outer)
+                    .expect("stat outer after")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    outer_mode_after, outer_mode_before,
+                    "already-existing ancestor directory permissions must remain untouched"
+                );
+                for created in [
+                    existing_outer.join("missing-parent-1"),
+                    existing_outer
+                        .join("missing-parent-1")
+                        .join("missing-parent-2"),
+                    nested_root.clone(),
+                    nested_root.join("blobs"),
+                    nested_root.join("tx"),
+                    nested_root.join("state"),
+                    nested_root.join("tmp"),
+                ] {
+                    let mode = fs::metadata(&created)
+                        .expect("stat created dir")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(
+                        mode,
+                        0o700,
+                        "newly created directory {} must have 0o700 permissions",
+                        created.display()
+                    );
+                }
+            }
         }
     }
 }

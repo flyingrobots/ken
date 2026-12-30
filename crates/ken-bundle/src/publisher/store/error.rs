@@ -90,6 +90,13 @@ pub enum IntegrityViolation {
         /// Delivery intent identifier.
         intent_id: String,
     },
+    /// A delivery intent's lifecycle state violated its attempt-count or byte-count invariants.
+    DeliveryIntentInvalidState {
+        /// Delivery intent identifier.
+        intent_id: String,
+        /// Diagnostic failure detail.
+        detail: String,
+    },
     /// A stored decision record's recomputed canonical digest disagreed with its stored digest.
     DecisionDigestMismatch {
         /// Stored decision digest key.

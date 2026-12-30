@@ -2326,6 +2326,15 @@ fn encode_history_request_for_binding(
         HistoryWatermarkCheck::AtLeastSnapshot(desc) => json!({
             "kind": "at_least_snapshot",
             "snapshotDigest": desc.snapshot_digest(),
+            "targetAudience": desc.target_audience(),
+            "policyId": desc.policy_id(),
+            "policyRevision": desc.policy_revision(),
+            "overlapIndexGeneration": desc.overlap_index_generation(),
+            "overlapIndexDigest": desc.overlap_index_digest(),
+            "resolvedAudiences": desc.resolved_audiences(),
+            "excludedDisjointAudiences": desc.excluded_disjoint_audiences(),
+            "applicableDomainHeads": desc.applicable_domain_heads(),
+            "includedExposureIds": desc.included_exposure_ids(),
         }),
         HistoryWatermarkCheck::RequireWatermarks(wms) => json!({
             "kind": "require_watermarks",

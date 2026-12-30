@@ -21,7 +21,31 @@ use super::super::history::{
 use super::codec::{DecodedStoreState, HeadPayload, TxPayload, decode_envelope};
 use super::error::{IntegrityViolation, StoreError};
 use super::fs_ops::{list_sorted_filenames, read_bounded_file};
-use super::records::{RecoveryReport, STORE_TX_DOMAIN, StoreLimits};
+use super::records::{DeliveryIntentState, RecoveryReport, STORE_TX_DOMAIN, StoreLimits};
+
+/// Validates that a single [`DeliveryIntentState`] payload satisfies its `records.rs`
+/// attempt-count and byte-count contracts for an intent of `final_byte_len` bytes.
+pub(crate) fn is_valid_intent_state_payload(
+    state: &DeliveryIntentState,
+    final_byte_len: usize,
+) -> bool {
+    let Ok(expected_len) = u64::try_from(final_byte_len) else {
+        return false;
+    };
+    match state {
+        DeliveryIntentState::Pending
+        | DeliveryIntentState::BlockedOnReauthorization { .. }
+        | DeliveryIntentState::AmbiguousCommit { .. } => true,
+        DeliveryIntentState::InProgress {
+            attempt_count,
+            bytes_written,
+        } => *attempt_count >= 1 && *bytes_written <= expected_len,
+        DeliveryIntentState::Delivered {
+            attempt_count,
+            bytes_delivered,
+        } => *attempt_count >= 1 && *bytes_delivered == expected_len,
+    }
+}
 
 /// Formats the canonical sealed transaction filename for `generation`.
 pub(crate) fn tx_filename(generation: u64) -> String {
@@ -383,6 +407,16 @@ fn verify_delivery_intents(
                     intent_id: intent_id.clone(),
                 });
             }
+        }
+        if !is_valid_intent_state_payload(intent.state(), intent.final_byte_len()) {
+            violations.insert(IntegrityViolation::DeliveryIntentInvalidState {
+                intent_id: intent_id.clone(),
+                detail: format!(
+                    "delivery intent state {:?} violated attempt/byte invariants for final_byte_len={}",
+                    intent.state(),
+                    intent.final_byte_len()
+                ),
+            });
         }
         let allow_decision_ok = state
             .decisions
