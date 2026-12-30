@@ -795,6 +795,10 @@ const KNOWN_LINEAGE_TOP_KEYS: [&str; 4] = ["version", "rowCount", "rows", "refs"
 /// Allowed per-row keys on `ExpectedLineage` row objects.
 const KNOWN_LINEAGE_ROW_KEYS: [&str; 3] = ["ordinal", "evidenceRefs", "refs"];
 
+/// Allowed wrapper metadata keys on `ExpectedExplanation` JSON documents carrying a `"rows"` array.
+const KNOWN_EXPLANATION_WRAPPER_KEYS: [&str; 5] =
+    ["version", "rows", "relation", "table", "rowCount"];
+
 /// Derives disclosure-augmented [`CandidateQuerySpec`]s covering every inherited evidence,
 /// input, overlay, receipt, embedded query, and parent-baseline auxiliary surface carried by
 /// a replayable child investigation (`RFC 13` §5, `PR07`, `T14`).
@@ -1603,6 +1607,61 @@ fn extract_result_entry_fields(
     Ok(out)
 }
 
+fn validate_lineage_string_array(
+    path: &str,
+    field_label: &str,
+    value: &Value,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!(
+            "expected lineage entry {path:?} {field_label} must be a JSON array of strings"
+        ));
+    };
+    for item in items {
+        consume_budget_step(steps_remaining, path)?;
+        if !item.is_string() {
+            return Err(format!(
+                "expected lineage entry {path:?} {field_label} entries must be JSON strings"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_lineage_row(
+    path: &str,
+    row_obj: &Map<String, Value>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    for (k, v) in row_obj {
+        if !KNOWN_LINEAGE_ROW_KEYS.contains(&k.as_str()) {
+            return Err(format!(
+                "expected lineage entry {path:?} row contains unrecognized key {k:?}"
+            ));
+        }
+        if value_contains_nested_object(v) {
+            return Err(format!(
+                "expected lineage entry {path:?} row key {k:?} must not contain nested objects"
+            ));
+        }
+        match k.as_str() {
+            "ordinal" => {
+                if v.as_u64().is_none() {
+                    return Err(format!(
+                        "expected lineage entry {path:?} row \"ordinal\" must be a non-negative integer"
+                    ));
+                }
+            }
+            "evidenceRefs" | "refs" => {
+                validate_lineage_string_array(path, &format!("row {k:?}"), v, steps_remaining)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn validate_lineage_entry(
     path: &str,
     bytes: &[u8],
@@ -1616,12 +1675,34 @@ fn validate_lineage_entry(
             "expected lineage entry {path:?} must be a JSON object"
         ));
     };
-    for key in map.keys() {
+    for (key, value) in map {
         if !KNOWN_LINEAGE_TOP_KEYS.contains(&key.as_str()) {
             return Err(format!(
                 "expected lineage entry {path:?} contains unrecognized key {key:?}"
             ));
         }
+        if key != "rows" && value_contains_nested_object(value) {
+            return Err(format!(
+                "expected lineage entry {path:?} top-level key {key:?} must not contain nested objects"
+            ));
+        }
+    }
+    if let Some(version_val) = map.get("version")
+        && !version_val.is_string()
+    {
+        return Err(format!(
+            "expected lineage entry {path:?} \"version\" must be a JSON string"
+        ));
+    }
+    if let Some(row_count_val) = map.get("rowCount")
+        && row_count_val.as_u64().is_none()
+    {
+        return Err(format!(
+            "expected lineage entry {path:?} \"rowCount\" must be a non-negative integer"
+        ));
+    }
+    if let Some(refs_val) = map.get("refs") {
+        validate_lineage_string_array(path, "\"refs\"", refs_val, steps_remaining)?;
     }
     if let Some(rows_val) = map.get("rows") {
         let Some(rows) = rows_val.as_array() else {
@@ -1636,18 +1717,7 @@ fn validate_lineage_entry(
                     "expected lineage entry {path:?} row must be a JSON object"
                 ));
             };
-            for (k, v) in row_obj {
-                if !KNOWN_LINEAGE_ROW_KEYS.contains(&k.as_str()) {
-                    return Err(format!(
-                        "expected lineage entry {path:?} row contains unrecognized key {k:?}"
-                    ));
-                }
-                if value_contains_nested_object(v) {
-                    return Err(format!(
-                        "expected lineage entry {path:?} row key {k:?} must not contain nested objects"
-                    ));
-                }
-            }
+            validate_lineage_row(path, row_obj, steps_remaining)?;
         }
     }
     Ok(())
@@ -1675,6 +1745,33 @@ fn extract_explanation_entry_fields(
             "expected explanation entry {path:?} must be a JSON object"
         ));
     };
+    for (key, value) in map {
+        if !KNOWN_EXPLANATION_WRAPPER_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "expected explanation entry {path:?} contains unrecognized top-level key {key:?}"
+            ));
+        }
+        if key != "rows" && value_contains_nested_object(value) {
+            return Err(format!(
+                "expected explanation entry {path:?} wrapper key {key:?} must not contain nested objects"
+            ));
+        }
+    }
+    if let Some(version_val) = map.get("version")
+        && !version_val.is_string()
+    {
+        return Err(format!(
+            "expected explanation entry {path:?} \"version\" must be a JSON string"
+        ));
+    }
+    if let Some(row_count_val) = map.get("rowCount")
+        && row_count_val.as_u64().is_none()
+    {
+        return Err(format!(
+            "expected explanation entry {path:?} \"rowCount\" must be a non-negative integer"
+        ));
+    }
+    let rel_hint = extract_optional_relation_hint(path, map, catalog_pair)?;
     let mut out = BTreeSet::new();
     if let Some(rows_val) = map.get("rows") {
         let Some(rows) = rows_val.as_array() else {
@@ -1692,7 +1789,7 @@ fn extract_explanation_entry_fields(
             extract_fields_from_row_object(
                 path,
                 obj,
-                None,
+                rel_hint,
                 catalog_pair,
                 policy,
                 auth_request,
@@ -1726,21 +1823,31 @@ fn extract_optional_relation_hint<'a>(
     map: &'a Map<String, Value>,
     catalog_pair: &CheckedCatalogPair,
 ) -> Result<Option<&'a str>, String> {
-    let hint = map.get("relation").or_else(|| map.get("table"));
-    let Some(val) = hint else {
-        return Ok(None);
-    };
-    let Some(rel) = val.as_str() else {
-        return Err(format!(
-            "inherited entry {path:?} relation metadata must be a string"
-        ));
-    };
-    if catalog_pair.relation_evidence(rel).is_none() {
-        return Err(format!(
-            "inherited entry {path:?} references unknown catalog relation {rel:?}"
-        ));
+    let mut resolved: Option<&'a str> = None;
+    for key in ["relation", "table"] {
+        let Some(val) = map.get(key) else {
+            continue;
+        };
+        let Some(rel) = val.as_str() else {
+            return Err(format!(
+                "inherited entry {path:?} relation metadata {key:?} must be a string"
+            ));
+        };
+        if catalog_pair.relation_evidence(rel).is_none() {
+            return Err(format!(
+                "inherited entry {path:?} references unknown catalog relation {rel:?}"
+            ));
+        }
+        if let Some(prev) = resolved
+            && prev != rel
+        {
+            return Err(format!(
+                "inherited entry {path:?} has conflicting relation metadata {prev:?} vs {rel:?}"
+            ));
+        }
+        resolved = Some(rel);
     }
-    Ok(Some(rel))
+    Ok(resolved)
 }
 
 #[expect(
