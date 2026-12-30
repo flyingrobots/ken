@@ -15,8 +15,12 @@
 mod base64;
 mod parser;
 
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -328,7 +332,7 @@ pub fn compute_html_shell_digest(prefix_bytes: &[u8], suffix_bytes: &[u8]) -> St
 /// # Errors
 ///
 /// Returns [`HtmlCarrierError`] on bundle verification failure, shell NUL bytes,
-/// or encoded/decoded/document limit overrun.
+/// or tag/encoded/decoded/document limit overrun.
 pub fn render_html_carrier_v2(
     bundle: &PortableBundleV2,
     profile: HtmlCarrierProfile,
@@ -355,7 +359,7 @@ pub fn render_html_carrier_v2(
     }
 
     let encoded_payload = encode_base64_standard(&carrier_bytes, limits.max_encoded_payload_bytes)?;
-    let (prefix, suffix) = build_inert_shell_parts(profile, shell);
+    let (prefix, suffix) = build_inert_shell_parts(profile, shell, limits.max_tag_bytes)?;
 
     let total_len = prefix
         .len()
@@ -526,12 +530,14 @@ pub fn decode_html_carrier_v2_reader<R: Read>(
 
 /// Reads and verifies an HTML investigation carrier from `path` under `limits`.
 ///
-/// Rejects symlinks at `path` and checks file metadata length against
-/// `limits.max_document_bytes` before reading.
+/// Rejects symlinks and non-regular files at `path`, opens with `O_NOFOLLOW` on
+/// Unix, re-validates regular-file status and byte length on the opened file
+/// descriptor to close TOCTOU races, and bounds reads to `limits.max_document_bytes`.
 ///
 /// # Errors
 ///
-/// Returns [`HtmlCarrierError`] on symlink rejection, size overflow, I/O error, or extraction failure.
+/// Returns [`HtmlCarrierError`] on symlink/non-regular rejection, size overflow,
+/// I/O error, or extraction failure.
 pub fn read_html_carrier_v2_from_path(
     path: &Path,
     profile: HtmlCarrierProfile,
@@ -543,28 +549,238 @@ pub fn read_html_carrier_v2_from_path(
             detail: format!("html carrier path {} must not be a symlink", path.display()),
         });
     }
-    let file_len = usize::try_from(meta.len()).map_err(|_| HtmlCarrierError::LimitExceeded {
-        kind: "html_document_bytes",
-        limit: limits.max_document_bytes,
-        actual: usize::MAX,
-    })?;
-    if file_len > limits.max_document_bytes {
-        return Err(HtmlCarrierError::LimitExceeded {
-            kind: "html_document_bytes",
-            limit: limits.max_document_bytes,
-            actual: file_len,
-        });
+    if !meta.file_type().is_file() {
+        return Err(HtmlCarrierError::Io(format!(
+            "html carrier path {} must be a regular file",
+            path.display()
+        )));
     }
-    let file = File::open(path).map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    check_file_len_within_document_limit(meta.len(), limits.max_document_bytes)?;
+
+    let file = open_regular_file_nofollow(path)?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(HtmlCarrierError::Io(format!(
+            "html carrier path {} must be a regular file",
+            path.display()
+        )));
+    }
+    check_file_len_within_document_limit(opened_meta.len(), limits.max_document_bytes)?;
     decode_html_carrier_v2_reader(file, profile, limits)
 }
 
-/// Builds the deterministic HTML prefix and suffix surrounding the inert base64 payload.
-fn build_inert_shell_parts(profile: HtmlCarrierProfile, shell: &HtmlShellSpec) -> (String, String) {
+/// Validates that a file's metadata byte length fits within `max_document_bytes`.
+fn check_file_len_within_document_limit(
+    raw_len: u64,
+    max_document_bytes: usize,
+) -> Result<(), HtmlCarrierError> {
+    let file_len = usize::try_from(raw_len).map_err(|_| HtmlCarrierError::LimitExceeded {
+        kind: "html_document_bytes",
+        limit: max_document_bytes,
+        actual: usize::MAX,
+    })?;
+    if file_len > max_document_bytes {
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "html_document_bytes",
+            limit: max_document_bytes,
+            actual: file_len,
+        });
+    }
+    Ok(())
+}
+
+/// Platform `O_NOFOLLOW` open flag for symlink-safe file opens on Unix without `libc`.
+#[cfg(unix)]
+const UNIX_O_NOFOLLOW: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        0x2_0000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    {
+        0
+    }
+};
+
+/// Platform `ELOOP` errno returned by `open(2)` when `O_NOFOLLOW` encounters a symlink.
+#[cfg(unix)]
+const UNIX_ELOOP: Option<i32> = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(62)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        Some(40)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
+    {
+        None
+    }
+};
+
+/// Opens `path` read-only with `O_NOFOLLOW` on Unix to prevent symlink TOCTOU races.
+fn open_regular_file_nofollow(path: &Path) -> Result<File, HtmlCarrierError> {
+    #[cfg(unix)]
+    {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(UNIX_O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                if UNIX_ELOOP.is_some() && e.raw_os_error() == UNIX_ELOOP {
+                    HtmlCarrierError::AmbiguousHtml {
+                        detail: format!(
+                            "html carrier path {} must not be a symlink",
+                            path.display()
+                        ),
+                    }
+                } else {
+                    HtmlCarrierError::Io(e.to_string())
+                }
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|e| HtmlCarrierError::Io(e.to_string()))
+    }
+}
+
+/// Builds the deterministic HTML prefix and suffix surrounding the inert base64 payload,
+/// enforcing `max_tag_bytes` on all emitted start tags.
+fn build_inert_shell_parts(
+    profile: HtmlCarrierProfile,
+    shell: &HtmlShellSpec,
+    max_tag_bytes: usize,
+) -> Result<(String, String), HtmlCarrierError> {
     let title = escape_html_text(&shell.title);
     let shell_version = escape_html_attr(&shell.shell_version);
     let summary = escape_html_text(&shell.static_summary);
     let profile_str = profile.as_str();
+
+    let csp_meta_tag = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; connect-src 'none'; script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'\">";
+    let profile_meta_tag = format!("<meta name=\"ken-html-profile\" content=\"{profile_str}\">");
+    let shell_version_meta_tag =
+        format!("<meta name=\"ken-shell-version\" content=\"{shell_version}\">");
+    let payload_script_tag = format!(
+        "<script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{profile_str}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">"
+    );
+
+    for tag in [
+        shell_version_meta_tag.as_str(),
+        csp_meta_tag,
+        profile_meta_tag.as_str(),
+        payload_script_tag.as_str(),
+    ] {
+        if tag.len() > max_tag_bytes {
+            return Err(HtmlCarrierError::LimitExceeded {
+                kind: "html_tag_bytes",
+                limit: max_tag_bytes,
+                actual: tag.len(),
+            });
+        }
+    }
 
     let prefix = format!(
         concat!(
@@ -572,28 +788,25 @@ fn build_inert_shell_parts(profile: HtmlCarrierProfile, shell: &HtmlShellSpec) -
             "<html lang=\"en\">\n",
             "<head>\n",
             "<meta charset=\"utf-8\">\n",
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; connect-src 'none'; script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'\">\n",
-            "<meta name=\"ken-html-profile\" content=\"{profile}\">\n",
-            "<meta name=\"ken-shell-version\" content=\"{shell_version}\">\n",
+            "{csp_meta_tag}\n",
+            "{profile_meta_tag}\n",
+            "{shell_version_meta_tag}\n",
             "<title>{title}</title>\n",
             "</head>\n",
             "<body>\n",
             "<main><p>{summary}</p></main>\n",
-            "<script id=\"{id}\" type=\"{mime}\" {pattr}=\"{profile}\" {eattr}=\"{enc}\">"
+            "{payload_script_tag}"
         ),
-        profile = profile_str,
-        shell_version = shell_version,
+        csp_meta_tag = csp_meta_tag,
+        profile_meta_tag = profile_meta_tag,
+        shell_version_meta_tag = shell_version_meta_tag,
         title = title,
         summary = summary,
-        id = HTML_PAYLOAD_ELEMENT_ID,
-        mime = HTML_PAYLOAD_MIME_TYPE,
-        pattr = HTML_PAYLOAD_PROFILE_ATTR,
-        eattr = HTML_PAYLOAD_ENCODING_ATTR,
-        enc = HTML_PAYLOAD_ENCODING_BASE64,
+        payload_script_tag = payload_script_tag,
     );
 
     let suffix = "</script>\n</body>\n</html>\n".to_owned();
-    (prefix, suffix)
+    Ok((prefix, suffix))
 }
 
 /// Escapes `&`, `<`, and `>` for safe insertion into HTML text nodes.
@@ -624,4 +837,37 @@ fn escape_html_attr(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(all(test, unix))]
+mod unix_nofollow_tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::{HtmlCarrierError, open_regular_file_nofollow};
+
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlink_at_open_boundary() {
+        let dir =
+            std::env::temp_dir().join(format!("ken-html-nofollow-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let create_res = fs::create_dir_all(&dir);
+        assert!(create_res.is_ok());
+
+        let target = dir.join("target.html");
+        let link = dir.join("link.html");
+        assert!(fs::write(&target, b"<!DOCTYPE html>").is_ok());
+        assert!(symlink(&target, &link).is_ok());
+
+        let err = open_regular_file_nofollow(&link);
+        assert!(
+            matches!(err, Err(HtmlCarrierError::AmbiguousHtml { .. })),
+            "O_NOFOLLOW must reject symlink with AmbiguousHtml, got {err:?}"
+        );
+
+        let ok = open_regular_file_nofollow(&target);
+        assert!(ok.is_ok(), "O_NOFOLLOW must open regular file, got {ok:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

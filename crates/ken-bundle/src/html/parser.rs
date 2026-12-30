@@ -52,18 +52,25 @@ struct ContextDepths {
     template: usize,
     /// Active `<noscript>` nesting depth (RAWTEXT vs HTML depending on JS toggle).
     noscript: usize,
-    /// Active `<svg>` / `<math>` foreign namespace nesting depth.
-    foreign: usize,
+    /// Active `<svg>` foreign namespace nesting depth.
+    svg: usize,
+    /// Active `<math>` foreign namespace nesting depth.
+    math: usize,
 }
 
 impl ContextDepths {
+    /// Returns `true` iff currently inside a foreign `<svg>` or `<math>` namespace.
+    const fn in_foreign(&self) -> bool {
+        self.svg > 0 || self.math > 0
+    }
+
     /// Returns the name of the innermost ambiguous container if currently inside one.
     const fn active_ambiguous_container(&self) -> Option<&'static str> {
         if self.template > 0 {
             Some("template")
         } else if self.noscript > 0 {
             Some("noscript")
-        } else if self.foreign > 0 {
+        } else if self.in_foreign() {
             Some("foreign svg/math")
         } else {
             None
@@ -142,7 +149,7 @@ fn dispatch_markup(
         });
     }
     if tail.starts_with(b"<!") || tail.starts_with(b"<?") {
-        return scan_declaration_or_pi(bytes, pos, limits.max_tag_bytes);
+        return scan_declaration_or_pi(bytes, pos, limits.max_tag_bytes, depths.noscript > 0);
     }
     if tail.starts_with(b"</") {
         return scan_end_tag(bytes, pos, limits.max_tag_bytes, depths);
@@ -167,9 +174,9 @@ fn handle_start_tag(
     found_payload: &mut Option<PayloadSpan>,
 ) -> Result<usize, HtmlCarrierError> {
     let parsed = parse_start_tag(bytes, pos, limits)?;
-    if parsed.tag == "plaintext" {
+    if matches!(parsed.tag.as_str(), "plaintext" | "frameset") {
         return Err(HtmlCarrierError::AmbiguousHtml {
-            detail: "plaintext element is forbidden".to_owned(),
+            detail: format!("<{}> element is forbidden", parsed.tag),
         });
     }
 
@@ -183,15 +190,7 @@ fn handle_start_tag(
         });
     }
 
-    if let Some(container) = depths.active_ambiguous_container()
-        && (marker_check.touches_any_marker || (depths.foreign > 0 && parsed.tag == "script"))
-    {
-        return Err(HtmlCarrierError::AmbiguousHtml {
-            detail: format!(
-                "payload marker or script inside <{container}> creates browser-vs-native ambiguity"
-            ),
-        });
-    }
+    validate_container_start_tag(bytes, pos, &parsed, marker_check, depths)?;
 
     if parsed.tag == "script" {
         return handle_script_element(
@@ -214,10 +213,144 @@ fn handle_start_tag(
 
     update_open_container_depth(&parsed.tag, parsed.self_closing, depths)?;
 
-    if depths.foreign == 0 && is_raw_or_rcdata_tag(&parsed.tag) {
+    if !depths.in_foreign() && is_raw_or_rcdata_tag(&parsed.tag) {
         return scan_raw_text_element(bytes, parsed.next_pos, &parsed.tag);
     }
     Ok(parsed.next_pos)
+}
+
+/// Enforces container-specific ambiguity rules inside `<noscript>`, `<svg>`/`<math>`, and `<template>`.
+fn validate_container_start_tag(
+    bytes: &[u8],
+    tag_start: usize,
+    parsed: &ParsedStartTag,
+    marker_check: MarkerInspection,
+    depths: &ContextDepths,
+) -> Result<(), HtmlCarrierError> {
+    if depths.noscript > 0 {
+        if is_forbidden_in_noscript(&parsed.tag) {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: format!(
+                    "<{}> inside <noscript> diverges between scripting-enabled and scripting-disabled parsers",
+                    parsed.tag
+                ),
+            });
+        }
+        if bytes
+            .get(tag_start..parsed.next_pos)
+            .is_some_and(|raw| contains_ignore_ascii_case(raw, b"</noscript"))
+        {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: "start tag containing </noscript inside <noscript> diverges between scripting-enabled and scripting-disabled parsers".to_owned(),
+            });
+        }
+    }
+
+    if depths.in_foreign() {
+        if is_forbidden_in_foreign_content(&parsed.tag) {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: format!(
+                    "<{}> inside foreign <svg>/<math> context creates browser-vs-native parsing ambiguity",
+                    parsed.tag
+                ),
+            });
+        }
+        if (depths.svg > 0 && parsed.tag == "math") || (depths.math > 0 && parsed.tag == "svg") {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: format!(
+                    "nested <{}> inside opposite foreign namespace is forbidden",
+                    parsed.tag
+                ),
+            });
+        }
+    }
+
+    if let Some(container) = depths.active_ambiguous_container()
+        && marker_check.touches_any_marker
+    {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: format!(
+                "payload marker or script inside <{container}> creates browser-vs-native ambiguity"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Returns `true` for tags whose parsing diverges inside `<noscript>` under scripting toggles.
+fn is_forbidden_in_noscript(tag: &str) -> bool {
+    tag == "script"
+        || is_raw_or_rcdata_tag(tag)
+        || matches!(tag, "noscript" | "template" | "svg" | "math")
+}
+
+/// Returns `true` for WHATWG foreign-content breakout tags, HTML/MathML integration
+/// points, and rawtext/RCDATA/container tags forbidden inside `<svg>` or `<math>`.
+fn is_forbidden_in_foreign_content(tag: &str) -> bool {
+    is_raw_or_rcdata_tag(tag)
+        || matches!(
+            tag,
+            // Script and ambiguous container elements
+            "script"
+                | "noscript"
+                | "template"
+                // WHATWG HTML5 §13.2.6.5 foreign-content breakout tags
+                | "b"
+                | "big"
+                | "blockquote"
+                | "body"
+                | "br"
+                | "center"
+                | "code"
+                | "dd"
+                | "div"
+                | "dl"
+                | "dt"
+                | "em"
+                | "embed"
+                | "font"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "head"
+                | "hr"
+                | "i"
+                | "img"
+                | "li"
+                | "listing"
+                | "menu"
+                | "meta"
+                | "nobr"
+                | "ol"
+                | "p"
+                | "pre"
+                | "ruby"
+                | "s"
+                | "small"
+                | "span"
+                | "strong"
+                | "strike"
+                | "sub"
+                | "sup"
+                | "table"
+                | "tt"
+                | "u"
+                | "ul"
+                | "var"
+                // HTML / MathML integration points
+                | "foreignobject"
+                | "desc"
+                | "annotation-xml"
+                | "mi"
+                | "mo"
+                | "mn"
+                | "ms"
+                | "mtext"
+        )
 }
 
 /// Summary of payload marker attributes detected on a start tag.
@@ -432,14 +565,21 @@ fn update_open_container_depth(
                         detail: "noscript nesting depth overflow".to_owned(),
                     })?;
         }
-        "svg" | "math" if !self_closing => {
-            depths.foreign =
-                depths
-                    .foreign
-                    .checked_add(1)
-                    .ok_or(HtmlCarrierError::AmbiguousHtml {
-                        detail: "foreign namespace nesting depth overflow".to_owned(),
-                    })?;
+        "svg" if !self_closing => {
+            depths.svg = depths
+                .svg
+                .checked_add(1)
+                .ok_or(HtmlCarrierError::AmbiguousHtml {
+                    detail: "foreign svg nesting depth overflow".to_owned(),
+                })?;
+        }
+        "math" if !self_closing => {
+            depths.math = depths
+                .math
+                .checked_add(1)
+                .ok_or(HtmlCarrierError::AmbiguousHtml {
+                    detail: "foreign math nesting depth overflow".to_owned(),
+                })?;
         }
         _ => {}
     }
@@ -709,6 +849,7 @@ fn scan_declaration_or_pi(
     bytes: &[u8],
     start: usize,
     max_tag_bytes: usize,
+    in_noscript: bool,
 ) -> Result<usize, HtmlCarrierError> {
     let limit_end = start.saturating_add(max_tag_bytes);
     let mut pos = start
@@ -718,9 +859,19 @@ fn scan_declaration_or_pi(
         })?;
     while let Some(&b) = bytes.get(pos) {
         if b == b'>' {
-            return pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            let next_pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
                 detail: "declaration end overflow".to_owned(),
-            });
+            })?;
+            if in_noscript
+                && bytes
+                    .get(start..next_pos)
+                    .is_some_and(|raw| contains_ignore_ascii_case(raw, b"</noscript"))
+            {
+                return Err(HtmlCarrierError::AmbiguousHtml {
+                    detail: "declaration or processing instruction containing </noscript inside <noscript> is forbidden".to_owned(),
+                });
+            }
+            return Ok(next_pos);
         }
         pos = checked_advance_tag(pos, start, limit_end, max_tag_bytes)?;
     }
@@ -729,7 +880,8 @@ fn scan_declaration_or_pi(
     })
 }
 
-/// Scans an end tag `</name ...>` and updates open container nesting depths.
+/// Scans an end tag `</name>` (allowing only optional WHATWG ASCII whitespace before `>`)
+/// and updates open container nesting depths.
 fn scan_end_tag(
     bytes: &[u8],
     start: usize,
@@ -758,17 +910,17 @@ fn scan_end_tag(
         .map_err(|_| HtmlCarrierError::InvalidUtf8)?
         .to_ascii_lowercase();
 
-    match tag.as_str() {
-        "template" => depths.template = depths.template.saturating_sub(1),
-        "noscript" => depths.noscript = depths.noscript.saturating_sub(1),
-        "svg" | "math" => depths.foreign = depths.foreign.saturating_sub(1),
-        _ => {}
-    }
-
     while let Some(&b) = bytes.get(pos) {
         if b == b'>' {
-            return pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            let next_pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
                 detail: "end tag close overflow".to_owned(),
+            })?;
+            update_close_container_depth(&tag, depths)?;
+            return Ok(next_pos);
+        }
+        if !is_whatwg_ascii_whitespace(b) {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: format!("unexpected trailing tokens in </{tag}> end tag"),
             });
         }
         pos = checked_advance_tag(pos, start, limit_end, max_tag_bytes)?;
@@ -776,6 +928,40 @@ fn scan_end_tag(
     Err(HtmlCarrierError::MalformedHtml {
         detail: format!("unterminated </{tag}> end tag"),
     })
+}
+
+/// Updates container depths on end tags, rejecting foreign breakout and cross-namespace closes.
+fn update_close_container_depth(
+    tag: &str,
+    depths: &mut ContextDepths,
+) -> Result<(), HtmlCarrierError> {
+    if depths.in_foreign() && matches!(tag, "br" | "p") {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: format!("foreign content breakout end tag </{tag}> is forbidden"),
+        });
+    }
+    match tag {
+        "template" => depths.template = depths.template.saturating_sub(1),
+        "noscript" => depths.noscript = depths.noscript.saturating_sub(1),
+        "svg" => {
+            if depths.math > 0 {
+                return Err(HtmlCarrierError::AmbiguousHtml {
+                    detail: "mismatched </svg> end tag inside <math> foreign context".to_owned(),
+                });
+            }
+            depths.svg = depths.svg.saturating_sub(1);
+        }
+        "math" => {
+            if depths.svg > 0 {
+                return Err(HtmlCarrierError::AmbiguousHtml {
+                    detail: "mismatched </math> end tag inside <svg> foreign context".to_owned(),
+                });
+            }
+            depths.math = depths.math.saturating_sub(1);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Scans a `<script>` body following WHATWG HTML5 script-data states.
@@ -848,9 +1034,16 @@ fn parse_script_close_tail(
                 detail: "script close offset overflow".to_owned(),
             });
         }
-        if strict_close && !is_whatwg_ascii_whitespace(b) {
-            return Err(HtmlCarrierError::MalformedHtml {
-                detail: "unexpected trailing tokens in inert payload </script> end tag".to_owned(),
+        if !is_whatwg_ascii_whitespace(b) {
+            return Err(if strict_close {
+                HtmlCarrierError::MalformedHtml {
+                    detail: "unexpected trailing tokens in inert payload </script> end tag"
+                        .to_owned(),
+                }
+            } else {
+                HtmlCarrierError::AmbiguousHtml {
+                    detail: "unexpected trailing tokens in </script> end tag".to_owned(),
+                }
             });
         }
         pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
@@ -887,6 +1080,11 @@ fn scan_raw_text_element(
                         .ok_or(HtmlCarrierError::MalformedHtml {
                             detail: "raw text end overflow".to_owned(),
                         });
+                }
+                if !is_whatwg_ascii_whitespace(b) {
+                    return Err(HtmlCarrierError::AmbiguousHtml {
+                        detail: format!("unexpected trailing tokens in </{tag}> end tag"),
+                    });
                 }
                 close_pos = close_pos
                     .checked_add(1)
@@ -934,6 +1132,16 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+/// Checks if `haystack` contains `needle` ignoring ASCII case.
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Finds the next occurrence of `needle` at or after `start`.
 fn find_byte(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
     let tail = bytes.get(start..)?;
@@ -973,8 +1181,15 @@ fn decode_html_entities(input: &str) -> String {
 }
 
 /// Attempts to decode one HTML character reference starting at `&` (index `pos`).
+///
+/// Supports numeric references (`&#[0-9]+;?` and `&#[xX][0-9a-fA-F]+;?`) per WHATWG
+/// §13.2.5.73-80 without length caps or required semicolons, plus common named references.
 fn try_decode_entity_at(input: &str, pos: usize) -> Option<(char, usize)> {
     let tail = input.get(pos..)?;
+    if tail.starts_with("&#") {
+        return try_decode_numeric_entity(tail, pos);
+    }
+
     let semi_rel = tail.find(';')?;
     if !(2..=16).contains(&semi_rel) {
         return None;
@@ -982,16 +1197,6 @@ fn try_decode_entity_at(input: &str, pos: usize) -> Option<(char, usize)> {
     let body = tail.get(1..semi_rel)?;
     let next_pos = pos.checked_add(semi_rel)?.checked_add(1)?;
 
-    if let Some(hex_digits) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
-        let code = u32::from_str_radix(hex_digits, 16).ok()?;
-        let ch = char::from_u32(code)?;
-        return Some((ch, next_pos));
-    }
-    if let Some(dec_digits) = body.strip_prefix('#') {
-        let code = dec_digits.parse::<u32>().ok()?;
-        let ch = char::from_u32(code)?;
-        return Some((ch, next_pos));
-    }
     let named = match body {
         "amp" => '&',
         "lt" => '<',
@@ -1006,4 +1211,76 @@ fn try_decode_entity_at(input: &str, pos: usize) -> Option<(char, usize)> {
         _ => return None,
     };
     Some((named, next_pos))
+}
+
+/// Decodes one WHATWG §13.2.5.73-80 numeric HTML character reference (`&#...` or `&#x...`)
+/// with unbounded leading zeros, optional trailing `;`, and overflow saturation to `U+FFFD`.
+fn try_decode_numeric_entity(tail: &str, pos: usize) -> Option<(char, usize)> {
+    let bytes = tail.as_bytes();
+    let (is_hex, digits_start) = match bytes.get(2) {
+        Some(b'x' | b'X') => (true, 3usize),
+        Some(_) => (false, 2usize),
+        None => return None,
+    };
+
+    let mut digits_end = digits_start;
+    let mut code: u32 = 0;
+    while let Some(&b) = bytes.get(digits_end) {
+        let digit = if is_hex {
+            hex_digit_value(b)
+        } else {
+            decimal_digit_value(b)
+        };
+        let Some(digit) = digit else {
+            break;
+        };
+        let radix: u32 = if is_hex { 16 } else { 10 };
+        code = code.saturating_mul(radix).saturating_add(u32::from(digit));
+        if code > 0x10_FFFF {
+            code = 0x11_0000;
+        }
+        digits_end = digits_end.checked_add(1)?;
+    }
+
+    if digits_end == digits_start {
+        return None;
+    }
+
+    let consumed = if bytes.get(digits_end) == Some(&b';') {
+        digits_end.checked_add(1)?
+    } else {
+        digits_end
+    };
+    let next_pos = pos.checked_add(consumed)?;
+    let ch = if code == 0 {
+        char::REPLACEMENT_CHARACTER
+    } else {
+        char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+    };
+    Some((ch, next_pos))
+}
+
+/// Converts an ASCII decimal digit byte to its numeric value `0..=9`.
+const fn decimal_digit_value(byte: u8) -> Option<u8> {
+    if byte.is_ascii_digit() {
+        byte.checked_sub(b'0')
+    } else {
+        None
+    }
+}
+
+/// Converts an ASCII hexadecimal digit byte to its numeric value `0..=15`.
+const fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => byte.checked_sub(b'0'),
+        b'a'..=b'f' => match byte.checked_sub(b'a') {
+            Some(v) => v.checked_add(10),
+            None => None,
+        },
+        b'A'..=b'F' => match byte.checked_sub(b'A') {
+            Some(v) => v.checked_add(10),
+            None => None,
+        },
+        _ => None,
+    }
 }

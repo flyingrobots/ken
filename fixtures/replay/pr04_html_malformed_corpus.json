@@ -217,6 +217,54 @@
       "expectedError": "Carrier",
       "rationale": "Valid base64 decoding to non-.ken bytes must still fail carrier verification (only checked data returned).",
       "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">bm90LWEta2VuLWNhcnJpZXI=</script></body></html>"
+    },
+    {
+      "id": "end_tag_quote_smuggled_payload",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Quoted attribute on an end tag hides '>' in WHATWG HTML5 while quote-blind scanners exit the end tag early.",
+      "html": "<!DOCTYPE html><html><body><div></div x='><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script>'></body></html>"
+    },
+    {
+      "id": "noscript_style_rawtext_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<style> inside <noscript> diverges between scripting-enabled RAWTEXT parsing and scripting-disabled HTML parsing.",
+      "html": "<!DOCTYPE html><html><body><noscript><style></noscript><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></style></noscript></body></html>"
+    },
+    {
+      "id": "noscript_attribute_closing_noscript_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "</noscript> inside a start-tag attribute closes <noscript> under scripting-enabled RAWTEXT parsing.",
+      "html": "<!DOCTYPE html><html><body><noscript><a title=\"</noscript><script id='ken-investigation-payload' type='application/vnd.ken.carrier+base64' data-ken-profile='ken.html-carrier/v1' data-ken-encoding='base64'>{{VALID_B64}}</script>\"></a></noscript></body></html>"
+    },
+    {
+      "id": "svg_breakout_p_style_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<p> breaks out of foreign <svg> content in HTML5 browsers, putting a following <style> into HTML RAWTEXT mode.",
+      "html": "<!DOCTYPE html><html><body><svg><p><style></svg><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></style></body></html>"
+    },
+    {
+      "id": "svg_foreignobject_integration_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<foreignObject> is an HTML integration point inside <svg> that switches child parsing rules.",
+      "html": "<!DOCTYPE html><html><body><svg><foreignObject><style></svg><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></style></foreignObject></svg></body></html>"
+    },
+    {
+      "id": "leading_zero_numeric_entity_obfuscated_id",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Numeric character references with many leading zeros exceed 16 bytes but decode normally in WHATWG HTML5.",
+      "html": "<!DOCTYPE html><html><body><script id=\"&#0000000000000000107;en-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "semicolonless_numeric_entity_obfuscated_id",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Semicolon-less numeric character references like &#45 decode in WHATWG HTML5 browsers.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken&#45investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "frameset_element_smuggling",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<frameset> causes HTML5 browsers to drop <script> elements in frameset insertion mode.",
+      "html": "<!DOCTYPE html><html><frameset><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></frameset></html>"
     }
   ]
 }
