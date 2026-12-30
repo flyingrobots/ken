@@ -1,0 +1,192 @@
+{
+  "format": "ken.test-fixture.t12-replay-exam/v1",
+  "probe": "PR06",
+  "issue": "flyingrobots/ken#104",
+  "description": "Pinned synthetic PR06 / T12 differential exam corpus for native -> offline browser (0-import WASM) -> exported staged child -> trusted native verifier replay parity across both exact and finite numeric profiles.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "resolverVersion": "ken.resolver/v1",
+  "audience": "audience:pr06-t12-replay-exam",
+  "issuerId": "ken.pr06-t12-attester/v1",
+  "verifierProfileId": "ken.verifier/v1",
+  "signingKey": {
+    "keyId": "key-pr06-t12-v1",
+    "algorithm": "ken-hmac-sha256/v1",
+    "secretHex": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+  },
+  "evaluationTime": "2026-08-01T00:00:00Z",
+  "peakMemoryRegressionCeilingBytes": 33554432,
+  "exactChildScenario": {
+    "title": "PR06 T12 Exact Child — Retract r1 Correction",
+    "staticSummary": "Exact profile counterfactual retracting (r1, run-a, 2): g1 = 10 (delta -5), g2 = 20.",
+    "namespace": "pr06-t12-exact-child",
+    "relation": "items",
+    "authorizationScope": "scope:pr06:t12-exact-child",
+    "files": [
+      {
+        "logicalName": "history/01_base.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1000,\"observed_at\":1000,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+          "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":3000,\"observed_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20}}"
+        ]
+      },
+      {
+        "logicalName": "history/02_corrections.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":2000,\"observed_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15}}"
+        ]
+      }
+    ],
+    "scenarioId": "t12-exact-retract-r1-2",
+    "targets": [
+      { "factId": "r1", "run": "run-a", "seq": 2 }
+    ],
+    "expectedBaselineTotals": { "g1": "15", "g2": "20" },
+    "expectedBranchTotals": { "g1": "10", "g2": "20" }
+  },
+  "finiteChildScenario": {
+    "title": "PR06 T12 Finite Binary64 Child — Retract r1 Correction",
+    "staticSummary": "Binary64 finite counterfactual retracting (r1, run-f, 2): g1 = 10.25, g2 = 20.5.",
+    "namespace": "pr06-t12-finite-child",
+    "relation": "measurements",
+    "authorizationScope": "scope:pr06:t12-finite-child",
+    "files": [
+      {
+        "logicalName": "history/01_base.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-f\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1000,\"observed_at\":1000,\"payload\":{\"group\":\"g1\",\"value\":10.25}}",
+          "{\"run\":\"run-f\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":3000,\"observed_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20.5}}"
+        ]
+      },
+      {
+        "logicalName": "history/02_corrections.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-f\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":2000,\"observed_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15.5}}"
+        ]
+      }
+    ],
+    "scenarioId": "t12-finite-retract-r1-2",
+    "targets": [
+      { "factId": "r1", "run": "run-f", "seq": 2 }
+    ],
+    "expectedBaselineTotals": { "g1": 15.5, "g2": 20.5 },
+    "expectedBranchTotals": { "g1": 10.25, "g2": 20.5 }
+  },
+  "exactBigIntChildScenario": {
+    "title": "PR06 T12 Exact >2^53 Integer Child",
+    "staticSummary": "Tagged exact integer above 2^53 survives native -> browser -> native without JS narrowing.",
+    "namespace": "pr06-t12-exact-bigint",
+    "relation": "ledger",
+    "authorizationScope": "scope:pr06:t12-exact-bigint",
+    "files": [
+      {
+        "logicalName": "history/01_base.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-big\",\"seq\":1,\"fact_id\":\"b1\",\"kind\":\"assert\",\"effective_at\":1000,\"observed_at\":1000,\"payload\":{\"group\":\"g_big\",\"value\":{\"$type\":\"ken.int/v1\",\"value\":\"9007199254740993\"}}}",
+          "{\"run\":\"run-big\",\"seq\":3,\"fact_id\":\"b2\",\"kind\":\"assert\",\"effective_at\":3000,\"observed_at\":3000,\"payload\":{\"group\":\"g_big\",\"value\":2}}"
+        ]
+      },
+      {
+        "logicalName": "history/02_corrections.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-big\",\"seq\":2,\"fact_id\":\"b1\",\"kind\":\"assert\",\"effective_at\":2000,\"observed_at\":2000,\"payload\":{\"group\":\"g_big\",\"value\":{\"$type\":\"ken.int/v1\",\"value\":\"9007199254740997\"}}}"
+        ]
+      }
+    ],
+    "scenarioId": "t12-exact-bigint-restore-9007199254740995",
+    "targets": [
+      { "factId": "b1", "run": "run-big", "seq": 2 }
+    ],
+    "expectedBaselineTotals": { "g_big": "9007199254740999" },
+    "expectedBranchTotals": { "g_big": "9007199254740995" },
+    "jsNarrowedWrongValue": "9007199254740992"
+  },
+  "exactRationalProbe": {
+    "values": ["0", "0", "1", "1", "1", "2"],
+    "expectedAvgNum": "5",
+    "expectedAvgDen": "6"
+  },
+  "negativeZeroProbe": {
+    "namespace": "pr06-t12-neg-zero",
+    "relation": "zeros",
+    "authorizationScope": "scope:pr06:t12-neg-zero",
+    "files": [
+      {
+        "logicalName": "history/01_zeros.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-z\",\"seq\":1,\"fact_id\":\"z1\",\"kind\":\"assert\",\"effective_at\":1000,\"observed_at\":1000,\"payload\":{\"group\":\"gz\",\"value\":-0.0}}",
+          "{\"run\":\"run-z\",\"seq\":2,\"fact_id\":\"z2\",\"kind\":\"assert\",\"effective_at\":2000,\"observed_at\":2000,\"payload\":{\"group\":\"gz\",\"value\":-0.0}}"
+        ]
+      }
+    ],
+    "literal": "-0.0",
+    "expectedNormalized": 0
+  },
+  "nonFiniteLiterals": ["NaN", "Infinity", "-Infinity", "1e309"],
+  "budgetExhaustion": {
+    "maxExactOps": 1,
+    "maxScenarioAssertions": 1
+  },
+  "e19Scenario": {
+    "title": "PR06 T12 E19 Evidence-Only Change",
+    "staticSummary": "E19 scenario: displayed total stays 150 while winning evidence shifts from run-e19:2 to run-e19:1.",
+    "namespace": "pr06-t12-e19",
+    "relation": "metrics",
+    "authorizationScope": "scope:pr06:t12-e19",
+    "files": [
+      {
+        "logicalName": "history/01_base.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-e19\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+        ]
+      },
+      {
+        "logicalName": "history/02_corrections.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-e19\",\"seq\":2,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+        ]
+      }
+    ],
+    "scenarioId": "t12-e19-evidence-only-zero-delta",
+    "targets": [
+      { "factId": "e1", "run": "run-e19", "seq": 2 }
+    ],
+    "expectedDisplayedTotal": "150",
+    "expectedBaselineEvidenceRef": "run-e19:2",
+    "expectedBranchEvidenceRef": "run-e19:1"
+  },
+  "rankBoundaryStress": {
+    "title": "PR06 T12 Rank Boundary 15/12/10 Shuffle & Cold/Warm Stress",
+    "staticSummary": "Rank-boundary counterfactual: retracting g1=15 drops g1 to 10 and promotes g2=12 to rank 1.",
+    "namespace": "pr06-t12-rank-boundary",
+    "relation": "items",
+    "authorizationScope": "scope:pr06:t12-rank-boundary",
+    "lines": [
+      "{\"run\":\"run-rk\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+      "{\"run\":\"run-rk\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+      "{\"run\":\"run-rk\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+      "{\"run\":\"run-rk\",\"seq\":4,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+    ],
+    "scenarioId": "t12-rank-boundary-promote-g2-12",
+    "targets": [
+      { "factId": "r1", "run": "run-rk", "seq": 2 }
+    ],
+    "rankedLimit": 1,
+    "expectedBaselineWinnerGroup": "g1",
+    "expectedBaselineWinnerTotal": "15",
+    "expectedBranchWinnerGroup": "g2",
+    "expectedBranchWinnerTotal": "12",
+    "seed": 12062026,
+    "shufflePermutations": 12,
+    "warmRepeats": 4
+  }
+}

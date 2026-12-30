@@ -28,6 +28,7 @@ ken-cli = { path = "../ken-cli" }
 ken-compiler = { path = "../ken-compiler" }
 ken-delta = { path = "../ken-delta" }
 ken-exec = { path = "../ken-exec" }
+ken-fuzz = { path = "../ken-fuzz" }
 ken-history = { path = "../ken-history" }
 ken-numeric = { path = "../ken-numeric" }
 parley-vous-core = "0.4.0"

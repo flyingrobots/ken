@@ -311,6 +311,7 @@ dependencies = [
  "ken-compiler",
  "ken-delta",
  "ken-exec",
+ "ken-fuzz",
  "ken-history",
  "ken-numeric",
  "ken-wasm-core",
