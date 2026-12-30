@@ -429,6 +429,88 @@ mod ken_v09_contract {
         }
 
         #[test]
+        fn j08_empty_or_non_decimal_seeds_rejected_and_keep_capability_off() {
+            // Oracle: F-6 / RFC 11 §J08 — JoinConformanceExamLedger::verify must reject empty or
+            // non-decimal seed strings in `fuzz_seeds` or `base_seed` and keep the gate OFF.
+            let fixture = load_j08_fixture();
+            let base_seed: u64 = fixture["seedManifest"]["baseSeed"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let valid_ledger = build_default_j03_to_j08_exam_ledger(CANDIDATE_DIGEST, base_seed)
+                .expect("build valid ledger");
+
+            for bad_fuzz_seeds in [
+                vec![String::new()],
+                vec!["12345".to_owned(), "   ".to_owned()],
+                vec!["not-a-seed".to_owned()],
+                vec!["-1".to_owned()],
+                vec!["+42".to_owned()],
+                vec!["0xdeadbeef".to_owned()],
+            ] {
+                let bad_ledger = JoinConformanceExamLedger::seal(
+                    CANDIDATE_DIGEST.to_owned(),
+                    base_seed,
+                    bad_fuzz_seeds.clone(),
+                    valid_ledger.limits,
+                    valid_ledger.probes.clone(),
+                )
+                .expect("seal ledger with invalid fuzz_seeds");
+                assert!(
+                    matches!(
+                        bad_ledger.verify(CANDIDATE_DIGEST),
+                        Err(JoinCapabilityGateError::EmptySeeds)
+                    ),
+                    "verify must reject invalid fuzz_seeds={bad_fuzz_seeds:?}"
+                );
+                let dec = JoinedRehearsalCapabilityGate::evaluate_opt_in(
+                    true,
+                    CANDIDATE_DIGEST,
+                    Some(bad_ledger),
+                );
+                assert!(
+                    matches!(
+                        dec,
+                        JoinedRehearsalGateDecision::Disabled {
+                            reason: JoinCapabilityGateError::EmptySeeds
+                        }
+                    ),
+                    "invalid fuzz_seeds={bad_fuzz_seeds:?} must keep capability OFF, got {dec:?}"
+                );
+            }
+
+            for bad_base_seed in ["", "   ", "not-a-seed", "-7", "+7", "0x10"] {
+                let mut bad_ledger = valid_ledger.clone();
+                bad_ledger.base_seed = bad_base_seed.to_owned();
+                bad_ledger.exam_index_digest = bad_ledger
+                    .compute_exam_index_digest()
+                    .expect("recompute exam index digest for invalid base_seed");
+                assert!(
+                    matches!(
+                        bad_ledger.verify(CANDIDATE_DIGEST),
+                        Err(JoinCapabilityGateError::EmptySeeds)
+                    ),
+                    "verify must reject invalid base_seed={bad_base_seed:?}"
+                );
+                let dec = JoinedRehearsalCapabilityGate::evaluate_opt_in(
+                    true,
+                    CANDIDATE_DIGEST,
+                    Some(bad_ledger),
+                );
+                assert!(
+                    matches!(
+                        dec,
+                        JoinedRehearsalGateDecision::Disabled {
+                            reason: JoinCapabilityGateError::EmptySeeds
+                        }
+                    ),
+                    "invalid base_seed={bad_base_seed:?} must keep capability OFF, got {dec:?}"
+                );
+            }
+        }
+
+        #[test]
         fn j08_bounded_seeded_fuzz_stress_passes_with_zero_disagreements_and_shrinks_synthetic_faults()
          {
             // Oracle: #128 boundary acceptance — bounded seeded fuzz/stress suite with nulls,

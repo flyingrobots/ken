@@ -20,8 +20,8 @@ use ken_bundle::publisher::{
     AdapterInterface, AnalysisLimits, AudienceRecord, BranchValueBasis, CatalogPairBinding,
     ContributionBounds, EffectiveInterval, FieldClassification, GrantEffect, HistoryAvailability,
     HistoryQueryRequest, HistoryWatermarkCheck, InstrumentedSink, JoinCandidateSpec,
-    ManagedGateConfig, ManagedJoinPublicationGate, ManagedJoinSubmission, OverlapIndex,
-    OverlapIndexSpec, OverlapResolution, PrivilegedAuditLog, PublisherDeliveryWorker,
+    JoinDisclosureReason, ManagedGateConfig, ManagedJoinPublicationGate, ManagedJoinSubmission,
+    OverlapIndex, OverlapIndexSpec, OverlapResolution, PrivilegedAuditLog, PublisherDeliveryWorker,
     PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE, RELEASE_POLICY_VERSION,
     ReleaseAuthRequest, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy,
     ReleasePolicySpec, RendererApproval, RestrictedAggregateRules, SeparationEvidence,
@@ -981,6 +981,22 @@ pub fn exercise_j07_protected_membership_branch_through_gate(
     let (oracle_matched_baseline, oracle_matched_branch) =
         check_j07_reverse_anti_against_oracle(&rev_anti_ir, &rev_baseline, &rev_branch)?;
 
+    let projected_membership_ir = build_projected_membership_ir(&env.pair, &rev_anti_ir);
+    let (proj_baseline, proj_branch) = run_j07_pair_through_gate(
+        &env,
+        gate,
+        &projected_membership_ir,
+        &env.customer_schema,
+        &env.order_schema,
+        "j07-rev-proj",
+    )?;
+    let (proj_oracle_matched_baseline, proj_oracle_matched_branch) =
+        check_j07_reverse_anti_against_oracle(
+            &projected_membership_ir,
+            &proj_baseline,
+            &proj_branch,
+        )?;
+
     let left_sum_ir =
         build_purchase_join_ir(&env.pair, JoinKind::Left, JoinDirection::Forward, true);
     let (left_baseline, left_branch) = run_j07_pair_through_gate(
@@ -994,26 +1010,28 @@ pub fn exercise_j07_protected_membership_branch_through_gate(
 
     let (pub_code, delivered_bytes) = submit_protected_membership_branch_for_disclosure(
         &env.pair,
-        &rev_anti_ir,
-        &rev_branch.branch_receipt,
+        &projected_membership_ir,
+        &proj_branch.branch_receipt,
     )?;
 
-    let scans_executed = rev_branch
+    let all_oracle_baseline = oracle_matched_baseline && proj_oracle_matched_baseline;
+    let all_oracle_branch = oracle_matched_branch && proj_oracle_matched_branch;
+    let scans_executed = proj_branch
         .counts
         .branch_left_exec_scans
-        .saturating_add(rev_branch.counts.branch_right_exec_scans);
+        .saturating_add(proj_branch.counts.branch_right_exec_scans);
     let witness_matrix_entry = WitnessMatrixEntry::unpublishable_correct_answer(
         "j07_protected_membership_branch",
-        rev_branch.branch_receipt.receipt_digest.clone(),
+        proj_branch.branch_receipt.receipt_digest.clone(),
         pub_code.clone(),
-        oracle_matched_baseline && oracle_matched_branch,
+        all_oracle_baseline && all_oracle_branch,
         scans_executed,
         "restored buyer B branch matched independent nested-loop oracle but managed disclosure blocked protected membership export with 0 public bytes",
     );
 
     Ok(J07ProtectedBranchOutcome {
-        oracle_matched_baseline,
-        oracle_matched_branch,
+        oracle_matched_baseline: all_oracle_baseline,
+        oracle_matched_branch: all_oracle_branch,
         baseline_reverse_anti_customers: extract_anti_customer_ids(&rev_baseline.execution_output),
         branch_reverse_anti_customers: extract_anti_customer_ids(&rev_branch.execution_output),
         baseline_left_sum_cents: extract_sum_cents(&left_baseline.execution_output)?,
@@ -1981,7 +1999,7 @@ fn extract_demanded_key_strings(keys: &[ken_compiler::JoinKeyTuple]) -> Vec<Stri
 
 fn submit_protected_membership_branch_for_disclosure(
     pair: &CheckedCatalogPair,
-    rev_anti_ir: &QueryIrV2,
+    projected_membership_ir: &QueryIrV2,
     branch_receipt: &ken_exec::JoinReceipt,
 ) -> Result<(String, u64), JoinCapabilityGateError> {
     let store_dir = ScopedTempStoreDir::new("j07-disclosure");
@@ -2014,13 +2032,23 @@ fn submit_protected_membership_branch_for_disclosure(
     let pub_gate = ManagedJoinPublicationGate::new(worker, gate_cfg);
     let mut audit_log = PrivilegedAuditLog::new(audit_secret);
 
-    let candidate = build_unprojected_membership_candidate(pair, rev_anti_ir, branch_receipt);
+    let candidate = build_projected_membership_candidate(projected_membership_ir, branch_receipt);
     let auth_request = build_v09_pub_auth_request(catalog_pair);
     let history_request = build_v09_pub_history_request();
     let coverage = build_v09_pub_coverage(&candidate.query, branch_receipt)?;
     let bundle = build_minimal_portable_bundle()?;
     let renderer = build_v09_renderer_approval();
     let staging_target = StagingTarget::KenBinaryV2;
+    let source_cut_digests: BTreeSet<String> = branch_receipt
+        .ordered_subjects
+        .iter()
+        .map(|s| s.native_cut_digest.clone())
+        .collect();
+    if source_cut_digests.is_empty() {
+        return Err(JoinCapabilityGateError::ExecutionFailed {
+            detail: "branch receipt ordered_subjects must be non-empty".to_owned(),
+        });
+    }
 
     let mut sink = InstrumentedSink::new(PUB_DEST);
     let outcome = pub_gate.submit_joined_and_deliver(
@@ -2037,9 +2065,7 @@ fn submit_protected_membership_branch_for_disclosure(
             auxiliary_associations: &[],
             trusted_association_labels: &BTreeMap::new(),
             coverage,
-            source_cut_digests: BTreeSet::from([branch_receipt.ordered_subjects[0]
-                .native_cut_digest
-                .clone()]),
+            source_cut_digests,
             history_request: &history_request,
             bundle: &bundle,
             renderer: &renderer,
@@ -2074,6 +2100,32 @@ fn verify_blocked_membership_outcome(
             detail: format!(
                 "expected V08 join disclosure verdict to block release, got {:?}",
                 private_decision.verdict()
+            ),
+        });
+    }
+    if private_decision
+        .deny_reasons()
+        .iter()
+        .any(|r| matches!(r, JoinDisclosureReason::JoinReceiptMismatch { .. }))
+    {
+        return Err(JoinCapabilityGateError::ExecutionFailed {
+            detail: format!(
+                "protected membership disclosure probe encountered JoinReceiptMismatch instead of clean receipt binding: {:?}",
+                private_decision.deny_reasons()
+            ),
+        });
+    }
+    if !private_decision.deny_reasons().iter().any(|r| {
+        matches!(
+            r,
+            JoinDisclosureReason::MissingRelationshipGrant { relationship, .. }
+                if relationship == "purchase"
+        )
+    }) {
+        return Err(JoinCapabilityGateError::ExecutionFailed {
+            detail: format!(
+                "expected MissingRelationshipGrant for relationship `purchase`, got deny_reasons={:?}",
+                private_decision.deny_reasons()
             ),
         });
     }
@@ -2207,12 +2259,8 @@ fn build_v09_overlap_index() -> Result<OverlapIndex, JoinCapabilityGateError> {
     })
 }
 
-fn build_unprojected_membership_candidate(
-    pair: &CheckedCatalogPair,
-    rev_anti_ir: &QueryIrV2,
-    branch_receipt: &ken_exec::JoinReceipt,
-) -> JoinCandidateSpec {
-    let projected_membership_ir = QueryIrV2 {
+fn build_projected_membership_ir(pair: &CheckedCatalogPair, rev_anti_ir: &QueryIrV2) -> QueryIrV2 {
+    QueryIrV2 {
         version: DATA_QUERY_IR_V2_VERSION.to_owned(),
         companion_digest: pair.companion_digest().to_owned(),
         root: QueryNodeV2::Project {
@@ -2230,10 +2278,16 @@ fn build_unprojected_membership_candidate(
         parameters: BTreeMap::new(),
         numeric_profile: EXACT_PROFILE_ID.to_owned(),
         execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
-    };
+    }
+}
+
+fn build_projected_membership_candidate(
+    projected_membership_ir: &QueryIrV2,
+    branch_receipt: &ken_exec::JoinReceipt,
+) -> JoinCandidateSpec {
     JoinCandidateSpec {
         dataset_id: "ds.v09.nonbuyer_regions_branch".to_owned(),
-        query: projected_membership_ir,
+        query: projected_membership_ir.clone(),
         join_receipt: Some(branch_receipt.clone()),
         extra_surfaces: Vec::new(),
         stable_references: Vec::new(),

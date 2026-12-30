@@ -413,7 +413,10 @@ impl JoinConformanceExamLedger {
         if !self.limits.is_valid() {
             return Err(JoinCapabilityGateError::InvalidLimits);
         }
-        if self.base_seed.trim().is_empty() || self.fuzz_seeds.is_empty() {
+        if !is_decimal_u64(&self.base_seed)
+            || self.fuzz_seeds.is_empty()
+            || !self.fuzz_seeds.iter().all(|s| is_decimal_u64(s))
+        {
             return Err(JoinCapabilityGateError::EmptySeeds);
         }
         let expected_index = self.compute_exam_index_digest()?;
@@ -497,8 +500,8 @@ pub enum JoinCapabilityGateError {
     /// Exam ledger recorded zero or invalid resource limits.
     #[error("exam ledger limits must all be strictly positive")]
     InvalidLimits,
-    /// Exam ledger recorded no deterministic seeds.
-    #[error("exam ledger must record a base seed and non-empty fuzz seeds")]
+    /// Exam ledger recorded missing, empty, or non-decimal deterministic seeds.
+    #[error("exam ledger must record valid decimal u64 base and non-empty fuzz seeds")]
     EmptySeeds,
     /// Stored `exam_index_digest` disagreed with the recomputed canonical digest.
     #[error("tampered exam index digest: expected `{expected}`, found `{found}`")]
@@ -688,4 +691,8 @@ impl JoinedRehearsalCapabilityGate {
 
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_decimal_u64(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
 }
