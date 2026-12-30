@@ -21,18 +21,20 @@ mod ken_t05_contract {
 
     use ken_bundle::{
         BUNDLE_FORMAT_VERSION, BUNDLE_V2_FORMAT_VERSION, BUNDLE_V2_MANIFEST_DOMAIN,
-        BundleEntryInputV2, BundleKindV2, BundleLimits, BundleLimitsV2, BundleManifest,
-        BundleRoleV2, BundleV2Error, BundleVersion, CARRIER_HEADER_LEN, CARRIER_MAGIC,
-        CARRIER_WIRE_VERSION_V2, EntryResolutionV2, ParentRefV2, PortableBundleV2, VersionedBundle,
-        VersionedManifest, decode_carrier_v2, decode_carrier_v2_reader, encode_carrier_v2,
-        encode_manifest_v2_jcs, export_bundle, export_bundle_v2, import_bundle_to_dir,
-        import_bundle_v2_to_dir, inspect_carrier_version, inspect_manifest_version,
-        load_and_verify_from_dir, load_and_verify_v2_from_dir, load_and_verify_versioned_from_dir,
-        parse_manifest_v2_bytes, parse_versioned_manifest, read_carrier_v2_from_path,
-        verify_bundle, verify_bundle_v2, verify_versioned_bundle, write_carrier_v2_to_path,
+        BundleEntryInputV2, BundleEntryV2, BundleKindV2, BundleLimits, BundleLimitsV2,
+        BundleManifest, BundleManifestV2, BundleRoleV2, BundleV2Error, BundleVersion,
+        CARRIER_HEADER_LEN, CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, EntryAvailabilityV2,
+        EntryResolutionV2, ParentRefV2, PortableBundleV2, VersionedBundle, VersionedManifest,
+        decode_carrier_v2, decode_carrier_v2_reader, encode_carrier_v2, encode_manifest_v2_jcs,
+        export_bundle, export_bundle_v2, import_bundle_to_dir, import_bundle_v2_to_dir,
+        inspect_carrier_version, inspect_manifest_version, load_and_verify_from_dir,
+        load_and_verify_v2_from_dir, load_and_verify_versioned_from_dir, parse_manifest_v2_bytes,
+        parse_versioned_manifest, read_carrier_v2_from_path, verify_bundle, verify_bundle_v2,
+        verify_versioned_bundle, write_carrier_v2_to_path,
     };
+    use ken_canon::domain_digest_hex;
     use serde::Deserialize;
-    use serde_json::Value;
+    use serde_json::{Map, Value, json};
     use sha2::{Digest, Sha256};
 
     static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -209,6 +211,141 @@ mod ken_t05_contract {
             limits,
         )
         .expect("branch export succeeds")
+    }
+
+    fn recompute_manifest_artifact_digest(manifest: &mut BundleManifestV2) {
+        let mut obj = Map::new();
+        obj.insert("version".to_owned(), json!(BUNDLE_V2_FORMAT_VERSION));
+        obj.insert(
+            "kind".to_owned(),
+            serde_json::to_value(manifest.kind).expect("serialize kind"),
+        );
+        if let Some(p) = &manifest.parent {
+            obj.insert(
+                "parent".to_owned(),
+                serde_json::to_value(p).expect("serialize parent"),
+            );
+        }
+        obj.insert(
+            "offlineComplete".to_owned(),
+            Value::Bool(manifest.offline_complete),
+        );
+        obj.insert(
+            "roleMap".to_owned(),
+            serde_json::to_value(&manifest.role_map).expect("serialize roleMap"),
+        );
+        obj.insert(
+            "entries".to_owned(),
+            serde_json::to_value(&manifest.entries).expect("serialize entries"),
+        );
+        manifest.artifact_digest =
+            domain_digest_hex(BUNDLE_V2_MANIFEST_DOMAIN, &Value::Object(obj))
+                .expect("compute artifact digest");
+    }
+
+    fn grandchild_base_entries(parent_b_manifest_bytes: Vec<u8>) -> Vec<BundleEntryInputV2> {
+        let mut entries = baseline_entry_inputs();
+        entries.retain(|e| {
+            !matches!(
+                e,
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedResult | BundleRoleV2::ExpectedLineage,
+                    ..
+                }
+            )
+        });
+        entries.extend([
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedResult,
+                path: "expected/grandchild-result.json".to_owned(),
+                bytes: br#"{"rows":[{"group":"g1","sum":5}]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedLineage,
+                path: "expected/grandchild-lineage.json".to_owned(),
+                bytes: br#"{"rows":[{"ordinal":0,"refs":["run-a:0"]}]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ResolutionProfile,
+                path: "profiles/resolution.json".to_owned(),
+                bytes: br#"{"profile":"parley-vous.resolve/v1"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::AssertionOverlay,
+                path: "branch/grandchild-overlay.json".to_owned(),
+                bytes: br#"{"version":"ken.assertion-overlay/v1","scenarioId":"retract-r1-1"}"#
+                    .to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaselineReceipt,
+                path: "branch/grandchild-baseline-receipt.json".to_owned(),
+                bytes: br#"{"rows":[{"group":"g1","sum":10}]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BranchReceipt,
+                path: "branch/grandchild-receipt.json".to_owned(),
+                bytes: br#"{"version":"ken.branch-receipt/v1","isCounterfactual":true,"depth":2}"#
+                    .to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ParentManifest,
+                path: "parent/branch-b.manifest.v2.json".to_owned(),
+                bytes: parent_b_manifest_bytes,
+            },
+        ]);
+        entries
+    }
+
+    fn append_missing_parent_blobs(
+        entries: &mut Vec<BundleEntryInputV2>,
+        parent: &PortableBundleV2,
+        include_path: impl Fn(&str) -> bool,
+        remap_path: impl Fn(&str) -> Option<String>,
+    ) {
+        let mut present_blobs: std::collections::BTreeSet<(String, u64)> = entries
+            .iter()
+            .filter_map(|e| match e {
+                BundleEntryInputV2::Embedded { bytes, .. } => Some((
+                    sha256_hex(bytes),
+                    u64::try_from(bytes.len()).expect("len fits u64"),
+                )),
+                BundleEntryInputV2::External { .. } => None,
+            })
+            .collect();
+        let mut used_paths: std::collections::BTreeSet<String> = entries
+            .iter()
+            .map(|e| match e {
+                BundleEntryInputV2::Embedded { path, .. }
+                | BundleEntryInputV2::External { path, .. } => path.clone(),
+            })
+            .collect();
+
+        for (idx, (path, bytes)) in parent.files.iter().enumerate() {
+            if !include_path(path) {
+                continue;
+            }
+            let blob_key = (
+                sha256_hex(bytes),
+                u64::try_from(bytes.len()).expect("len fits u64"),
+            );
+            if present_blobs.contains(&blob_key) {
+                continue;
+            }
+            let dest_path = if let Some(custom) = remap_path(path) {
+                custom
+            } else if !used_paths.contains(path) {
+                path.clone()
+            } else {
+                format!("parent-blobs/{idx}-{path}")
+            };
+            present_blobs.insert(blob_key);
+            used_paths.insert(dest_path.clone());
+            entries.push(BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaselineInput,
+                path: dest_path,
+                bytes: bytes.clone(),
+            });
+        }
     }
 
     #[derive(Debug, Deserialize)]
@@ -394,6 +531,184 @@ mod ken_t05_contract {
             assert!(!caps_ref.parent_replay_available);
             assert!(!caps_ref.offline_complete);
             assert!(!ref_only.manifest.offline_complete);
+        }
+
+        /// Acceptance (`ken_t05_contract::golden`, F-15): A complete multi-level branch
+        /// chain `Baseline A -> Branch B (complete) -> Grandchild C (complete with A + B
+        /// embedded)` reports `parent_replay_available == true` and `offline_complete == true`
+        /// across export, verification, and `.ken` carrier round-trip.
+        #[test]
+        fn multi_level_complete_branch_chain_reports_parent_replay_and_offline_complete() {
+            let limits = BundleLimitsV2::default();
+            let baseline_a = export_sample_baseline(limits);
+            let branch_b = export_sample_branch(&baseline_a, true, limits);
+            assert!(branch_b.manifest.offline_complete);
+
+            // Case 1a: Grandchild C embeds B's manifest and A's manifest at B's declared path.
+            let b_manifest_bytes = encode_manifest_v2_jcs(&branch_b.manifest).unwrap();
+            let mut entries_same_path = grandchild_base_entries(b_manifest_bytes.clone());
+            append_missing_parent_blobs(&mut entries_same_path, &branch_b, |_| true, |_| None);
+            let grandchild_c = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: branch_b.artifact_digest().to_owned(),
+                }),
+                entries_same_path,
+                limits,
+            )
+            .expect("grandchild C export succeeds");
+            let caps_c = verify_bundle_v2(&grandchild_c, limits).expect("verify grandchild C");
+            assert!(caps_c.all_declared_entries_embedded);
+            assert!(caps_c.parent_replay_available);
+            assert!(caps_c.offline_complete);
+            assert!(grandchild_c.manifest.offline_complete);
+
+            let carrier = encode_carrier_v2(&grandchild_c, limits).expect("encode grandchild C");
+            let decoded = decode_carrier_v2(&carrier, limits).expect("decode grandchild C");
+            assert_eq!(decoded, grandchild_c);
+
+            // Case 1b: Grandchild C embeds A's manifest at an alternate BaselineInput path
+            // matched by (sha256, size_bytes) while still supplying all of A's and B's blobs.
+            let mut entries_alt_path = grandchild_base_entries(b_manifest_bytes);
+            append_missing_parent_blobs(
+                &mut entries_alt_path,
+                &branch_b,
+                |_| true,
+                |p| {
+                    (p == "parent/manifest.v2.json")
+                        .then(|| "ancestors/baseline-a.manifest.v2.json".to_owned())
+                },
+            );
+            let grandchild_alt = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: branch_b.artifact_digest().to_owned(),
+                }),
+                entries_alt_path,
+                limits,
+            )
+            .expect("grandchild C (alternate ancestor path) export succeeds");
+            let caps_alt =
+                verify_bundle_v2(&grandchild_alt, limits).expect("verify grandchild C alt");
+            assert!(caps_alt.all_declared_entries_embedded);
+            assert!(caps_alt.parent_replay_available);
+            assert!(caps_alt.offline_complete);
+            assert!(grandchild_alt.manifest.offline_complete);
+        }
+
+        /// Regression (`ken_t05_contract::golden`, FB-6): Acyclic multi-generation
+        /// chain `Baseline B0 -> Branch B1 (parentManifest = "parent/manifest.json")
+        /// -> Branch B2 (parentManifest = "parent/manifest.json", B0 embedded at
+        /// "baseline/b0_manifest.json")` exports, verifies, and round-trips through
+        /// `.ken` with `parent_replay_available == true` and `offline_complete == true`.
+        #[test]
+        fn reused_parent_manifest_path_across_generations_verifies_and_round_trips() {
+            let limits = BundleLimitsV2::default();
+            let baseline_b0 = export_sample_baseline(limits);
+            let sample_b1 = export_sample_branch(&baseline_b0, true, limits);
+
+            // Re-export B1 using standard path "parent/manifest.json".
+            let b1_entries: Vec<BundleEntryInputV2> = sample_b1
+                .manifest
+                .entries
+                .iter()
+                .map(|e| {
+                    let bytes = sample_b1
+                        .files
+                        .iter()
+                        .find(|(p, _)| p == &e.path)
+                        .expect("embedded bytes")
+                        .1
+                        .clone();
+                    let path = if e.role == BundleRoleV2::ParentManifest {
+                        "parent/manifest.json".to_owned()
+                    } else {
+                        e.path.clone()
+                    };
+                    BundleEntryInputV2::Embedded {
+                        role: e.role,
+                        path,
+                        bytes,
+                    }
+                })
+                .collect();
+            let branch_b1 = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: baseline_b0.artifact_digest().to_owned(),
+                }),
+                b1_entries,
+                limits,
+            )
+            .expect("B1 export succeeds");
+            assert!(branch_b1.manifest.offline_complete);
+
+            let b1_manifest_bytes = encode_manifest_v2_jcs(&branch_b1.manifest).unwrap();
+            let make_b2_base = || {
+                let mut entries = grandchild_base_entries(b1_manifest_bytes.clone());
+                for entry in &mut entries {
+                    if let BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ParentManifest,
+                        path,
+                        ..
+                    } = entry
+                    {
+                        *path = "parent/manifest.json".to_owned();
+                    }
+                }
+                entries
+            };
+
+            // B2 reuses "parent/manifest.json" for B1 and embeds B0 at "baseline/b0_manifest.json".
+            let mut b2_entries = make_b2_base();
+            append_missing_parent_blobs(
+                &mut b2_entries,
+                &branch_b1,
+                |_| true,
+                |p| (p == "parent/manifest.json").then(|| "baseline/b0_manifest.json".to_owned()),
+            );
+            let branch_b2 = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: branch_b1.artifact_digest().to_owned(),
+                }),
+                b2_entries,
+                limits,
+            )
+            .expect("B2 export with reused parent/manifest.json path succeeds");
+            assert!(branch_b2.manifest.offline_complete);
+
+            let caps_b2 = verify_bundle_v2(&branch_b2, limits).expect("verify B2");
+            assert!(caps_b2.all_declared_entries_embedded);
+            assert!(caps_b2.parent_replay_available);
+            assert!(caps_b2.offline_complete);
+            let carrier = encode_carrier_v2(&branch_b2, limits).expect("encode B2");
+            assert_eq!(decode_carrier_v2(&carrier, limits).unwrap(), branch_b2);
+
+            // When B2 reuses "parent/manifest.json" for B1 but omits B0's manifest,
+            // B1's manifest at "parent/manifest.json" must NOT be mistaken for B0 nor
+            // falsely rejected as a cycle; it cleanly reports incomplete parent replay.
+            let mut b2_missing_b0 = make_b2_base();
+            append_missing_parent_blobs(
+                &mut b2_missing_b0,
+                &branch_b1,
+                |p| p != "parent/manifest.json",
+                |_| None,
+            );
+            let b2_incomplete = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: branch_b1.artifact_digest().to_owned(),
+                }),
+                b2_missing_b0,
+                limits,
+            )
+            .expect("B2 missing B0 manifest exports cleanly with offline_complete = false");
+            let caps_incomplete =
+                verify_bundle_v2(&b2_incomplete, limits).expect("verify incomplete B2");
+            assert!(!caps_incomplete.parent_replay_available);
+            assert!(!caps_incomplete.offline_complete);
+            assert!(!b2_incomplete.manifest.offline_complete);
         }
 
         /// Acceptance (`ken_t05_contract::golden`): Existing v1 fixture hashes remain
@@ -725,6 +1040,209 @@ mod ken_t05_contract {
             ));
         }
 
+        /// Builds a baseline `PortableBundleV2` directly (bypassing `export_bundle_v2`)
+        /// with extra embedded entries in valid canonical order, roleMap, and artifactDigest
+        /// so `verify_bundle_v2` and `parse_manifest_v2_bytes` can be tested independently.
+        fn craft_baseline_with_extra_embedded(
+            extra: &[(BundleRoleV2, &str, &[u8])],
+            limits: BundleLimitsV2,
+        ) -> PortableBundleV2 {
+            let mut bundle = export_sample_baseline(limits);
+            let mut bytes_by_path: BTreeMap<String, Vec<u8>> = bundle.files.into_iter().collect();
+            for &(role, path, bytes) in extra {
+                bundle.manifest.entries.push(BundleEntryV2 {
+                    role,
+                    path: path.to_owned(),
+                    size_bytes: u64::try_from(bytes.len()).expect("len fits u64"),
+                    sha256: sha256_hex(bytes),
+                    availability: EntryAvailabilityV2::Embedded,
+                });
+                bytes_by_path.insert(path.to_owned(), bytes.to_vec());
+            }
+            bundle.manifest.entries.sort_by(|a, b| {
+                (a.role.as_str(), a.path.as_str()).cmp(&(b.role.as_str(), b.path.as_str()))
+            });
+            bundle.manifest.role_map.pinned_inputs = bundle
+                .manifest
+                .entries
+                .iter()
+                .filter(|e| e.role == BundleRoleV2::PinnedInput)
+                .map(|e| e.path.clone())
+                .collect();
+            recompute_manifest_artifact_digest(&mut bundle.manifest);
+            bundle.files = bundle
+                .manifest
+                .entries
+                .iter()
+                .map(|e| {
+                    let bytes = bytes_by_path
+                        .remove(&e.path)
+                        .expect("embedded bytes present");
+                    (e.path.clone(), bytes)
+                })
+                .collect();
+            bundle
+        }
+
+        fn assert_prefix_conflict_rejected(
+            expected_prefix: &str,
+            expected_descendant: &str,
+            extras: &[(BundleRoleV2, &str, &[u8])],
+            limits: BundleLimitsV2,
+        ) {
+            let expected_err = BundleV2Error::PathPrefixConflict {
+                path: expected_prefix.to_owned(),
+                descendant: expected_descendant.to_owned(),
+            };
+
+            let mut inputs = baseline_entry_inputs();
+            for &(role, path, bytes) in extras {
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role,
+                    path: path.to_owned(),
+                    bytes: bytes.to_vec(),
+                });
+            }
+            assert_eq!(
+                export_bundle_v2(BundleKindV2::Baseline, None, inputs, limits),
+                Err(expected_err.clone()),
+                "export must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+
+            let crafted = craft_baseline_with_extra_embedded(extras, limits);
+            assert_eq!(
+                verify_bundle_v2(&crafted, limits),
+                Err(expected_err.clone()),
+                "verify must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+
+            let manifest_bytes =
+                encode_manifest_v2_jcs(&crafted.manifest).expect("encode crafted manifest");
+            assert_eq!(
+                parse_manifest_v2_bytes(&manifest_bytes, limits),
+                Err(expected_err.clone()),
+                "parse_manifest_v2_bytes must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+
+            let dir = scratch_dir("cr4-prefix-conflict");
+            assert_eq!(
+                import_bundle_v2_to_dir(&crafted, &dir, limits),
+                Err(expected_err),
+                "import_bundle_v2_to_dir must reject path prefix conflict ({expected_prefix:?} vs {expected_descendant:?})"
+            );
+            assert!(
+                fs::read_dir(&dir)
+                    .expect("read scratch dir")
+                    .next()
+                    .is_none(),
+                "rejected bundle must not write partial files into extraction dir"
+            );
+            fs::remove_dir_all(&dir).expect("cleanup scratch dir");
+        }
+
+        /// Regression (`ken_t05_contract::boundary`, CR-4): File/directory path prefix
+        /// conflicts (such as `"node"` + `"node/child"`, including with intervening
+        /// ASCII entries like `"node.json"` or nested paths like `"dir/node"` +
+        /// `"dir/node/deep/child"`) fail both export and verification, while non-prefix
+        /// sibling controls (`"node"` + `"node_other/child"` and `"node"` + `"other/child"`)
+        /// succeed across export, verification, and directory round-trip.
+        #[test]
+        fn file_directory_path_prefix_conflicts_fail_export_and_verification() {
+            let limits = BundleLimitsV2::default();
+
+            assert_prefix_conflict_rejected(
+                "node",
+                "node/child",
+                &[
+                    (BundleRoleV2::Auxiliary, "node", b"file-at-node"),
+                    (
+                        BundleRoleV2::PinnedInput,
+                        "node/child",
+                        b"{\"factId\":\"c1\"}\n",
+                    ),
+                ],
+                limits,
+            );
+            assert_prefix_conflict_rejected(
+                "node",
+                "node/child",
+                &[
+                    (BundleRoleV2::Auxiliary, "node", b"file-at-node"),
+                    (BundleRoleV2::Auxiliary, "node.json", b"{}"),
+                    (BundleRoleV2::Auxiliary, "node-alt", b"alt"),
+                    (
+                        BundleRoleV2::PinnedInput,
+                        "node/child",
+                        b"{\"factId\":\"c2\"}\n",
+                    ),
+                ],
+                limits,
+            );
+            assert_prefix_conflict_rejected(
+                "dir/node",
+                "dir/node/deep/child",
+                &[
+                    (BundleRoleV2::Auxiliary, "dir/node", b"file-at-dir-node"),
+                    (
+                        BundleRoleV2::PinnedInput,
+                        "dir/node/deep/child",
+                        b"{\"factId\":\"c3\"}\n",
+                    ),
+                ],
+                limits,
+            );
+
+            // External vs embedded prefix conflict is also rejected.
+            let mut ext_conflict_inputs = baseline_entry_inputs();
+            ext_conflict_inputs.push(BundleEntryInputV2::External {
+                role: BundleRoleV2::Auxiliary,
+                path: "node".to_owned(),
+                locator: "https://archive.example/node".to_owned(),
+                size_bytes: 4,
+                sha256: sha256_hex(b"node"),
+            });
+            ext_conflict_inputs.push(BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "node/child".to_owned(),
+                bytes: b"{\"factId\":\"ext-conflict\"}\n".to_vec(),
+            });
+            assert_eq!(
+                export_bundle_v2(BundleKindV2::Baseline, None, ext_conflict_inputs, limits),
+                Err(BundleV2Error::PathPrefixConflict {
+                    path: "node".to_owned(),
+                    descendant: "node/child".to_owned(),
+                })
+            );
+
+            // Controls: non-prefix sibling paths succeed across export, verify, and dir round-trip.
+            for (file_path, other_path) in [("node", "node_other/child"), ("node", "other/child")] {
+                let mut inputs = baseline_entry_inputs();
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::Auxiliary,
+                    path: file_path.to_owned(),
+                    bytes: b"file-at-node".to_vec(),
+                });
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: other_path.to_owned(),
+                    bytes: b"{\"factId\":\"ok\"}\n".to_vec(),
+                });
+                let bundle = export_bundle_v2(BundleKindV2::Baseline, None, inputs, limits)
+                    .expect("control non-prefix paths must export");
+                let caps = verify_bundle_v2(&bundle, limits)
+                    .expect("control non-prefix paths must verify");
+                assert!(caps.offline_complete);
+
+                let dir = scratch_dir("cr4-prefix-control");
+                let manifest = import_bundle_v2_to_dir(&bundle, &dir, limits)
+                    .expect("control non-prefix paths must extract cleanly");
+                let reloaded = load_and_verify_v2_from_dir(&dir, &manifest, limits)
+                    .expect("control non-prefix paths must reload cleanly");
+                assert_eq!(reloaded, bundle);
+                fs::remove_dir_all(&dir).expect("cleanup control dir");
+            }
+        }
+
         /// Acceptance (`ken_t05_contract::boundary`): Undeclared embedded bytes,
         /// extra files in relocated directories, and trailing `.ken` carrier bytes fail.
         #[test]
@@ -760,7 +1278,8 @@ mod ken_t05_contract {
                 Err(BundleV2Error::TrailingCarrierBytes { extra_bytes: 1 })
             ));
 
-            // 4. Extra payload appended in `.ken` header payload_count.
+            // 4a. Extra payload appended with incremented `.ken` header payload_count fails
+            // pre-allocation because payload_count disagrees with manifest embedded count.
             let mut extra_payload = encode_carrier_v2(&bundle, limits).unwrap();
             let new_count = u32::try_from(bundle.files.len() + 1).unwrap();
             extra_payload[16..20].copy_from_slice(&new_count.to_be_bytes());
@@ -772,6 +1291,35 @@ mod ken_t05_contract {
             extra_payload.extend_from_slice(b"evil");
             assert!(matches!(
                 decode_carrier_v2(&extra_payload, limits),
+                Err(BundleV2Error::MalformedCarrier { .. })
+            ));
+
+            // 4b. Matching payload_count with an undeclared entry path fails with UnexpectedEntry.
+            let manifest_bytes = encode_manifest_v2_jcs(&bundle.manifest).unwrap();
+            let mut smuggled_payload = Vec::new();
+            smuggled_payload.extend_from_slice(CARRIER_MAGIC);
+            smuggled_payload.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
+            smuggled_payload.extend_from_slice(&0u16.to_be_bytes());
+            smuggled_payload
+                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
+            smuggled_payload
+                .extend_from_slice(&u32::try_from(bundle.files.len()).unwrap().to_be_bytes());
+            smuggled_payload.extend_from_slice(&manifest_bytes);
+            for (path, data) in &bundle.files[..bundle.files.len() - 1] {
+                smuggled_payload
+                    .extend_from_slice(&u16::try_from(path.len()).unwrap().to_be_bytes());
+                smuggled_payload.extend_from_slice(path.as_bytes());
+                smuggled_payload
+                    .extend_from_slice(&u64::try_from(data.len()).unwrap().to_be_bytes());
+                smuggled_payload.extend_from_slice(data);
+            }
+            smuggled_payload
+                .extend_from_slice(&u16::try_from(extra_path.len()).unwrap().to_be_bytes());
+            smuggled_payload.extend_from_slice(extra_path);
+            smuggled_payload.extend_from_slice(&4u64.to_be_bytes());
+            smuggled_payload.extend_from_slice(b"evil");
+            assert!(matches!(
+                decode_carrier_v2(&smuggled_payload, limits),
                 Err(BundleV2Error::UnexpectedEntry { ref path }) if path == "smuggled/extra.bin"
             ));
         }
@@ -839,10 +1387,11 @@ mod ken_t05_contract {
                 Err(BundleV2Error::CycleDetected { .. })
             ));
 
-            // 2. Embedded parent_manifest references its own path (manifest path cycle).
+            // 2. Embedded parent_manifest references its own artifact digest (manifest digest cycle).
             let mut cyclic_parent_manifest = valid_branch.manifest.clone();
-            cyclic_parent_manifest.role_map.parent_manifest =
-                Some("parent/manifest.v2.json".to_owned());
+            cyclic_parent_manifest.parent = Some(ParentRefV2 {
+                parent_artifact_digest: cyclic_parent_manifest.artifact_digest.clone(),
+            });
             let cyclic_parent_bytes = encode_manifest_v2_jcs(&cyclic_parent_manifest).unwrap();
             let inputs_with_cyclic_parent: Vec<BundleEntryInputV2> = valid_branch
                 .manifest
@@ -877,7 +1426,7 @@ mod ken_t05_contract {
             );
             assert!(
                 matches!(res, Err(BundleV2Error::CycleDetected { .. })),
-                "expected CycleDetected on embedded parent path cycle, got {res:?}"
+                "expected CycleDetected on embedded parent digest cycle, got {res:?}"
             );
 
             // 3. Embedded parent_manifest digest mismatch with parent.parent_artifact_digest.
@@ -923,6 +1472,190 @@ mod ken_t05_contract {
             ));
         }
 
+        /// Acceptance (`ken_t05_contract::boundary`, F-15 Case 2): When Branch B omits
+        /// Baseline A's manifest (`B.offline_complete == false`), Grandchild C embedding
+        /// B's manifest and all of B's direct entries MUST report `parent_replay_available == false`
+        /// and `offline_complete == false`, and forging `offline_complete = true` MUST fail.
+        #[test]
+        fn grandchild_branch_with_incomplete_parent_branch_cannot_claim_offline_replay() {
+            let limits = BundleLimitsV2::default();
+            let baseline_a = export_sample_baseline(limits);
+            let incomplete_branch_b = export_sample_branch(&baseline_a, false, limits);
+            assert!(!incomplete_branch_b.manifest.offline_complete);
+
+            let b_manifest_bytes = encode_manifest_v2_jcs(&incomplete_branch_b.manifest).unwrap();
+            let mut entries = grandchild_base_entries(b_manifest_bytes);
+            append_missing_parent_blobs(&mut entries, &incomplete_branch_b, |_| true, |_| None);
+
+            let grandchild_c = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: incomplete_branch_b.artifact_digest().to_owned(),
+                }),
+                entries,
+                limits,
+            )
+            .expect("grandchild C export succeeds with offline_complete = false");
+            assert!(
+                !grandchild_c.manifest.offline_complete,
+                "grandchild of incomplete branch B must not claim offline_complete"
+            );
+
+            let caps = verify_bundle_v2(&grandchild_c, limits).expect("verify grandchild C");
+            assert!(caps.all_declared_entries_embedded);
+            assert!(
+                !caps.parent_replay_available,
+                "grandchild of incomplete branch B must report parent_replay_available == false"
+            );
+            assert!(!caps.offline_complete);
+
+            // Forging offline_complete = true (even with a recomputed valid artifactDigest) fails.
+            let mut forged = grandchild_c;
+            forged.manifest.offline_complete = true;
+            recompute_manifest_artifact_digest(&mut forged.manifest);
+            assert!(matches!(
+                verify_bundle_v2(&forged, limits),
+                Err(BundleV2Error::OfflineCompletenessMismatch {
+                    expected: false,
+                    declared: true
+                })
+            ));
+        }
+
+        /// Acceptance (`ken_t05_contract::boundary`, F-15 Case 3a): When crafted Branch B
+        /// claims `offline_complete == true` and embeds Baseline A's manifest while omitting
+        /// one of A's pinned inputs, Grandchild C embedding B's manifest, A's manifest, and
+        /// all of B's direct entries (still missing A's pinned input) MUST report
+        /// `parent_replay_available == false` and `offline_complete == false` regardless of
+        /// whether A's manifest is stored at B's path or an alternate path.
+        #[test]
+        fn grandchild_branch_missing_grandparent_blobs_under_forged_parent_cannot_claim_offline() {
+            let limits = BundleLimitsV2::default();
+            let mut baseline_inputs = baseline_entry_inputs();
+            baseline_inputs.push(BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "inputs/baseline-only-cut.jsonl".to_owned(),
+                bytes: b"{\"factId\":\"a-only\",\"val\":999}\n".to_vec(),
+            });
+            let baseline_a =
+                export_bundle_v2(BundleKindV2::Baseline, None, baseline_inputs, limits)
+                    .expect("export baseline A with unique pinned input");
+            assert!(baseline_a.manifest.offline_complete);
+
+            // Build branch B embedding A's manifest, omitting A's unique pinned input.
+            // Legitimate export sets B.offline_complete = false; then forge B.offline_complete = true
+            // with a valid standalone artifactDigest to test recursive ancestor satisfaction in C.
+            let legitimate_incomplete_b = export_sample_branch(&baseline_a, true, limits);
+            assert!(!legitimate_incomplete_b.manifest.offline_complete);
+
+            let mut forged_b = legitimate_incomplete_b;
+            forged_b.manifest.offline_complete = true;
+            recompute_manifest_artifact_digest(&mut forged_b.manifest);
+            let forged_b_manifest_bytes = encode_manifest_v2_jcs(&forged_b.manifest).unwrap();
+
+            for alt_grandparent_path in [false, true] {
+                let mut entries = grandchild_base_entries(forged_b_manifest_bytes.clone());
+                append_missing_parent_blobs(
+                    &mut entries,
+                    &forged_b,
+                    |_| true,
+                    |p| {
+                        (alt_grandparent_path && p == "parent/manifest.v2.json")
+                            .then(|| "ancestors/baseline-a.manifest.v2.json".to_owned())
+                    },
+                );
+
+                let grandchild_c = export_bundle_v2(
+                    BundleKindV2::Branch,
+                    Some(ParentRefV2 {
+                        parent_artifact_digest: forged_b.artifact_digest().to_owned(),
+                    }),
+                    entries,
+                    limits,
+                )
+                .expect("grandchild C export succeeds with offline_complete = false");
+                assert!(
+                    !grandchild_c.manifest.offline_complete,
+                    "alt_grandparent_path={alt_grandparent_path}: grandchild missing A's pinned input must not claim offline_complete"
+                );
+
+                let caps = verify_bundle_v2(&grandchild_c, limits).expect("verify grandchild C");
+                assert!(
+                    !caps.parent_replay_available,
+                    "alt_grandparent_path={alt_grandparent_path}: parent_replay_available must be false"
+                );
+                assert!(!caps.offline_complete);
+
+                let mut forged_c = grandchild_c;
+                forged_c.manifest.offline_complete = true;
+                recompute_manifest_artifact_digest(&mut forged_c.manifest);
+                assert!(matches!(
+                    verify_bundle_v2(&forged_c, limits),
+                    Err(BundleV2Error::OfflineCompletenessMismatch {
+                        expected: false,
+                        declared: true
+                    })
+                ));
+            }
+        }
+
+        /// Acceptance (`ken_t05_contract::boundary`, F-15 Case 3b): When Branch B is
+        /// complete (`B.offline_complete == true`, embeds Baseline A), Grandchild C omitting
+        /// either Baseline A's manifest OR one of Baseline A's blobs MUST report
+        /// `parent_replay_available == false` and `offline_complete == false`.
+        #[test]
+        fn grandchild_branch_omitting_grandparent_manifest_or_blob_reports_not_offline_complete() {
+            let limits = BundleLimitsV2::default();
+            let baseline_a = export_sample_baseline(limits);
+            let complete_b = export_sample_branch(&baseline_a, true, limits);
+            assert!(complete_b.manifest.offline_complete);
+            let b_manifest_bytes = encode_manifest_v2_jcs(&complete_b.manifest).unwrap();
+
+            // Subcase 1: Omit A's manifest ("parent/manifest.v2.json") from C.
+            let mut entries_no_gp_manifest = grandchild_base_entries(b_manifest_bytes.clone());
+            append_missing_parent_blobs(
+                &mut entries_no_gp_manifest,
+                &complete_b,
+                |p| p != "parent/manifest.v2.json",
+                |_| None,
+            );
+            let c_no_gp_manifest = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: complete_b.artifact_digest().to_owned(),
+                }),
+                entries_no_gp_manifest,
+                limits,
+            )
+            .expect("export C without A's manifest succeeds");
+            let caps_no_gp = verify_bundle_v2(&c_no_gp_manifest, limits).expect("verify C");
+            assert!(!caps_no_gp.parent_replay_available);
+            assert!(!caps_no_gp.offline_complete);
+            assert!(!c_no_gp_manifest.manifest.offline_complete);
+
+            // Subcase 2: Keep A's manifest, omit A's expected lineage blob ("parent/expected-lineage.json").
+            let mut entries_no_gp_blob = grandchild_base_entries(b_manifest_bytes);
+            append_missing_parent_blobs(
+                &mut entries_no_gp_blob,
+                &complete_b,
+                |p| p != "parent/expected-lineage.json",
+                |_| None,
+            );
+            let c_no_gp_blob = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: complete_b.artifact_digest().to_owned(),
+                }),
+                entries_no_gp_blob,
+                limits,
+            )
+            .expect("export C without A's lineage blob succeeds");
+            let caps_no_blob = verify_bundle_v2(&c_no_gp_blob, limits).expect("verify C");
+            assert!(!caps_no_blob.parent_replay_available);
+            assert!(!caps_no_blob.offline_complete);
+            assert!(!c_no_gp_blob.manifest.offline_complete);
+        }
+
         /// Acceptance (`ken_t05_contract::boundary`): Filesystem symlink cycle inside a
         /// relocated directory fails fail-closed without looping.
         #[cfg(unix)]
@@ -943,6 +1676,31 @@ mod ken_t05_contract {
                 "expected symlink cycle rejection, got {res:?}"
             );
             fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// Regression (`ken_t05_contract::boundary`, FB-10): Passing a symlink as
+        /// `src_dir` itself to `load_and_verify_v2_from_dir` fails closed with
+        /// `CycleDetected`.
+        #[cfg(unix)]
+        #[test]
+        fn symlink_src_dir_is_rejected_by_load_and_verify_v2_from_dir() {
+            use std::os::unix::fs::symlink;
+            let limits = BundleLimitsV2::default();
+            let bundle = export_sample_baseline(limits);
+            let real_dir = scratch_dir("src-dir-symlink-target");
+            let holder_dir = scratch_dir("src-dir-symlink-holder");
+            let manifest = import_bundle_v2_to_dir(&bundle, &real_dir, limits).unwrap();
+            let symlink_dir = holder_dir.join("bundle-link");
+            symlink(&real_dir, &symlink_dir).expect("create symlink to bundle directory");
+
+            let res = load_and_verify_v2_from_dir(&symlink_dir, &manifest, limits);
+            assert!(
+                matches!(res, Err(BundleV2Error::CycleDetected { .. })),
+                "expected CycleDetected when src_dir itself is a symlink, got {res:?}"
+            );
+
+            fs::remove_dir_all(&holder_dir).unwrap();
+            fs::remove_dir_all(&real_dir).unwrap();
         }
 
         /// Acceptance (`ken_t05_contract::boundary`): Exact limits succeed and off-by-one
@@ -1050,20 +1808,11 @@ mod ken_t05_contract {
                 })
             ));
 
-            let mut forged_data_len = Vec::new();
-            forged_data_len.extend_from_slice(CARRIER_MAGIC);
-            forged_data_len.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
-            forged_data_len.extend_from_slice(&0u16.to_be_bytes());
-            forged_data_len
-                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
-            forged_data_len
-                .extend_from_slice(&u32::try_from(bundle.files.len()).unwrap().to_be_bytes());
-            forged_data_len.extend_from_slice(&manifest_bytes);
-            let first_path = bundle.files[0].0.as_bytes();
-            forged_data_len
-                .extend_from_slice(&u16::try_from(first_path.len()).unwrap().to_be_bytes());
-            forged_data_len.extend_from_slice(first_path);
-            forged_data_len.extend_from_slice(&u64::MAX.to_be_bytes());
+            let mut forged_data_len = encode_carrier_v2(&bundle, default_limits).unwrap();
+            let first_data_len_offset =
+                CARRIER_HEADER_LEN + manifest_bytes.len() + 2 + bundle.files[0].0.len();
+            forged_data_len[first_data_len_offset..first_data_len_offset + 8]
+                .copy_from_slice(&u64::MAX.to_be_bytes());
             assert!(matches!(
                 decode_carrier_v2(&forged_data_len, default_limits),
                 Err(BundleV2Error::LimitExceeded {
@@ -1071,6 +1820,66 @@ mod ken_t05_contract {
                     ..
                 })
             ));
+        }
+
+        /// Regression (`ken_t05_contract::boundary`, FB-8): Under a large
+        /// `limits.max_entries`, a crafted header claiming `payload_count = 1_000_000`
+        /// with 0 trailing payload bytes fails closed before allocating payload
+        /// storage, and a matching `payload_count` with fewer than `payload_count * 11`
+        /// remaining bytes fails closed before allocation with `TruncatedCarrier`.
+        #[test]
+        fn crafted_payload_count_fails_before_allocation_under_large_max_entries() {
+            let default_limits = BundleLimitsV2::default();
+            let bundle = export_sample_baseline(default_limits);
+            let manifest_bytes = encode_manifest_v2_jcs(&bundle.manifest).unwrap();
+            let large_limits = BundleLimitsV2 {
+                max_entries: 1_000_000,
+                ..default_limits
+            };
+
+            // 1. Header claims 1_000_000 payloads while manifest declares 9 embedded entries.
+            let mut huge_payload_count =
+                Vec::with_capacity(CARRIER_HEADER_LEN + manifest_bytes.len());
+            huge_payload_count.extend_from_slice(CARRIER_MAGIC);
+            huge_payload_count.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
+            huge_payload_count.extend_from_slice(&0u16.to_be_bytes());
+            huge_payload_count
+                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
+            huge_payload_count.extend_from_slice(&1_000_000u32.to_be_bytes());
+            huge_payload_count.extend_from_slice(&manifest_bytes);
+
+            let res_mismatch = decode_carrier_v2(&huge_payload_count, large_limits);
+            assert!(
+                matches!(res_mismatch, Err(BundleV2Error::MalformedCarrier { .. })),
+                "expected MalformedCarrier on payload_count vs manifest embedded count mismatch, got {res_mismatch:?}"
+            );
+
+            // 2. Header matches manifest embedded count, but 0 payload bytes remain
+            // (fewer than `payload_count * 11` minimum framing bytes).
+            let mut truncated_payloads =
+                Vec::with_capacity(CARRIER_HEADER_LEN + manifest_bytes.len());
+            truncated_payloads.extend_from_slice(CARRIER_MAGIC);
+            truncated_payloads.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
+            truncated_payloads.extend_from_slice(&0u16.to_be_bytes());
+            truncated_payloads
+                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
+            truncated_payloads
+                .extend_from_slice(&u32::try_from(bundle.files.len()).unwrap().to_be_bytes());
+            truncated_payloads.extend_from_slice(&manifest_bytes);
+
+            let expected_min_bytes = bundle.files.len() * 11;
+            let res_truncated = decode_carrier_v2(&truncated_payloads, large_limits);
+            assert!(
+                matches!(
+                    res_truncated,
+                    Err(BundleV2Error::TruncatedCarrier {
+                        context: "carrier payloads",
+                        expected,
+                        available: 0,
+                    }) if expected == expected_min_bytes
+                ),
+                "expected pre-allocation TruncatedCarrier(expected={expected_min_bytes}, available=0), got {res_truncated:?}"
+            );
         }
 
         /// Acceptance (`ken_t05_contract::boundary`): Declared external references are

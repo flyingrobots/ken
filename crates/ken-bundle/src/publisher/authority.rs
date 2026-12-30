@@ -313,6 +313,8 @@ pub struct ReleaseAuthDecision {
     policy_revision: u64,
     policy_digest: Option<String>,
     subject_digest: String,
+    release_mode: ReleaseMode,
+    audience: String,
     evaluated_at_epoch_secs: i64,
     matched_grant_ids: Vec<String>,
     deny_reasons: Vec<AuthReason>,
@@ -357,6 +359,18 @@ impl ReleaseAuthDecision {
     #[must_use]
     pub fn subject_digest(&self) -> &str {
         &self.subject_digest
+    }
+
+    /// Release mode bound into this authorization decision.
+    #[must_use]
+    pub const fn release_mode(&self) -> ReleaseMode {
+        self.release_mode
+    }
+
+    /// Recipient audience bound into this authorization decision.
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
     }
 
     /// Evaluation timestamp in UTC epoch seconds.
@@ -562,6 +576,8 @@ impl ReleaseAuthorizer {
             policy_revision: req.policy_revision,
             policy_digest,
             subject_digest,
+            release_mode: req.mode,
+            audience: req.audience.clone(),
             evaluated_at_epoch_secs: req.evaluated_at_epoch_secs,
             matched_grant_ids: matched_grant_ids.into_iter().collect(),
             deny_reasons: deny_reasons.into_iter().collect(),

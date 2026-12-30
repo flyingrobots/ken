@@ -270,9 +270,13 @@ pub fn replay_projected_claim_bytes(
 /// Independently verifies and replays a parsed [`ProjectedClaim`] over its own
 /// [`ProjectedAggregateCut`] without accessing any private source state.
 ///
+/// Verifies that `projected_bytes_digest` is non-empty and matches the exact SHA-256 hex digest
+/// of `claim`'s canonical RFC 8785 JCS JSON bytes (and that those bytes fit within
+/// `limits.max_bytes`).
+///
 /// # Errors
 ///
-/// Returns [`ProjectionError`] on any verification, lineage, or replay mismatch.
+/// Returns [`ProjectionError`] on any limit, digest, verification, lineage, or replay mismatch.
 pub fn replay_projected_claim(
     claim: &ProjectedClaim,
     projected_bytes_digest: String,
@@ -297,6 +301,23 @@ pub fn replay_projected_claim(
             limit_kind: "cells",
             limit: limits.max_cells,
             actual: claim.projected_cut.cells.len(),
+        });
+    }
+
+    let canonical_bytes = claim.to_canonical_bytes()?;
+    if canonical_bytes.len() > limits.max_bytes {
+        return Err(ProjectionError::ReplayLimitExceeded {
+            limit_kind: "bytes",
+            limit: limits.max_bytes,
+            actual: canonical_bytes.len(),
+        });
+    }
+    let expected_bytes_digest = sha256_hex(&canonical_bytes);
+    if projected_bytes_digest.is_empty() || projected_bytes_digest != expected_bytes_digest {
+        return Err(ProjectionError::VerificationFailed {
+            detail: format!(
+                "projectedBytesDigest mismatch: expected {expected_bytes_digest:?}, found {projected_bytes_digest:?}"
+            ),
         });
     }
 

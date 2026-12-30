@@ -16,7 +16,7 @@ mod ken_f09_contract {
     use std::fs;
     use std::path::PathBuf;
 
-    use ken_canon::{ExactInt, ExactRational};
+    use ken_canon::{ExactInt, ExactRational, domain_digest_hex};
     use ken_compiler::containment::{
         ClaimVerificationInput, CoverageRejectionKind, CoverageSolverConfig, CutBoundSegmentStore,
         ProofBudget, solve_coverage,
@@ -47,19 +47,21 @@ mod ken_f09_contract {
     use ken_compiler::{
         AudienceGrant, CheckedAdmissionOutcome, CheckedAdmissionRequest, CheckedAuthorization,
         CheckedExecutionContext, CheckedRefusalReason, DEFAULT_EXECUTION_PROFILE,
-        DiagnosticDisclosurePolicy, FieldMeta, Layer, MeasureLaw, QueryIr, RelationMeta,
-        SemanticType, TemporalRole, admit_checked_query_with_rewrite, parse_sql_to_ir,
-        parse_sql_to_ir_with_profile,
+        DiagnosticDisclosurePolicy, Expr, FieldMeta, GroupKey, Layer, MeasureLaw, QueryIr,
+        QueryNode, RelationMeta, SemanticType, TemporalRole, admit_checked_query_with_rewrite,
+        parse_sql_to_ir, parse_sql_to_ir_with_profile,
     };
     use ken_exec::{
-        CHECKED_SUFFICIENT_STATS_RECEIPT_VERSION, CheckedDispatchContracts, CheckedDispatchRequest,
-        CheckedExecError, CheckedSufficientStatsDispatchRequest, CheckedSufficientStatsResult,
-        CutBoundSufficientStatsStore, ExecContext, ExecutionMetadata, InMemoryCutProvider,
-        ObservationEquivalenceClaim, Row, ScanSpyProvider, SufficientStatsExecBudget,
-        SufficientStatsProvider, SufficientStatsSpyProvider, Value, build_observed_values,
-        compare_observed_values, compare_receipts_values_and_derivation,
-        compare_rows_values_and_derivation, execute_checked, execute_checked_sufficient_stats,
-        execute_query, verify_checked_sufficient_stats_receipt,
+        CHECKED_SUFFICIENT_STATS_RECEIPT_DOMAIN, CHECKED_SUFFICIENT_STATS_RECEIPT_VERSION,
+        CheckedDispatchContracts, CheckedDispatchRequest, CheckedExecError,
+        CheckedSufficientStatsDispatchRequest, CheckedSufficientStatsReceipt,
+        CheckedSufficientStatsResult, CutBoundSufficientStatsStore, ExecContext, ExecError,
+        ExecutionMetadata, InMemoryCutProvider, ObservationEquivalenceClaim, Row, ScanSpyProvider,
+        SufficientStatsExecBudget, SufficientStatsProvider, SufficientStatsSpyProvider, Value,
+        build_observed_values, canonical_result_digest_hex, compare_observed_values,
+        compare_receipts_values_and_derivation, compare_rows_values_and_derivation,
+        execute_checked, execute_checked_sufficient_stats, execute_query,
+        verify_checked_sufficient_stats_receipt,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID,
@@ -2181,6 +2183,1037 @@ mod ken_f09_contract {
             tampered.groups[0].row_count = ExactInt::parse("99").unwrap();
             let (tamp_d, _) = canonical_sufficient_stats_cohort_digest_hex(&tampered).unwrap();
             assert_ne!(orig_d, tamp_d);
+        }
+
+        fn build_grouped_ir(group_keys: Vec<GroupKey>) -> QueryIr {
+            let mut ir = parse_sql_to_ir(
+                "SELECT grp, SUM(success) AS sum_s FROM ab_trials WHERE cohort IN ('c1', 'c2') GROUP BY grp",
+            )
+            .unwrap();
+            let QueryNode::Group { ref mut keys, .. } = ir.root else {
+                panic!("expected root Group node");
+            };
+            *keys = group_keys;
+            ir
+        }
+
+        fn make_custom_group_stat(
+            group_keys: BTreeMap<String, CanonicalValue>,
+            row_count: &str,
+            partial_sum: &str,
+            non_null_count: &str,
+        ) -> CohortGroupStats {
+            CohortGroupStats {
+                group_keys,
+                row_count: ExactInt::parse(row_count).unwrap(),
+                field_stats: BTreeMap::from([(
+                    "success".to_owned(),
+                    CohortMeasureStat::ExactSumAndCount {
+                        partial_sum: Some(ExactPartialSum::ExactInt {
+                            value: ExactInt::parse(partial_sum).unwrap(),
+                        }),
+                        non_null_count: Some(ExactInt::parse(non_null_count).unwrap()),
+                        unit: "count".to_owned(),
+                        currency: None,
+                    },
+                )]),
+            }
+        }
+
+        fn make_grouped_cohort(
+            segment_id: &str,
+            cohort_val: &str,
+            groups: Vec<CohortGroupStats>,
+        ) -> SufficientStatsCohort {
+            SufficientStatsCohort {
+                format: SUFFICIENT_STATS_COHORT_DOMAIN.to_owned(),
+                segment_id: segment_id.to_owned(),
+                relation: "ab_trials".to_owned(),
+                layer: Layer::Silver,
+                domain: cohort_eq_domain(cohort_val),
+                disjointness: CohortDisjointness::ProvenDisjointDomain,
+                groups,
+                cohort_evidence_refs: vec![format!("ev-{segment_id}")],
+            }
+        }
+
+        fn resign_sufficient_stats_receipt(receipt: &mut CheckedSufficientStatsReceipt) {
+            let payload = serde_json::json!({
+                "acceptedWitnessDigests": receipt.accepted_witness_digests,
+                "admissionPolicyDigest": receipt.admission_policy_digest,
+                "admittedAt": receipt.admitted_at.to_canonical_string(),
+                "audience": receipt.audience,
+                "cohortResultDigest": receipt.cohort_result_digest,
+                "cohortsRead": receipt.cohorts_read,
+                "contextBindingDigest": receipt.context_binding_digest,
+                "decisionDigest": receipt.decision_digest,
+                "dispatchedAt": receipt.dispatched_at.to_canonical_string(),
+                "footprintDigest": receipt.footprint_digest,
+                "manifestDigest": receipt.manifest_digest,
+                "observedValuesDigest": receipt.observed_values_digest,
+                "requestedObservations": receipt.requested_observations,
+                "rewriteDigest": receipt.rewrite_digest,
+                "rewriteRuleId": receipt.rewrite_rule_id,
+                "scopeDigest": receipt.scope_digest,
+                "selectedAlternativeId": receipt.selected_alternative_id,
+                "selectedSegmentIds": receipt.selected_segment_ids,
+                "trustSnapshotDigest": receipt.trust_snapshot_digest,
+                "valuesOnlyClaim": receipt.values_only_claim,
+                "version": receipt.version,
+            });
+            receipt.receipt_digest =
+                domain_digest_hex(CHECKED_SUFFICIENT_STATS_RECEIPT_DOMAIN, &payload)
+                    .expect("compute test receipt digest");
+        }
+
+        #[test]
+        fn ef05_refuses_ambiguous_swapped_group_key_aliases() {
+            // Oracle: FB-7 — GROUP BY grp AS day, day AS grp makes base_set == alias_set == {"day", "grp"}
+            // while alias != base_field_id, so an untagged cohort key map cannot be unambiguously
+            // interpreted as base-keyed vs alias-keyed and MUST fail closed with RuntimeDivergence.
+            let ir = build_grouped_ir(vec![
+                GroupKey {
+                    alias: "day".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKey {
+                    alias: "grp".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "day".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ]);
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ambiguous_keys = BTreeMap::from([
+                ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                (
+                    "day".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            let err = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(
+                    ambiguous_keys.clone(),
+                    "1",
+                    "4",
+                    "1",
+                )],
+                vec![make_custom_group_stat(ambiguous_keys, "1", "6", "1")],
+            )
+            .expect_err("ambiguous swapped alias/base group keys MUST fail closed");
+            assert!(
+                matches!(
+                    err,
+                    CheckedExecError::RuntimeDivergence { ref detail }
+                    if detail.contains("ambiguous") && detail.contains("swapped")
+                ),
+                "expected RuntimeDivergence citing ambiguous swapped alias/base group keys, got {err:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_disjoint_renamed_group_key_aliases_resolve_base_and_alias_cohorts() {
+            // Oracle: FB-7 — non-ambiguous renamed aliases (grp AS grp_out, day AS day_out)
+            // resolve cleanly without swapping for both base-keyed and alias-keyed cohorts,
+            // matching direct row evaluation.
+            let ir = build_grouped_ir(vec![
+                GroupKey {
+                    alias: "grp_out".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKey {
+                    alias: "day_out".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "day".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ]);
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+
+            let base_keys = BTreeMap::from([
+                ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                (
+                    "day".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            let base_res = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(base_keys.clone(), "1", "4", "1")],
+                vec![make_custom_group_stat(base_keys, "1", "6", "1")],
+            )
+            .expect("base-keyed disjoint renamed cohort must execute");
+            assert_eq!(base_res.rows.len(), 1);
+            assert_eq!(
+                base_res.rows[0].fields["grp_out"],
+                Value::String("alpha".to_owned())
+            );
+            assert_eq!(
+                base_res.rows[0].fields["day_out"],
+                Value::String("2026-01-01".to_owned())
+            );
+
+            let alias_keys = BTreeMap::from([
+                (
+                    "grp_out".to_owned(),
+                    CanonicalValue::String("alpha".to_owned()),
+                ),
+                (
+                    "day_out".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            let alias_res = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(alias_keys.clone(), "1", "4", "1")],
+                vec![make_custom_group_stat(alias_keys, "1", "6", "1")],
+            )
+            .expect("alias-keyed disjoint renamed cohort must execute");
+            assert_eq!(alias_res.rows.len(), 1);
+            assert_eq!(
+                alias_res.rows[0].fields["grp_out"],
+                Value::String("alpha".to_owned())
+            );
+            assert_eq!(
+                alias_res.rows[0].fields["day_out"],
+                Value::String("2026-01-01".to_owned())
+            );
+
+            let tracker = ExactTracker::new(ExactBudget::default());
+            let mk_row = |cohort: &str, tid: &str, s: i128| {
+                let mut f = BTreeMap::new();
+                f.insert("cohort".to_owned(), Value::String(cohort.to_owned()));
+                f.insert("trial_id".to_owned(), Value::String(tid.to_owned()));
+                f.insert("grp".to_owned(), Value::String("alpha".to_owned()));
+                f.insert("day".to_owned(), Value::String("2026-01-01".to_owned()));
+                f.insert(
+                    "success".to_owned(),
+                    Value::ExactInt(ExactBigInt::from_i128(s, &tracker).unwrap()),
+                );
+                Row::with_evidence(f, vec![format!("raw-{tid}")])
+            };
+            let direct_rows = run_direct_rows(
+                &ir,
+                &ken_compiler::query_ir_digest_hex(&ir).unwrap(),
+                vec![mk_row("c1", "t1", 4), mk_row("c2", "t2", 6)],
+            );
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+            for res in [&base_res, &alias_res] {
+                let cmp = compare_rows_values_and_derivation(
+                    &res.rows,
+                    &direct_rows,
+                    &schema,
+                    OrderSemantics::UnorderedBag,
+                    EXACT_PROFILE_ID,
+                    DEFAULT_EXECUTION_PROFILE,
+                )
+                .unwrap();
+                assert!(cmp.values_comparison.values_equal);
+            }
+        }
+
+        #[test]
+        fn ef05_refuses_rogue_extra_group_key_and_contradictory_aliases_on_repeated_base_field() {
+            // Oracle: F-9 — GROUP BY grp AS g1, grp AS g2 accepts exact base-keyed {"grp": "alpha"}
+            // and consistent alias-keyed {"g1": "alpha", "g2": "alpha"}, while rejecting malformed
+            // rogue key {"grp": "alpha", "rogue": "X"} and contradictory {"g1": "alpha", "g2": "beta"}.
+            let ir = build_grouped_ir(vec![
+                GroupKey {
+                    alias: "g1".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKey {
+                    alias: "g2".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ]);
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+
+            let run_case = |gkeys: BTreeMap<String, CanonicalValue>| {
+                let mut store =
+                    CutBoundSufficientStatsStore::new(PROVIDER_KIND, NAMESPACE, CUT_DIGEST)
+                        .unwrap();
+                let segs = vec![
+                    register_cohort_seg(
+                        &mut store,
+                        make_grouped_cohort(
+                            "seg-c1",
+                            "c1",
+                            vec![make_custom_group_stat(gkeys.clone(), "1", "3", "1")],
+                        ),
+                    ),
+                    register_cohort_seg(
+                        &mut store,
+                        make_grouped_cohort(
+                            "seg-c2",
+                            "c2",
+                            vec![make_custom_group_stat(gkeys, "1", "7", "1")],
+                        ),
+                    ),
+                ];
+                let checked = h
+                    .admit(
+                        &ir,
+                        &[ObservationKind::Values],
+                        segs,
+                        SufficientStatsRewritePolicy::Enabled,
+                    )
+                    .into_admitted()
+                    .unwrap();
+                h.exec_cohorts(&checked, &ir, &store)
+            };
+
+            // Legitimate base-keyed cohort {"grp": "alpha"} must succeed.
+            let base_ok = run_case(BTreeMap::from([(
+                "grp".to_owned(),
+                CanonicalValue::String("alpha".to_owned()),
+            )]))
+            .expect("base-keyed cohort for repeated base field must succeed");
+            assert_eq!(
+                base_ok.rows[0].fields["g1"],
+                Value::String("alpha".to_owned())
+            );
+            assert_eq!(
+                base_ok.rows[0].fields["g2"],
+                Value::String("alpha".to_owned())
+            );
+
+            // Consistent alias-keyed cohort {"g1": "alpha", "g2": "alpha"} must succeed.
+            let alias_ok = run_case(BTreeMap::from([
+                ("g1".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                ("g2".to_owned(), CanonicalValue::String("alpha".to_owned())),
+            ]))
+            .expect("consistent alias-keyed cohort must succeed");
+            assert_eq!(alias_ok.rows[0].fields["g1"], base_ok.rows[0].fields["g1"]);
+
+            // Rogue extra key {"grp": "alpha", "rogue": "X"} MUST fail closed.
+            let rogue_err = run_case(BTreeMap::from([
+                ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                ("rogue".to_owned(), CanonicalValue::String("X".to_owned())),
+            ]))
+            .expect_err("rogue extra group key MUST fail closed");
+            assert!(matches!(
+                rogue_err,
+                CheckedExecError::RuntimeDivergence { .. }
+            ));
+
+            // Contradictory alias values {"g1": "alpha", "g2": "beta"} MUST fail closed.
+            let conflict_err = run_case(BTreeMap::from([
+                ("g1".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                ("g2".to_owned(), CanonicalValue::String("beta".to_owned())),
+            ]))
+            .expect_err("contradictory alias values for same base field MUST fail closed");
+            assert!(matches!(
+                conflict_err,
+                CheckedExecError::RuntimeDivergence { .. }
+            ));
+        }
+
+        fn exec_two_cohort_grouped(
+            h: &Harness,
+            ir: &QueryIr,
+            c1_groups: Vec<CohortGroupStats>,
+            c2_groups: Vec<CohortGroupStats>,
+        ) -> Result<CheckedSufficientStatsResult, CheckedExecError> {
+            let mut store =
+                CutBoundSufficientStatsStore::new(PROVIDER_KIND, NAMESPACE, CUT_DIGEST).unwrap();
+            let segs = vec![
+                register_cohort_seg(&mut store, make_grouped_cohort("seg-c1", "c1", c1_groups)),
+                register_cohort_seg(&mut store, make_grouped_cohort("seg-c2", "c2", c2_groups)),
+            ];
+            let checked = h
+                .admit(
+                    ir,
+                    &[ObservationKind::Values],
+                    segs,
+                    SufficientStatsRewritePolicy::Enabled,
+                )
+                .into_admitted()
+                .unwrap();
+            h.exec_cohorts(&checked, ir, &store)
+        }
+
+        fn build_valid_f09_result() -> CheckedSufficientStatsResult {
+            let ir = parse_sql_to_ir(
+                "SELECT AVG(success) AS avg_success FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+            )
+            .unwrap();
+            let h = Harness::exact(BTreeSet::from([
+                ObservationKind::Values,
+                ObservationKind::RowOrder,
+            ]));
+            let mut store =
+                CutBoundSufficientStatsStore::new(PROVIDER_KIND, NAMESPACE, CUT_DIGEST).unwrap();
+            let segs = vec![
+                register_cohort_seg(
+                    &mut store,
+                    make_ungrouped_cohort(
+                        "seg-c1",
+                        cohort_eq_domain("c1"),
+                        Some("1"),
+                        Some("2"),
+                        "2",
+                        "ev-1",
+                    ),
+                ),
+                register_cohort_seg(
+                    &mut store,
+                    make_ungrouped_cohort(
+                        "seg-c2",
+                        cohort_eq_domain("c2"),
+                        Some("9"),
+                        Some("10"),
+                        "10",
+                        "ev-2",
+                    ),
+                ),
+            ];
+            let checked = h
+                .admit(
+                    &ir,
+                    &[ObservationKind::Values, ObservationKind::RowOrder],
+                    segs,
+                    SufficientStatsRewritePolicy::Enabled,
+                )
+                .into_admitted()
+                .unwrap();
+            h.exec_cohorts(&checked, &ir, &store).unwrap()
+        }
+
+        fn assert_forged_receipt_rejected(
+            valid: &CheckedSufficientStatsResult,
+            label: &str,
+            mutator: impl FnOnce(&mut CheckedSufficientStatsReceipt),
+        ) {
+            let mut forged = valid.receipt.clone();
+            mutator(&mut forged);
+            resign_sufficient_stats_receipt(&mut forged);
+            let res = verify_checked_sufficient_stats_receipt(
+                &forged,
+                &valid.rows,
+                &valid.observed_values,
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "self-signed forged receipt ({label}) MUST fail with ReceiptMismatch, got {res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_refuses_mixed_base_and_alias_keys_within_single_group() {
+            // Oracle: F-9 — enforce one consistent keying convention per group.
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir = build_grouped_ir(vec![
+                GroupKey {
+                    alias: "g".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKey {
+                    alias: "d".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "day".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ]);
+            let mixed_keys = BTreeMap::from([
+                ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                (
+                    "d".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            assert!(matches!(
+                exec_two_cohort_grouped(
+                    &h,
+                    &ir,
+                    vec![make_custom_group_stat(mixed_keys.clone(), "1", "1", "1")],
+                    vec![make_custom_group_stat(mixed_keys, "1", "2", "1")],
+                ),
+                Err(CheckedExecError::RuntimeDivergence { .. })
+            ));
+        }
+
+        #[test]
+        fn ef05_refuses_colliding_alias_keyed_group_map() {
+            // Oracle: F-9 — reject alias-keyed group_keys when a renamed alias collides with
+            // another spec's base_field_id, while accepting exact base-field-ID keying.
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir = build_grouped_ir(vec![
+                GroupKey {
+                    alias: "day".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKey {
+                    alias: "day_out".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "day".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ]);
+            let colliding_alias_keys = BTreeMap::from([
+                ("day".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                (
+                    "day_out".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            assert!(matches!(
+                exec_two_cohort_grouped(
+                    &h,
+                    &ir,
+                    vec![make_custom_group_stat(
+                        colliding_alias_keys.clone(),
+                        "1",
+                        "1",
+                        "1",
+                    )],
+                    vec![make_custom_group_stat(colliding_alias_keys, "1", "2", "1")],
+                ),
+                Err(CheckedExecError::RuntimeDivergence { .. })
+            ));
+
+            let base_keys = BTreeMap::from([
+                ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                (
+                    "day".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            let ok = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(base_keys.clone(), "1", "1", "1")],
+                vec![make_custom_group_stat(base_keys, "1", "2", "1")],
+            )
+            .expect("exact base-field-ID keying must succeed unambiguously");
+            assert_eq!(ok.rows[0].fields["day"], Value::String("alpha".to_owned()));
+            assert_eq!(
+                ok.rows[0].fields["day_out"],
+                Value::String("2026-01-01".to_owned())
+            );
+        }
+
+        #[test]
+        fn ef05_refuses_mixed_keying_conventions_across_groups_in_same_cohort() {
+            // Oracle: F-9 — groups within a single cohort must use one consistent keying convention.
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir = build_grouped_ir(vec![GroupKey {
+                alias: "g".to_owned(),
+                expr: Expr::Field {
+                    field_id: "grp".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }]);
+            let g0 = make_custom_group_stat(
+                BTreeMap::from([("grp".to_owned(), CanonicalValue::String("alpha".to_owned()))]),
+                "1",
+                "1",
+                "1",
+            );
+            let g1 = make_custom_group_stat(
+                BTreeMap::from([("g".to_owned(), CanonicalValue::String("beta".to_owned()))]),
+                "1",
+                "2",
+                "1",
+            );
+            let c2 = make_custom_group_stat(
+                BTreeMap::from([("grp".to_owned(), CanonicalValue::String("alpha".to_owned()))]),
+                "1",
+                "3",
+                "1",
+            );
+            assert!(matches!(
+                exec_two_cohort_grouped(&h, &ir, vec![g0, g1], vec![c2]),
+                Err(CheckedExecError::RuntimeDivergence { .. })
+            ));
+        }
+
+        #[test]
+        fn ef05_refuses_duplicate_group_key_tuples_within_single_cohort() {
+            // Oracle: F-9 — duplicate group-key tuples inside a single SufficientStatsCohort::groups
+            // slice must fail closed rather than silently double-counting.
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+
+            // 1. Grouped duplicate key tuple in seg-c1.
+            let grouped_ir = parse_sql_to_ir(
+                "SELECT grp, SUM(success) AS sum_s FROM ab_trials WHERE cohort IN ('c1', 'c2') GROUP BY grp",
+            )
+            .unwrap();
+            let g_err = exec_two_cohort_grouped(
+                &h,
+                &grouped_ir,
+                vec![
+                    make_group_stat("dup", "2", Some("10"), "2"),
+                    make_group_stat("dup", "3", Some("15"), "3"),
+                ],
+                vec![make_group_stat("dup", "1", Some("5"), "1")],
+            )
+            .expect_err("duplicate grouped key tuple within one cohort MUST fail closed");
+            assert!(matches!(g_err, CheckedExecError::RuntimeDivergence { .. }));
+
+            // 2. Ungrouped duplicate empty-key tuple in seg-c1.
+            let ungrouped_ir = parse_sql_to_ir(
+                "SELECT SUM(success) AS sum_s FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+            )
+            .unwrap();
+            let u_err = exec_two_cohort_grouped(
+                &h,
+                &ungrouped_ir,
+                vec![
+                    make_custom_group_stat(BTreeMap::new(), "2", "10", "2"),
+                    make_custom_group_stat(BTreeMap::new(), "2", "10", "2"),
+                ],
+                vec![make_custom_group_stat(BTreeMap::new(), "1", "5", "1")],
+            )
+            .expect_err("duplicate ungrouped tuple within one cohort MUST fail closed");
+            assert!(matches!(u_err, CheckedExecError::RuntimeDivergence { .. }));
+        }
+
+        #[test]
+        fn ef05_verify_receipt_rejects_self_signed_forged_structure_and_observations() {
+            // Oracle: F-10 — verify_checked_sufficient_stats_receipt must enforce structural,
+            // canonical sorted-unique, and values-only observation invariants even when self-signed.
+            let valid = build_valid_f09_result();
+            verify_checked_sufficient_stats_receipt(
+                &valid.receipt,
+                &valid.rows,
+                &valid.observed_values,
+            )
+            .expect("baseline valid receipt must verify");
+
+            let d_a = "a".repeat(64);
+            let d_b = "b".repeat(64);
+            let d_upper = "A".repeat(64);
+
+            assert_forged_receipt_rejected(&valid, "forged rewrite_rule_id", |r| {
+                r.rewrite_rule_id = "forged".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "empty accepted_witness_digests", |r| {
+                r.accepted_witness_digests.clear();
+            });
+            assert_forged_receipt_rejected(&valid, "unsorted accepted_witness_digests", |r| {
+                r.accepted_witness_digests = vec![d_b.clone(), d_a.clone()];
+            });
+            assert_forged_receipt_rejected(&valid, "duplicate accepted_witness_digests", |r| {
+                r.accepted_witness_digests = vec![d_a.clone(), d_a.clone()];
+            });
+            assert_forged_receipt_rejected(&valid, "non-hex accepted_witness_digests", |r| {
+                r.accepted_witness_digests = vec!["not-hex".to_owned()];
+            });
+            assert_forged_receipt_rejected(&valid, "uppercase accepted_witness_digests", |r| {
+                r.accepted_witness_digests = vec![d_upper.clone()];
+            });
+            assert_forged_receipt_rejected(&valid, "empty selected_segment_ids", |r| {
+                r.selected_segment_ids.clear();
+            });
+            assert_forged_receipt_rejected(&valid, "unsorted selected_segment_ids", |r| {
+                r.selected_segment_ids = vec!["seg-c2".to_owned(), "seg-c1".to_owned()];
+            });
+            assert_forged_receipt_rejected(&valid, "duplicate selected_segment_ids", |r| {
+                r.selected_segment_ids = vec!["seg-c1".to_owned(), "seg-c1".to_owned()];
+            });
+            assert_forged_receipt_rejected(&valid, "blank selected_segment_ids", |r| {
+                r.selected_segment_ids = vec!["   ".to_owned()];
+            });
+            assert_forged_receipt_rejected(&valid, "empty selected_alternative_id", |r| {
+                r.selected_alternative_id.clear();
+            });
+            assert_forged_receipt_rejected(&valid, "empty audience", |r| {
+                r.audience.clear();
+            });
+            assert_forged_receipt_rejected(&valid, "empty requested_observations", |r| {
+                r.requested_observations.clear();
+            });
+            assert_forged_receipt_rejected(&valid, "non-values-only requested_observations", |r| {
+                r.requested_observations = vec![ObservationKind::Lineage];
+            });
+            assert_forged_receipt_rejected(&valid, "unsorted requested_observations", |r| {
+                r.requested_observations = vec![ObservationKind::Values, ObservationKind::RowOrder];
+            });
+            assert_forged_receipt_rejected(&valid, "duplicate requested_observations", |r| {
+                r.requested_observations = vec![ObservationKind::Values, ObservationKind::Values];
+            });
+            assert_forged_receipt_rejected(&valid, "cohorts_read exceeds selected segments", |r| {
+                r.cohorts_read = r.selected_segment_ids.len() + 1;
+            });
+
+            // NUL-containing fields cannot be JCS-signed; verify structural check rejects them
+            // directly with ReceiptMismatch (before canonical digest recomputation).
+            for (label, mutate) in [
+                (
+                    "NUL selected_segment_ids",
+                    (|r: &mut CheckedSufficientStatsReceipt| {
+                        r.selected_segment_ids = vec!["seg\0c1".to_owned()];
+                    }) as fn(&mut CheckedSufficientStatsReceipt),
+                ),
+                ("NUL selected_alternative_id", |r| {
+                    r.selected_alternative_id = "alt\0bad".to_owned();
+                }),
+                ("NUL audience", |r| {
+                    r.audience = "audience\0bad".to_owned();
+                }),
+            ] {
+                let mut forged = valid.receipt.clone();
+                mutate(&mut forged);
+                let res = verify_checked_sufficient_stats_receipt(
+                    &forged,
+                    &valid.rows,
+                    &valid.observed_values,
+                );
+                assert!(
+                    matches!(
+                        res,
+                        Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { ref reason }))
+                        if reason.contains("NUL-free")
+                    ),
+                    "{label} MUST fail with NUL-free ReceiptMismatch, got {res:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn ef05_verify_receipt_rejects_non_hex_digests_and_non_exact_observed_values() {
+            // Oracle: F-10 — all receipt digest fields require lowercase 64-hex SHA-256 and
+            // observed_values must bind the ExactV1 numeric profile.
+            let valid = build_valid_f09_result();
+            let d_upper = "A".repeat(64);
+
+            assert_forged_receipt_rejected(&valid, "bad rewrite_digest", |r| {
+                r.rewrite_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "bad context_binding_digest", |r| {
+                r.context_binding_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "bad footprint_digest", |r| {
+                r.footprint_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "bad manifest_digest", |r| {
+                r.manifest_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "bad decision_digest", |r| {
+                r.decision_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "bad trust_snapshot_digest", |r| {
+                r.trust_snapshot_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "bad admission_policy_digest", |r| {
+                r.admission_policy_digest = "not-hex".to_owned();
+            });
+            assert_forged_receipt_rejected(&valid, "uppercase scope_digest", |r| {
+                r.scope_digest = d_upper.clone();
+            });
+
+            // Non-exact observed_values must also be rejected even when self-signed.
+            let mut bad_obs = valid.observed_values.clone();
+            bad_obs.numeric_profile_id = KEN_BINARY64_PROFILE_ID.to_owned();
+            bad_obs.numeric_profile_digest =
+                profile_digest_hex(NumericProfile::Binary64FiniteV1).unwrap();
+            bad_obs.observed_values_digest = None;
+            let bad_obs_digest = observed_values_digest_hex(&bad_obs).unwrap();
+            bad_obs.observed_values_digest = Some(bad_obs_digest.clone());
+            let mut bad_obs_receipt = valid.receipt.clone();
+            bad_obs_receipt.observed_values_digest = bad_obs_digest;
+            resign_sufficient_stats_receipt(&mut bad_obs_receipt);
+            let bad_obs_res =
+                verify_checked_sufficient_stats_receipt(&bad_obs_receipt, &valid.rows, &bad_obs);
+            assert!(
+                matches!(
+                    bad_obs_res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "binary64 observed_values MUST be rejected, got {bad_obs_res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_verify_receipt_rejects_contradictory_rows_and_observed_values() {
+            // Oracle: FB-5 — verify_checked_sufficient_stats_receipt must rebuild observed_values
+            // from rows and reject contradictory rows (SUM=10) vs observed_values (SUM=999),
+            // as well as extra unprojected row columns, even under a freshly self-signed receipt.
+            let ir = parse_sql_to_ir(
+                "SELECT SUM(success) AS sum_s FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+            )
+            .unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let valid = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(BTreeMap::new(), "1", "4", "1")],
+                vec![make_custom_group_stat(BTreeMap::new(), "1", "6", "1")],
+            )
+            .unwrap();
+            let tracker = ExactTracker::new(ExactBudget::default());
+            assert_eq!(
+                valid.rows[0].fields["sum_s"],
+                Value::ExactInt(ExactBigInt::from_i128(10, &tracker).unwrap())
+            );
+
+            // Construct a valid, self-consistent ObservedValues claiming SUM=999 while rows have SUM=10.
+            let mut contradictory_obs = valid.observed_values.clone();
+            contradictory_obs.rows[0].values[0] =
+                CanonicalValue::ExactInt(ExactInt::parse("999").unwrap());
+            contradictory_obs.observed_values_digest = None;
+            let obs_999_digest = observed_values_digest_hex(&contradictory_obs).unwrap();
+            contradictory_obs.observed_values_digest = Some(obs_999_digest.clone());
+
+            let mut forged_receipt = valid.receipt.clone();
+            forged_receipt.observed_values_digest = obs_999_digest;
+            forged_receipt.cohort_result_digest = canonical_result_digest_hex(&valid.rows).unwrap();
+            resign_sufficient_stats_receipt(&mut forged_receipt);
+
+            let res = verify_checked_sufficient_stats_receipt(
+                &forged_receipt,
+                &valid.rows,
+                &contradictory_obs,
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "contradictory rows (SUM=10) vs observed_values (SUM=999) MUST be rejected, got {res:?}"
+            );
+
+            // Also reject rows containing extra fields absent from observed_values.schema.
+            let mut extra_col_rows = valid.rows.clone();
+            extra_col_rows[0]
+                .fields
+                .insert("rogue_col".to_owned(), Value::String("hidden".to_owned()));
+            let mut extra_col_receipt = valid.receipt.clone();
+            extra_col_receipt.cohort_result_digest =
+                canonical_result_digest_hex(&extra_col_rows).unwrap();
+            resign_sufficient_stats_receipt(&mut extra_col_receipt);
+
+            let extra_res = verify_checked_sufficient_stats_receipt(
+                &extra_col_receipt,
+                &extra_col_rows,
+                &valid.observed_values,
+            );
+            assert!(
+                matches!(
+                    extra_res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "rows with extra columns absent from observed_values.schema MUST be rejected, got {extra_res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_verify_receipt_rejects_mutated_observed_values_self_digest() {
+            // Oracle: FB-5 — verify_checked_sufficient_stats_receipt must validate observed_values
+            // via validate_observed_values and reject a mutated observed_values_digest.
+            let valid = build_valid_f09_result();
+            let mut mutated_obs = valid.observed_values.clone();
+            mutated_obs.observed_values_digest = Some("0".repeat(64));
+
+            let res =
+                verify_checked_sufficient_stats_receipt(&valid.receipt, &valid.rows, &mutated_obs);
+            assert!(
+                matches!(
+                    res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "mutated observed_values.observed_values_digest MUST be rejected, got {res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_compare_receipts_rejects_mismatched_receipt_for_distinct_evidence_rows() {
+            // Oracle: CR-20 / EF05 — compare_receipts_values_and_derivation must verify each
+            // (receipt, rows) pair before comparing digests; passing the left receipt for right
+            // rows with unchanged values and distinct evidence_refs must fail rather than falsely
+            // claiming ValuesAndEvidenceEqual.
+            let fixture = load_f09_fixture();
+            let ir = parse_sql_to_ir(fixture["golden"]["sql"].as_str().unwrap()).unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir_digest = ken_compiler::query_ir_digest_hex(&ir).unwrap();
+
+            let direct_rows = run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, None));
+            let alt_rows =
+                run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, Some("repub")));
+            let plan = ken_compiler::AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: CUT_DIGEST.to_owned(),
+                catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                obligations: vec![],
+            };
+            let exec_ctx = ExecContext::with_scopes(["ab_trials"]);
+            let r1 = ken_exec::emit_derivation_receipt(
+                &plan,
+                &ir,
+                &exec_ctx,
+                &direct_rows,
+                default_metadata(),
+            )
+            .unwrap();
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+
+            let right_mismatch = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &r1,
+                &alt_rows,
+                &r1,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(right_mismatch, Err(ExecError::ReceiptMismatch { .. })),
+                "right rows with distinct evidence_refs paired with left receipt MUST be rejected, got {right_mismatch:?}"
+            );
+
+            let left_mismatch = compare_receipts_values_and_derivation(
+                &alt_rows,
+                &r1,
+                &direct_rows,
+                &r1,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(left_mismatch, Err(ExecError::ReceiptMismatch { .. })),
+                "left rows with distinct evidence_refs paired with right receipt MUST be rejected, got {left_mismatch:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_compare_receipts_rejects_invalid_receipt_version() {
+            // Oracle: CR-20 / EF05 — compare_receipts_values_and_derivation must reject a receipt
+            // carrying an unsupported version on either side via verify_derivation_receipt.
+            let fixture = load_f09_fixture();
+            let ir = parse_sql_to_ir(fixture["golden"]["sql"].as_str().unwrap()).unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir_digest = ken_compiler::query_ir_digest_hex(&ir).unwrap();
+
+            let direct_rows = run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, None));
+            let plan = ken_compiler::AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: CUT_DIGEST.to_owned(),
+                catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                obligations: vec![],
+            };
+            let exec_ctx = ExecContext::with_scopes(["ab_trials"]);
+            let valid_receipt = ken_exec::emit_derivation_receipt(
+                &plan,
+                &ir,
+                &exec_ctx,
+                &direct_rows,
+                default_metadata(),
+            )
+            .unwrap();
+            let mut bad_version = valid_receipt.clone();
+            bad_version.version = "ken.derivation-receipt/v999".to_owned();
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+
+            let left_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &bad_version,
+                &direct_rows,
+                &valid_receipt,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(left_res, Err(ExecError::ReceiptMismatch { .. })),
+                "invalid left receipt version MUST be rejected, got {left_res:?}"
+            );
+
+            let right_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &valid_receipt,
+                &direct_rows,
+                &bad_version,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(right_res, Err(ExecError::ReceiptMismatch { .. })),
+                "invalid right receipt version MUST be rejected, got {right_res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_compare_receipts_rejects_tampered_derivation_digest() {
+            // Oracle: CR-20 / EF05 — compare_receipts_values_and_derivation must reject a receipt
+            // whose derivation_digest does not match its semantic inputs on either side.
+            let fixture = load_f09_fixture();
+            let ir = parse_sql_to_ir(fixture["golden"]["sql"].as_str().unwrap()).unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir_digest = ken_compiler::query_ir_digest_hex(&ir).unwrap();
+
+            let direct_rows = run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, None));
+            let plan = ken_compiler::AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: CUT_DIGEST.to_owned(),
+                catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                obligations: vec![],
+            };
+            let exec_ctx = ExecContext::with_scopes(["ab_trials"]);
+            let valid_receipt = ken_exec::emit_derivation_receipt(
+                &plan,
+                &ir,
+                &exec_ctx,
+                &direct_rows,
+                default_metadata(),
+            )
+            .unwrap();
+            let mut tampered = valid_receipt.clone();
+            tampered.derivation_digest = "0".repeat(64);
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+
+            let left_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &tampered,
+                &direct_rows,
+                &valid_receipt,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(left_res, Err(ExecError::ReceiptMismatch { .. })),
+                "tampered left derivation_digest MUST be rejected, got {left_res:?}"
+            );
+
+            let right_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &valid_receipt,
+                &direct_rows,
+                &tampered,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(right_res, Err(ExecError::ReceiptMismatch { .. })),
+                "tampered right derivation_digest MUST be rejected, got {right_res:?}"
+            );
         }
     }
 }
