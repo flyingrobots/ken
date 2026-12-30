@@ -21,6 +21,7 @@ use crate::evidence::{
 };
 use crate::ir::{Layer, SemanticType};
 use crate::ir_v2::{JOIN_EXECUTION_PROFILE_V2, QueryIrV2};
+use crate::join_coverage::admit::REQUIRED_JOIN_OBSERVATIONS;
 use crate::join_coverage::demand::{
     ReconstructedLeftDemand, group_right_rows_by_demanded_keys, reconstruct_left_key_demand,
 };
@@ -344,16 +345,7 @@ fn produce_non_empty_right_evidence(
 fn validate_producer_preconditions(
     request: &JoinProducerRequest<'_>,
 ) -> Result<(TypedJoinPlan, ScopeBinding, String), JoinCoverageError> {
-    if request.checked_authorization.grant != AudienceGrant::Entitled {
-        return Err(JoinCoverageError::ProducerAccessDenied {
-            reason: AccessDenialKind::AudienceNotEntitled,
-            detail: format!(
-                "audience {:?} is not entitled to produce join evidence",
-                request.checked_authorization.audience
-            ),
-        });
-    }
-    let scope_binding = request.checked_authorization.scope_binding()?;
+    let scope_binding = validate_producer_authorization(request)?;
     let _ = ValidityWindow::new(
         request.producer_auth.valid_from,
         request.producer_auth.valid_until,
@@ -385,7 +377,71 @@ fn validate_producer_preconditions(
         request.join_authorization,
     );
     let typed_plan = typecheck_query_ir_v2(request.ir, &tc_ctx)?;
+    validate_producer_relations(request, &typed_plan)?;
 
+    let profile = match request.ir.numeric_profile.as_str() {
+        EXACT_PROFILE_ID => NumericProfile::ExactV1,
+        KEN_BINARY64_PROFILE_ID => NumericProfile::Binary64FiniteV1,
+        other => {
+            return Err(JoinCoverageError::InvalidShape(format!(
+                "unsupported numeric profile {other:?}"
+            )));
+        }
+    };
+    let numeric_profile_digest = profile_digest_hex(profile)
+        .map_err(|err| JoinCoverageError::InvalidShape(err.to_string()))?;
+
+    Ok((typed_plan, scope_binding, numeric_profile_digest))
+}
+
+fn validate_producer_authorization(
+    request: &JoinProducerRequest<'_>,
+) -> Result<ScopeBinding, JoinCoverageError> {
+    if request.checked_authorization.grant != AudienceGrant::Entitled {
+        return Err(JoinCoverageError::ProducerAccessDenied {
+            reason: AccessDenialKind::AudienceNotEntitled,
+            detail: format!(
+                "audience {:?} is not entitled to produce join evidence",
+                request.checked_authorization.audience
+            ),
+        });
+    }
+    for obs in REQUIRED_JOIN_OBSERVATIONS {
+        if !request
+            .checked_authorization
+            .permitted_observations
+            .contains(&obs)
+        {
+            return Err(JoinCoverageError::ProducerAccessDenied {
+                reason: AccessDenialKind::ObservationNotPermitted,
+                detail: format!(
+                    "required join observation {obs:?} is not permitted for audience {:?}",
+                    request.checked_authorization.audience
+                ),
+            });
+        }
+    }
+    Ok(request.checked_authorization.scope_binding()?)
+}
+
+fn validate_producer_relations(
+    request: &JoinProducerRequest<'_>,
+    typed_plan: &TypedJoinPlan,
+) -> Result<(), JoinCoverageError> {
+    if request.left_subject.relation != typed_plan.left_relation() {
+        return Err(JoinCoverageError::InvalidShape(format!(
+            "left subject relation {:?} disagreed with typed plan left relation {:?}",
+            request.left_subject.relation,
+            typed_plan.left_relation()
+        )));
+    }
+    if request.right_subject.relation != typed_plan.right_relation() {
+        return Err(JoinCoverageError::InvalidShape(format!(
+            "right subject relation {:?} disagreed with typed plan right relation {:?}",
+            request.right_subject.relation,
+            typed_plan.right_relation()
+        )));
+    }
     if !request
         .checked_authorization
         .authorized_relations
@@ -412,20 +468,7 @@ fn validate_producer_preconditions(
             ),
         });
     }
-
-    let profile = match request.ir.numeric_profile.as_str() {
-        EXACT_PROFILE_ID => NumericProfile::ExactV1,
-        KEN_BINARY64_PROFILE_ID => NumericProfile::Binary64FiniteV1,
-        other => {
-            return Err(JoinCoverageError::InvalidShape(format!(
-                "unsupported numeric profile {other:?}"
-            )));
-        }
-    };
-    let numeric_profile_digest = profile_digest_hex(profile)
-        .map_err(|err| JoinCoverageError::InvalidShape(err.to_string()))?;
-
-    Ok((typed_plan, scope_binding, numeric_profile_digest))
+    Ok(())
 }
 
 #[expect(

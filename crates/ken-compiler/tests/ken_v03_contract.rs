@@ -28,12 +28,13 @@ mod ken_v03_contract {
         JoinCoverageError, JoinCoverageGapReason, JoinCoverageRejectionReason, JoinDispatchError,
         JoinEvidenceProducerAuth, JoinKeyMultiplicity, JoinKeyScalar, JoinKeyTuple,
         JoinMatchCoverageMode, JoinMatchInventoryRecord, JoinMatchWitness, JoinMatchWitnessProof,
-        JoinProducerRequest, JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence,
-        OfflineJoinWitnessVerifier, ProducedJoinEvidence, RightMatchEvidence, admit_join_checked,
+        JoinProducerRequest, JoinProducerSigningMode, JoinProviderError, JoinSubjectBinding,
+        LeftInputEvidence, OfflineJoinWitnessVerifier, ProducedJoinEvidence,
+        REQUIRED_JOIN_OBSERVATIONS, RightMatchEvidence, admit_join_checked,
         canonical_join_match_witness_bytes, compute_demanded_keys_digest,
-        decode_join_match_witness_json, dispatch_checked_join, extract_key_tuple,
-        join_match_witness_digest_hex, produce_join_evidence, revalidate_join_dispatch,
-        run_if_join_checked_admitted,
+        decode_join_match_witness_json, dispatch_checked_join, eval_local_operand_filters,
+        extract_key_tuple, join_match_witness_digest_hex, produce_join_evidence,
+        revalidate_join_dispatch, run_if_join_checked_admitted,
     };
     use ken_compiler::trust::{
         AuthoritativeInventoryRecord, AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG,
@@ -3775,6 +3776,610 @@ mod ken_v03_contract {
                 let res = extract_key_tuple(&valid_null, specs, JoinSide::Left, "CompositeRel", 0);
                 assert_eq!(res, Ok(None));
             }
+        }
+
+        fn insufficient_join_observation_sets() -> [BTreeSet<ObservationKind>; 4] {
+            [
+                BTreeSet::new(),
+                BTreeSet::from([ObservationKind::Values]),
+                BTreeSet::from([ObservationKind::RowMultiplicity]),
+                BTreeSet::from([ObservationKind::Lineage, ObservationKind::RowOrder]),
+            ]
+        }
+
+        #[test]
+        fn permitted_observations_bound_in_context_and_binding_digest() {
+            // Oracle: RFC-11 §J04 / ADR-0001 (CR-7) — admitted context exposes
+            // required_observations() + permitted_observations() and commits them into binding_digest.
+            let h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let prod_auth = h.producer_auth();
+            let cancelled = AtomicBool::new(false);
+
+            let mut minimal_auth = h.auth.clone();
+            minimal_auth.permitted_observations =
+                BTreeSet::from([ObservationKind::Values, ObservationKind::RowMultiplicity]);
+            let raw_ok = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy_ok = CountingJoinProvider::new(&raw_ok);
+            let produced = produce_join_evidence(
+                &JoinProducerRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &minimal_auth,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    budget: JoinCoverageBudget::DEFAULT,
+                    producer_auth: &prod_auth,
+                    cancelled: &cancelled,
+                },
+                &spy_ok,
+            )
+            .expect("minimal required observations must succeed at producer");
+            let ctx_min = h
+                .admit_with(
+                    &ir,
+                    &left,
+                    &right,
+                    &join_auth,
+                    &minimal_auth,
+                    &produced,
+                    JoinCoverageBudget::DEFAULT,
+                )
+                .as_admitted()
+                .expect("minimal required observations must admit")
+                .clone();
+            assert_eq!(
+                ctx_min.required_observations(),
+                &BTreeSet::from(REQUIRED_JOIN_OBSERVATIONS)
+            );
+            assert_eq!(
+                ctx_min.permitted_observations(),
+                &minimal_auth.permitted_observations
+            );
+            let ctx_full = h
+                .admit_with(
+                    &ir,
+                    &left,
+                    &right,
+                    &join_auth,
+                    &h.auth,
+                    &produced,
+                    JoinCoverageBudget::DEFAULT,
+                )
+                .as_admitted()
+                .expect("full observations must admit")
+                .clone();
+            assert_ne!(
+                ctx_min.binding_digest(),
+                ctx_full.binding_digest(),
+                "binding_digest must commit to permitted_observations"
+            );
+        }
+
+        #[test]
+        fn missing_required_observations_rejected_at_producer_and_admission() {
+            // Oracle: RFC-11 §J04 / ADR-0001 (CR-7) — missing Values or RowMultiplicity must fail
+            // closed at evidence production (zero scans) and offline admission.
+            let h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let prod_auth = h.producer_auth();
+            let cancelled = AtomicBool::new(false);
+
+            let raw_ok = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy_ok = CountingJoinProvider::new(&raw_ok);
+            let produced = h.produce_reverse_anti(
+                &ir,
+                &spy_ok,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+
+            for denied_obs in insufficient_join_observation_sets() {
+                let mut denied_auth = h.auth.clone();
+                denied_auth.permitted_observations = denied_obs;
+
+                let raw = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+                let spy = CountingJoinProvider::new(&raw);
+                let prod_err = produce_join_evidence(
+                    &JoinProducerRequest {
+                        ir: &ir,
+                        catalog_pair: &h.pair,
+                        left_subject: &left,
+                        right_subject: &right,
+                        join_authorization: &join_auth,
+                        checked_authorization: &denied_auth,
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        budget: JoinCoverageBudget::DEFAULT,
+                        producer_auth: &prod_auth,
+                        cancelled: &cancelled,
+                    },
+                    &spy,
+                )
+                .expect_err("insufficient permitted_observations must fail at producer");
+                assert!(matches!(
+                    prod_err,
+                    JoinCoverageError::ProducerAccessDenied {
+                        reason: AccessDenialKind::ObservationNotPermitted,
+                        ..
+                    }
+                ));
+                assert_eq!(spy.total_scans(), 0, "denied producer must perform 0 scans");
+
+                let admit_out = h.admit_with(
+                    &ir,
+                    &left,
+                    &right,
+                    &join_auth,
+                    &denied_auth,
+                    &produced,
+                    JoinCoverageBudget::DEFAULT,
+                );
+                assert!(matches!(
+                    admit_out,
+                    CheckedJoinAdmissionOutcome::Rejected { ref reasons, .. }
+                        if reasons.iter().any(|r| matches!(
+                            r,
+                            JoinCoverageRejectionReason::AccessDenied {
+                                reason: AccessDenialKind::ObservationNotPermitted,
+                                ..
+                            }
+                        ))
+                ));
+            }
+        }
+
+        #[test]
+        fn dispatch_recheck_blocks_revoked_required_observations() {
+            // Oracle: RFC-11 §J04 / ADR-0001 (CR-11) — post-admission revocation of any required
+            // join observation must fail closed at revalidate_join_dispatch, while narrowing
+            // non-required observations still passes when required observations remain.
+            let h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let raw = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy = CountingJoinProvider::new(&raw);
+            let produced =
+                h.produce_reverse_anti(&ir, &spy, JoinMatchCoverageMode::KeyScopedMultiplicities);
+            let out = h.admit_reverse_anti(&ir, &produced, JoinCoverageBudget::DEFAULT);
+            let ctx = out.as_admitted().expect("admitted context");
+            let pinned = h.pinned_pair();
+            let cancelled = AtomicBool::new(false);
+
+            let mut narrowed_ok = h.auth.clone();
+            narrowed_ok.permitted_observations =
+                BTreeSet::from([ObservationKind::Values, ObservationKind::RowMultiplicity]);
+            let ok_contracts = CheckedJoinDispatchContracts {
+                left_subject: &left,
+                right_subject: &right,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &narrowed_ok,
+                trust_snapshot_digest: &h.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &cancelled,
+            };
+            revalidate_join_dispatch(ctx, &ir, &ok_contracts)
+                .expect("required observations remain permitted");
+
+            for denied_obs in insufficient_join_observation_sets() {
+                let mut denied_auth = h.auth.clone();
+                denied_auth.permitted_observations = denied_obs;
+                let revoked_contracts = CheckedJoinDispatchContracts {
+                    checked_authorization: &denied_auth,
+                    ..ok_contracts
+                };
+                let err = revalidate_join_dispatch(ctx, &ir, &revoked_contracts)
+                    .expect_err("revoked required observation must fail dispatch recheck");
+                assert!(matches!(
+                    err,
+                    JoinDispatchError::AccessDenied {
+                        reason: AccessDenialKind::ObservationNotPermitted,
+                        ..
+                    }
+                ));
+            }
+        }
+
+        #[test]
+        fn nested_boolean_expr_in_is_not_null_uses_sql_3vl_and_preserves_withheld_error() {
+            // Oracle: SQL 3VL + join_typecheck acceptance of `(region = 'us-east') IS NOT NULL`
+            // (CR-9) — boolean subexpressions inside scalar positions evaluate under 3VL and
+            // propagate WithheldFilterField on absent columns.
+            let predicate = Expr::IsNull {
+                input: Box::new(Expr::Compare {
+                    cmp: CompareOp::Eq,
+                    left: Box::new(Expr::Field {
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::String("us-east".to_owned()),
+                    }),
+                }),
+                negated: true,
+            };
+            let filters = [&predicate];
+
+            // Matching value: ('us-east' = 'us-east') => true; true IS NOT NULL => true.
+            assert_eq!(
+                eval_local_operand_filters(&customer_row("A", "us-east"), &filters, "Customer", 0,),
+                Ok(true)
+            );
+            // Non-matching value: ('us-west' = 'us-east') => false; false IS NOT NULL => true.
+            assert_eq!(
+                eval_local_operand_filters(&customer_row("B", "us-west"), &filters, "Customer", 1,),
+                Ok(true)
+            );
+            // SQL NULL: (NULL = 'us-east') => NULL; NULL IS NOT NULL => false.
+            let null_region = SegmentRow {
+                values: BTreeMap::from([
+                    ("id".to_owned(), CanonicalValue::String("C".to_owned())),
+                    ("region".to_owned(), CanonicalValue::Null),
+                ]),
+            };
+            assert_eq!(
+                eval_local_operand_filters(&null_region, &filters, "Customer", 2),
+                Ok(false)
+            );
+            // Withheld column: absent from row map => WithheldFilterField.
+            let withheld_region = SegmentRow {
+                values: BTreeMap::from([("id".to_owned(), CanonicalValue::String("D".to_owned()))]),
+            };
+            assert!(matches!(
+                eval_local_operand_filters(&withheld_region, &filters, "Customer", 3),
+                Err(JoinCoverageError::WithheldFilterField {
+                    ref relation,
+                    ref field_id,
+                    row_index: 3,
+                }) if relation == "Customer" && field_id == "region"
+            ));
+
+            // End-to-end producer + admission over [A(us-east), B(us-west), C(NULL)].
+            let h = Harness::new();
+            let ir = wrap_v2(
+                &h.pair,
+                QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Anti,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Reverse,
+                    left: JoinOperand::Filter {
+                        input: Box::new(scan("Customer")),
+                        predicate,
+                    },
+                    right: scan("Order"),
+                    equality_pairs: vec![JoinEqualityPair {
+                        left_field: "id".to_owned(),
+                        right_field: "buyer".to_owned(),
+                    }],
+                }),
+            );
+            let raw = build_provider(
+                CUT_A,
+                vec![
+                    customer_row("A", "us-east"),
+                    customer_row("B", "us-west"),
+                    null_region,
+                ],
+                rfc11_orders(),
+            );
+            let spy = CountingJoinProvider::new(&raw);
+            let produced =
+                h.produce_reverse_anti(&ir, &spy, JoinMatchCoverageMode::KeyScopedMultiplicities);
+            let out = h.admit_reverse_anti(&ir, &produced, JoinCoverageBudget::DEFAULT);
+            let ctx = out
+                .as_admitted()
+                .expect("nested boolean IS NOT NULL join must admit");
+            assert_eq!(ctx.left_filtered_row_count(), 2);
+            assert_eq!(ctx.demanded_keys(), &[str_key("A"), str_key("B")]);
+        }
+
+        #[test]
+        fn sql_like_checks_percent_wildcard_before_literal_equality() {
+            // Oracle: SQL LIKE semantics (CR-10) — `%` matches zero chars and `_` matches a
+            // literal `%` character, so `"%" LIKE "%_"` must evaluate to true.
+            let like_percent_underscore = Expr::Like {
+                input: Box::new(Expr::Field {
+                    field_id: "region".to_owned(),
+                    semantic_type: SemanticType::String,
+                }),
+                pattern: "%_".to_owned(),
+                case_insensitive: false,
+                negated: false,
+            };
+            let filters = [&like_percent_underscore];
+            assert_eq!(
+                eval_local_operand_filters(&customer_row("A", "%"), &filters, "Customer", 0),
+                Ok(true)
+            );
+            assert_eq!(
+                eval_local_operand_filters(&customer_row("B", "x"), &filters, "Customer", 1),
+                Ok(true)
+            );
+            assert_eq!(
+                eval_local_operand_filters(&customer_row("C", ""), &filters, "Customer", 2),
+                Ok(false)
+            );
+            assert_eq!(
+                eval_local_operand_filters(&customer_row("D", "%%"), &filters, "Customer", 3),
+                Ok(true)
+            );
+        }
+
+        #[test]
+        fn producer_refuses_mismatched_subject_relations_with_zero_scans() {
+            // Oracle: RFC-11 §J04 (CR-12) — producer must verify left_subject.relation and
+            // right_subject.relation match typed_plan operands before any provider scan.
+            let h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let prod_auth = h.producer_auth();
+            let cancelled = AtomicBool::new(false);
+
+            // Subcase 1: Mismatched left_subject.relation ("Order" instead of "Customer").
+            let raw_left = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy_left = CountingJoinProvider::new(&raw_left);
+            let wrong_left = subject_binding("Order", CUT_A);
+            let right_ok = subject_binding("Order", CUT_A);
+            let err_left = produce_join_evidence(
+                &JoinProducerRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &wrong_left,
+                    right_subject: &right_ok,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    budget: JoinCoverageBudget::DEFAULT,
+                    producer_auth: &prod_auth,
+                    cancelled: &cancelled,
+                },
+                &spy_left,
+            )
+            .expect_err("mismatched left_subject.relation must fail");
+            assert!(
+                matches!(err_left, JoinCoverageError::InvalidShape(_)),
+                "expected InvalidShape for mismatched left relation, got {err_left:?}"
+            );
+            assert_eq!(spy_left.total_scans(), 0);
+
+            // Subcase 2: Mismatched right_subject.relation ("Customer" instead of "Order").
+            let raw_right = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy_right = CountingJoinProvider::new(&raw_right);
+            let left_ok = subject_binding("Customer", CUT_A);
+            let wrong_right = subject_binding("Customer", CUT_A);
+            let err_right = produce_join_evidence(
+                &JoinProducerRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left_ok,
+                    right_subject: &wrong_right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    budget: JoinCoverageBudget::DEFAULT,
+                    producer_auth: &prod_auth,
+                    cancelled: &cancelled,
+                },
+                &spy_right,
+            )
+            .expect_err("mismatched right_subject.relation must fail");
+            assert!(
+                matches!(err_right, JoinCoverageError::InvalidShape(_)),
+                "expected InvalidShape for mismatched right relation, got {err_right:?}"
+            );
+            assert_eq!(spy_right.total_scans(), 0);
+        }
+
+        #[test]
+        fn key_scoped_provider_scan_enforces_max_right_rows_on_visited_non_matching_rows() {
+            // Oracle: RFC-11 §J04, §J08 (CR-13) — max_right_rows must bound visited/inspected
+            // rows during key-scoped scanning, not merely matched rows.
+            let h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let prod_auth = h.producer_auth();
+            let cancelled = AtomicBool::new(false);
+
+            let customers = vec![customer_row("A", "us-east")];
+            let non_matching_orders = vec![
+                order_row("10", Some("X1"), 100),
+                order_row("11", Some("X2"), 200),
+                order_row("12", Some("X3"), 300),
+            ];
+            let raw = build_provider(CUT_A, customers, non_matching_orders);
+
+            // Control: max_right_rows == 3 matches exact visited row count => succeeds.
+            let spy_ok = CountingJoinProvider::new(&raw);
+            let produced_ok = produce_join_evidence(
+                &JoinProducerRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    budget: JoinCoverageBudget {
+                        max_right_rows: 3,
+                        ..JoinCoverageBudget::DEFAULT
+                    },
+                    producer_auth: &prod_auth,
+                    cancelled: &cancelled,
+                },
+                &spy_ok,
+            )
+            .expect("3 non-matching right rows fit within max_right_rows=3");
+            assert_eq!(
+                produced_ok.match_witness.key_multiplicities[0].right_match_count,
+                0
+            );
+
+            // Boundary: max_right_rows == 2 with 3 non-matching right rows => fails closed.
+            let spy_over = CountingJoinProvider::new(&raw);
+            let err = produce_join_evidence(
+                &JoinProducerRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    budget: JoinCoverageBudget {
+                        max_right_rows: 2,
+                        ..JoinCoverageBudget::DEFAULT
+                    },
+                    producer_auth: &prod_auth,
+                    cancelled: &cancelled,
+                },
+                &spy_over,
+            )
+            .expect_err("3 non-matching right rows must exceed max_right_rows=2");
+            assert!(
+                matches!(
+                    err,
+                    JoinCoverageError::Provider(JoinProviderError::RowLimitExceeded {
+                        ref relation,
+                        observed: 3,
+                        max: 2,
+                    }) if relation == "Order"
+                ),
+                "expected RowLimitExceeded(Order, observed=3, max=2), got {err:?}"
+            );
+        }
+
+        #[test]
+        fn dispatch_checked_join_never_invokes_closure_on_non_cancelled_contract_drift() {
+            // Oracle: RFC-11 §J04 (CR-16) — dispatch_checked_join must invoke the closure on
+            // matching contracts and refuse without invoking it on every non-cancelled drift.
+            let h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let raw = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy = CountingJoinProvider::new(&raw);
+            let produced =
+                h.produce_reverse_anti(&ir, &spy, JoinMatchCoverageMode::KeyScopedMultiplicities);
+            let out = h.admit_reverse_anti(&ir, &produced, JoinCoverageBudget::DEFAULT);
+            let ctx = out.as_admitted().expect("admitted context");
+            let pinned = h.pinned_pair();
+            let cancelled = AtomicBool::new(false);
+            let base = CheckedJoinDispatchContracts {
+                left_subject: &left,
+                right_subject: &right,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &h.auth,
+                trust_snapshot_digest: &h.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &cancelled,
+            };
+
+            // Control: matching contracts invoke closure.
+            let mut control_invoked = false;
+            let control_digest = dispatch_checked_join(ctx, &ir, &base, |c| {
+                control_invoked = true;
+                c.binding_digest().to_owned()
+            })
+            .expect("matching dispatch contracts must run closure");
+            assert!(control_invoked);
+            assert_eq!(control_digest, ctx.binding_digest());
+
+            // 1. Changed admission policy digest (ContractMismatch).
+            let mut policy_drift = base;
+            policy_drift.admission_policy_digest = ALT_ADMISSION_POLICY_DIGEST;
+            let mut invoked = false;
+            let err = dispatch_checked_join(ctx, &ir, &policy_drift, |_| invoked = true)
+                .expect_err("policy drift must refuse dispatch");
+            assert!(matches!(
+                err,
+                JoinDispatchError::ContractMismatch {
+                    field: "admissionPolicyDigest",
+                    ..
+                }
+            ));
+            assert!(!invoked);
+
+            // 2. Changed right cut (MisalignedCut).
+            let right_cut_b = subject_binding("Order", CUT_B);
+            let mut cut_drift = base;
+            cut_drift.right_subject = &right_cut_b;
+            let mut invoked = false;
+            let err = dispatch_checked_join(ctx, &ir, &cut_drift, |_| invoked = true)
+                .expect_err("cut drift must refuse dispatch");
+            assert!(matches!(
+                err,
+                JoinDispatchError::MisalignedCut {
+                    same_timestamp: true,
+                    ..
+                }
+            ));
+            assert!(!invoked);
+
+            // 3. Changed disclosure policy (AccessDenied::ScopeBindingMismatch).
+            let mut redacted_auth = h.auth.clone();
+            redacted_auth.disclosure_policy = DiagnosticDisclosurePolicy::RedactedGeneric;
+            let mut disclosure_drift = base;
+            disclosure_drift.checked_authorization = &redacted_auth;
+            let mut invoked = false;
+            let err = dispatch_checked_join(ctx, &ir, &disclosure_drift, |_| invoked = true)
+                .expect_err("disclosure policy drift must refuse dispatch");
+            assert!(matches!(
+                err,
+                JoinDispatchError::AccessDenied {
+                    reason: AccessDenialKind::ScopeBindingMismatch,
+                    ..
+                }
+            ));
+            assert!(!invoked);
+
+            // 4. Revoked required observation (AccessDenied::ObservationNotPermitted).
+            let mut revoked_obs_auth = h.auth.clone();
+            revoked_obs_auth
+                .permitted_observations
+                .remove(&ObservationKind::RowMultiplicity);
+            let mut obs_drift = base;
+            obs_drift.checked_authorization = &revoked_obs_auth;
+            let mut invoked = false;
+            let err = dispatch_checked_join(ctx, &ir, &obs_drift, |_| invoked = true)
+                .expect_err("revoked observation must refuse dispatch");
+            assert!(matches!(
+                err,
+                JoinDispatchError::AccessDenied {
+                    reason: AccessDenialKind::ObservationNotPermitted,
+                    ..
+                }
+            ));
+            assert!(!invoked);
+
+            // 5. Expired dispatch time (StaleAdmissionToken).
+            let mut expired = base;
+            expired.dispatch_time = ts(EXPIRED_TIME);
+            let mut invoked = false;
+            let err = dispatch_checked_join(ctx, &ir, &expired, |_| invoked = true)
+                .expect_err("expired context must refuse dispatch");
+            assert!(matches!(err, JoinDispatchError::StaleAdmissionToken { .. }));
+            assert!(!invoked);
         }
     }
 }

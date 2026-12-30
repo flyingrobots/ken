@@ -439,8 +439,16 @@ fn eval_scalar_expr(
             }
         }),
         Expr::Literal { value } => literal_to_canonical(value),
-        other => Err(JoinCoverageError::PredicateEvalError {
-            detail: format!("expected scalar expression in local filter, found {other:?}"),
+        Expr::Compare { .. }
+        | Expr::Boolean { .. }
+        | Expr::IsNull { .. }
+        | Expr::In { .. }
+        | Expr::Like { .. } => match eval_bool_expr(row, expr, relation, row_index)? {
+            Some(b) => Ok(CanonicalValue::Bool(b)),
+            None => Ok(CanonicalValue::Null),
+        },
+        Expr::AggregateRef { .. } => Err(JoinCoverageError::PredicateEvalError {
+            detail: "aggregate references are forbidden in local join operand filters".to_owned(),
         }),
     }
 }
@@ -505,13 +513,13 @@ fn sql_like_exact(text: &str, pattern: &str) -> bool {
     let mut star_match_idx: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti = ti.saturating_add(1);
-            pi = pi.saturating_add(1);
-        } else if pi < p.len() && p[pi] == '%' {
+        if pi < p.len() && p[pi] == '%' {
             star_pattern_idx = Some(pi);
             pi = pi.saturating_add(1);
             star_match_idx = ti;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti = ti.saturating_add(1);
+            pi = pi.saturating_add(1);
         } else if let Some(sp) = star_pattern_idx {
             pi = sp.saturating_add(1);
             star_match_idx = star_match_idx.saturating_add(1);
