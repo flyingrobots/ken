@@ -48,11 +48,13 @@ mod ken_t02_contract {
         Assertion, AssertionId, AssertionKind, AssertionOverlay, AssertionOverlayTarget,
         AuthoritativeInventory, BranchFactTrace, CaptureInput, CoverageError, CutFileSource,
         CutManifest, OverlayBinding, PARLEY_PROVIDER_KIND, ResolutionDisposition, ResolveError,
-        ScanError, ScenarioRefusalReason, ScenarioResolutionBudget, ScenarioResolutionRequest,
-        build_source_history_inventory_from_assertions, build_source_history_inventory_from_cut,
-        capture_manifest, compute_assertion_overlay_digest, compute_inventory_scope_digest,
-        parse_assertion, pin_authoritative_inventory, resolve_parley_scenario,
+        ScanError, ScenarioCancelled, ScenarioRefusalReason, ScenarioResolutionBudget,
+        ScenarioResolutionRequest, build_source_history_inventory_from_assertions,
+        build_source_history_inventory_from_cut, capture_manifest,
+        compute_assertion_overlay_digest, compute_inventory_scope_digest, parse_assertion,
+        pin_authoritative_inventory, resolve_parley_scenario, resolve_parley_scenario_cancellable,
         resolve_verified_cut, scan_verified_cut, scan_verified_cut_with_limit,
+        verify_and_scan_cut_with_limit_cancellable,
     };
     use parley_vous_core::digest::sha256_hex;
     use parley_vous_core::memory::MemoryFilesystem;
@@ -3181,5 +3183,176 @@ mod ken_t02_contract {
         let empty_ok = scan_verified_cut_with_limit(&empty_fs, "/", &empty_manifest, 0)
             .expect("limit 0 accepts empty cut");
         assert_eq!(empty_ok.records.len(), 0);
+    }
+
+    /// Oracle: CR-1 — `ResolvedScenario::verify_provenance` MUST accept genuine resolver
+    /// outputs and reject any mutation to any public field (`is_counterfactual`,
+    /// `scenario_id`, `overlay_digest`, `base_cut_id`, `inventory_digest`, `verified_cut`,
+    /// `baseline_rows`, `baseline_evidence`, `branch_rows`, or `trace`).
+    #[test]
+    fn resolved_scenario_provenance_seal_detects_every_field_mutation() {
+        let mounted = mount_pr02_fixture("/cr1-provenance");
+        let case = &mounted.fixture.scenarios[0];
+        let targets: Vec<AssertionOverlayTarget> = case
+            .targets
+            .iter()
+            .map(|t| {
+                AssertionOverlayTarget::new(t.fact_id.clone(), t.run.clone(), t.seq)
+                    .expect("valid target")
+            })
+            .collect();
+        let overlay = build_overlay(&mounted, &case.id, targets);
+        let req = default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        let outcome = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        let genuine = outcome.as_resolved().expect("genuine scenario resolves");
+        assert!(genuine.verify_provenance());
+        assert_eq!(genuine.provenance_digest().len(), 64);
+        assert!(genuine.source_history_digest().is_some());
+
+        let mut bad_cf = genuine.clone();
+        bad_cf.is_counterfactual = false;
+        assert!(!bad_cf.verify_provenance(), "is_counterfactual mutation");
+
+        let mut bad_sid = genuine.clone();
+        bad_sid.scenario_id.push('x');
+        assert!(!bad_sid.verify_provenance(), "scenario_id mutation");
+
+        let mut bad_od = genuine.clone();
+        bad_od.overlay_digest = "0".repeat(64);
+        assert!(!bad_od.verify_provenance(), "overlay_digest mutation");
+
+        let mut bad_cut = genuine.clone();
+        bad_cut.base_cut_id = "0".repeat(64);
+        assert!(!bad_cut.verify_provenance(), "base_cut_id mutation");
+
+        let mut bad_inv = genuine.clone();
+        bad_inv.inventory_digest = "0".repeat(64);
+        assert!(!bad_inv.verify_provenance(), "inventory_digest mutation");
+
+        let mut bad_verified_cut = genuine.clone();
+        bad_verified_cut.verified_cut.namespace.push('x');
+        assert!(
+            !bad_verified_cut.verify_provenance(),
+            "verified_cut mutation"
+        );
+
+        let mut bad_base_rows = genuine.clone();
+        bad_base_rows.baseline_rows.pop();
+        assert!(!bad_base_rows.verify_provenance(), "baseline_rows mutation");
+
+        let mut bad_base_ev = genuine.clone();
+        bad_base_ev.baseline_evidence.pop();
+        assert!(
+            !bad_base_ev.verify_provenance(),
+            "baseline_evidence mutation"
+        );
+
+        let mut bad_branch_rows = genuine.clone();
+        bad_branch_rows.branch_rows.pop();
+        assert!(!bad_branch_rows.verify_provenance(), "branch_rows mutation");
+
+        let mut bad_trace = genuine.clone();
+        bad_trace.trace.facts.pop();
+        assert!(!bad_trace.verify_provenance(), "trace mutation");
+    }
+
+    /// Oracle: CR-3 — `verify_and_scan_cut_with_limit_cancellable` and
+    /// `resolve_parley_scenario_cancellable` MUST stop after the first chunk read when
+    /// cancellation fires, never reading remaining chunks of a multi-chunk file or
+    /// subsequent files.
+    #[test]
+    fn cancellable_scan_and_scenario_stop_after_first_chunk_without_reading_remaining_chunks_or_files()
+     {
+        let root = "/cr3-multichunk";
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        fs.create_dir_all(&format!("{root}/history"), Access::Default)
+            .expect("mkdir");
+
+        // File 1 exceeds 2 * CHUNK_BYTES so scanning it requires multiple `read_at` chunks.
+        let mut file1 = Vec::with_capacity(1_200 * 140);
+        for i in 1..=1_200u64 {
+            let line = format!(
+                "{{\"run\":\"run-a\",\"seq\":{i},\"fact_id\":\"f_{i:04}\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{{\"relation\":\"items\",\"value\":{i},\"pad\":\"0123456789abcdef\"}}}}\n"
+            );
+            file1.extend_from_slice(line.as_bytes());
+        }
+        assert!(file1.len() > usize::try_from(CHUNK_BYTES).expect("chunk") * 2);
+
+        let file2 = b"{\"run\":\"run-b\",\"seq\":1,\"fact_id\":\"g_0001\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"items\",\"value\":1}}\n";
+
+        let p1 = format!("{root}/history/01.jsonl");
+        let p2 = format!("{root}/history/02.jsonl");
+        fs.create_new(&p1, &file1, Access::Default)
+            .expect("create file1");
+        fs.create_new(&p2, file2, Access::Default)
+            .expect("create file2");
+
+        let inputs = vec![
+            CaptureInput {
+                logical_name: "history/01.jsonl".to_owned(),
+                path: p1.clone(),
+                source: CutFileSource::History,
+            },
+            CaptureInput {
+                logical_name: "history/02.jsonl".to_owned(),
+                path: p2,
+                source: CutFileSource::History,
+            },
+        ];
+        let manifest = capture_manifest(&fs, "cr3-ns", &inputs).expect("capture");
+        let inventory =
+            pin_authoritative_inventory(&fs, "cr3-ns", "auth:cr3", &inputs).expect("pin inventory");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("baseline scan");
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:cr3").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "scen:cr3-chunk",
+            OverlayBinding {
+                base_cut_digest: scanned.cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "cr3-ns".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f_0001", "run-a", 1).expect("valid target")],
+        )
+        .expect("construct valid overlay");
+
+        // 1. Direct `verify_and_scan_cut_with_limit_cancellable` stops after chunk #1.
+        let counting_scan = CountingFilesystem::new(fs.clone());
+        let scan_err = verify_and_scan_cut_with_limit_cancellable(
+            &counting_scan,
+            root,
+            &manifest,
+            usize::MAX,
+            || counting_scan.read_calls() >= 1,
+        )
+        .expect_err("mid-chunk cancellation must return ScanError::Cancelled");
+        assert_eq!(scan_err, ScanError::Cancelled);
+        assert_eq!(counting_scan.read_calls(), 1);
+        assert_eq!(counting_scan.paths_read(), BTreeSet::from([p1.clone()]));
+
+        // 2. `resolve_parley_scenario_cancellable` stops after chunk #1.
+        let scenario_fs = CountingFilesystem::new(fs);
+        let scenario_err = resolve_parley_scenario_cancellable(
+            &scenario_fs,
+            root,
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:cr3",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+            || scenario_fs.read_calls() >= 1,
+        )
+        .expect_err("mid-chunk cancellation must return Err(ScenarioCancelled)");
+        assert_eq!(scenario_err, ScenarioCancelled);
+        assert_eq!(scenario_fs.read_calls(), 1);
+        assert_eq!(scenario_fs.paths_read(), BTreeSet::from([p1]));
     }
 }

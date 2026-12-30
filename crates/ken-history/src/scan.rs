@@ -139,6 +139,10 @@ pub enum ScanError {
         /// Configured maximum unique records allowed.
         max: usize,
     },
+
+    /// Cooperative cancellation terminated scanning before completion (`RFC 13`).
+    #[error("cut scanning cancelled")]
+    Cancelled,
 }
 
 /// Deterministically scans a complete JSONL byte slice using `parley-vous-core` line rules.
@@ -295,9 +299,13 @@ fn precheck_manifest_entries(
     fs: &impl Filesystem,
     norm_root: &str,
     entries: &[CutFileEntry],
-) -> Result<Vec<(String, u64)>, CutManifestError> {
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<Vec<(String, u64)>, ScanError> {
     let mut checked = Vec::with_capacity(entries.len());
     for entry in entries {
+        if is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
         let path = normalise(norm_root, &entry.logical_name).map_err(|e| {
             CutManifestError::Filesystem {
                 logical_name: entry.logical_name.clone(),
@@ -313,10 +321,14 @@ fn precheck_manifest_entries(
                 message: e.to_string(),
             },
         })?;
+        if is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
         if meta.kind() != EntryKind::File {
             return Err(CutManifestError::NotAFile {
                 logical_name: entry.logical_name.clone(),
-            });
+            }
+            .into());
         }
         let observed_bytes = meta.byte_len();
         if observed_bytes < entry.byte_len {
@@ -324,7 +336,8 @@ fn precheck_manifest_entries(
                 logical_name: entry.logical_name.clone(),
                 expected_bytes: entry.byte_len,
                 actual_bytes: observed_bytes,
-            });
+            }
+            .into());
         }
         checked.push((path, observed_bytes));
     }
@@ -337,6 +350,7 @@ fn scan_entry_bounded(
     entry: &CutFileEntry,
     observed_bytes: u64,
     state: &mut BoundedScanState,
+    is_cancelled: &impl Fn() -> bool,
 ) -> Result<VerifiedCutEntry, ScanError> {
     let mut line_buffer = LineBuffer::new();
     let mut raw_prefix = Vec::new();
@@ -344,6 +358,9 @@ fn scan_entry_bounded(
     let chunk_cap = u64::from(CHUNK_BYTES);
 
     while offset < entry.byte_len {
+        if is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
         let remaining = entry.byte_len - offset;
         let to_read = u32::try_from(remaining.min(chunk_cap)).unwrap_or(CHUNK_BYTES);
         let chunk = fs
@@ -357,14 +374,24 @@ fn scan_entry_bounded(
                     message: e.to_string(),
                 },
             })?;
+        if is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
         if chunk.is_empty() {
             break;
         }
         offset = offset.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         raw_prefix.extend_from_slice(&chunk);
         for raw_line in line_buffer.push(&chunk) {
+            if is_cancelled() {
+                return Err(ScanError::Cancelled);
+            }
             state.ingest_line(&entry.logical_name, &raw_line)?;
         }
+    }
+
+    if is_cancelled() {
+        return Err(ScanError::Cancelled);
     }
 
     if offset < entry.byte_len {
@@ -416,38 +443,50 @@ fn scan_entry_bounded(
 }
 
 /// Verifies a [`CutManifest`] and streams its committed prefixes in bounded chunks while
-/// enforcing `max_records`, returning both the [`VerifiedCut`] receipt and [`ScannedCut`].
+/// enforcing `max_records` and checking cooperative cancellation `is_cancelled` between
+/// files, chunks, and records (`RFC 13`).
 ///
 /// Missing or truncated prefixes are rejected via metadata pre-check before reading file
-/// contents. Once the number of unique `(run, seq)` records would exceed `max_records`,
-/// scanning stops immediately without reading remaining chunks or subsequent files and
-/// returns [`ScanError::RecordLimitExceeded`].
+/// contents. If `is_cancelled()` returns `true`, scanning stops immediately without
+/// reading remaining chunks or subsequent files and returns [`ScanError::Cancelled`].
 ///
 /// # Errors
 ///
-/// Returns [`ScanError`] if manifest integrity or prefix verification fails
-/// ([`ScanError::Manifest`]), any file fails scanning, unique records exceed `max_records`
-/// ([`ScanError::RecordLimitExceeded`]), or two records share `(run, seq)` with conflicting
-/// canonical payloads.
-pub fn verify_and_scan_cut_with_limit(
+/// Returns [`ScanError`] if cooperative cancellation fires ([`ScanError::Cancelled`]),
+/// manifest integrity or prefix verification fails ([`ScanError::Manifest`]), any file
+/// fails scanning, unique records exceed `max_records` ([`ScanError::RecordLimitExceeded`]),
+/// or two records share `(run, seq)` with conflicting canonical payloads.
+pub fn verify_and_scan_cut_with_limit_cancellable(
     fs: &impl Filesystem,
     root: &str,
     manifest: &CutManifest,
     max_records: usize,
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<(VerifiedCut, ScannedCut), ScanError> {
+    if is_cancelled() {
+        return Err(ScanError::Cancelled);
+    }
     validate_manifest_integrity(manifest)?;
     let norm_root = normalise("/", root).map_err(|e| ScanError::Filesystem {
         logical_name: "/".to_owned(),
         message: e.to_string(),
     })?;
 
-    let entry_meta = precheck_manifest_entries(fs, &norm_root, &manifest.entries)?;
+    let entry_meta = precheck_manifest_entries(fs, &norm_root, &manifest.entries, &is_cancelled)?;
     let mut state = BoundedScanState::new(max_records);
     let mut verified_entries = Vec::with_capacity(manifest.entries.len());
 
     for (entry, (path, observed_bytes)) in manifest.entries.iter().zip(entry_meta) {
-        let verified_entry = scan_entry_bounded(fs, &path, entry, observed_bytes, &mut state)?;
+        if is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        let verified_entry =
+            scan_entry_bounded(fs, &path, entry, observed_bytes, &mut state, &is_cancelled)?;
         verified_entries.push(verified_entry);
+    }
+
+    if is_cancelled() {
+        return Err(ScanError::Cancelled);
     }
 
     let records: Vec<ScannedRecord> = state.merged.into_values().collect();
@@ -473,6 +512,29 @@ pub fn verify_and_scan_cut_with_limit(
         deduplicated_records: state.deduplicated_records,
     };
     Ok((verified_cut, scanned_cut))
+}
+
+/// Verifies a [`CutManifest`] and streams its committed prefixes in bounded chunks while
+/// enforcing `max_records`, returning both the [`VerifiedCut`] receipt and [`ScannedCut`].
+///
+/// Missing or truncated prefixes are rejected via metadata pre-check before reading file
+/// contents. Once the number of unique `(run, seq)` records would exceed `max_records`,
+/// scanning stops immediately without reading remaining chunks or subsequent files and
+/// returns [`ScanError::RecordLimitExceeded`].
+///
+/// # Errors
+///
+/// Returns [`ScanError`] if manifest integrity or prefix verification fails
+/// ([`ScanError::Manifest`]), any file fails scanning, unique records exceed `max_records`
+/// ([`ScanError::RecordLimitExceeded`]), or two records share `(run, seq)` with conflicting
+/// canonical payloads.
+pub fn verify_and_scan_cut_with_limit(
+    fs: &impl Filesystem,
+    root: &str,
+    manifest: &CutManifest,
+    max_records: usize,
+) -> Result<(VerifiedCut, ScannedCut), ScanError> {
+    verify_and_scan_cut_with_limit_cancellable(fs, root, manifest, max_records, || false)
 }
 
 /// Verifies a [`CutManifest`] against `root`, deterministically streams each committed
