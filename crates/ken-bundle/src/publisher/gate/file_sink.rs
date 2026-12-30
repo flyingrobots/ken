@@ -235,7 +235,6 @@ impl DeliverySink for AtomicFileDeliverySink {
         if let Err(detail) =
             write_and_publish_atomic(&tmp_path, &self.output_path, parent, request.bytes)
         {
-            let _ = fs::remove_file(&tmp_path);
             return SinkWriteOutcome::PartialTransferInterrupted {
                 bytes_written: 0,
                 detail,
@@ -279,18 +278,44 @@ fn validate_target_path_available(output_path: &Path) -> Result<(), String> {
     }
 }
 
+struct OwnedTempFileGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> OwnedTempFileGuard<'a> {
+    const fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedTempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 fn write_and_publish_atomic(
     tmp_path: &Path,
     output_path: &Path,
     parent: &Path,
     bytes: &[u8],
 ) -> Result<(), String> {
-    let mut file = create_exclusive_temp_file(tmp_path)?;
-    file.write_all(bytes)
-        .map_err(|_| "failed writing staged delivery temp file".to_owned())?;
-    file.sync_all()
-        .map_err(|_| "failed syncing staged delivery temp file".to_owned())?;
-    drop(file);
+    let file = create_exclusive_temp_file(tmp_path)?;
+    let mut temp_guard = OwnedTempFileGuard::new(tmp_path);
+    {
+        let mut file = file;
+        file.write_all(bytes)
+            .map_err(|_| "failed writing staged delivery temp file".to_owned())?;
+        file.sync_all()
+            .map_err(|_| "failed syncing staged delivery temp file".to_owned())?;
+    }
 
     // `hard_link` atomically creates `output_path` ONLY if it does not exist, closing
     // TOCTOU overwrite races against symlinks or concurrent pre-existing files.
@@ -301,6 +326,7 @@ fn write_and_publish_atomic(
     // temp-file cleanup and parent directory sync are best-effort so a completed publish is
     // never misreported as a zero-byte partial failure.
     let _ = fs::remove_file(tmp_path);
+    temp_guard.disarm();
     let _ = sync_directory(parent);
     Ok(())
 }
@@ -466,5 +492,79 @@ mod tests {
             b"pre-existing-content"
         );
         assert_eq!(list_entries(dir.path()), vec!["existing.ken".to_owned()]);
+    }
+
+    #[test]
+    fn atomic_file_delivery_sink_preserves_preexisting_temp_file_on_collision() {
+        let dir = TempDirGuard::new("tmp-collision");
+        let output_path = dir.path().join("recipient-report.ken");
+        let payload = b"committed-bytes-should-not-delete-foreign-tmp";
+        let digest = sha256_hex(payload);
+        let sentinel = b"unowned-preexisting-temp-file";
+
+        let start_seq = ATOMIC_SINK_TMP_SEQ.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        let precreated: Vec<PathBuf> = (start_seq..start_seq + 64)
+            .map(|seq| {
+                let path = dir.path().join(format!(".ken-pub-{pid}-{seq}.tmp"));
+                fs::write(&path, sentinel).expect("seed preexisting temp file");
+                path
+            })
+            .collect();
+
+        let mut sink = AtomicFileDeliverySink::new("dest.unit.file", &output_path);
+        let outcome = sink.write_committed_bytes(&SinkDeliveryRequest {
+            intent_id: "intent.unit.collision",
+            request_id: "req.unit.collision",
+            destination: "dest.unit.file",
+            attempt_number: 1,
+            final_byte_digest: &digest,
+            bytes: payload,
+        });
+
+        let after_seq = ATOMIC_SINK_TMP_SEQ.load(Ordering::Relaxed);
+        assert!(
+            after_seq > start_seq && after_seq <= start_seq + 64,
+            "expected sink temp sequence to fall within precreated range"
+        );
+        assert!(matches!(
+            outcome,
+            SinkWriteOutcome::PartialTransferInterrupted {
+                bytes_written: 0,
+                ..
+            }
+        ));
+        assert!(!output_path.exists());
+        for path in &precreated {
+            assert!(
+                path.exists(),
+                "preexisting unowned temp file {} must not be unlinked on create_new collision",
+                path.display()
+            );
+            assert_eq!(
+                fs::read(path).expect("read preexisting temp file"),
+                sentinel
+            );
+        }
+    }
+
+    #[test]
+    fn write_and_publish_atomic_cleans_up_owned_temp_file_on_hard_link_failure() {
+        let dir = TempDirGuard::new("hard-link-cleanup");
+        let output_path = dir.path().join("already-present.ken");
+        let tmp_path = dir.path().join(".ken-pub-owned.tmp");
+        fs::write(&output_path, b"pre-existing-output").expect("seed existing output");
+
+        let err = write_and_publish_atomic(&tmp_path, &output_path, dir.path(), b"new-payload")
+            .expect_err("hard_link must fail when output_path already exists");
+        assert!(err.contains("refusing to overwrite existing output path"));
+        assert!(
+            !tmp_path.exists(),
+            "exclusively created temp file must be cleaned up when hard_link fails"
+        );
+        assert_eq!(
+            fs::read(&output_path).expect("read untouched output"),
+            b"pre-existing-output"
+        );
     }
 }

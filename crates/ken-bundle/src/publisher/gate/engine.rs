@@ -8,7 +8,7 @@ use super::super::delivery::{
     CommitAndDeliverOutcome, DeliveryHandoffOutcome, DeliverySink, HandoffRequest,
     PublisherDeliveryWorker, ReconciliationReport,
 };
-use super::super::policy::ReleaseMode;
+use super::super::policy::{ReleaseMode, ReleasePolicy};
 use super::super::store::{CommitCandidateInput, CommitOutcome, DeliveryIntentRecord, FaultPlan};
 use super::audit::{
     AuditEntryMeta, ManagedGateOutcome, ManagedPublicResponse, PrivilegedAuditLog,
@@ -315,15 +315,17 @@ impl ManagedPublicationGate {
                 exposure_ids,
                 ..
             } => {
-                if *current_authorization_verdict != ReleaseVerdict::Allow {
+                if let Err(reason) = verify_already_delivered_reauthorization(
+                    &self.worker,
+                    intent,
+                    *current_authorization_verdict,
+                ) {
                     return record_blocked(
                         audit_log,
                         meta,
                         PrivilegedAuditReason::ReauthorizationBlocked {
                             intent_id: intent.intent_id().to_owned(),
-                            reason: format!(
-                                "already-delivered intent failed live reauthorization: {current_authorization_verdict:?}"
-                            ),
+                            reason,
                         },
                     );
                 }
@@ -444,6 +446,39 @@ fn committed_intent_from_outcome(commit: &CommitOutcome) -> Option<&DeliveryInte
         } => Some(delivery_intent),
         CommitOutcome::CommittedRefusal { .. } | CommitOutcome::Conflict { .. } => None,
     }
+}
+
+fn verify_already_delivered_reauthorization(
+    worker: &PublisherDeliveryWorker,
+    intent: &DeliveryIntentRecord,
+    current_authorization_verdict: ReleaseVerdict,
+) -> Result<(), String> {
+    if current_authorization_verdict != ReleaseVerdict::Allow {
+        return Err(format!(
+            "already-delivered intent failed live reauthorization: {current_authorization_verdict:?}"
+        ));
+    }
+    let snapshot = worker.store().read_snapshot().map_err(|err| {
+        format!(
+            "failed verifying live store snapshot during already-delivered reauthorization: {err}"
+        )
+    })?;
+    if !snapshot.publication_enabled() {
+        return Err(
+            "already-delivered intent blocked because publication is disabled on store".to_owned(),
+        );
+    }
+    let current_digest = snapshot
+        .policy_registry()
+        .resolve(intent.policy_id(), intent.policy_revision())
+        .map(ReleasePolicy::policy_digest);
+    if current_digest != Some(intent.policy_digest()) {
+        return Err(format!(
+            "already-delivered intent policy digest {} superseded by live policy digest {current_digest:?}",
+            intent.policy_digest()
+        ));
+    }
+    Ok(())
 }
 
 fn verify_committed_intent_matches_store(
@@ -650,6 +685,18 @@ mod tests {
     }
 
     fn build_policy(pair: &CheckedCatalogPair, grant_effect: Option<GrantEffect>) -> ReleasePolicy {
+        build_policy_with_protected_facts(
+            pair,
+            grant_effect,
+            BTreeSet::from(["individual_bonus".to_owned()]),
+        )
+    }
+
+    fn build_policy_with_protected_facts(
+        pair: &CheckedCatalogPair,
+        grant_effect: Option<GrantEffect>,
+        protected_facts: BTreeSet<String>,
+    ) -> ReleasePolicy {
         let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
             .expect("catalog pair");
         let effective_interval =
@@ -705,7 +752,7 @@ mod tests {
             permitted_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
             auxiliary_knowledge_assumptions: BTreeSet::from(["none".to_owned()]),
             composition_domain: DOMAIN_PARTNER.to_owned(),
-            protected_facts: BTreeSet::from(["individual_bonus".to_owned()]),
+            protected_facts,
             review_triggers: BTreeSet::new(),
             analysis_limits: AnalysisLimits {
                 max_units: 10_000,
@@ -1125,5 +1172,101 @@ mod tests {
             PrivilegedAuditReason::ReauthorizationBlocked { intent_id, reason }
             if intent_id == &committed_intent_id && reason.contains("Deny")
         ));
+    }
+
+    #[test]
+    fn already_delivered_replay_blocks_when_live_policy_digest_is_superseded() {
+        let dir = TempDirGuard::new("already-delivered-digest-superseded");
+        let pair = load_catalog_pair();
+        let allow_policy = build_policy(&pair, Some(GrantEffect::Allow));
+        let mut init_cfg = StoreInitConfig::new(
+            "store.unit.gate-engine.superseded",
+            BTreeSet::from([ISSUER_ID.to_owned()]),
+            vec![allow_policy.clone()],
+            build_overlap_index(),
+        );
+        init_cfg.initial_domains =
+            BTreeSet::from([DOMAIN_PUBLIC.to_owned(), DOMAIN_PARTNER.to_owned()]);
+        init_cfg.publication_enabled = true;
+        let store = PublisherStore::initialize(dir.path(), init_cfg).expect("init store");
+
+        let submitter_secret = SubmitterSecret::new("unit-submitter-secret");
+        let audit_secret = SubmitterSecret::new("unit-audit-secret");
+        let gate_cfg = ManagedGateConfig::opt_in()
+            .with_submitter(SUBMITTER_ID, submitter_secret.clone())
+            .with_audit_access_secret(audit_secret.clone());
+        let gate =
+            ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+
+        let auth_allow = build_auth_request(&pair, EVAL_EPOCH_SECS, HistoryAvailability::Available);
+        let mut sink = InstrumentedSink::new(DESTINATION_ID);
+        let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+
+        let committed_intent_id = submit_initial_delivery(
+            &gate,
+            &submitter_secret,
+            &pair,
+            &allow_policy,
+            &auth_allow,
+            &mut sink,
+            &mut audit_log,
+        );
+
+        // Update policy in-place at the same (policy_id, revision) while preserving GrantEffect::Allow
+        // so live authorization verdict stays Allow even though policy_digest changed.
+        let superseded_policy = build_policy_with_protected_facts(
+            &pair,
+            Some(GrantEffect::Allow),
+            BTreeSet::from(["individual_bonus".to_owned(), "clinic_salary".to_owned()]),
+        );
+        assert_ne!(
+            superseded_policy.policy_digest(),
+            allow_policy.policy_digest()
+        );
+        store
+            .update_policy(superseded_policy)
+            .expect("update policy in place at same revision");
+
+        let live_snapshot = store.read_snapshot().expect("read live store snapshot");
+        assert_eq!(
+            live_snapshot.authorizer().authorize(&auth_allow).verdict(),
+            ReleaseVerdict::Allow
+        );
+
+        let replay_superseded = replay_existing_request(
+            &gate,
+            &submitter_secret,
+            REQUEST_ID,
+            &auth_allow,
+            EVAL_EPOCH_SECS + 40,
+            &mut sink,
+            &mut audit_log,
+        );
+        assert_uniform_blocked_replay(&replay_superseded, &sink);
+
+        let records = audit_log
+            .read_authorized(&audit_secret)
+            .expect("read privileged audit records");
+        assert_eq!(records.len(), 2);
+        assert!(matches!(
+            &records[1].reason,
+            PrivilegedAuditReason::ReauthorizationBlocked { intent_id, reason }
+            if intent_id == &committed_intent_id && reason.contains("superseded")
+        ));
+
+        // Disabling publication on the live store also fails already-delivered reauthorization.
+        store.disable_publication().expect("disable publication");
+        let disabled_snapshot = store.read_snapshot().expect("read disabled snapshot");
+        let stored_intent = disabled_snapshot
+            .delivery_intents()
+            .get(&committed_intent_id)
+            .expect("committed intent present");
+        let disabled_err = verify_already_delivered_reauthorization(
+            gate.worker(),
+            stored_intent,
+            ReleaseVerdict::Allow,
+        )
+        .expect_err("disabled publication must fail already-delivered reauthorization");
+        assert!(disabled_err.contains("publication is disabled"));
     }
 }

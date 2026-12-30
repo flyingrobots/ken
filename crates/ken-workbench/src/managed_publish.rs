@@ -96,7 +96,8 @@ pub struct WorkbenchPublishOutcome {
     pub html_fallback_notice: String,
     /// Bound committed delivery intent identifier (present strictly on `Allowed`).
     pub committed_intent_id: Option<String>,
-    /// Bytes delivered to the sink during this action (`0` on any refusal).
+    /// Bytes delivered to the sink during this action (`0` on pre-handoff refusals;
+    /// partial bytes if an interrupted post-commit transfer reported partial delivery).
     pub delivered_bytes_count: u64,
 }
 
