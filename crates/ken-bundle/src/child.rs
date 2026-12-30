@@ -1391,14 +1391,43 @@ impl ChildEntryAccumulator {
         Ok(())
     }
 
+    fn has_path_conflict(&self, candidate: &str) -> bool {
+        if self.used_paths.contains(candidate) {
+            return true;
+        }
+        // Reject ancestor conflicts: an existing path is a directory prefix of `candidate`.
+        for (slash_idx, _) in candidate.match_indices('/') {
+            if let Some(prefix) = candidate.get(..slash_idx)
+                && self.used_paths.contains(prefix)
+            {
+                return true;
+            }
+        }
+        // Reject descendant conflicts: `candidate` is a directory prefix of an existing path.
+        let descendant_prefix = format!("{candidate}/");
+        self.used_paths
+            .range::<str, _>((
+                std::ops::Bound::Included(descendant_prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|next| next.starts_with(&descendant_prefix))
+    }
+
     fn allocate_unique_path(&self, preferred: &str) -> String {
-        if !self.used_paths.contains(preferred) {
+        if !self.has_path_conflict(preferred) {
             return preferred.to_owned();
         }
+        // Avoid an infinite loop if `"parent"` itself is occupied in `used_paths`.
+        let base_prefix = if self.used_paths.contains("parent") {
+            "dedup"
+        } else {
+            "parent/dedup"
+        };
         let mut suffix: usize = 1;
         loop {
-            let candidate = format!("parent/dedup-{suffix}/{preferred}");
-            if !self.used_paths.contains(&candidate) {
+            let candidate = format!("{base_prefix}-{suffix}/{preferred}");
+            if !self.has_path_conflict(&candidate) {
                 return candidate;
             }
             suffix = suffix.saturating_add(1);
@@ -1423,6 +1452,7 @@ fn collect_deduplicated_child_entries(
     let mut deduplicated_bytes_saved: usize = 0;
     let mut parent_has_resolution_profile = false;
     let mut parent_has_trust_snapshot = false;
+    let mut scenario_replaces_parent_trust_snapshot = false;
     let mut parent_replaced_entries: Vec<(&BundleEntryV2, &[u8])> = Vec::new();
 
     // 1. Inherit required semantic input roles from parent (excluding non-semantic Auxiliary).
@@ -1444,14 +1474,22 @@ fn collect_deduplicated_child_entries(
             continue;
         }
 
-        // If scenario explicitly overrides TrustSnapshot with different bytes, preserve parent's
-        // TrustSnapshot for parent replay below instead of duplicating singleton role.
+        // If scenario explicitly supplies replacement TrustSnapshot bytes (different from parent,
+        // or supplying embedded bytes when parent's TrustSnapshot is external and not overridden),
+        // preserve parent's embedded TrustSnapshot for parent replay below instead of duplicating
+        // the singleton role.
         if entry.role == BundleRoleV2::TrustSnapshot {
             parent_has_trust_snapshot = true;
             if let Some(ref branch_ts) = scenario.trust_snapshot_json {
                 let branch_ts_sha = sha256_hex(branch_ts);
                 let branch_ts_len = u64::try_from(branch_ts.len()).unwrap_or(u64::MAX);
-                if branch_ts_sha != entry.sha256 || branch_ts_len != entry.size_bytes {
+                let differs_from_parent =
+                    branch_ts_sha != entry.sha256 || branch_ts_len != entry.size_bytes;
+                let parent_is_external_unoverridden =
+                    matches!(entry.availability, EntryAvailabilityV2::External { .. })
+                        && !override_map.contains_key(entry.path.as_str());
+                if differs_from_parent || parent_is_external_unoverridden {
+                    scenario_replaces_parent_trust_snapshot = true;
                     if let Some(EntryResolutionV2::Embedded { bytes, .. }) =
                         parent.resolve_path(&entry.path)
                     {
@@ -1543,7 +1581,7 @@ fn collect_deduplicated_child_entries(
     }
 
     if let Some(ts_bytes) = scenario.trust_snapshot_json
-        && (!parent_has_trust_snapshot || !parent_replaced_entries.is_empty())
+        && (!parent_has_trust_snapshot || scenario_replaces_parent_trust_snapshot)
     {
         let path = acc.allocate_unique_path("evidence/branch-trust.snapshot.json");
         acc.push_embedded(
@@ -1951,6 +1989,26 @@ fn resolve_existing_prefix(
     }
 }
 
+fn reject_non_empty_dir(
+    path: &Path,
+    label: &'static str,
+    allow_missing: bool,
+) -> Result<(), ChildAssemblyError> {
+    match fs::read_dir(path) {
+        Ok(mut entries) => {
+            if let Some(entry_res) = entries.next() {
+                entry_res.map_err(|err| ChildAssemblyError::Io(err.to_string()))?;
+                return Err(ChildAssemblyError::InvalidStagingDirectory {
+                    detail: format!("{label} already exists and is not empty"),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if allow_missing && err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ChildAssemblyError::Io(err.to_string())),
+    }
+}
+
 fn validate_disjoint_staging_dirs(
     staging_dir: &Path,
     relocated_dir: &Path,
@@ -1959,6 +2017,8 @@ fn validate_disjoint_staging_dirs(
     let norm_reloc = normalize_staging_path(relocated_dir, "relocated_dir")?;
     reject_symlink_or_non_dir(&norm_stage, "staging_dir", true)?;
     reject_symlink_or_non_dir(&norm_reloc, "relocated_dir", true)?;
+    reject_non_empty_dir(&norm_stage, "staging_dir", true)?;
+    reject_non_empty_dir(&norm_reloc, "relocated_dir", true)?;
     assert_paths_disjoint(&norm_stage, &norm_reloc)?;
 
     let resolved_stage = resolve_existing_prefix(&norm_stage, "staging_dir")?;
@@ -1981,6 +2041,8 @@ fn prepare_canonical_disjoint_staging_dirs(
     let canon_reloc =
         fs::canonicalize(relocated_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
     assert_paths_disjoint(&canon_stage, &canon_reloc)?;
+    reject_non_empty_dir(&canon_stage, "staging_dir", false)?;
+    reject_non_empty_dir(&canon_reloc, "relocated_dir", false)?;
     Ok((canon_stage, canon_reloc))
 }
 
@@ -2157,6 +2219,468 @@ mod tests {
             validate_disjoint_staging_dirs(&regular_file, &reloc_real),
             Err(ChildAssemblyError::InvalidStagingDirectory { .. })
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_minimal_parent_bundle(
+        query_path: &str,
+        res_profile_bytes: Vec<u8>,
+        extra_parent_entries: Vec<BundleEntryInputV2>,
+    ) -> PortableBundleV2 {
+        let mut parent_entries = vec![
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::Query,
+                path: query_path.to_owned(),
+                bytes: br#"{"query":"minimal"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaseCatalog,
+                path: "catalog/base.json".to_owned(),
+                bytes: br#"{"catalog":"base"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::EvidenceCatalog,
+                path: "catalog/evidence.json".to_owned(),
+                bytes: br#"{"catalog":"evidence"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::NumericProfile,
+                path: "profiles/numeric.json".to_owned(),
+                bytes: br#"{"profile":"exact"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExecutionProfile,
+                path: "profiles/execution.json".to_owned(),
+                bytes: br#"{"profile":"ken.exec/v1"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ResolutionProfile,
+                path: "profiles/resolution.json".to_owned(),
+                bytes: res_profile_bytes,
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::CoverageManifest,
+                path: "evidence/coverage-manifest.json".to_owned(),
+                bytes: br#"{"manifest":"minimal"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "inputs/data.jsonl".to_owned(),
+                bytes: b"{\"row\":1}\n".to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedResult,
+                path: "expected/result.json".to_owned(),
+                bytes: br#"{"rows":[]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedLineage,
+                path: "expected/lineage.json".to_owned(),
+                bytes: br#"{"rows":[]}"#.to_vec(),
+            },
+        ];
+        parent_entries.extend(extra_parent_entries);
+
+        export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            parent_entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export minimal parent baseline")
+    }
+
+    fn build_minimal_branch_receipt_json(
+        parent_artifact_digest: &str,
+        overlay_digest: &str,
+        res_profile_digest: &str,
+        lineage_digest: &str,
+    ) -> Vec<u8> {
+        use ken_delta::{BRANCH_RECEIPT_VERSION, BranchDeltaStatus, canonical_branch_receipt_jcs};
+
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let digest_c = "c".repeat(64);
+        let digest_d = "d".repeat(64);
+        let digest_e = "e".repeat(64);
+        let digest_f = "f".repeat(64);
+        let scenario_identity = ScenarioIdentity::new(
+            digest_a.clone(),
+            overlay_digest.to_owned(),
+            res_profile_digest.to_owned(),
+        )
+        .expect("scenario identity");
+        let scenario_digest = compute_scenario_digest(&scenario_identity)
+            .expect("scenario digest")
+            .into_inner();
+
+        let branch_receipt = BranchReceipt {
+            version: BRANCH_RECEIPT_VERSION.to_owned(),
+            is_counterfactual: true,
+            scenario_id: "sc-unit".to_owned(),
+            scenario_digest,
+            overlay_digest: overlay_digest.to_owned(),
+            parent_artifact_digest: parent_artifact_digest.to_owned(),
+            base_cut_digest: digest_a,
+            baseline_derivation_digest: digest_c,
+            baseline_result_digest: digest_d,
+            query_ir_digest: digest_e.clone(),
+            catalog_digest: digest_f.clone(),
+            evidence_catalog_digest: digest_f.clone(),
+            numeric_profile_digest: digest_e,
+            execution_profile: "ken.exec/v1".to_owned(),
+            resolution_profile_digest: res_profile_digest.to_owned(),
+            scope_digest: digest_b,
+            footprint_digest: digest_f.clone(),
+            coverage_decision_digest: digest_f.clone(),
+            resolution_trace_digest: digest_f.clone(),
+            lineage_digest: lineage_digest.to_owned(),
+            result_digest: digest_f,
+            delta_status: BranchDeltaStatus::UnsupportedDecomposition,
+            delta_digest: None,
+        };
+        canonical_branch_receipt_jcs(&branch_receipt)
+            .expect("encode branch receipt")
+            .into_bytes()
+    }
+
+    fn build_minimal_parent_and_scenario(
+        query_path: &str,
+        extra_parent_entries: Vec<BundleEntryInputV2>,
+        trust_snapshot_json: Option<Vec<u8>>,
+    ) -> (PortableBundleV2, ChildScenarioSpec) {
+        use ken_delta::{BranchLineageRecord, canonical_branch_lineage_jcs, verify_branch_lineage};
+        use ken_exec::{DERIVATION_RECEIPT_VERSION, DerivationReceipt, ExecutionMetadata};
+        use ken_history::{
+            AssertionOverlay, AssertionOverlayTarget, OverlayBinding,
+            compute_assertion_overlay_digest, serialize_assertion_overlay_jcs,
+        };
+
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let digest_c = "c".repeat(64);
+        let digest_d = "d".repeat(64);
+        let digest_e = "e".repeat(64);
+        let digest_f = "f".repeat(64);
+        let res_profile_bytes = br#"{"version":"ken.resolution-profile/v1"}"#.to_vec();
+        let res_profile_digest = sha256_hex(&res_profile_bytes);
+        let parent =
+            build_minimal_parent_bundle(query_path, res_profile_bytes, extra_parent_entries);
+
+        let overlay = AssertionOverlay::new(
+            "sc-unit".to_owned(),
+            OverlayBinding {
+                base_cut_digest: digest_a.clone(),
+                provider: "parley".to_owned(),
+                namespace: "ns".to_owned(),
+                relation: "rel".to_owned(),
+                scope_digest: digest_b,
+            },
+            vec![AssertionOverlayTarget::new("f1".to_owned(), "run-1".to_owned(), 1).unwrap()],
+        )
+        .expect("build overlay");
+        let overlay_digest = compute_assertion_overlay_digest(&overlay).expect("overlay digest");
+        let overlay_json = serialize_assertion_overlay_jcs(&overlay)
+            .expect("overlay jcs")
+            .into_bytes();
+
+        let baseline_receipt = DerivationReceipt {
+            version: DERIVATION_RECEIPT_VERSION.to_owned(),
+            derivation_digest: digest_c,
+            result_digest: digest_d,
+            query_ir_digest: digest_e.clone(),
+            cut_digest: digest_a,
+            catalog_digest: digest_f,
+            numeric_profile_id: "bunny.exact/v1".to_owned(),
+            numeric_profile_digest: digest_e,
+            execution_profile: "ken.exec/v1".to_owned(),
+            authorized_scope: vec!["rel".to_owned()],
+            lineage_refs: Vec::new(),
+            row_count: 0,
+            metadata: ExecutionMetadata {
+                invocation_id: "unit-inv".to_owned(),
+                physical_plan_id: "unit-plan".to_owned(),
+                elapsed_ms: 0,
+                cache_hit: false,
+            },
+        };
+        let baseline_receipt_json =
+            serde_json::to_vec(&baseline_receipt).expect("encode baseline receipt");
+
+        let lineage = BranchLineageRecord::from_rows(&[]).expect("empty lineage");
+        let lineage_digest = verify_branch_lineage(&lineage).expect("lineage digest");
+        let expected_lineage_json = canonical_branch_lineage_jcs(&lineage)
+            .expect("encode branch lineage")
+            .into_bytes();
+        let branch_receipt_json = build_minimal_branch_receipt_json(
+            parent.artifact_digest(),
+            &overlay_digest,
+            &res_profile_digest,
+            &lineage_digest,
+        );
+
+        let scenario = ChildScenarioSpec {
+            assertion_overlay_json: overlay_json,
+            baseline_receipt_json,
+            branch_receipt_json,
+            expected_result_json: br#"{"rows":[]}"#.to_vec(),
+            expected_lineage_json,
+            expected_explanation_json: None,
+            coverage_decision_json: None,
+            resolution_profile_json: None,
+            trust_snapshot_json,
+        };
+
+        (parent, scenario)
+    }
+
+    #[test]
+    fn parent_query_at_branch_path_assembles_without_path_prefix_conflict() {
+        // CR-1: Parent stores Query at "branch", which is an ancestor of
+        // "branch/assertion-overlay.json", "branch/baseline-receipt.json", etc.
+        let (parent, scenario) = build_minimal_parent_and_scenario("branch", Vec::new(), None);
+        let staged = assemble_staged_child_investigation(
+            &parent,
+            scenario,
+            &ChildAssemblyPolicy::default(),
+            &ChildPresentationSpec::default(),
+            ChildAssemblyLimits::default(),
+        )
+        .expect("child assembly must allocate conflict-free paths when parent uses \"branch\"");
+
+        assert!(staged.bundle().resolve_path("branch").is_some());
+        assert!(
+            staged
+                .bundle()
+                .resolve_singleton_role(BundleRoleV2::AssertionOverlay)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn allocate_unique_path_rejects_ancestor_descendant_and_suffixed_prefix_conflicts() {
+        let limits = ChildAssemblyLimits::default();
+        let mut acc = ChildEntryAccumulator::new(0, &limits);
+        acc.used_paths.insert("branch".to_owned());
+        acc.used_paths.insert("parent/dedup-1".to_owned());
+        acc.used_paths
+            .insert("parent/dedup-2/branch/assertion-overlay.json/nested".to_owned());
+        acc.used_paths.insert("dir/existing.json".to_owned());
+
+        // Ancestor conflict on preferred ("branch") + ancestor conflict on dedup-1 +
+        // descendant conflict on dedup-2 -> must advance to dedup-3.
+        let overlay = acc.allocate_unique_path("branch/assertion-overlay.json");
+        assert_eq!(overlay, "parent/dedup-3/branch/assertion-overlay.json");
+
+        // Descendant conflict on preferred ("dir" vs "dir/existing.json").
+        let dir_path = acc.allocate_unique_path("dir");
+        assert_eq!(dir_path, "parent/dedup-2/dir");
+
+        // Parent path occupied at "parent" must still terminate cleanly without ancestor conflict.
+        acc.used_paths.insert("parent".to_owned());
+        let manifest = acc.allocate_unique_path(CHILD_PARENT_MANIFEST_PATH);
+        assert!(
+            !manifest.starts_with("parent/"),
+            "must not allocate under occupied \"parent\" path, got {manifest:?}"
+        );
+    }
+
+    #[test]
+    fn external_parent_trust_snapshot_retains_supplied_branch_trust_snapshot() {
+        // CR-2: Parent has an EXTERNAL TrustSnapshot; scenario supplies branch TrustSnapshot bytes.
+        let parent_ext_bytes = br#"{"snapshot":"external-parent"}"#;
+        let branch_ts_bytes = br#"{"snapshot":"branch-replacement"}"#.to_vec();
+        let (parent, scenario) = build_minimal_parent_and_scenario(
+            "query/query.json",
+            vec![BundleEntryInputV2::External {
+                role: BundleRoleV2::TrustSnapshot,
+                path: "evidence/parent-trust.snapshot.json".to_owned(),
+                locator: "urn:ken:external:parent-trust".to_owned(),
+                size_bytes: u64::try_from(parent_ext_bytes.len()).expect("len"),
+                sha256: sha256_hex(parent_ext_bytes),
+            }],
+            Some(branch_ts_bytes.clone()),
+        );
+
+        let staged = assemble_staged_child_investigation(
+            &parent,
+            scenario,
+            &ChildAssemblyPolicy::default(),
+            &ChildPresentationSpec::default(),
+            ChildAssemblyLimits::default(),
+        )
+        .expect("child assembly succeeds for external-parent with branch TrustSnapshot");
+
+        let resolved = staged
+            .bundle()
+            .resolve_singleton_role(BundleRoleV2::TrustSnapshot);
+        match resolved {
+            Some(EntryResolutionV2::Embedded { bytes, .. }) => {
+                assert_eq!(
+                    bytes,
+                    branch_ts_bytes.as_slice(),
+                    "supplied branch TrustSnapshot must be retained in assembled child"
+                );
+            }
+            other => panic!(
+                "expected supplied branch TrustSnapshot to be embedded in child, got {other:?}"
+            ),
+        }
+
+        // Also verify when parent's external TrustSnapshot shares the same digest as supplied bytes.
+        let (parent_same, scenario_same) = build_minimal_parent_and_scenario(
+            "query/query.json",
+            vec![BundleEntryInputV2::External {
+                role: BundleRoleV2::TrustSnapshot,
+                path: "evidence/parent-trust.snapshot.json".to_owned(),
+                locator: "urn:ken:external:parent-trust-same".to_owned(),
+                size_bytes: u64::try_from(branch_ts_bytes.len()).expect("len"),
+                sha256: sha256_hex(&branch_ts_bytes),
+            }],
+            Some(branch_ts_bytes.clone()),
+        );
+        let staged_same = assemble_staged_child_investigation(
+            &parent_same,
+            scenario_same,
+            &ChildAssemblyPolicy::default(),
+            &ChildPresentationSpec::default(),
+            ChildAssemblyLimits::default(),
+        )
+        .expect("child assembly retains supplied TrustSnapshot even when matching external parent");
+        assert!(matches!(
+            staged_same
+                .bundle()
+                .resolve_singleton_role(BundleRoleV2::TrustSnapshot),
+            Some(EntryResolutionV2::Embedded { bytes, .. }) if bytes == branch_ts_bytes.as_slice()
+        ));
+    }
+
+    #[test]
+    fn non_empty_staging_and_relocated_dirs_are_rejected_without_touching_files() {
+        // CR-3: Reject non-empty staging_dir or relocated_dir BEFORE writing or deleting anything.
+        let root = std::env::temp_dir().join(format!(
+            "ken-child-cr3-non-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let (parent, scenario) =
+            build_minimal_parent_and_scenario("query/query.json", Vec::new(), None);
+        let mut staged = assemble_staged_child_investigation(
+            &parent,
+            scenario,
+            &ChildAssemblyPolicy::default(),
+            &ChildPresentationSpec::default(),
+            ChildAssemblyLimits::default(),
+        )
+        .expect("assemble minimal staged child");
+
+        // 1. Non-empty staging_dir is rejected with its sentinel file untouched.
+        let dirty_stage = root.join("dirty_stage");
+        let fresh_reloc = root.join("fresh_reloc_for_dirty_stage");
+        fs::create_dir_all(&dirty_stage).expect("create dirty_stage");
+        let stage_sentinel = dirty_stage.join("unrelated.txt");
+        fs::write(&stage_sentinel, b"do-not-delete-me").expect("write stage sentinel");
+
+        assert!(matches!(
+            prepare_canonical_disjoint_staging_dirs(&dirty_stage, &fresh_reloc),
+            Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+        ));
+        assert!(matches!(
+            staged.verify_relocated_replay(&dirty_stage, &fresh_reloc, |_, _, _| {
+                Ok::<(), String>(())
+            }),
+            Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+        ));
+        assert_eq!(
+            fs::read(&stage_sentinel).expect("stage sentinel must remain intact"),
+            b"do-not-delete-me"
+        );
+        assert!(
+            !dirty_stage.join("child.ken").exists(),
+            "no carrier file may be written into non-empty staging_dir"
+        );
+        assert!(
+            !fresh_reloc.exists(),
+            "relocated_dir must not be created when staging_dir validation fails"
+        );
+
+        // 2. Non-empty relocated_dir is rejected with its existing files untouched.
+        let fresh_stage = root.join("fresh_stage_for_dirty_reloc");
+        let dirty_reloc = root.join("dirty_reloc");
+        fs::create_dir_all(&dirty_reloc).expect("create dirty_reloc");
+        let reloc_existing_carrier = dirty_reloc.join("child.ken");
+        let reloc_sentinel = dirty_reloc.join("keep.txt");
+        fs::write(&reloc_existing_carrier, b"existing-carrier-bytes")
+            .expect("write existing carrier");
+        fs::write(&reloc_sentinel, b"keep-me").expect("write reloc sentinel");
+
+        assert!(matches!(
+            prepare_canonical_disjoint_staging_dirs(&fresh_stage, &dirty_reloc),
+            Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+        ));
+        assert!(matches!(
+            staged.verify_relocated_replay(&fresh_stage, &dirty_reloc, |_, _, _| {
+                Ok::<(), String>(())
+            }),
+            Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+        ));
+        assert_eq!(
+            fs::read(&reloc_existing_carrier).expect("existing carrier must remain untouched"),
+            b"existing-carrier-bytes"
+        );
+        assert_eq!(
+            fs::read(&reloc_sentinel).expect("reloc sentinel must remain untouched"),
+            b"keep-me"
+        );
+        assert!(
+            !fresh_stage.exists(),
+            "staging_dir must not be created when relocated_dir validation fails"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_existing_empty_staging_and_relocated_dirs_succeed() {
+        let root = std::env::temp_dir().join(format!(
+            "ken-child-cr3-empty-dirs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let (parent, scenario) =
+            build_minimal_parent_and_scenario("query/query.json", Vec::new(), None);
+        let mut staged = assemble_staged_child_investigation(
+            &parent,
+            scenario,
+            &ChildAssemblyPolicy::default(),
+            &ChildPresentationSpec::default(),
+            ChildAssemblyLimits::default(),
+        )
+        .expect("assemble minimal staged child");
+
+        let empty_stage = root.join("empty_stage");
+        let empty_reloc = root.join("empty_reloc");
+        fs::create_dir_all(&empty_stage).expect("create empty_stage");
+        fs::create_dir_all(&empty_reloc).expect("create empty_reloc");
+
+        let (canon_stage, canon_reloc) =
+            prepare_canonical_disjoint_staging_dirs(&empty_stage, &empty_reloc)
+                .expect("pre-existing empty dirs must be accepted");
+        assert!(canon_stage.is_dir());
+        assert!(canon_reloc.is_dir());
+
+        let receipt = staged
+            .verify_relocated_replay(&empty_stage, &empty_reloc, |rel_ken, rel_html, _| {
+                assert!(rel_ken.is_file());
+                assert!(rel_html.is_file());
+                Ok::<(), String>(())
+            })
+            .expect("verify_relocated_replay succeeds with pre-existing empty dirs");
+        assert!(receipt.original_staging_removed);
+        assert!(staged.can_advertise_offline_completeness());
 
         let _ = fs::remove_dir_all(&root);
     }

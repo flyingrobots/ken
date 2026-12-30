@@ -9,11 +9,13 @@
 use std::collections::BTreeMap;
 
 use ken_bundle::BundleKindV2;
-use ken_compiler::evidence::{CompletenessKind, ContentRef, CoverageManifest, EvidenceLimits};
+use ken_compiler::evidence::{
+    CompletenessKind, ContentRef, CoverageManifest, EstablishmentKind, EvidenceLimits,
+};
 use ken_compiler::operations::{SourceHistoryRole, SourceRoleCoverageState};
 use ken_compiler::trust::{
-    ExpectedWitnessBinding, ManifestVerificationRequest, WitnessVerificationOutcome,
-    trust_snapshot_digest_hex, verify_manifest_witness,
+    ExpectedWitnessBinding, ManifestVerificationRequest, WitnessProof, WitnessRejectionReason,
+    WitnessVerificationOutcome, trust_snapshot_digest_hex, verify_manifest_witness,
 };
 use ken_compiler::{DiagnosticDisclosurePolicy, Layer};
 use ken_exec::{DerivationReceipt, Row};
@@ -339,22 +341,28 @@ fn verify_side_resolution_history(
     let Ok(verifier) = build_offline_verifier(&policy.pinned_keys, inventories) else {
         return (false, false);
     };
+    let Ok(current_trust_digest) = trust_snapshot_digest_hex(&policy.current_trust_snapshot) else {
+        return (false, false);
+    };
 
     // Gate 3a: Attempt direct witness verification under the recipient's current trust snapshot.
-    if verify_bronze_claim_in_manifest(
+    match verify_bronze_claim_in_manifest(
         &inputs.bundle_coverage_manifest,
         &inputs.bundle_claim_inputs,
         inputs,
         policy,
         &bronze_digest,
+        &current_trust_digest,
         &verifier,
     ) {
-        return (true, false);
+        BronzeClaimOutcome::Verified => return (true, false),
+        BronzeClaimOutcome::Rejected => return (false, false),
+        BronzeClaimOutcome::PureTrustRotationRejected => {}
     }
 
-    // Gate 3b: If direct verification failed solely due to trust rotation AND the recipient
-    // explicitly authorized local reconstruction for this pinned inventory, verify using
-    // local reconstruction (which preserves exact manifest segments and never fabricates Bronze).
+    // Gate 3b: Direct verification failed solely due to trust-snapshot rotation AND the
+    // recipient explicitly authorized local reconstruction for this pinned inventory.
+    // Never enter Gate 3b on forged, revoked, expired, wrong-audience, or missing proofs.
     let Some(local_rec) = policy.local_reconstructor.as_ref() else {
         return (false, false);
     };
@@ -364,9 +372,6 @@ fn verify_side_resolution_history(
     {
         return (false, false);
     }
-    let Ok(current_trust_digest) = trust_snapshot_digest_hex(&policy.current_trust_snapshot) else {
-        return (false, false);
-    };
     let Ok((local_manifest, local_claims)) =
         build_local_reconstructed_coverage(inputs, policy, local_rec, &current_trust_digest)
     else {
@@ -378,12 +383,21 @@ fn verify_side_resolution_history(
         inputs,
         policy,
         &bronze_digest,
+        &current_trust_digest,
         &verifier,
-    ) {
+    ) == BronzeClaimOutcome::Verified
+    {
         return (true, true);
     }
 
     (false, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BronzeClaimOutcome {
+    Verified,
+    PureTrustRotationRejected,
+    Rejected,
 }
 
 fn source_history_is_complete(inputs: &EvaluatedInputs) -> bool {
@@ -430,8 +444,12 @@ fn verify_bronze_claim_in_manifest(
     inputs: &EvaluatedInputs,
     policy: &RecipientVerifyPolicy,
     bronze_digest: &str,
+    current_trust_digest: &str,
     verifier: &ken_compiler::trust::OfflineTrustVerifier,
-) -> bool {
+) -> BronzeClaimOutcome {
+    let mut saw_pure_rotation = false;
+    let mut saw_non_rotation_failure = false;
+
     for claim in &manifest.coverage_claims {
         let Some(seg) = manifest
             .segments
@@ -454,6 +472,7 @@ fn verify_bronze_claim_in_manifest(
             continue;
         }
         let Some(ci) = claim_inputs.get(&claim.claim_id) else {
+            saw_non_rotation_failure = true;
             continue;
         };
         let expected = ExpectedWitnessBinding {
@@ -484,12 +503,206 @@ fn verify_bronze_claim_in_manifest(
                 limits: &EvidenceLimits::DEFAULT,
             },
         };
-        if matches!(
-            verify_manifest_witness(&req, verifier),
-            WitnessVerificationOutcome::Established(_)
-        ) {
-            return true;
+        match verify_manifest_witness(&req, verifier) {
+            WitnessVerificationOutcome::Established(_) => return BronzeClaimOutcome::Verified,
+            WitnessVerificationOutcome::Rejected { reasons }
+                if claim.establishment_kind != EstablishmentKind::Unestablished
+                    && is_pure_trust_rotation_bronze_rejection(
+                        ci,
+                        &reasons,
+                        current_trust_digest,
+                    ) =>
+            {
+                saw_pure_rotation = true;
+            }
+            WitnessVerificationOutcome::Rejected { .. }
+            | WitnessVerificationOutcome::RequiresEvidence { .. } => {
+                saw_non_rotation_failure = true;
+            }
         }
     }
-    false
+
+    if saw_pure_rotation && !saw_non_rotation_failure {
+        BronzeClaimOutcome::PureTrustRotationRejected
+    } else {
+        BronzeClaimOutcome::Rejected
+    }
+}
+
+/// Applies the canonical pure trust-rotation predicate (`verify/evaluator.rs::is_pure_trust_rotation_rejection`)
+/// to a single candidate Bronze `ResolutionHistory` claim.
+fn is_pure_trust_rotation_bronze_rejection(
+    claim_input: &ken_compiler::containment::ClaimVerificationInput,
+    reasons: &[WitnessRejectionReason],
+    current_trust_digest: &str,
+) -> bool {
+    let rotated_with_proof = claim_input
+        .witness
+        .authority_ref
+        .trust_snapshot_digest
+        .as_deref()
+        .is_some_and(|d| d != current_trust_digest)
+        && matches!(
+            claim_input.proof,
+            WitnessProof::Attestation(_) | WitnessProof::LocalReconstruction(_)
+        );
+    rotated_with_proof
+        && !reasons.is_empty()
+        && reasons.contains(&WitnessRejectionReason::TrustSnapshotMismatch)
+        && reasons.iter().all(|r| {
+            matches!(
+                r,
+                WitnessRejectionReason::TrustSnapshotMismatch
+                    | WitnessRejectionReason::UntrustedSigningKey { .. }
+                    | WitnessRejectionReason::InvalidAttestation { .. }
+                    | WitnessRejectionReason::ReconstructionFailed { .. }
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::containment::ClaimVerificationInput;
+    use ken_compiler::evidence::{
+        AuthorityKind, AuthorityRef, COVERAGE_WITNESS_DOMAIN, CoverageWitness,
+        DEFAULT_COVERAGE_CHECK_VERSION, EvidenceSubject, PopulationDomain, WitnessCheckResult,
+    };
+    use ken_compiler::trust::AttestationProof;
+
+    fn sample_claim_input(
+        trust_snapshot_digest: Option<&str>,
+        proof: WitnessProof,
+    ) -> ClaimVerificationInput {
+        let witness = CoverageWitness {
+            format: COVERAGE_WITNESS_DOMAIN.to_owned(),
+            witness_id: "wit-bronze-1".to_owned(),
+            subject: EvidenceSubject {
+                provider_kind: "parley-vous".to_owned(),
+                namespace: "ns".to_owned(),
+                native_cut_digest: "0".repeat(64),
+                resolver_version: "parley-vous/v1".to_owned(),
+                catalog_digest: "1".repeat(64),
+                evidence_catalog_digest: Some("2".repeat(64)),
+                numeric_profile_id: "bunny.exact/v1".to_owned(),
+                numeric_profile_digest: "3".repeat(64),
+                execution_profile: "ken.exec/v1".to_owned(),
+                scope_digest: "4".repeat(64),
+            },
+            layer: Layer::Bronze,
+            relation: "metrics".to_owned(),
+            claim_kind: CompletenessKind::ResolutionHistory,
+            domain: PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+                unrestricted: true,
+            },
+            check_result: WitnessCheckResult::Verified,
+            covered_content_digests: vec!["5".repeat(64)],
+            check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+            authority_ref: AuthorityRef {
+                authority_kind: AuthorityKind::Attested,
+                issuer_id: "issuer-1".to_owned(),
+                verifier_profile_id: "profile-1".to_owned(),
+                trust_snapshot_digest: trust_snapshot_digest.map(str::to_owned),
+                valid_from: Some("2026-01-01T00:00:00Z".to_owned()),
+                valid_until: Some("2027-12-31T23:59:59Z".to_owned()),
+            },
+            instantiated_requirement_digest: None,
+            derivation_digest: None,
+            witness_digest: Some("6".repeat(64)),
+            signatures: vec![],
+            metadata: None,
+        };
+        ClaimVerificationInput { witness, proof }
+    }
+
+    fn sample_attestation_proof() -> WitnessProof {
+        WitnessProof::Attestation(AttestationProof {
+            key_id: "k1".to_owned(),
+            algorithm: "hmac-sha256".to_owned(),
+            signature: "a".repeat(64),
+            bound_audience: "aud:test".to_owned(),
+            embedded_key_material: None,
+        })
+    }
+
+    #[test]
+    fn pure_trust_rotation_predicate_accepts_only_rotation_compatible_rejections() {
+        let current = "c".repeat(64);
+        let old = "b".repeat(64);
+
+        let rotated = sample_claim_input(Some(&old), sample_attestation_proof());
+        assert!(is_pure_trust_rotation_bronze_rejection(
+            &rotated,
+            &[WitnessRejectionReason::TrustSnapshotMismatch],
+            &current,
+        ));
+        assert!(is_pure_trust_rotation_bronze_rejection(
+            &rotated,
+            &[
+                WitnessRejectionReason::TrustSnapshotMismatch,
+                WitnessRejectionReason::UntrustedSigningKey {
+                    issuer_id: "issuer-1".to_owned(),
+                    key_id: "k1".to_owned(),
+                },
+            ],
+            &current,
+        ));
+
+        // Forged under current trust (same snapshot digest, InvalidAttestation).
+        let forged_current = sample_claim_input(Some(&current), sample_attestation_proof());
+        assert!(!is_pure_trust_rotation_bronze_rejection(
+            &forged_current,
+            &[WitnessRejectionReason::InvalidAttestation {
+                detail: "bad sig".to_owned(),
+            }],
+            &current,
+        ));
+
+        // Revoked key/issuer must NEVER qualify, even alongside TrustSnapshotMismatch.
+        assert!(!is_pure_trust_rotation_bronze_rejection(
+            &rotated,
+            &[
+                WitnessRejectionReason::TrustSnapshotMismatch,
+                WitnessRejectionReason::KeyRevoked {
+                    key_id: "k1".to_owned(),
+                },
+            ],
+            &current,
+        ));
+        assert!(!is_pure_trust_rotation_bronze_rejection(
+            &rotated,
+            &[
+                WitnessRejectionReason::TrustSnapshotMismatch,
+                WitnessRejectionReason::AuthorityRevoked {
+                    issuer_id: "issuer-1".to_owned(),
+                },
+            ],
+            &current,
+        ));
+
+        // Audience or scope mismatch must NEVER qualify, even alongside TrustSnapshotMismatch.
+        assert!(!is_pure_trust_rotation_bronze_rejection(
+            &rotated,
+            &[
+                WitnessRejectionReason::TrustSnapshotMismatch,
+                WitnessRejectionReason::AudienceOrScopeMismatch {
+                    detail: "wrong audience",
+                },
+            ],
+            &current,
+        ));
+
+        // Missing proof must NEVER qualify.
+        let no_proof = sample_claim_input(Some(&old), WitnessProof::None);
+        assert!(!is_pure_trust_rotation_bronze_rejection(
+            &no_proof,
+            &[WitnessRejectionReason::TrustSnapshotMismatch],
+            &current,
+        ));
+    }
 }

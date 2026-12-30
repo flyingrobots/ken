@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use ken_bundle::{CARRIER_MAGIC, HtmlCarrierProfile, extract_carrier_bytes_from_html};
+use ken_bundle::{
+    CARRIER_MAGIC, HtmlCarrierProfile, decode_carrier_v2, extract_carrier_bytes_from_html,
+};
 use ken_canon::decode_strict_json;
 use ken_compiler::LiteralValue;
 use ken_wasm_core::{
@@ -260,6 +262,8 @@ impl OfflineQuestionSession {
 
         let (carrier_bytes, carrier_envelope, parent_carrier_sha256) = match resolved_kind {
             CarrierKind::Ken => {
+                let _bundle =
+                    decode_carrier_v2(bytes, limits.verify.bundle).map_err(VerifyError::from)?;
                 let sha = hex::encode(Sha256::digest(bytes));
                 let env = CarrierEnvelope {
                     carrier_kind: CarrierKind::Ken,

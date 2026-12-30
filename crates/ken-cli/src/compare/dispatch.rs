@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ken_canon::domain_digest_hex;
 use ken_compiler::containment::{CoverageSolverConfig, ProofBudget};
 use ken_compiler::domain::DomainBudget;
-use ken_compiler::evidence::EvidenceLimits;
+use ken_compiler::evidence::{EvidenceLimits, ObservationKind};
 use ken_compiler::footprint::FootprintLimits;
 use ken_compiler::operations::{
     OperationAdmissionOutcome, OperationAdmissionToken, SubjectEvidenceInput,
@@ -14,8 +14,9 @@ use ken_compiler::operations::{
 use ken_compiler::trust::trust_snapshot_digest_hex;
 use ken_compiler::{AggregateOp, DiagnosticDisclosurePolicy, Expr, QueryNode};
 use ken_delta::{
-    AdditiveDeltaReport, CODE_DECOMPOSITION_UNSUPPORTED, ContributionKind, ContributionReason,
-    CrossPolicyOptions, DeltaCoverageRequest, EXPLAIN_DELTA_VERSION, OrderStatKind, TransitionKind,
+    AdditiveDeltaReport, AttributionCategory, CODE_DECOMPOSITION_UNSUPPORTED,
+    CROSS_POLICY_DELTA_DOMAIN, ContributionKind, ContributionReason, CrossPolicyOptions,
+    DeltaCoverageRequest, EXPLAIN_DELTA_VERSION, OrderStatKind, TransitionKind,
     admit_explain_delta, explain_avg_delta, explain_cross_policy_delta, explain_order_stat_delta,
     explain_rank_boundary_delta, explain_silver_delta, reconcile_additive_count,
     reconcile_additive_sum,
@@ -163,7 +164,7 @@ pub(crate) fn run_comparison_dispatch(
 
     // Branch A: Explicitly mapped and approved cross-policy comparison.
     if let (Some(cp_opts), Some(approved_map)) = (cross_policy_opts, mapping) {
-        return dispatch_cross_policy(lv, rv, compat_report, approved_map, cp_opts);
+        return dispatch_cross_policy(lv, rv, policy, compat_report, approved_map, cp_opts);
     }
 
     // Branch B: Same-policy compatible comparison -> derive fresh two-sided footprint,
@@ -511,22 +512,7 @@ fn dispatch_same_policy_delta(
         REDACTED_FAILURE_DETAIL.clone_into(reason);
     }
 
-    let is_unsupported = matches!(
-        measure_delta,
-        ComparisonMeasureDelta::UnsupportedDecomposition { .. }
-    );
-    let reconciled = match &measure_delta {
-        ComparisonMeasureDelta::AdditiveSum { all_reconciled, .. }
-        | ComparisonMeasureDelta::AdditiveCount { all_reconciled, .. }
-        | ComparisonMeasureDelta::AdditiveWithRankBoundary { all_reconciled, .. } => {
-            *all_reconciled
-        }
-        ComparisonMeasureDelta::SilverOnly
-        | ComparisonMeasureDelta::Avg { .. }
-        | ComparisonMeasureDelta::OrderStat { .. }
-        | ComparisonMeasureDelta::RankBoundary { .. } => true,
-        ComparisonMeasureDelta::UnsupportedDecomposition { .. } => false,
-    };
+    let (reconciled, comparison_status) = same_policy_reconciliation_status(&measure_delta);
 
     let comparison_delta_digest = compute_comparison_delta_digest(
         &silver_report.delta_digest,
@@ -546,12 +532,6 @@ fn dispatch_same_policy_delta(
         measure_delta,
     };
 
-    let comparison_status = if is_unsupported {
-        ComparisonStatus::UnsupportedDecomposition
-    } else {
-        ComparisonStatus::Reconciled
-    };
-
     ComparisonFacts {
         comparison_status,
         is_private: true,
@@ -567,6 +547,31 @@ fn dispatch_same_policy_delta(
     }
 }
 
+/// Derives `(same_policy_reconciled, comparison_status)` from `measure_delta`, enforcing
+/// the invariant `same_policy_reconciled == (comparison_status == ComparisonStatus::Reconciled)`.
+fn same_policy_reconciliation_status(
+    measure_delta: &ComparisonMeasureDelta,
+) -> (bool, ComparisonStatus) {
+    let reconciled = match measure_delta {
+        ComparisonMeasureDelta::AdditiveSum { all_reconciled, .. }
+        | ComparisonMeasureDelta::AdditiveCount { all_reconciled, .. }
+        | ComparisonMeasureDelta::AdditiveWithRankBoundary { all_reconciled, .. } => {
+            *all_reconciled
+        }
+        ComparisonMeasureDelta::SilverOnly
+        | ComparisonMeasureDelta::Avg { .. }
+        | ComparisonMeasureDelta::OrderStat { .. }
+        | ComparisonMeasureDelta::RankBoundary { .. } => true,
+        ComparisonMeasureDelta::UnsupportedDecomposition { .. } => false,
+    };
+    let status = if reconciled {
+        ComparisonStatus::Reconciled
+    } else {
+        ComparisonStatus::UnsupportedDecomposition
+    };
+    (reconciled, status)
+}
+
 #[allow(clippy::too_many_lines)]
 fn compute_measure_delta(
     left: &VerifiedSideState,
@@ -575,6 +580,17 @@ fn compute_measure_delta(
     grain_evidence_map: &BTreeMap<&str, (&[String], &[String])>,
     policy: &RecipientVerifyPolicy,
 ) -> ComparisonMeasureDelta {
+    let limit_opt = extract_top_limit(&left.inputs.ir.root);
+    let has_any_limit = tree_contains_any_limit(&left.inputs.ir.root);
+    let group_opt = find_group_node(&left.inputs.ir.root);
+
+    // Ungrouped queries with `LIMIT` compute rank-boundary entrants/departures directly
+    // from independently replayed output rows (RFC 13 §3), separate from
+    // `extract_silver_where_predicates` (which rejects ungrouped `LIMIT` for aggregate math).
+    if group_opt.is_none() && has_any_limit {
+        return compute_ungrouped_rank_boundary(left, right, grain_refs, limit_opt);
+    }
+
     let where_predicates = match extract_silver_where_predicates(&left.inputs.ir.root) {
         Ok(preds) => preds,
         Err(err) => {
@@ -606,32 +622,10 @@ fn compute_measure_delta(
         }
     };
 
-    let limit_opt = extract_top_limit(&left.inputs.ir.root);
-    let has_any_limit = tree_contains_any_limit(&left.inputs.ir.root);
-    let group_opt = find_group_node(&left.inputs.ir.root);
     let mut tracker = ExactTracker::new(policy.exact_budget);
 
     match group_opt {
-        None => {
-            if let Some(limit) = limit_opt {
-                let rank_field = grain_refs.first().copied().unwrap_or("fact_id");
-                let before_keys = extract_rank_keys(&left.active_output_rows, rank_field);
-                let after_keys = extract_rank_keys(&right.active_output_rows, rank_field);
-                let rb = explain_rank_boundary_delta(&before_keys, &after_keys, limit);
-                return ComparisonMeasureDelta::RankBoundary {
-                    rank_boundary: ComparisonRankBoundaryDelta {
-                        rank_field: rank_field.to_owned(),
-                        limit: rb.limit,
-                        before_top_k: rb.before_ranking,
-                        after_top_k: rb.after_ranking,
-                        entrants: rb.entered,
-                        departures: rb.exited,
-                        reordered: rb.reordered,
-                    },
-                };
-            }
-            ComparisonMeasureDelta::SilverOnly
-        }
+        None => ComparisonMeasureDelta::SilverOnly,
         Some((keys, measures)) => {
             let [measure] = measures else {
                 return ComparisonMeasureDelta::UnsupportedDecomposition {
@@ -701,8 +695,27 @@ fn compute_measure_delta(
                         encode_additive_report(&add_rep, grain_evidence_map);
 
                     if let Some(limit) = limit_opt {
-                        let before_keys = extract_rank_keys(&left.active_output_rows, group_field);
-                        let after_keys = extract_rank_keys(&right.active_output_rows, group_field);
+                        let Some(rank_field) =
+                            resolve_group_rank_output_field(&left.inputs.ir.root)
+                        else {
+                            return ComparisonMeasureDelta::UnsupportedDecomposition {
+                                code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                                measure: measure.alias.clone(),
+                                reason: "rank-boundary attribution requires the group key to remain projected in the query output".to_owned(),
+                            };
+                        };
+                        let (Some(before_keys), Some(after_keys)) = (
+                            extract_rank_keys(&left.active_output_rows, &rank_field),
+                            extract_rank_keys(&right.active_output_rows, &rank_field),
+                        ) else {
+                            return ComparisonMeasureDelta::UnsupportedDecomposition {
+                                code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                                measure: measure.alias.clone(),
+                                reason: format!(
+                                    "rank-boundary attribution failed: output rows are missing projected rank field {rank_field:?}"
+                                ),
+                            };
+                        };
                         let rb = explain_rank_boundary_delta(&before_keys, &after_keys, limit);
                         ComparisonMeasureDelta::AdditiveWithRankBoundary {
                             group_field: group_field.to_owned(),
@@ -711,7 +724,7 @@ fn compute_measure_delta(
                             contributions,
                             group_reconciliations,
                             rank_boundary: ComparisonRankBoundaryDelta {
-                                rank_field: group_field.to_owned(),
+                                rank_field,
                                 limit: rb.limit,
                                 before_top_k: rb.before_ranking,
                                 after_top_k: rb.after_ranking,
@@ -895,14 +908,141 @@ fn compute_measure_delta(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn compute_ungrouped_rank_boundary(
+    left: &VerifiedSideState,
+    right: &VerifiedSideState,
+    grain_refs: &[&str],
+    limit_opt: Option<usize>,
+) -> ComparisonMeasureDelta {
+    if count_limits(&left.inputs.ir.root) != 1 || has_filter_above_limit(&left.inputs.ir.root) {
+        return ComparisonMeasureDelta::UnsupportedDecomposition {
+            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+            measure: "rank_boundary".to_owned(),
+            reason: "ungrouped rank-boundary attribution requires a single top-level LIMIT without post-LIMIT filters".to_owned(),
+        };
+    }
+    let Some(limit) = limit_opt else {
+        return ComparisonMeasureDelta::UnsupportedDecomposition {
+            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+            measure: "rank_boundary".to_owned(),
+            reason: "ungrouped rank-boundary attribution requires a representable LIMIT count"
+                .to_owned(),
+        };
+    };
+    let [grain_field] = grain_refs else {
+        return ComparisonMeasureDelta::UnsupportedDecomposition {
+            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+            measure: "rank_boundary".to_owned(),
+            reason: "ungrouped rank-boundary attribution requires a single-field Silver grain"
+                .to_owned(),
+        };
+    };
+    let Some(rank_field) = resolve_ungrouped_rank_output_field(&left.inputs.ir.root, grain_field)
+    else {
+        return ComparisonMeasureDelta::UnsupportedDecomposition {
+            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+            measure: "rank_boundary".to_owned(),
+            reason: "ungrouped rank-boundary attribution requires the grain key to remain projected in the query output".to_owned(),
+        };
+    };
+    let (Some(before_keys), Some(after_keys)) = (
+        extract_rank_keys(&left.active_output_rows, &rank_field),
+        extract_rank_keys(&right.active_output_rows, &rank_field),
+    ) else {
+        return ComparisonMeasureDelta::UnsupportedDecomposition {
+            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+            measure: "rank_boundary".to_owned(),
+            reason: format!(
+                "ungrouped rank-boundary attribution failed: output rows are missing projected rank field {rank_field:?}"
+            ),
+        };
+    };
+    let rb = explain_rank_boundary_delta(&before_keys, &after_keys, limit);
+    ComparisonMeasureDelta::RankBoundary {
+        rank_boundary: ComparisonRankBoundaryDelta {
+            rank_field,
+            limit: rb.limit,
+            before_top_k: rb.before_ranking,
+            after_top_k: rb.after_ranking,
+            entrants: rb.entered,
+            departures: rb.exited,
+            reordered: rb.reordered,
+        },
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn dispatch_cross_policy(
     left: &VerifiedSideState,
     right: &VerifiedSideState,
+    policy: &RecipientVerifyPolicy,
     compat_report: crate::compare::CompatibilityReport,
     mapping: &PolicyComparisonMapping,
     options: CrossPolicyOptions,
 ) -> ComparisonFacts {
     let contains_counterfactual = left.is_counterfactual || right.is_counterfactual;
+
+    // Enforce the same observation-level authorization boundary as same-policy admission:
+    // cross-policy per-grain transitions require `ObservationKind::PerGrainExplanation`.
+    if !policy
+        .allowed_observations
+        .contains(&ObservationKind::PerGrainExplanation)
+    {
+        let detail = match policy.disclosure_policy {
+            DiagnosticDisclosurePolicy::RedactedGeneric => REDACTED_FAILURE_DETAIL.to_owned(),
+            DiagnosticDisclosurePolicy::FullInternal => format!(
+                "observation {:?} is not permitted for audience {:?}; cross-policy per-grain comparison refused",
+                ObservationKind::PerGrainExplanation,
+                policy.audience
+            ),
+        };
+        return ComparisonFacts {
+            comparison_status: ComparisonStatus::Incompatible,
+            is_private: true,
+            export_authority_granted: false,
+            viewer_executed: false,
+            same_policy_reconciled: false,
+            contains_counterfactual,
+            compatibility: Some(compat_report),
+            two_sided_footprint: None,
+            same_policy_delta: None,
+            cross_policy_delta: None,
+            refusals: vec![ComparisonRefusal {
+                code: "ACCESS_DENIED".to_owned(),
+                side: None,
+                dimension: Some("observations".to_owned()),
+                detail,
+            }],
+        };
+    }
+
+    let evidence_catalog_differs = left.policy_identity.evidence_catalog_digest
+        != right.policy_identity.evidence_catalog_digest;
+    if evidence_catalog_differs && !options.allow_catalog_change {
+        return ComparisonFacts {
+            comparison_status: ComparisonStatus::PolicyMappingRequired,
+            is_private: true,
+            export_authority_granted: false,
+            viewer_executed: false,
+            same_policy_reconciled: false,
+            contains_counterfactual,
+            compatibility: Some(compat_report),
+            two_sided_footprint: None,
+            same_policy_delta: None,
+            cross_policy_delta: None,
+            refusals: vec![ComparisonRefusal {
+                code: "UNAPPROVED_POLICY_COMPARISON".to_owned(),
+                side: None,
+                dimension: Some("evidenceCatalogDigest".to_owned()),
+                detail: format!(
+                    "policy mapping {:?} does not authorize observed evidenceCatalogDigest difference",
+                    mapping.mapping_id
+                ),
+            }],
+        };
+    }
+
     let left_grain = extract_relation_grain(left);
     let right_grain = extract_relation_grain(right);
     if left_grain.is_empty() || left_grain != right_grain {
@@ -963,7 +1103,7 @@ fn dispatch_cross_policy(
         }
     };
 
-    let view = build_cross_policy_view(left, right, mapping, report);
+    let view = build_cross_policy_view(left, right, mapping, report, evidence_catalog_differs);
 
     ComparisonFacts {
         comparison_status: ComparisonStatus::CrossPolicyMapped,
@@ -985,8 +1125,9 @@ fn build_cross_policy_view(
     right: &VerifiedSideState,
     mapping: &PolicyComparisonMapping,
     report: ken_delta::CrossPolicyDeltaReport,
+    evidence_catalog_differs: bool,
 ) -> CrossPolicyComparisonView {
-    let policy_changes = report
+    let mut policy_changes: Vec<CrossPolicyChangeRecord> = report
         .policy_changes
         .iter()
         .map(|c| CrossPolicyChangeRecord {
@@ -996,40 +1137,95 @@ fn build_cross_policy_view(
             to: c.to.clone(),
         })
         .collect();
-    let transitions = report
+    if evidence_catalog_differs {
+        policy_changes.push(CrossPolicyChangeRecord {
+            dimension: "evidenceCatalogDigest".to_owned(),
+            category: AttributionCategory::DefinitionChange.tag().to_owned(),
+            from: left.policy_identity.evidence_catalog_digest.clone(),
+            to: right.policy_identity.evidence_catalog_digest.clone(),
+        });
+    }
+
+    let transitions: Vec<CrossPolicyTransitionView> = report
         .transitions
         .iter()
-        .map(|t| CrossPolicyTransitionView {
-            grain_key: t.grain_key.clone(),
-            kind: transition_kind_tag(t.kind).to_owned(),
-            changed_fields: t.changed_fields.clone(),
-            attributions: t.attributions.iter().map(|a| a.tag().to_owned()).collect(),
-            before_evidence: t.before_evidence.clone(),
-            after_evidence: t.after_evidence.clone(),
+        .map(|t| {
+            let mut cats: BTreeSet<AttributionCategory> = t.attributions.iter().copied().collect();
+            if evidence_catalog_differs && t.kind != TransitionKind::ChangedEvidenceOnly {
+                cats.insert(AttributionCategory::DefinitionChange);
+            }
+            CrossPolicyTransitionView {
+                grain_key: t.grain_key.clone(),
+                kind: transition_kind_tag(t.kind).to_owned(),
+                changed_fields: t.changed_fields.clone(),
+                attributions: cats.into_iter().map(|a| a.tag().to_owned()).collect(),
+                before_evidence: t.before_evidence.clone(),
+                after_evidence: t.after_evidence.clone(),
+            }
         })
         .collect();
+
+    let mut active_categories: BTreeSet<AttributionCategory> =
+        report.attributions.iter().copied().collect();
+    if evidence_catalog_differs {
+        active_categories.insert(AttributionCategory::DefinitionChange);
+    }
+    let attributions: Vec<String> = active_categories
+        .into_iter()
+        .map(|a| a.tag().to_owned())
+        .collect();
+
+    let has_definition_change = report.has_definition_change || evidence_catalog_differs;
+    let is_zero_delta = report.is_zero_delta
+        && !evidence_catalog_differs
+        && left.scenario_digest == right.scenario_digest;
+
+    let delta_digest = compute_cross_policy_comparison_delta_digest(
+        &report.delta_digest,
+        left.scenario_digest.as_deref(),
+        right.scenario_digest.as_deref(),
+        &attributions,
+        &policy_changes,
+        &transitions,
+    );
 
     CrossPolicyComparisonView {
         version: report.version,
         mapping_id: mapping.mapping_id.clone(),
         rationale: mapping.rationale.clone(),
-        delta_digest: report.delta_digest,
+        delta_digest,
         left_policy_identity: left.policy_identity.clone(),
         right_policy_identity: right.policy_identity.clone(),
-        is_zero_delta: report.is_zero_delta,
+        is_zero_delta,
         has_observation_delta: report.has_observation_delta,
-        has_definition_change: report.has_definition_change,
+        has_definition_change,
         has_numeric_profile_change: report.has_numeric_profile_change,
         has_execution_profile_change: report.has_execution_profile_change,
         has_scope_change: report.has_scope_change,
-        attributions: report
-            .attributions
-            .iter()
-            .map(|a| a.tag().to_owned())
-            .collect(),
+        attributions,
         policy_changes,
         transitions,
     }
+}
+
+fn compute_cross_policy_comparison_delta_digest(
+    base_delta_digest: &str,
+    left_scenario_digest: Option<&str>,
+    right_scenario_digest: Option<&str>,
+    attributions: &[String],
+    policy_changes: &[CrossPolicyChangeRecord],
+    transitions: &[CrossPolicyTransitionView],
+) -> String {
+    let payload = json!({
+        "version": CROSS_POLICY_DELTA_DOMAIN,
+        "baseDeltaDigest": base_delta_digest,
+        "leftScenarioDigest": left_scenario_digest,
+        "rightScenarioDigest": right_scenario_digest,
+        "attributions": attributions,
+        "policyChanges": policy_changes,
+        "transitions": transitions,
+    });
+    domain_digest_hex(CROSS_POLICY_DELTA_DOMAIN, &payload).unwrap_or_default()
 }
 
 fn encode_additive_report(
@@ -1101,10 +1297,88 @@ fn filter_rows(rows: &[Row], pred: impl Fn(&Row) -> bool) -> Vec<Row> {
     rows.iter().filter(|r| pred(r)).cloned().collect()
 }
 
-fn extract_rank_keys(rows: &[Row], rank_field: &str) -> Vec<String> {
+fn extract_rank_keys(rows: &[Row], rank_field: &str) -> Option<Vec<String>> {
     rows.iter()
-        .filter_map(|r| r.fields.get(rank_field).map(fmt_val))
+        .map(|r| r.fields.get(rank_field).map(fmt_val))
         .collect()
+}
+
+/// Resolves the output column name carrying the single group key produced by
+/// [`QueryNode::Group`], tracking `GroupKey.alias` (or input `field_id` if empty)
+/// through any enclosing [`QueryNode::Project`] nodes above `Group`.
+///
+/// Returns `None` if no single-field `Group` exists or if any enclosing `Project`
+/// drops or transforms the group key instead of directly projecting it.
+fn resolve_group_rank_output_field(node: &QueryNode) -> Option<String> {
+    match node {
+        QueryNode::Scan { .. } => None,
+        QueryNode::Group { keys, .. } => match keys.as_slice() {
+            [only] => match &only.expr {
+                Expr::Field { field_id, .. } => {
+                    if only.alias.is_empty() {
+                        Some(field_id.clone())
+                    } else {
+                        Some(only.alias.clone())
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => resolve_group_rank_output_field(input),
+        QueryNode::Project { input, fields } => {
+            let incoming = resolve_group_rank_output_field(input)?;
+            fields.iter().find_map(|f| match &f.expr {
+                Expr::Field { field_id, .. } if field_id == &incoming => Some(f.alias.clone()),
+                _ => None,
+            })
+        }
+    }
+}
+
+/// Resolves the output column name carrying `grain_field` from [`QueryNode::Scan`]
+/// upward through any enclosing [`QueryNode::Project`] nodes in an ungrouped query.
+///
+/// Returns `None` if any `Project` drops or transforms `grain_field` instead of directly
+/// projecting it, or if a `Group` node is encountered.
+fn resolve_ungrouped_rank_output_field(node: &QueryNode, grain_field: &str) -> Option<String> {
+    match node {
+        QueryNode::Scan { .. } => Some(grain_field.to_owned()),
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => resolve_ungrouped_rank_output_field(input, grain_field),
+        QueryNode::Project { input, fields } => {
+            let incoming = resolve_ungrouped_rank_output_field(input, grain_field)?;
+            fields.iter().find_map(|f| match &f.expr {
+                Expr::Field { field_id, .. } if field_id == &incoming => Some(f.alias.clone()),
+                _ => None,
+            })
+        }
+        QueryNode::Group { .. } => None,
+    }
+}
+
+fn count_limits(node: &QueryNode) -> usize {
+    match node {
+        QueryNode::Limit { input, .. } => 1 + count_limits(input),
+        QueryNode::Filter { input, .. }
+        | QueryNode::Project { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Group { input, .. } => count_limits(input),
+        QueryNode::Scan { .. } => 0,
+    }
+}
+
+fn has_filter_above_limit(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Filter { input, .. } => tree_contains_any_limit(input),
+        QueryNode::Project { input, .. } | QueryNode::Sort { input, .. } => {
+            has_filter_above_limit(input)
+        }
+        QueryNode::Limit { .. } | QueryNode::Group { .. } | QueryNode::Scan { .. } => false,
+    }
 }
 
 fn extract_top_limit(node: &QueryNode) -> Option<usize> {
@@ -1180,5 +1454,329 @@ fn fmt_val(v: &Value) -> String {
         Value::ExactInt(i) => i.to_canonical_string(),
         Value::ExactRational(r) => format!("{}/{}", r.num_string(), r.den_string()),
         Value::Binary64Finite(f) => f.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::{
+        GroupKey, Layer, Measure, NullsOrder, ProjectedField, RelationRef, SemanticType,
+        SortDirection, SortKey,
+    };
+
+    fn base_group_node(group_alias: &str) -> QueryNode {
+        QueryNode::Group {
+            input: Box::new(QueryNode::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "metrics".to_owned(),
+                    schema_digest: None,
+                },
+            }),
+            keys: vec![GroupKey {
+                alias: group_alias.to_owned(),
+                expr: Expr::Field {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![Measure {
+                alias: "total".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        }
+    }
+
+    #[test]
+    fn non_reconciled_measure_delta_never_maps_to_reconciled_status() {
+        let cases = [
+            ComparisonMeasureDelta::AdditiveSum {
+                group_field: "group".to_owned(),
+                measure_field: "value".to_owned(),
+                all_reconciled: false,
+                contributions: vec![],
+                group_reconciliations: vec![],
+            },
+            ComparisonMeasureDelta::AdditiveCount {
+                group_field: "group".to_owned(),
+                all_reconciled: false,
+                contributions: vec![],
+                group_reconciliations: vec![],
+            },
+            ComparisonMeasureDelta::AdditiveWithRankBoundary {
+                group_field: "group".to_owned(),
+                measure_field: "value".to_owned(),
+                all_reconciled: false,
+                contributions: vec![],
+                group_reconciliations: vec![],
+                rank_boundary: ComparisonRankBoundaryDelta {
+                    rank_field: "grp".to_owned(),
+                    limit: 1,
+                    before_top_k: vec!["g2".to_owned()],
+                    after_top_k: vec!["g1".to_owned()],
+                    entrants: vec!["g1".to_owned()],
+                    departures: vec!["g2".to_owned()],
+                    reordered: vec![],
+                },
+            },
+            ComparisonMeasureDelta::UnsupportedDecomposition {
+                code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                measure: "total".to_owned(),
+                reason: "dropped".to_owned(),
+            },
+        ];
+
+        for delta in cases {
+            let (reconciled, status) = same_policy_reconciliation_status(&delta);
+            assert!(!reconciled);
+            assert_eq!(status, ComparisonStatus::UnsupportedDecomposition);
+            assert_eq!(reconciled, status == ComparisonStatus::Reconciled);
+        }
+
+        let reconciled_sum = ComparisonMeasureDelta::AdditiveSum {
+            group_field: "group".to_owned(),
+            measure_field: "value".to_owned(),
+            all_reconciled: true,
+            contributions: vec![],
+            group_reconciliations: vec![],
+        };
+        assert_eq!(
+            same_policy_reconciliation_status(&reconciled_sum),
+            (true, ComparisonStatus::Reconciled)
+        );
+    }
+
+    #[test]
+    fn resolve_group_rank_output_field_tracks_group_and_project_aliases_and_fails_on_drop() {
+        // 1. Direct GroupKey alias without outer Project.
+        let direct = QueryNode::Limit {
+            count: 1,
+            input: Box::new(base_group_node("grp")),
+        };
+        assert_eq!(
+            resolve_group_rank_output_field(&direct).as_deref(),
+            Some("grp")
+        );
+
+        // 2. Empty GroupKey alias falls back to input field_id.
+        let empty_alias = base_group_node("");
+        assert_eq!(
+            resolve_group_rank_output_field(&empty_alias).as_deref(),
+            Some("group")
+        );
+
+        // 3. Chained GroupKey alias -> inner Project -> Sort -> Limit -> outer Project.
+        let chained = QueryNode::Project {
+            fields: vec![
+                ProjectedField {
+                    alias: "final_grp".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "mid_grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedField {
+                    alias: "total".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "total".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+            input: Box::new(QueryNode::Limit {
+                count: 1,
+                input: Box::new(QueryNode::Sort {
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "total".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                    input: Box::new(QueryNode::Project {
+                        fields: vec![
+                            ProjectedField {
+                                alias: "mid_grp".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "g_in".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "total".to_owned(),
+                                expr: Expr::AggregateRef {
+                                    alias: "total".to_owned(),
+                                    agg: AggregateOp::Sum,
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                        input: Box::new(base_group_node("g_in")),
+                    }),
+                }),
+            }),
+        };
+        assert_eq!(
+            resolve_group_rank_output_field(&chained).as_deref(),
+            Some("final_grp")
+        );
+
+        // 4. Outer Project drops group key -> None.
+        let dropped = QueryNode::Project {
+            fields: vec![ProjectedField {
+                alias: "total".to_owned(),
+                expr: Expr::Field {
+                    field_id: "total".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                semantic_type: SemanticType::ExactInt,
+            }],
+            input: Box::new(base_group_node("group")),
+        };
+        assert_eq!(resolve_group_rank_output_field(&dropped), None);
+    }
+
+    #[test]
+    fn extract_rank_keys_fails_closed_when_any_row_lacks_rank_field() {
+        assert_eq!(extract_rank_keys(&[], "grp"), Some(vec![]));
+
+        let row_with_grp = Row::new(BTreeMap::from([(
+            "grp".to_owned(),
+            Value::String("g1".to_owned()),
+        )]));
+        let row_without_grp = Row::new(BTreeMap::from([(
+            "total".to_owned(),
+            Value::String("10".to_owned()),
+        )]));
+
+        assert_eq!(
+            extract_rank_keys(std::slice::from_ref(&row_with_grp), "grp"),
+            Some(vec!["g1".to_owned()])
+        );
+        assert_eq!(
+            extract_rank_keys(&[row_with_grp, row_without_grp], "grp"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_ungrouped_rank_output_field_tracks_aliases_and_fails_on_drop() {
+        let scan = QueryNode::Scan {
+            relation: RelationRef {
+                layer: Layer::Silver,
+                name: "metrics".to_owned(),
+                schema_digest: None,
+            },
+        };
+        let direct = QueryNode::Limit {
+            count: 2,
+            input: Box::new(scan.clone()),
+        };
+        assert_eq!(
+            resolve_ungrouped_rank_output_field(&direct, "fact_id").as_deref(),
+            Some("fact_id")
+        );
+        assert_eq!(count_limits(&direct), 1);
+        assert!(!has_filter_above_limit(&direct));
+
+        let aliased = QueryNode::Project {
+            fields: vec![ProjectedField {
+                alias: "outer_id".to_owned(),
+                expr: Expr::Field {
+                    field_id: "row_id".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+                semantic_type: SemanticType::String,
+            }],
+            input: Box::new(QueryNode::Limit {
+                count: 2,
+                input: Box::new(QueryNode::Project {
+                    fields: vec![ProjectedField {
+                        alias: "row_id".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "fact_id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    }],
+                    input: Box::new(scan.clone()),
+                }),
+            }),
+        };
+        assert_eq!(
+            resolve_ungrouped_rank_output_field(&aliased, "fact_id").as_deref(),
+            Some("outer_id")
+        );
+
+        let dropped = QueryNode::Project {
+            fields: vec![ProjectedField {
+                alias: "value".to_owned(),
+                expr: Expr::Field {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                semantic_type: SemanticType::ExactInt,
+            }],
+            input: Box::new(QueryNode::Limit {
+                count: 2,
+                input: Box::new(scan),
+            }),
+        };
+        assert_eq!(
+            resolve_ungrouped_rank_output_field(&dropped, "fact_id"),
+            None
+        );
+
+        let filtered_above_limit = QueryNode::Filter {
+            predicate: Expr::Literal {
+                value: ken_compiler::LiteralValue::Bool(true),
+            },
+            input: Box::new(direct),
+        };
+        assert!(has_filter_above_limit(&filtered_above_limit));
+    }
+
+    #[test]
+    fn cross_policy_delta_digest_binds_both_scenario_digests_and_evidence_catalog_changes() {
+        let base = "a".repeat(64);
+        let s1 = "1".repeat(64);
+        let s2 = "2".repeat(64);
+        let d_left_1 =
+            compute_cross_policy_comparison_delta_digest(&base, Some(&s1), None, &[], &[], &[]);
+        let d_left_2 =
+            compute_cross_policy_comparison_delta_digest(&base, Some(&s2), None, &[], &[], &[]);
+        let d_right_1 =
+            compute_cross_policy_comparison_delta_digest(&base, None, Some(&s1), &[], &[], &[]);
+        assert_ne!(d_left_1, d_left_2);
+        assert_ne!(d_left_1, d_right_1);
+
+        let ev_change = CrossPolicyChangeRecord {
+            dimension: "evidenceCatalogDigest".to_owned(),
+            category: "definition_change".to_owned(),
+            from: "3".repeat(64),
+            to: "4".repeat(64),
+        };
+        let d_no_ev =
+            compute_cross_policy_comparison_delta_digest(&base, None, None, &[], &[], &[]);
+        let d_with_ev = compute_cross_policy_comparison_delta_digest(
+            &base,
+            None,
+            None,
+            &["definition_change".to_owned()],
+            &[ev_change],
+            &[],
+        );
+        assert_ne!(d_no_ev, d_with_ev);
     }
 }

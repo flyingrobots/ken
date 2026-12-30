@@ -197,12 +197,21 @@ pub enum PriorExposureModeling {
         auxiliary_cells: Vec<CheckedCellContributions>,
     },
     /// Prior `PublicDisclosure`, `FullDisclosure`, or `ExternalImport` explicitly attested as
-    /// disjoint from the restricted measure and protection unit.
+    /// disjoint from the assessed restricted measure, protection unit, time basis, and
+    /// frozen-population basis.
     UnrelatedToMeasure {
         /// Attestation identifier.
         attestation_id: String,
         /// Trusted authority attesting non-overlap with the restricted measure.
         attested_by: String,
+        /// Exact additive measure name bound to this non-overlap attestation.
+        measure_name: String,
+        /// Protection-unit specification bound to this non-overlap attestation.
+        unit_spec: ProtectionUnitSpec,
+        /// Declared time basis bound to this non-overlap attestation.
+        time_basis: String,
+        /// Frozen-population cut digest (population basis) bound to this attestation.
+        cut_digest: String,
     },
 }
 
@@ -224,7 +233,8 @@ impl PriorExposureWitness {
     ///
     /// # Errors
     ///
-    /// Returns [`ReleaseEvaluationError`] if identifiers are empty/NUL or canonical encoding fails.
+    /// Returns [`ReleaseEvaluationError`] if identifiers are empty/NUL, `cells` or
+    /// `auxiliary_cells` contain duplicate `cell_id`s, or canonical encoding fails.
     pub fn new(
         witness_id: impl Into<String>,
         exposure_id: impl Into<String>,
@@ -391,6 +401,7 @@ pub(crate) fn evaluate_restricted_composition(
     if let Some(snap) = snapshot {
         ingest_prior_exposure_witnesses(
             snap,
+            input,
             authorizer,
             witness_store,
             &mut modeled_cells,
@@ -487,8 +498,13 @@ fn validate_policy_unit_binding(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ingests prior exposure witnesses into composition accumulators against the assessed input"
+)]
 fn ingest_prior_exposure_witnesses(
     snapshot: &ProtectedHistorySnapshot,
+    input: &RestrictedCompositionInput,
     authorizer: &ReleaseAuthorizer,
     witness_store: &ProtectedWitnessStore,
     modeled_cells: &mut Vec<ModeledCell>,
@@ -535,6 +551,24 @@ fn ingest_prior_exposure_witnesses(
                 known_units: prior_known,
                 auxiliary_cells,
             } => {
+                if matches!(exposure.kind, ExposureKind::RestrictedAggregate { .. }) {
+                    review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+                        exposure_id: exposure.exposure_id.clone(),
+                        detail:
+                            "restricted aggregate exposure cannot be modeled as DisclosedKnownUnits"
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                if prior_known.is_empty() && auxiliary_cells.is_empty() {
+                    review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+                        exposure_id: exposure.exposure_id.clone(),
+                        detail:
+                            "DisclosedKnownUnits exposure witness contained zero known_units and zero auxiliary_cells"
+                                .to_owned(),
+                    });
+                    continue;
+                }
                 known_units.extend(prior_known.iter().cloned());
                 for cell in auxiliary_cells {
                     let scoped = format!("prior_aux:{}:{}", exposure.exposure_id, cell.cell_id());
@@ -551,28 +585,71 @@ fn ingest_prior_exposure_witnesses(
             PriorExposureModeling::UnrelatedToMeasure {
                 attestation_id,
                 attested_by,
-            } => {
-                if matches!(exposure.kind, ExposureKind::RestrictedAggregate { .. }) {
-                    review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
-                        exposure_id: exposure.exposure_id.clone(),
-                        detail: "restricted aggregate exposure cannot be marked UnrelatedToMeasure"
-                            .to_owned(),
-                    });
-                }
-                if attestation_id.trim().is_empty()
-                    || !authorizer.registry().is_trusted_issuer(attested_by)
-                {
-                    review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
-                        exposure_id: exposure.exposure_id.clone(),
-                        detail: format!(
-                            "UnrelatedToMeasure attestation {attestation_id:?} was not issued by a trusted policy issuer ({attested_by:?})"
-                        ),
-                    });
-                }
-            }
+                measure_name,
+                unit_spec,
+                time_basis,
+                cut_digest,
+            } => verify_unrelated_to_measure_attestation(
+                exposure,
+                input,
+                authorizer,
+                attestation_id,
+                attested_by,
+                measure_name,
+                unit_spec,
+                time_basis,
+                cut_digest,
+                review_reasons,
+            ),
         }
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks all UnrelatedToMeasure attestation scope bindings against the assessed composition input"
+)]
+fn verify_unrelated_to_measure_attestation(
+    exposure: &PriorExposureRecord,
+    input: &RestrictedCompositionInput,
+    authorizer: &ReleaseAuthorizer,
+    attestation_id: &str,
+    attested_by: &str,
+    measure_name: &str,
+    unit_spec: &ProtectionUnitSpec,
+    time_basis: &str,
+    cut_digest: &str,
+    review_reasons: &mut BTreeSet<DecisionReason>,
+) {
+    if matches!(exposure.kind, ExposureKind::RestrictedAggregate { .. }) {
+        review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+            exposure_id: exposure.exposure_id.clone(),
+            detail: "restricted aggregate exposure cannot be marked UnrelatedToMeasure".to_owned(),
+        });
+    }
+    if attestation_id.trim().is_empty() || !authorizer.registry().is_trusted_issuer(attested_by) {
+        review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+            exposure_id: exposure.exposure_id.clone(),
+            detail: format!(
+                "UnrelatedToMeasure attestation {attestation_id:?} was not issued by a trusted policy issuer ({attested_by:?})"
+            ),
+        });
+    }
+    if measure_name != input.measure_name
+        || unit_spec != &input.unit_spec
+        || time_basis != input.time_basis
+        || cut_digest != input.cut_digest
+    {
+        review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+            exposure_id: exposure.exposure_id.clone(),
+            detail: format!(
+                "UnrelatedToMeasure attestation {attestation_id:?} scope (measure={measure_name:?}, unit={:?}/{:?}, time_basis={time_basis:?}, cut={cut_digest:?}) did not match assessed composition input",
+                unit_spec.domain(),
+                unit_spec.key_fields(),
+            ),
+        });
+    }
 }
 
 fn verify_witness_binding(
@@ -837,6 +914,25 @@ fn map_residual_reason(reason: ResidualClassReason) -> DecisionReason {
     }
 }
 
+fn collect_unique_cell_digests<'a>(
+    prefix: &str,
+    exposure_id: &str,
+    cells: &'a [CheckedCellContributions],
+) -> Result<BTreeMap<&'a str, &'a str>, ReleaseEvaluationError> {
+    let mut cell_digests = BTreeMap::new();
+    for cell in cells {
+        if cell_digests
+            .insert(cell.cell_id(), cell.map_digest())
+            .is_some()
+        {
+            return Err(ReleaseEvaluationError::DuplicateCandidateCell {
+                scoped_id: format!("{prefix}:{exposure_id}:{}", cell.cell_id()),
+            });
+        }
+    }
+    Ok(cell_digests)
+}
+
 fn compute_witness_digest(
     witness_id: &str,
     exposure_id: &str,
@@ -844,10 +940,7 @@ fn compute_witness_digest(
 ) -> Result<String, ReleaseEvaluationError> {
     let modeling_json = match modeling {
         PriorExposureModeling::RestrictedCells { cells, known_units } => {
-            let cell_digests: BTreeMap<&str, &str> = cells
-                .iter()
-                .map(|c| (c.cell_id(), c.map_digest()))
-                .collect();
+            let cell_digests = collect_unique_cell_digests("prior", exposure_id, cells)?;
             json!({
                 "kind": "restricted_cells",
                 "cellMapDigests": cell_digests,
@@ -858,10 +951,8 @@ fn compute_witness_digest(
             known_units,
             auxiliary_cells,
         } => {
-            let cell_digests: BTreeMap<&str, &str> = auxiliary_cells
-                .iter()
-                .map(|c| (c.cell_id(), c.map_digest()))
-                .collect();
+            let cell_digests =
+                collect_unique_cell_digests("prior_aux", exposure_id, auxiliary_cells)?;
             json!({
                 "kind": "disclosed_known_units",
                 "knownUnits": encode_known_units(known_units),
@@ -871,13 +962,27 @@ fn compute_witness_digest(
         PriorExposureModeling::UnrelatedToMeasure {
             attestation_id,
             attested_by,
+            measure_name,
+            unit_spec,
+            time_basis,
+            cut_digest,
         } => {
             validate_decision_id("attestationId", attestation_id)?;
             validate_decision_id("attestedBy", attested_by)?;
+            validate_decision_id("measureName", measure_name)?;
+            validate_decision_id("timeBasis", time_basis)?;
+            validate_decision_id("cutDigest", cut_digest)?;
             json!({
                 "kind": "unrelated_to_measure",
                 "attestationId": attestation_id,
                 "attestedBy": attested_by,
+                "cutDigest": cut_digest,
+                "measureName": measure_name,
+                "timeBasis": time_basis,
+                "unitSpec": {
+                    "domain": unit_spec.domain(),
+                    "keyFields": unit_spec.key_fields(),
+                },
             })
         }
     };
@@ -928,6 +1033,21 @@ mod tests {
     };
     use crate::publisher::policy::{AnalysisLimits, ReleaseMode};
 
+    fn unit_test_composition_input()
+    -> Result<RestrictedCompositionInput, Box<dyn std::error::Error>> {
+        Ok(RestrictedCompositionInput {
+            cut_digest: "a".repeat(64),
+            measure_name: "bonus_minor_units".to_owned(),
+            time_basis: "EVENT_TIME".to_owned(),
+            unit_spec: ProtectionUnitSpec::new(
+                "domain.employee.synthetic",
+                vec!["employee_id".to_owned()],
+            )?,
+            candidate_cells: Vec::new(),
+            additional_known_units: Vec::new(),
+        })
+    }
+
     #[test]
     fn ingest_prior_exposure_witnesses_rejects_blank_attestation_id_even_for_trusted_issuer()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -953,6 +1073,7 @@ mod tests {
             edges: Vec::new(),
         })?;
 
+        let comp_input = unit_test_composition_input()?;
         let blank_digest = "e".repeat(64);
         let witness = PriorExposureWitness {
             witness_id: "wit.blank.att".to_owned(),
@@ -961,6 +1082,10 @@ mod tests {
             modeling: PriorExposureModeling::UnrelatedToMeasure {
                 attestation_id: "   ".to_owned(),
                 attested_by: TRUSTED_ISSUER.to_owned(),
+                measure_name: comp_input.measure_name.clone(),
+                unit_spec: comp_input.unit_spec.clone(),
+                time_basis: comp_input.time_basis.clone(),
+                cut_digest: comp_input.cut_digest.clone(),
             },
         };
 
@@ -1014,6 +1139,7 @@ mod tests {
         let mut review_reasons = BTreeSet::new();
         ingest_prior_exposure_witnesses(
             &snapshot,
+            &comp_input,
             &authorizer,
             &witness_store,
             &mut modeled_cells,

@@ -26,18 +26,19 @@ mod ken_u09_contract {
         AnalysisLimits, AudienceRecord, BranchValueBasis, CandidateCellComponent,
         CandidateCellRole, CandidateQuerySpec, CatalogPairBinding, CellResolutionRequest,
         CheckedCellContributions, CommitCandidateInput, CommitConflictPolicy, CommitOutcome,
-        CommitStatement, ContributionBounds, ContributionRecord, DeliveryIntentState,
-        DisclosureClassifier, DisclosureContext, EffectiveInterval, ExactContributionBounds,
-        FaultPlan, FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
-        HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation, OverlapEdge,
-        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode, ProtectionUnitSpec,
-        PublicReleaseStatus, PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE,
-        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode,
-        ReleasePolicy, ReleasePolicySpec, ReleaseVerdict, RendererApproval,
-        RestrictedAggregateRules, RestrictedCompositionInput, STORE_HEAD_DOMAIN,
-        STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState, SnapshotConflictReason,
-        SourceFanout, StagedCandidateInput, StagedCarrierKind, StagedPublicationCandidate,
-        StagingLimits, StagingOutcome, StagingRequest, StagingTarget, StoreError, StoreInitConfig,
+        CommitStatement, ContributionBounds, ContributionRecord, DecisionReason,
+        DeliveryIntentState, DisclosureClassifier, DisclosureContext, EffectiveInterval,
+        ExactContributionBounds, FaultPlan, FieldClassification, GrantEffect, HistoryAvailability,
+        HistoryQueryRequest, HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation,
+        OverlapEdge, OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode,
+        PriorExposureModeling, ProtectionUnitSpec, PublicReleaseStatus, PublisherStore,
+        QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthRequest, ReleaseAuthorizer,
+        ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
+        ReleaseVerdict, RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput,
+        STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState,
+        SnapshotConflictReason, SourceFanout, StagedCandidateInput, StagedCarrierKind,
+        StagedPublicationCandidate, StagingBlockReason, StagingLimits, StagingOutcome,
+        StagingRequest, StagingTarget, StoreError, StoreInitConfig, StoreLimits,
         TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
         resolve_cell_contributions, resolve_history_snapshot, stage_publication,
     };
@@ -3001,6 +3002,1212 @@ mod ken_u09_contract {
                     "expected InsecurePermissions refusal, got: {err:?}"
                 );
             }
+        }
+
+        #[test]
+        fn review_decisions_with_carrier_and_html_size_limits_survive_reopen_and_integrity_check() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f1-limit-kinds");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.f1",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.f1",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init");
+            store.enable_publication().expect("enable");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.f1")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "f1.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            let limit_kinds = [
+                "html_document_bytes",
+                "carrier_bytes",
+                "entries",
+                "entry_bytes",
+                "manifest_bytes",
+                "parent_depth",
+                "path_bytes",
+                "total_bytes",
+                "decoded_payload_bytes",
+                "html_tag_attributes",
+                "html_tag_bytes",
+            ];
+
+            for (idx, kind) in limit_kinds.iter().enumerate() {
+                let blocked = StagingOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    deny_reasons: Vec::new(),
+                    review_reasons: vec![StagingBlockReason::DecodedSizeLimitExceeded {
+                        limit_kind: kind,
+                        limit: 1024,
+                        actual: 2048,
+                    }],
+                };
+                let input = CommitCandidateInput {
+                    request_id: format!("req.f1.{idx}"),
+                    package_id: None,
+                    artifact_name: format!("f1-{idx}.ken"),
+                    auth_request: &auth_req,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &empty_labels,
+                    coverage: coverage_established(),
+                    source_cut_digests: BTreeSet::from([fx.worked_trace.cut_digest.clone()]),
+                    parent_artifact_digest: None,
+                    scenario_digest: None,
+                    overlay_digest: None,
+                    branch_receipt_digest: None,
+                    staged_projection: None,
+                    history_request: &history_req,
+                    staged_candidate: StagedCandidateInput::Blocked(&blocked),
+                    restricted_composition: Some(&restricted),
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+                };
+                let out = store
+                    .evaluate_and_commit(&input)
+                    .expect("commit review decision");
+                assert!(matches!(
+                    out,
+                    CommitOutcome::CommittedRefusal { ref decision, .. }
+                        if decision.verdict() == ReleaseVerdict::Review
+                ));
+            }
+
+            let reopened =
+                PublisherStore::open(tmp.path()).expect("reopen store with limit_kind reviews");
+            let report = reopened
+                .verify_integrity()
+                .expect("verify_integrity after limit_kind reviews");
+            assert_eq!(report.verified_decision_count, limit_kinds.len());
+            assert_eq!(report.verified_exposure_count, 0);
+            assert_eq!(report.verified_delivery_intent_count, 0);
+        }
+
+        #[test]
+        fn commit_preflight_rejects_swapped_candidate_or_cross_store_preflight() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp_a = TempStoreDir::new("f2-store-a");
+            let tmp_b = TempStoreDir::new("f2-store-b");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.f2",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store_a = PublisherStore::initialize(
+                tmp_a.path(),
+                StoreInitConfig::new(
+                    "store.u09.f2.a",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index.clone(),
+                ),
+            )
+            .expect("init store A");
+            store_a.enable_publication().expect("enable store A");
+
+            let store_b = PublisherStore::initialize(
+                tmp_b.path(),
+                StoreInitConfig::new(
+                    "store.u09.f2.b",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init store B");
+            store_b.enable_publication().expect("enable store B");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.f2")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate(&pair, &policy, &auth_req, &queries[0], "f2-a");
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let restricted_b = build_restricted_input(
+                &fx.worked_trace,
+                "B",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            let input_a = build_commit_input(
+                "req.f2.a",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let snap_a = store_a.read_snapshot().expect("snap A");
+            let preflight_a = store_a
+                .preflight_evaluate(&snap_a, &input_a)
+                .expect("preflight A");
+            assert_eq!(preflight_a.outcome().verdict(), ReleaseVerdict::Allow);
+
+            // (a) Swapped restricted_composition must fail closed.
+            let input_swapped_restricted = build_commit_input(
+                "req.f2.a",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_b),
+                &fx.worked_trace.cut_digest,
+            );
+            let swapped_comp_res = store_a.commit_preflight(
+                &preflight_a,
+                &input_swapped_restricted,
+                CommitConflictPolicy::Reevaluate { max_attempts: 2 },
+            );
+            assert!(
+                matches!(
+                    swapped_comp_res,
+                    Err(StoreError::PreflightBindingMismatch { .. })
+                ),
+                "swapped restricted_composition must fail closed with PreflightBindingMismatch, got: {swapped_comp_res:?}"
+            );
+
+            // (b) Swapped request_id must fail closed.
+            let input_swapped_req = build_commit_input(
+                "req.f2.other",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let swapped_req_res = store_a.commit_preflight(
+                &preflight_a,
+                &input_swapped_req,
+                CommitConflictPolicy::FailOnConflict,
+            );
+            assert!(
+                matches!(
+                    swapped_req_res,
+                    Err(StoreError::PreflightBindingMismatch { .. })
+                ),
+                "swapped request_id must fail closed with PreflightBindingMismatch, got: {swapped_req_res:?}"
+            );
+
+            // (c) Cross-store preflight from store A submitted to store B must fail closed.
+            let cross_store_res = store_b.commit_preflight(
+                &preflight_a,
+                &input_a,
+                CommitConflictPolicy::Reevaluate { max_attempts: 2 },
+            );
+            assert!(
+                matches!(
+                    cross_store_res,
+                    Err(StoreError::PreflightBindingMismatch { .. })
+                ),
+                "cross-store preflight must fail closed with PreflightBindingMismatch, got: {cross_store_res:?}"
+            );
+            assert_eq!(
+                store_b.read_snapshot().expect("snap B").generation(),
+                1,
+                "store B must not mutate on rejected cross-store preflight"
+            );
+        }
+
+        #[test]
+        fn retrying_committed_request_id_with_changed_policy_revision_or_mode_fails_closed() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f3-retry-subject");
+
+            let policy_v1 = build_policy(
+                &pair,
+                "policy.u09.f3",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let policy_v2 = build_policy(
+                &pair,
+                "policy.u09.f3",
+                2,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let policy_other = build_policy(
+                &pair,
+                "policy.u09.f3.other",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.f3",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy_v1.clone(), policy_v2, policy_other],
+                    index,
+                ),
+            )
+            .expect("init");
+            store.enable_publication().expect("enable");
+
+            let auth_v1 = build_auth_request(
+                &pair,
+                &policy_v1,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.f3")];
+            let staged_v1 = stage_candidate(&pair, &policy_v1, &auth_v1, &queries[0], "f3-a");
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy_v1,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let empty_labels = BTreeMap::new();
+            let input_v1 = build_commit_input(
+                "req.f3.idem",
+                "a.ken",
+                &auth_v1,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_v1,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            assert!(matches!(
+                store.evaluate_and_commit(&input_v1).expect("commit v1"),
+                CommitOutcome::CommittedAllow { .. }
+            ));
+
+            // (a) Different policy_id with identical staged bytes -> RequestIdSubjectConflict
+            let mut auth_other_policy = auth_v1.clone();
+            auth_other_policy.policy_id = "policy.u09.f3.other".to_owned();
+            let input_other_policy = build_commit_input(
+                "req.f3.idem",
+                "a.ken",
+                &auth_other_policy,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_v1,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            assert!(
+                matches!(
+                    store.evaluate_and_commit(&input_other_policy),
+                    Err(StoreError::RequestIdSubjectConflict { .. })
+                ),
+                "retrying committed request_id with different policy_id must fail closed"
+            );
+
+            // (b) Different policy_revision with identical staged bytes -> RequestIdSubjectConflict
+            let mut auth_v2 = auth_v1.clone();
+            auth_v2.policy_revision = 2;
+            let input_v2 = build_commit_input(
+                "req.f3.idem",
+                "a.ken",
+                &auth_v2,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_v1,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            assert!(
+                matches!(
+                    store.evaluate_and_commit(&input_v2),
+                    Err(StoreError::RequestIdSubjectConflict { .. })
+                ),
+                "retrying committed request_id with different policy_revision must fail closed"
+            );
+
+            // (c) Different release_mode with identical staged bytes -> RequestIdSubjectConflict
+            let mut auth_full = auth_v1.clone();
+            auth_full.mode = ReleaseMode::FullDisclosure;
+            let input_full = build_commit_input(
+                "req.f3.idem",
+                "a.ken",
+                &auth_full,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_v1,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            assert!(
+                matches!(
+                    store.evaluate_and_commit(&input_full),
+                    Err(StoreError::RequestIdSubjectConflict { .. })
+                ),
+                "retrying committed request_id with different release_mode must fail closed"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlink_and_loose_state_file_permissions_and_symlink_lock_fail_closed() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            use std::time::Instant;
+
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u09.f4",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+
+            // (a) Loosened 0o644 permission on state/gen-*.state must fail closed.
+            {
+                let tmp = TempStoreDir::new("f4-state-perms");
+                let store = PublisherStore::initialize(
+                    tmp.path(),
+                    StoreInitConfig::new(
+                        "store.u09.f4.perms",
+                        BTreeSet::from([ISSUER_ID.to_owned()]),
+                        vec![policy.clone()],
+                        index.clone(),
+                    ),
+                )
+                .expect("init");
+                let state_path = tmp
+                    .path()
+                    .join("state")
+                    .join(format!("gen-{:020}.state", 0u64));
+                fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644))
+                    .expect("loosen state perms");
+
+                let open_err = PublisherStore::open(tmp.path())
+                    .expect_err("open must reject 0o644 state file");
+                assert!(
+                    matches!(open_err, StoreError::InsecurePermissions { .. }),
+                    "expected InsecurePermissions on state file, got: {open_err:?}"
+                );
+                let snap_err = store
+                    .read_snapshot()
+                    .expect_err("read_snapshot must reject 0o644 state file");
+                assert!(
+                    matches!(snap_err, StoreError::InsecurePermissions { .. }),
+                    "expected InsecurePermissions on read_snapshot, got: {snap_err:?}"
+                );
+            }
+
+            // (b) Symlink inside store (state file replaced by symlink) must fail closed.
+            {
+                let tmp = TempStoreDir::new("f4-symlink-state");
+                let outside = TempStoreDir::new("f4-symlink-outside");
+                fs::create_dir_all(outside.path()).expect("create outside dir");
+                let _store = PublisherStore::initialize(
+                    tmp.path(),
+                    StoreInitConfig::new(
+                        "store.u09.f4.symlink",
+                        BTreeSet::from([ISSUER_ID.to_owned()]),
+                        vec![policy.clone()],
+                        index.clone(),
+                    ),
+                )
+                .expect("init");
+                let state_path = tmp
+                    .path()
+                    .join("state")
+                    .join(format!("gen-{:020}.state", 0u64));
+                let target_path = outside.path().join("copied.state");
+                fs::copy(&state_path, &target_path).expect("copy state");
+                fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600))
+                    .expect("chmod target 0o600");
+                fs::remove_file(&state_path).expect("remove original state");
+                symlink(&target_path, &state_path).expect("create symlink");
+
+                let open_err = PublisherStore::open(tmp.path())
+                    .expect_err("open must reject symlinked state file");
+                assert!(
+                    matches!(open_err, StoreError::DisallowedFileType { .. }),
+                    "symlinked state file must fail closed with DisallowedFileType, got: {open_err:?}"
+                );
+            }
+
+            // (c) Symlinked store.lock must fail closed immediately without spinning to timeout.
+            {
+                let tmp = TempStoreDir::new("f4-symlink-lock");
+                let outside = TempStoreDir::new("f4-symlink-lock-target");
+                fs::create_dir_all(outside.path()).expect("create outside");
+                let target_lock = outside.path().join("real.lock");
+                fs::write(&target_lock, b"pid=99999\n").expect("write target lock");
+
+                let mut cfg = StoreInitConfig::new(
+                    "store.u09.f4.lock",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy],
+                    index,
+                );
+                cfg.limits = StoreLimits {
+                    max_lock_wait_attempts: 200,
+                    lock_retry_delay_ms: 25,
+                    ..StoreLimits::default()
+                };
+                let store = PublisherStore::initialize(tmp.path(), cfg).expect("init");
+                symlink(&target_lock, tmp.path().join("store.lock")).expect("symlink store.lock");
+
+                let started = Instant::now();
+                let err = store
+                    .enable_publication()
+                    .expect_err("symlinked store.lock must fail closed immediately");
+                let elapsed = started.elapsed();
+                assert!(
+                    matches!(err, StoreError::DisallowedFileType { .. }),
+                    "symlinked store.lock must fail immediately with DisallowedFileType, got: {err:?}"
+                );
+                assert!(
+                    elapsed.as_millis() < 1_000,
+                    "symlinked store.lock must not spin; took {elapsed:?}"
+                );
+
+                // break_stale_lock must also refuse symlinked store.lock, and only remove a real stale file.
+                assert!(
+                    matches!(
+                        PublisherStore::break_stale_lock(tmp.path()),
+                        Err(StoreError::DisallowedFileType { .. })
+                    ),
+                    "break_stale_lock must refuse symlinked store.lock"
+                );
+                fs::remove_file(tmp.path().join("store.lock")).expect("remove symlink");
+                fs::write(tmp.path().join("store.lock"), b"pid=99999\n")
+                    .expect("write simulated SIGKILL stale lock");
+                assert!(
+                    PublisherStore::break_stale_lock(tmp.path()).expect("break regular stale lock")
+                );
+                assert!(!PublisherStore::break_stale_lock(tmp.path()).expect("no lock remaining"));
+                store
+                    .enable_publication()
+                    .expect("enable succeeds after operator broke stale lock");
+            }
+        }
+
+        #[test]
+        fn read_snapshot_and_admin_transactions_fail_closed_on_corrupted_store() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f5-corrupt-ops");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.f5",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.f5",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init");
+            store.enable_publication().expect("enable");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.f5")];
+            let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], "f5-a");
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let empty_labels = BTreeMap::new();
+            let input = build_commit_input(
+                "req.f5.1",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                delivery_intent, ..
+            } = store.evaluate_and_commit(&input).expect("commit")
+            else {
+                panic!("expected CommittedAllow");
+            };
+
+            // Corrupt the committed blob while keeping the live PublisherStore handle.
+            let blob_path = tmp
+                .path()
+                .join("blobs")
+                .join(format!("{}.blob", delivery_intent.final_byte_digest()));
+            fs::write(&blob_path, b"corrupted-blob-bytes").expect("corrupt blob");
+
+            assert!(
+                matches!(
+                    store.read_snapshot(),
+                    Err(StoreError::IntegrityCheckFailed { .. })
+                ),
+                "read_snapshot must fail closed on corrupted blob"
+            );
+            assert!(
+                matches!(
+                    store.disable_publication(),
+                    Err(StoreError::IntegrityCheckFailed { .. })
+                ),
+                "disable_publication must fail closed on corrupted blob"
+            );
+            assert!(
+                matches!(
+                    store.transition_delivery_intent(
+                        delivery_intent.intent_id(),
+                        DeliveryIntentState::InProgress {
+                            attempt_count: 1,
+                            bytes_written: 0,
+                        },
+                    ),
+                    Err(StoreError::IntegrityCheckFailed { .. })
+                ),
+                "transition_delivery_intent must fail closed on corrupted blob"
+            );
+        }
+
+        #[test]
+        fn restricted_commit_does_not_write_to_unrelated_mounted_domain() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f6-unrelated-domain");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.f6",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.f6",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init");
+            store
+                .ensure_domain_partition("comp.unassigned-future")
+                .expect("mount unrelated partition");
+            store.enable_publication().expect("enable");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.f6")];
+            let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], "f6-a");
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let empty_labels = BTreeMap::new();
+            let input = build_commit_input(
+                "req.f6.1",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                updated_domain_heads,
+                delivery_intent,
+                ..
+            } = store.evaluate_and_commit(&input).expect("commit")
+            else {
+                panic!("expected CommittedAllow");
+            };
+
+            assert!(
+                !updated_domain_heads.contains_key("comp.unassigned-future"),
+                "unrelated mounted domain must NOT be advanced by restricted release"
+            );
+            assert!(
+                !delivery_intent
+                    .applicable_domains()
+                    .contains("comp.unassigned-future"),
+                "unrelated mounted domain must NOT appear in delivery_intent.applicable_domains"
+            );
+            let snap = store.read_snapshot().expect("snapshot");
+            assert_eq!(
+                snap.domain_heads()["comp.unassigned-future"].head_sequence,
+                0,
+                "unrelated mounted domain must remain at genesis sequence 0"
+            );
+            assert_eq!(
+                snap.domain_heads()[&fx.domains.partner_a_domain].head_sequence,
+                1
+            );
+            assert_eq!(
+                snap.domain_heads()[&fx.domains.partner_b_domain].head_sequence,
+                1
+            );
+            assert_eq!(
+                snap.domain_heads()[&fx.domains.partner_c_domain].head_sequence,
+                1
+            );
+        }
+
+        #[test]
+        fn reevaluate_max_attempts_counts_total_attempts_including_preflight() {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f6-max-attempts");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.attempts",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.attempts",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init");
+            store.enable_publication().expect("enable");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.attempts")];
+            let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], "attempts-a");
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let empty_labels = BTreeMap::new();
+            let input = build_commit_input(
+                "req.attempts.1",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+
+            let snap = store.read_snapshot().expect("snap");
+            let preflight = store
+                .preflight_evaluate(&snap, &input)
+                .expect("preflight at gen 1");
+            assert_eq!(preflight.outcome().verdict(), ReleaseVerdict::Allow);
+
+            // Bump policy generation to make preflight stale.
+            store
+                .add_trusted_issuer("ken.policy-owner.extra/v1")
+                .expect("bump policy gen");
+
+            // max_attempts: 1 means 1 total attempt (0 retries beyond preflight) -> Conflict.
+            let one_attempt = store
+                .commit_preflight(
+                    &preflight,
+                    &input,
+                    CommitConflictPolicy::Reevaluate { max_attempts: 1 },
+                )
+                .expect("commit with max_attempts 1");
+            assert!(
+                matches!(
+                    one_attempt,
+                    CommitOutcome::Conflict { ref trace, .. } if trace.attempts == 1
+                ),
+                "max_attempts: 1 must return Conflict without retrying, got: {one_attempt:?}"
+            );
+
+            // max_attempts: 2 allows 1 live retry (2 total attempts) -> commits cleanly.
+            let two_attempts = store
+                .commit_preflight(
+                    &preflight,
+                    &input,
+                    CommitConflictPolicy::Reevaluate { max_attempts: 2 },
+                )
+                .expect("commit with max_attempts 2");
+            assert!(
+                matches!(
+                    two_attempts,
+                    CommitOutcome::CommittedAllow { ref trace, .. } if trace.attempts == 2
+                ),
+                "max_attempts: 2 must re-evaluate on attempt 2 and commit, got: {two_attempts:?}"
+            );
+        }
+
+        #[test]
+        fn unrelated_to_measure_witness_scope_fields_round_trip_and_bind_preflight_and_composition()
+        {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let unit_spec = ProtectionUnitSpec::new(
+                fx.worked_trace.unit_domain.clone(),
+                fx.worked_trace.unit_key_fields.clone(),
+            )
+            .expect("unit spec");
+            let alt_unit_spec = ProtectionUnitSpec::new(
+                fx.worked_trace.unit_domain.clone(),
+                vec!["alt_employee_id".to_owned()],
+            )
+            .expect("alt unit spec");
+
+            let matching_witness = PriorExposureModeling::UnrelatedToMeasure {
+                attestation_id: "att.u09.unrelated.matching".to_owned(),
+                attested_by: ISSUER_ID.to_owned(),
+                measure_name: fx.worked_trace.measure_name.clone(),
+                unit_spec: unit_spec.clone(),
+                time_basis: fx.worked_trace.time_basis.clone(),
+                cut_digest: fx.worked_trace.cut_digest.clone(),
+            };
+
+            let tmp = TempStoreDir::new("u09-unrelated-scope-roundtrip");
+            let policy = build_policy(
+                &pair,
+                "policy.u09.unrelated",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.unrelated.match",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index.clone(),
+                ),
+            )
+            .expect("init store");
+            store.enable_publication().expect("enable publication");
+
+            let pub_auth = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                "dest.public-cdn",
+            );
+            let pub_queries = [public_projection_query("ds.unrelated.pub")];
+            let pub_staged =
+                stage_candidate(&pair, &policy, &pub_auth, &pub_queries[0], "unrelated-pub");
+            let pub_hist = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "pub-unrelated.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let empty_labels = BTreeMap::new();
+            let mut pub_input = build_commit_input(
+                "req.u09.unrelated.pub",
+                "pub-unrelated.ken",
+                &pub_auth,
+                &pair,
+                &pub_queries,
+                &empty_labels,
+                &pub_hist,
+                &pub_staged,
+                None,
+                &fx.worked_trace.cut_digest,
+            );
+            pub_input.non_restricted_witness = Some(matching_witness.clone());
+
+            let snap = store.read_snapshot().expect("snapshot before preflight");
+            let preflight = store
+                .preflight_evaluate(&snap, &pub_input)
+                .expect("preflight public release with UnrelatedToMeasure witness");
+            assert_eq!(preflight.outcome().verdict(), ReleaseVerdict::Allow);
+
+            // Mutating any of the 4 scope fields must invalidate the preflight binding digest.
+            let mutated_witnesses = [
+                (
+                    "measure_name",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: "other_measure_minor_units".to_owned(),
+                        unit_spec: unit_spec.clone(),
+                        time_basis: fx.worked_trace.time_basis.clone(),
+                        cut_digest: fx.worked_trace.cut_digest.clone(),
+                    },
+                ),
+                (
+                    "unit_spec",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: fx.worked_trace.measure_name.clone(),
+                        unit_spec: alt_unit_spec,
+                        time_basis: fx.worked_trace.time_basis.clone(),
+                        cut_digest: fx.worked_trace.cut_digest.clone(),
+                    },
+                ),
+                (
+                    "time_basis",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: fx.worked_trace.measure_name.clone(),
+                        unit_spec: unit_spec.clone(),
+                        time_basis: "INGEST_TIME".to_owned(),
+                        cut_digest: fx.worked_trace.cut_digest.clone(),
+                    },
+                ),
+                (
+                    "cut_digest",
+                    PriorExposureModeling::UnrelatedToMeasure {
+                        attestation_id: "att.u09.unrelated.matching".to_owned(),
+                        attested_by: ISSUER_ID.to_owned(),
+                        measure_name: fx.worked_trace.measure_name.clone(),
+                        unit_spec: unit_spec.clone(),
+                        time_basis: fx.worked_trace.time_basis.clone(),
+                        cut_digest: "9".repeat(64),
+                    },
+                ),
+            ];
+            for (field, mutated_witness) in mutated_witnesses {
+                let mut mutated_input = build_commit_input(
+                    "req.u09.unrelated.pub",
+                    "pub-unrelated.ken",
+                    &pub_auth,
+                    &pair,
+                    &pub_queries,
+                    &empty_labels,
+                    &pub_hist,
+                    &pub_staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                mutated_input.non_restricted_witness = Some(mutated_witness);
+                let res = store.commit_preflight(
+                    &preflight,
+                    &mutated_input,
+                    CommitConflictPolicy::FailOnConflict,
+                );
+                assert!(
+                    matches!(res, Err(StoreError::PreflightBindingMismatch { .. })),
+                    "mutating UnrelatedToMeasure.{field} must fail closed with PreflightBindingMismatch, got: {res:?}"
+                );
+            }
+
+            let commit_pub = store
+                .commit_preflight(&preflight, &pub_input, CommitConflictPolicy::FailOnConflict)
+                .expect("commit matching UnrelatedToMeasure public release");
+            assert!(
+                matches!(commit_pub, CommitOutcome::CommittedAllow { .. }),
+                "expected CommittedAllow for public release, got: {commit_pub:?}"
+            );
+
+            // Reopen from disk and confirm all 4 scope fields round-tripped with intact digest.
+            let reopened = PublisherStore::open(tmp.path()).expect("reopen store");
+            let report = reopened.verify_integrity().expect("verify integrity");
+            assert_eq!(report.verified_decision_count, 1);
+            assert!(report.verified_exposure_count >= 1);
+            let reopened_snap = reopened.read_snapshot().expect("reopened snapshot");
+            assert_eq!(
+                reopened_snap.witness_store().witnesses().len(),
+                report.verified_exposure_count,
+                "expected one persisted witness per committed exposure"
+            );
+            assert!(
+                !reopened_snap.witness_store().witnesses().is_empty(),
+                "expected non-zero persisted witnesses"
+            );
+            for persisted in reopened_snap.witness_store().witnesses().values() {
+                assert_eq!(
+                    persisted.modeling(),
+                    &matching_witness,
+                    "UnrelatedToMeasure must round-trip all 4 scope fields identically across reopen"
+                );
+            }
+
+            // Subsequent RestrictedAggregate release matching those 4 scope fields must Allow.
+            let rest_auth = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let rest_queries = [public_projection_query("ds.unrelated.rest")];
+            let rest_hist = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "rest-after-unrelated.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let rest_staged = stage_candidate_for_store(
+                &reopened,
+                &pair,
+                &policy,
+                &rest_auth,
+                &rest_hist,
+                &rest_queries[0],
+                "rest-after-unrelated",
+            );
+            let restricted = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let rest_input = build_commit_input(
+                "req.u09.unrelated.rest",
+                "rest-after-unrelated.ken",
+                &rest_auth,
+                &pair,
+                &rest_queries,
+                &empty_labels,
+                &rest_hist,
+                &rest_staged,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let rest_outcome = reopened
+                .evaluate_and_commit(&rest_input)
+                .expect("commit restricted release after matching UnrelatedToMeasure");
+            assert!(
+                matches!(rest_outcome, CommitOutcome::CommittedAllow { .. }),
+                "expected CommittedAllow when persisted UnrelatedToMeasure scope matches, got: {rest_outcome:?}"
+            );
+
+            // Persisting a mismatched-scope UnrelatedToMeasure witness must survive reopen and
+            // block the subsequent RestrictedAggregate release with Review (ExposureWitnessMismatch).
+            let tmp_mismatch = TempStoreDir::new("u09-unrelated-scope-mismatch");
+            let mismatch_store = PublisherStore::initialize(
+                tmp_mismatch.path(),
+                StoreInitConfig::new(
+                    "store.u09.unrelated.mismatch",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init mismatch store");
+            mismatch_store
+                .enable_publication()
+                .expect("enable mismatch store");
+
+            let mismatched_witness = PriorExposureModeling::UnrelatedToMeasure {
+                attestation_id: "att.u09.unrelated.mismatched".to_owned(),
+                attested_by: ISSUER_ID.to_owned(),
+                measure_name: "different_measure_minor_units".to_owned(),
+                unit_spec,
+                time_basis: fx.worked_trace.time_basis.clone(),
+                cut_digest: fx.worked_trace.cut_digest.clone(),
+            };
+            let mut mismatch_pub_input = build_commit_input(
+                "req.u09.unrelated.mismatch.pub",
+                "pub-unrelated.ken",
+                &pub_auth,
+                &pair,
+                &pub_queries,
+                &empty_labels,
+                &pub_hist,
+                &pub_staged,
+                None,
+                &fx.worked_trace.cut_digest,
+            );
+            mismatch_pub_input.non_restricted_witness = Some(mismatched_witness);
+            let commit_mismatch_pub = mismatch_store
+                .evaluate_and_commit(&mismatch_pub_input)
+                .expect("commit mismatched-scope public release");
+            assert!(matches!(
+                commit_mismatch_pub,
+                CommitOutcome::CommittedAllow { .. }
+            ));
+
+            let reopened_mismatch =
+                PublisherStore::open(tmp_mismatch.path()).expect("reopen mismatch store");
+            let mismatch_report = reopened_mismatch
+                .verify_integrity()
+                .expect("verify integrity mismatch");
+            assert_eq!(mismatch_report.verified_decision_count, 1);
+            assert!(mismatch_report.verified_exposure_count >= 1);
+            let rest_staged_mismatch = stage_candidate_for_store(
+                &reopened_mismatch,
+                &pair,
+                &policy,
+                &rest_auth,
+                &rest_hist,
+                &rest_queries[0],
+                "rest-after-mismatched",
+            );
+            let rest_input_mismatch = build_commit_input(
+                "req.u09.unrelated.mismatch.rest",
+                "rest-after-unrelated.ken",
+                &rest_auth,
+                &pair,
+                &rest_queries,
+                &empty_labels,
+                &rest_hist,
+                &rest_staged_mismatch,
+                Some(&restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let blocked_outcome = reopened_mismatch
+                .evaluate_and_commit(&rest_input_mismatch)
+                .expect("evaluate restricted after mismatched UnrelatedToMeasure");
+            let CommitOutcome::CommittedRefusal { decision, .. } = blocked_outcome else {
+                panic!(
+                    "expected CommittedRefusal when persisted UnrelatedToMeasure scope disagrees, got: {blocked_outcome:?}"
+                );
+            };
+            assert_eq!(decision.verdict(), ReleaseVerdict::Review);
+            assert!(
+                decision
+                    .review_reasons()
+                    .iter()
+                    .any(|r| matches!(r, DecisionReason::ExposureWitnessMismatch { .. })),
+                "expected ExposureWitnessMismatch review reason, got: {:?}",
+                decision.review_reasons()
+            );
         }
     }
 }

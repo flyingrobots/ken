@@ -73,10 +73,10 @@ pub(crate) fn verify_store_integrity(
         &mut violations,
     )?;
     verify_decisions(state, &exposures_by_decision, &mut violations);
-    verify_delivery_intents(root, state, &all_exposures, limits, &mut violations);
+    verify_delivery_intents(root, state, &all_exposures, limits, &mut violations)?;
     verify_delivery_attempts(state, &mut violations);
     verify_request_bindings(state, &mut violations);
-    verify_transaction_chain(root, head, limits, &mut violations);
+    verify_transaction_chain(root, head, limits, &mut violations)?;
 
     if !violations.is_empty() {
         return Err(StoreError::IntegrityCheckFailed {
@@ -345,7 +345,7 @@ fn verify_delivery_intents(
     all_exposures: &BTreeMap<&str, &PriorExposureRecord>,
     limits: StoreLimits,
     violations: &mut BTreeSet<IntegrityViolation>,
-) {
+) -> Result<(), StoreError> {
     let blobs_dir = root.join("blobs");
     for (intent_id, intent) in &state.delivery_intents {
         match intent.compute_digest() {
@@ -400,6 +400,10 @@ fn verify_delivery_intents(
                     });
                 }
             }
+            Err(
+                err @ (StoreError::InsecurePermissions { .. }
+                | StoreError::DisallowedFileType { .. }),
+            ) => return Err(err),
             Err(err) => {
                 violations.insert(IntegrityViolation::DeliveryIntentMissingOrCorruptedBlob {
                     intent_id: intent_id.clone(),
@@ -409,6 +413,7 @@ fn verify_delivery_intents(
             }
         }
     }
+    Ok(())
 }
 
 fn verify_delivery_attempts(
@@ -464,20 +469,27 @@ fn verify_transaction_chain(
     head: &HeadPayload,
     limits: StoreLimits,
     violations: &mut BTreeSet<IntegrityViolation>,
-) {
+) -> Result<(), StoreError> {
     let tx_dir = root.join("tx");
     let mut prev_tx_digest: Option<String> = None;
     for g in 0..=head.generation {
         let tx_path = tx_dir.join(tx_filename(g));
-        let Ok(bytes) = read_bounded_file(&tx_path, limits.max_record_bytes) else {
-            violations.insert(IntegrityViolation::TransactionChainBroken {
-                generation: g,
-                detail: format!(
-                    "missing or unreadable transaction record {}",
-                    tx_path.display()
-                ),
-            });
-            return;
+        let bytes = match read_bounded_file(&tx_path, limits.max_record_bytes) {
+            Ok(bytes) => bytes,
+            Err(
+                err @ (StoreError::InsecurePermissions { .. }
+                | StoreError::DisallowedFileType { .. }),
+            ) => return Err(err),
+            Err(_) => {
+                violations.insert(IntegrityViolation::TransactionChainBroken {
+                    generation: g,
+                    detail: format!(
+                        "missing or unreadable transaction record {}",
+                        tx_path.display()
+                    ),
+                });
+                return Ok(());
+            }
         };
         let Ok((tx, digest)) = decode_envelope::<TxPayload>(&tx_path, &bytes, STORE_TX_DOMAIN)
         else {
@@ -485,14 +497,14 @@ fn verify_transaction_chain(
                 generation: g,
                 detail: "transaction envelope corrupted or digest invalid".to_owned(),
             });
-            return;
+            return Ok(());
         };
         if tx.generation != g || tx.store_id != head.store_id {
             violations.insert(IntegrityViolation::TransactionChainBroken {
                 generation: g,
                 detail: "transaction generation or store_id mismatch".to_owned(),
             });
-            return;
+            return Ok(());
         }
         if g == 0 {
             if tx.prev_generation.is_some() || tx.prev_tx_digest.is_some() {
@@ -500,7 +512,7 @@ fn verify_transaction_chain(
                     generation: 0,
                     detail: "genesis transaction must have no predecessor".to_owned(),
                 });
-                return;
+                return Ok(());
             }
         } else if tx.prev_generation != Some(g.saturating_sub(1))
             || tx.prev_tx_digest != prev_tx_digest
@@ -509,17 +521,18 @@ fn verify_transaction_chain(
                 generation: g,
                 detail: "transaction predecessor link mismatch".to_owned(),
             });
-            return;
+            return Ok(());
         }
         if g == head.generation && digest != head.tx_digest {
             violations.insert(IntegrityViolation::TransactionChainBroken {
                 generation: g,
                 detail: "HEAD txDigest disagreed with sealed transaction digest".to_owned(),
             });
-            return;
+            return Ok(());
         }
         prev_tx_digest = Some(digest);
     }
+    Ok(())
 }
 
 fn detect_trailing_files(root: &Path, committed_gen: u64) -> Result<Vec<String>, StoreError> {
