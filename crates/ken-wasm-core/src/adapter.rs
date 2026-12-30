@@ -28,6 +28,7 @@ use crate::protocol::{
     ExecuteQueryRequest, ExecuteQueryResult, ListProfilesResult, WASM_REQUEST_VERSION,
     WasmAdapterError, WasmErrorCode, WasmLimits, WasmOperation, WasmRequest, WasmResponse,
 };
+use crate::reader_ops::evaluate_reader_operation_from_carrier_with_signal;
 use crate::value_codec::{decode_row_from_wire, encode_rows_to_wire};
 
 /// Internal cooperative cancellation handle supporting both borrowed `&AtomicBool`
@@ -218,6 +219,14 @@ fn dispatch_request(
             let replayed =
                 replay_investigation_from_carrier_with_signal(&req, &effective_limits, cancel)?;
             to_json_value(&replayed)
+        }
+        WasmOperation::EvaluateReaderOperation(req) => {
+            let evaluated = evaluate_reader_operation_from_carrier_with_signal(
+                &req,
+                &effective_limits,
+                cancel,
+            )?;
+            to_json_value(&evaluated)
         }
     }
 }

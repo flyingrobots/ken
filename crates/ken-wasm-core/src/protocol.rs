@@ -11,7 +11,7 @@ use ken_compiler::{
     SemanticType, TemporalRole,
 };
 use ken_delta::{BranchDeltaStatus, BranchReceipt, OrderStatKind};
-use ken_exec::{BranchRelationSchema, DerivationReceipt, ExecError};
+use ken_exec::{BranchRelationSchema, DerivationReceipt, ExecError, RehearsalReceipt};
 use ken_history::ScenarioResolutionBudget;
 use ken_numeric::{ExactBudget, ExactError};
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,11 @@ pub enum WasmOperation {
     /// admitted query plan before independently comparing against any embedded expected
     /// commitment (`T08`, `RFC 13 §5`, `PR06`).
     ReplayInvestigation(Box<ReplayInvestigationRequest>),
+    /// Evaluates an operation-specific offline reader request over a `.ken` v2 carrier
+    /// strictly in memory, deriving a fresh footprint and independent coverage verdict
+    /// for each request without falling back across operations (`T10`, `RFC 13 §1 & §5`,
+    /// `PR01`, `EF07`).
+    EvaluateReaderOperation(Box<EvaluateReaderOperationRequest>),
 }
 
 /// Wire DTO for [`AdmittedPlan`] passed across the WASM byte boundary.
@@ -813,6 +818,209 @@ pub struct ReplayInvestigationResult {
     pub source_authentication: String,
     /// Explicit scenario status (`observed-baseline` or `observed-baseline-from-branch`).
     pub scenario_status: String,
+}
+
+/// Wire target identifying one Bronze source assertion for [`ReaderActionRequest::RetractSourceAssertion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReaderRetractionTarget {
+    /// Logical fact identifier.
+    pub fact_id: String,
+    /// Native Parley-vous run identifier.
+    pub run: String,
+    /// Canonical decimal string encoding of unsigned 64-bit sequence number.
+    pub seq: String,
+}
+
+/// Specific operation requested by the offline HTML reader (`T10`, `RFC 13 §1 & §5`, `PR01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ReaderActionRequest {
+    /// Replay and verify the observed baseline investigation (`Reset` / initial load).
+    Baseline,
+    /// Apply v1 result-row filtering (`ken.rehearsal-receipt/v1`, `"Filter result rows"`).
+    /// Drops whole baseline result rows without mutating source history.
+    FilterResultRows {
+        /// Explicit counterfactual scenario identifier.
+        scenario_id: String,
+        /// Optional declarative field-equality row exclusions (e.g. `{"group": "g1"}`).
+        #[serde(default)]
+        exclude_field_equals: BTreeMap<String, String>,
+        /// Optional native evidence references whose matching result rows are hidden.
+        #[serde(default)]
+        retract_evidence_refs: Vec<String>,
+    },
+    /// Apply counterfactual source-assertion retraction (`ken.assertion-overlay/v1`,
+    /// `"Retract source assertion"`). Requires complete verified Bronze history and
+    /// never falls back to result-row filtering.
+    RetractSourceAssertion {
+        /// Explicit counterfactual scenario identifier.
+        scenario_id: String,
+        /// Simultaneous Bronze source assertion targets to retract.
+        targets: Vec<ReaderRetractionTarget>,
+    },
+    /// Evaluate a new ad-hoc SQL question using the native bounded SQL parser, typed IR,
+    /// fresh footprint derivation, and fresh coverage admission.
+    AskQuestion {
+        /// Raw SQL query text submitted by the reader.
+        sql: String,
+    },
+}
+
+/// Request envelope for [`WasmOperation::EvaluateReaderOperation`] (`T10`, `PR01`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluateReaderOperationRequest {
+    /// Strict RFC 4648 base64 encoding of the `.ken` v2 binary carrier.
+    pub carrier_base64: String,
+    /// Operation-specific reader request evaluated with fresh admission.
+    pub request: ReaderActionRequest,
+}
+
+/// Independent coverage verdict reported per operation in the offline reader (`T10`, `EF07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ReaderCoverageStatus {
+    /// Required coverage for this specific operation was established locally.
+    Established,
+    /// Operation requires additional evidence not embedded in this carrier (e.g. history).
+    RequiresEvidence,
+    /// Operation is unsupported, invalid, or unauthorized under this carrier's profile.
+    Rejected,
+}
+
+/// Per-operation capability and safe explanation displayed independently in the reader (`T10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReaderOperationCapability {
+    /// Stable machine key (`baseline`, `filterResultRows`, `retractSourceAssertion`, `askQuestion`).
+    pub operation_kind: String,
+    /// Human-readable operation label (`"Filter result rows"`, `"Retract source assertion"`, etc.).
+    pub operation_label: String,
+    /// Independent coverage status for this specific operation.
+    pub status: ReaderCoverageStatus,
+    /// Disclosure-safe summary explaining what is available or why it is unavailable.
+    pub summary: String,
+}
+
+/// Publicly visible winning Bronze assertion candidate exposed ONLY when complete
+/// source history is established (`T10`, `PR01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReaderVisibleTarget {
+    /// Human-friendly label for keyboard controls (e.g. `"r1 (run-a, 2) · group g1"`).
+    pub label: String,
+    /// Logical fact identifier.
+    pub fact_id: String,
+    /// Native Parley-vous run identifier.
+    pub run: String,
+    /// Canonical decimal string encoding of unsigned 64-bit sequence number.
+    pub seq: String,
+}
+
+/// Exact canonical group comparison computed in Rust (zero JavaScript arithmetic, `PR01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReaderGroupDelta {
+    /// Group key label.
+    pub group: String,
+    /// Canonical exact baseline total string (`None` when group was absent in baseline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// Canonical exact current total string (`None` when group is absent after operation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// Canonical exact signed delta string (e.g. `"-5"`, `"0"`, or `None` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    /// Short human-readable status (`"unchanged"`, `"changed"`, `"absent"`, `"added"`).
+    pub status: String,
+}
+
+/// Structured offline reader evaluation response with separate trust facts, per-operation
+/// coverage, fresh request footprint, and hypothetical labeling (`T10`, `RFC 13 §1 & §5`, `PR01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluateReaderOperationResult {
+    /// Stable operation discriminant (`baseline`, `filterResultRows`, `retractSourceAssertion`, `askQuestion`).
+    pub operation_kind: String,
+    /// Canonical operation label (`"Filter result rows"`, `"Retract source assertion"`, etc.).
+    pub operation_label: String,
+    /// Always `true` for counterfactual operations (`Filter result rows`, `Retract source assertion`).
+    pub is_counterfactual: bool,
+    /// Visible hypothetical label when `is_counterfactual == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothetical_label: Option<String>,
+    /// Fresh canonical SHA-256 footprint/binding digest derived specifically for this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_footprint_digest: Option<String>,
+    /// Canonical v2 `artifactDigest` of the verified `.ken` carrier (never mutated).
+    pub carrier_artifact_digest: String,
+    /// Verified bundle kind (`baseline` or `branch`).
+    pub bundle_kind: BundleKindV2,
+    /// Always `true` — every manifest entry was embedded locally and verified offline.
+    pub offline_complete: bool,
+    /// Verified Parley-vous cut identity derived from embedded cut files.
+    pub cut_id: String,
+    /// Target relation of the embedded investigation.
+    pub relation: String,
+    /// Canonical `data-query-ir/v1` SHA-256 digest of the active query plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_ir_digest: Option<String>,
+    /// Active ratified numeric profile identifier (`bunny.exact/v1` or `ken.binary64.finite/v1`).
+    pub numeric_profile_id: String,
+    /// Canonical `ken.numeric-profile/v1` SHA-256 digest.
+    pub numeric_profile_digest: String,
+    /// Active execution profile identifier (`ken.exec/v1`).
+    pub execution_profile: String,
+    /// Separate transport integrity fact (`RFC 13 §5`).
+    pub transport_integrity: String,
+    /// Independent coverage verdict for this specific request (`Established`, `RequiresEvidence`, `Rejected`).
+    pub evidence_coverage_status: ReaderCoverageStatus,
+    /// Disclosure-safe coverage summary for this specific request.
+    pub evidence_coverage_summary: String,
+    /// Disclosure-safe refusal reason when `evidence_coverage_status != Established` (never leaks restricted IDs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_reason: Option<String>,
+    /// Independent post-execution commitment match verdict (baseline only; `notProvided` for branches/ad-hoc).
+    pub replay_match: ReplayMatchStatus,
+    /// Separate source authentication fact (`"offline-local-only"`).
+    pub source_authentication: String,
+    /// Separate scenario status (`"observed-baseline"`, `"hypothetical-filter-result-rows"`,
+    /// `"hypothetical-source-retraction"`, `"ad-hoc-question"`, `"unavailable-requires-evidence"`,
+    /// `"unavailable-rejected"`).
+    pub scenario_status: String,
+    /// Independent per-operation coverage capabilities for the loaded carrier.
+    pub available_operations: Vec<ReaderOperationCapability>,
+    /// Visible baseline group keys available for `Filter result rows`.
+    pub filterable_groups: Vec<String>,
+    /// Publicly visible winning assertions available for `Retract source assertion`
+    /// (strictly empty when complete Bronze history is unavailable).
+    pub retractable_targets: Vec<ReaderVisibleTarget>,
+    /// Recomputed output rows with exact values strictly tagged (strictly empty when refused).
+    pub rows: Vec<WireRowOutput>,
+    /// Canonical `ken.derivation-result/v1` SHA-256 hex digest of `rows` (`None` when refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_digest: Option<String>,
+    /// Sorted deduplicated native lineage references backing `rows` (empty when refused).
+    pub lineage_refs: Vec<String>,
+    /// Exact Rust-computed group deltas comparing baseline vs current counterfactual branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_summary: Vec<ReaderGroupDelta>,
+    /// Preserved v1 `ken.rehearsal-receipt/v1` emitted exclusively by `Filter result rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehearsal_receipt: Option<RehearsalReceipt>,
+    /// Canonical `ken.scenario/v1` digest emitted exclusively by admitted `Retract source assertion`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_digest: Option<String>,
+    /// Always `true` — original baseline carrier bytes are preserved unchanged.
+    pub baseline_preserved: bool,
 }
 
 /// Top-level versioned WebAssembly response envelope (`ken.wasm-response/v1`).

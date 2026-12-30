@@ -1,0 +1,1641 @@
+//! Acceptance contract tests for `T10` — Show operation-specific coverage in the
+//! offline reader (`RFC 13 §1 & §5`, `PR01`, `EF07`, `ADR 0001`, `ADR 0004`,
+//! `flyingrobots/ken#102`).
+//!
+//! Structured into `ken_t10_contract::golden` and `ken_t10_contract::boundary` so:
+//! - `cargo test -p ken-wasm --test ken_t10_contract`
+//! - `cargo test -p ken-wasm --test ken_t10_contract ken_t10_contract::golden`
+//! - `cargo test -p ken-wasm --test ken_t10_contract ken_t10_contract::boundary`
+//!
+//! Verifies:
+//! - **Golden (`ken_t10_contract::golden`)**: On complete history a keyboard-only user
+//!   can filter away `g1` (`Filter result rows` -> `g1` absent, `g2 = 20`) or retract
+//!   its correction `(r1, run-a, 2)` (`Retract source assertion` -> restores `g1 = 10`,
+//!   exact delta `-5`), and `Reset` restores `g1 = 15`. Each request derives a fresh
+//!   operation footprint digest, updates visible + ARIA-announced state in lockstep,
+//!   labels counterfactual outputs visibly hypothetical, and preserves baseline carrier bytes.
+//! - **Boundary (`ken_t10_contract::boundary`)**: On winners-only bundles the resolved
+//!   total (`g1 = 15`, `g2 = 20`) remains available, source retraction requests history
+//!   (`RequiresEvidence`, zero rows/totals, no fallback to filtering) without exposing
+//!   any restricted ID, a new unsupported question returns no total, previous green
+//!   status is cleared on every operation change, and rapid request switching never lets
+//!   a stale worker response replace the active decision.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_t10_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use ken_bundle::{
+        BundleLimitsV2, HTML_OFFLINE_READER_SHELL_VERSION, HtmlCarrierLimits, HtmlCarrierProfile,
+        OfflineReaderLimits, OfflineReaderShellSpec, decode_carrier_v2,
+        extract_carrier_bytes_from_html, write_offline_html_reader_v2_to_path,
+    };
+    use ken_canon::domain_digest_hex;
+    use ken_compiler::evidence::{
+        CanonicalValue, CompletenessKind, ContentRef, FieldKeySet, PopulationDomain,
+        SegmentDescriptor, TypedFieldRef,
+    };
+    use ken_compiler::operations::{
+        NativeAssertionRef, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
+        SourceRoleEntry,
+    };
+    use ken_compiler::{
+        AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr,
+        GroupKey, Layer, Measure, NullsOrder, ProjectedField, QueryIr, QueryNode, RelationRef,
+        SemanticType, SortDirection, SortKey, query_ir_digest_hex,
+    };
+    use ken_exec::{
+        BranchCutProvider, BranchRelationSchema, ExecContext, ExecutionMetadata,
+        RESULT_FILTER_OPERATION_LABEL, canonical_result_digest_hex, decode_silver_rows,
+        emit_derivation_receipt, execute_with_budget,
+    };
+    use ken_history::{
+        CaptureInput, CutFileSource, RETRACT_SOURCE_ASSERTION_LABEL,
+        build_source_history_inventory_from_cut, capture_manifest,
+        pin_authoritative_inventory_from_manifest, resolve_verified_cut,
+        serialize_authoritative_inventory_jcs, serialize_manifest_jcs,
+    };
+    use ken_numeric::{
+        EXACT_PROFILE_ID, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile,
+        profile_digest_hex,
+    };
+    use ken_wasm::{
+        BaselineCarrierInputs, CARRIER_CUT_INVENTORY_PATH, CARRIER_SOURCE_HISTORY_PATH,
+        CarrierExecutionProfileDoc, CarrierNumericProfileDoc, CarrierResolutionProfileDoc,
+        EvaluateReaderOperationRequest, EvaluateReaderOperationResult, ReaderActionRequest,
+        ReaderCoverageStatus, ReaderRetractionTarget, ReplayMatchStatus, WASM_REQUEST_VERSION,
+        WASM_RESPONSE_VERSION, WasmLimits, WasmOperation, WasmRequest, WasmResponse,
+        build_baseline_investigation_carrier_v2_with_pinned_inputs_base64, execute_request_bytes,
+        verify_zero_host_imports,
+    };
+    use parley_vous_core::memory::MemoryFilesystem;
+    use parley_vous_core::port::{Access, Filesystem, UnixNanos};
+    use serde::Deserialize;
+    use serde_json::{Value as JsonValue, json};
+
+    const PR01_FIXTURE_JSON: &str =
+        include_str!("../../../fixtures/replay/pr01_offline_reader_coverage.json");
+    const RESOLVER_VERSION: &str = "ken.resolver/v1";
+
+    static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+    static COMPILED_WASM: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static CHROME_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureFile {
+        logical_name: String,
+        source: CutFileSource,
+        lines: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureTarget {
+        fact_id: String,
+        run: String,
+        seq: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CompleteHistoryFixture {
+        title: String,
+        static_summary: String,
+        namespace: String,
+        relation: String,
+        files: Vec<FixtureFile>,
+        expected_baseline_totals: BTreeMap<String, String>,
+        expected_filtered_g1_totals: BTreeMap<String, String>,
+        retract_correction_target: FixtureTarget,
+        retract_predecessor_target: FixtureTarget,
+        expected_retracted_correction_totals: BTreeMap<String, String>,
+        expected_retracted_correction_delta_g1: String,
+        expected_retracted_both_totals: BTreeMap<String, String>,
+        supported_question_sql: String,
+        expected_supported_question_totals: BTreeMap<String, String>,
+        unsupported_question_sqls: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WinnersOnlyFixture {
+        title: String,
+        static_summary: String,
+        namespace: String,
+        relation: String,
+        files: Vec<FixtureFile>,
+        expected_baseline_totals: BTreeMap<String, String>,
+        expected_filtered_g1_totals: BTreeMap<String, String>,
+        restricted_canary_ids: Vec<String>,
+        unsupported_question_sqls: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Pr01OfflineReaderFixture {
+        complete_history_pr01: CompleteHistoryFixture,
+        winners_only_pr01: WinnersOnlyFixture,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BrowserStepSnapshot {
+        step: String,
+        status: String,
+        badge_text: String,
+        badge_is_green: bool,
+        operation_kind: Option<String>,
+        operation_label: Option<String>,
+        is_counterfactual: bool,
+        hypothetical_banner_visible: bool,
+        hypothetical_banner_text: String,
+        document_title: String,
+        live_announcement: String,
+        visible_detail: String,
+        request_footprint_digest: Option<String>,
+        evidence_coverage_status: Option<String>,
+        evidence_coverage_summary: String,
+        cov_baseline_text: String,
+        cov_filter_text: String,
+        cov_retract_text: String,
+        rows: Vec<JsonValue>,
+        table_cells: Vec<String>,
+        delta_texts: Vec<String>,
+        page_text: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BrowserInteractionReport {
+        mode: String,
+        steps: Vec<BrowserStepSnapshot>,
+        keyboard_transcript: Vec<JsonValue>,
+        external_network_requests: Vec<JsonValue>,
+        csp_violations: Vec<JsonValue>,
+        console_errors: Vec<String>,
+        stale_responses_dropped: Option<u64>,
+        final_step: Option<BrowserStepSnapshot>,
+    }
+
+    fn load_fixture() -> Pr01OfflineReaderFixture {
+        serde_json::from_str(PR01_FIXTURE_JSON).expect("parse pr01_offline_reader_coverage.json")
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("repo root")
+            .to_path_buf()
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ken-t10-contract-{}-{label}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn require_browser_runtime() -> bool {
+        matches!(
+            std::env::var("KEN_REQUIRE_BROWSER_RUNTIME").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        ) || matches!(
+            std::env::var("KEN_REQUIRE_WASM_RUNTIME").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    }
+
+    fn node_available() -> bool {
+        Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn find_chrome_binary() -> Option<&'static PathBuf> {
+        CHROME_BIN
+            .get_or_init(|| {
+                if let Ok(explicit) = std::env::var("KEN_CHROME_BIN") {
+                    let p = PathBuf::from(explicit);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+                for c in [
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                    "/usr/bin/google-chrome",
+                    "/usr/bin/chromium",
+                    "/usr/bin/chromium-browser",
+                ] {
+                    let p = PathBuf::from(c);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+                None
+            })
+            .as_ref()
+    }
+
+    fn find_wasm_toolchain_bin() -> Option<PathBuf> {
+        let has_wasm_std = |rustc_bin: &Path| -> bool {
+            let Ok(out) = Command::new(rustc_bin)
+                .args(["--print", "sysroot"])
+                .output()
+            else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Path::new(&sysroot)
+                .join("lib/rustlib/wasm32-unknown-unknown/lib")
+                .is_dir()
+        };
+        if let Ok(out) = Command::new("rustup").args(["which", "rustc"]).output()
+            && out.status.success()
+        {
+            let rustc_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if has_wasm_std(&rustc_path) {
+                return rustc_path.parent().map(Path::to_path_buf);
+            }
+        }
+        None
+    }
+
+    fn ensure_compiled_wasm() -> Option<&'static PathBuf> {
+        COMPILED_WASM
+            .get_or_init(|| {
+                let root = repo_root();
+                if !node_available() {
+                    assert!(
+                        !require_browser_runtime(),
+                        "KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
+                    );
+                    return None;
+                }
+                let toolchain_bin = find_wasm_toolchain_bin();
+                let wasm_target_dir = root.join("target/t10-wasm-contract");
+                let mut cmd = Command::new(
+                    toolchain_bin
+                        .as_ref()
+                        .map_or_else(|| PathBuf::from("cargo"), |b| b.join("cargo")),
+                );
+                if let Some(bin_dir) = &toolchain_bin {
+                    let old_path = std::env::var_os("PATH").unwrap_or_default();
+                    let mut paths = vec![bin_dir.clone()];
+                    paths.extend(std::env::split_paths(&old_path));
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        cmd.env("PATH", joined);
+                    }
+                }
+                let status = cmd
+                    .current_dir(&root)
+                    .env("CARGO_TARGET_DIR", &wasm_target_dir)
+                    .args([
+                        "build",
+                        "-p",
+                        "ken-wasm",
+                        "--target",
+                        "wasm32-unknown-unknown",
+                        "--release",
+                        "--locked",
+                    ])
+                    .status()
+                    .expect("spawn cargo build wasm32-unknown-unknown");
+                assert!(
+                    status.success(),
+                    "failed to compile ken-wasm for wasm32-unknown-unknown"
+                );
+                let out = wasm_target_dir.join("wasm32-unknown-unknown/release/ken_wasm.wasm");
+                assert!(out.is_file(), "expected compiled wasm at {}", out.display());
+                Some(out)
+            })
+            .as_ref()
+    }
+
+    fn require_browser_harness() -> Option<(PathBuf, PathBuf)> {
+        let wasm = ensure_compiled_wasm()?;
+        let chrome = find_chrome_binary();
+        if chrome.is_none() {
+            assert!(
+                !require_browser_runtime(),
+                "KEN_REQUIRE_BROWSER_RUNTIME=1 set but no Chrome/Chromium binary found"
+            );
+            return None;
+        }
+        Some((wasm.clone(), chrome.expect("checked").clone()))
+    }
+
+    fn run_headless_node_wasm(wasm_path: &Path, req_bytes: &[u8]) -> Vec<u8> {
+        let script = repo_root().join("tools/wasm/headless-runner.mjs");
+        let mut child = Command::new("node")
+            .arg(&script)
+            .arg(wasm_path)
+            .arg("exec")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn headless-runner.mjs");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(req_bytes)
+            .expect("write request bytes");
+        let out = child.wait_with_output().expect("wait headless-runner.mjs");
+        assert!(
+            out.status.success(),
+            "headless-runner.mjs failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn run_browser_interaction(
+        mode: &str,
+        html_path: &Path,
+        chrome_bin: &Path,
+    ) -> BrowserInteractionReport {
+        let script = repo_root().join("tools/wasm/offline-reader-interaction.mjs");
+        let output = Command::new("node")
+            .arg(&script)
+            .arg(mode)
+            .arg(html_path)
+            .env("KEN_CHROME_BIN", chrome_bin)
+            .output()
+            .expect("spawn offline-reader-interaction.mjs");
+        assert!(
+            output.status.success(),
+            "offline-reader-interaction.mjs {mode} failed (exit {:?}):\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "failed to decode BrowserInteractionReport for {mode}: {e}\nstdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        })
+    }
+
+    fn build_grouped_sum_ir(relation: &str) -> QueryIr {
+        let grouped = QueryNode::Group {
+            input: Box::new(QueryNode::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: relation.to_owned(),
+                    schema_digest: None,
+                },
+            }),
+            keys: vec![GroupKey {
+                alias: "group".to_owned(),
+                expr: Expr::Field {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![Measure {
+                alias: "total".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+        let projected = QueryNode::Project {
+            input: Box::new(grouped),
+            fields: vec![
+                ProjectedField {
+                    alias: "group".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedField {
+                    alias: "total".to_owned(),
+                    expr: Expr::AggregateRef {
+                        alias: "total".to_owned(),
+                        agg: AggregateOp::Sum,
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        };
+        QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Sort {
+                input: Box::new(projected),
+                keys: vec![SortKey {
+                    expr: Expr::Field {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    direction: SortDirection::Asc,
+                    nulls: NullsOrder::Last,
+                }],
+            },
+        }
+    }
+
+    struct BuiltPr01Carrier {
+        artifact_digest: String,
+        carrier_bytes: Vec<u8>,
+        carrier_b64: String,
+        bundle: ken_bundle::PortableBundleV2,
+    }
+
+    fn build_pr01_catalog(relation: &str) -> (Vec<u8>, Vec<u8>, String, BranchRelationSchema) {
+        let base_catalog_val = json!({
+            "format": "wesley-data-catalog/v2",
+            "semanticProfile": "ken.semantic/v1",
+            "numericProfiles": [EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID],
+            "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+            "relations": [
+                {
+                    "name": relation,
+                    "layer": "silver",
+                    "grain": ["group"],
+                    "fields": [
+                        {
+                            "id": "group",
+                            "physicalType": "String",
+                            "semanticType": {
+                                "quantityKind": "GroupId",
+                                "unit": "dimension",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "NON_ADDITIVE",
+                                "additiveAcross": [],
+                                "zeroDenominator": null
+                            }
+                        },
+                        {
+                            "id": "value",
+                            "physicalType": "Int64",
+                            "semanticType": {
+                                "quantityKind": "MetricValue",
+                                "unit": "count",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "SUM",
+                                "additiveAcross": ["group"],
+                                "zeroDenominator": null
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog_val)
+            .expect("base catalog digest");
+        let evidence_catalog_val = json!({
+            "format": "ken.evidence-catalog/v1",
+            "baseCatalogDigest": base_digest,
+            "relations": {
+                relation: {
+                    "privacyUnit": null,
+                    "fields": {
+                        "group": { "nullable": false, "domain": null, "roles": ["public"] },
+                        "value": { "nullable": false, "domain": null, "roles": ["public"] }
+                    }
+                }
+            },
+            "relationships": {}
+        });
+        let branch_schema = BranchRelationSchema {
+            relation: relation.to_owned(),
+            fact_id_field: None,
+            fields: vec![
+                TypedFieldRef {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: Some("dimension".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                    unit: Some("count".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+            ],
+        };
+        (
+            serde_json::to_vec(&base_catalog_val).expect("base catalog json"),
+            serde_json::to_vec(&evidence_catalog_val).expect("evidence catalog json"),
+            base_digest,
+            branch_schema,
+        )
+    }
+
+    fn mount_pr01_cut(
+        files: &[FixtureFile],
+    ) -> (
+        MemoryFilesystem,
+        Vec<CaptureInput>,
+        BTreeMap<String, Vec<u8>>,
+    ) {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+        let mut capture_inputs = Vec::new();
+        let mut cut_files = BTreeMap::new();
+        for file in files {
+            let content = format!("{}\n", file.lines.join("\n"));
+            let full_path = format!("/cut/{}", file.logical_name);
+            if let Some((parent, _)) = full_path.rsplit_once('/') {
+                fs.create_dir_all(parent, Access::Default)
+                    .expect("mkdir in memory");
+            }
+            fs.create_new(&full_path, content.as_bytes(), Access::Default)
+                .expect("write cut file in memory");
+            capture_inputs.push(CaptureInput {
+                logical_name: file.logical_name.clone(),
+                path: full_path,
+                source: file.source,
+            });
+            cut_files.insert(file.logical_name.clone(), content.into_bytes());
+        }
+        (fs, capture_inputs, cut_files)
+    }
+
+    fn build_winners_only_redacted_history(
+        relation: &str,
+        cut_id: &str,
+        restricted_canaries: &[String],
+    ) -> SourceHistoryInventory {
+        let canary_fact = restricted_canaries
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "restricted-fact-secret-777".to_owned());
+        let canary_run = restricted_canaries
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| "restricted-run-internal-99".to_owned());
+        SourceHistoryInventory {
+            relation: relation.to_owned(),
+            cut_digest: cut_id.to_owned(),
+            entries: vec![
+                SourceRoleEntry {
+                    fact_id: "r1".to_owned(),
+                    role: SourceHistoryRole::Winning,
+                    state: SourceRoleCoverageState::Complete,
+                    assertion_ids: vec![NativeAssertionRef {
+                        run: "run-a".to_owned(),
+                        seq: 2,
+                    }],
+                },
+                SourceRoleEntry {
+                    fact_id: "r1".to_owned(),
+                    role: SourceHistoryRole::Excluded,
+                    state: SourceRoleCoverageState::Missing,
+                    assertion_ids: Vec::new(),
+                },
+                SourceRoleEntry {
+                    fact_id: canary_fact,
+                    role: SourceHistoryRole::Considered,
+                    state: SourceRoleCoverageState::Redacted,
+                    assertion_ids: vec![NativeAssertionRef {
+                        run: canary_run,
+                        seq: 1,
+                    }],
+                },
+            ],
+        }
+    }
+
+    struct Pr01CoverageArgs<'a> {
+        namespace: &'a str,
+        relation: &'a str,
+        branch_schema: &'a BranchRelationSchema,
+        cut_manifest: &'a ken_history::CutManifest,
+        fs: &'a MemoryFilesystem,
+        cut_id: &'a str,
+        expected_result_digest: &'a str,
+        complete_history: bool,
+        restricted_canaries: &'a [String],
+    }
+
+    fn build_pr01_coverage_and_pinned(
+        args: &Pr01CoverageArgs<'_>,
+    ) -> (Vec<SegmentDescriptor>, BTreeMap<String, Vec<u8>>) {
+        let unrestricted_domain = PopulationDomain {
+            unrestricted: true,
+            equalities: Vec::new(),
+            key_sets: Vec::new(),
+            intervals: Vec::new(),
+            null_constraints: Vec::new(),
+            temporal_role: None,
+        };
+        let silver_domain = if args.complete_history {
+            unrestricted_domain.clone()
+        } else {
+            PopulationDomain {
+                unrestricted: false,
+                equalities: Vec::new(),
+                key_sets: vec![FieldKeySet {
+                    field_id: "group".to_owned(),
+                    values: vec![
+                        CanonicalValue::String("g1".to_owned()),
+                        CanonicalValue::String("g2".to_owned()),
+                    ],
+                }],
+                intervals: Vec::new(),
+                null_constraints: Vec::new(),
+                temporal_role: None,
+            }
+        };
+
+        let mut segments = vec![SegmentDescriptor {
+            segment_id: format!("seg-{}-silver", args.namespace),
+            layer: Layer::Silver,
+            relation: args.relation.to_owned(),
+            grain: vec!["group".to_owned()],
+            fields: args.branch_schema.fields.clone(),
+            domain: silver_domain,
+            temporal_axis: None,
+            completeness_kind: CompletenessKind::CompleteRange,
+            content_ref: ContentRef::Local {
+                content_digest: args.expected_result_digest.to_owned(),
+                byte_length: 64,
+            },
+        }];
+
+        let mut extra_pinned = BTreeMap::new();
+        if args.complete_history {
+            segments.push(SegmentDescriptor {
+                segment_id: format!("seg-{}-bronze", args.namespace),
+                layer: Layer::Bronze,
+                relation: args.relation.to_owned(),
+                grain: vec!["group".to_owned()],
+                fields: args.branch_schema.fields.clone(),
+                domain: unrestricted_domain,
+                temporal_axis: None,
+                completeness_kind: CompletenessKind::ResolutionHistory,
+                content_ref: ContentRef::Local {
+                    content_digest: args.cut_id.to_owned(),
+                    byte_length: 128,
+                },
+            });
+            let inventory = pin_authoritative_inventory_from_manifest(
+                "ken.pr01-authority/v1",
+                args.cut_manifest,
+            )
+            .expect("pin authoritative inventory");
+            let source_history = build_source_history_inventory_from_cut(
+                args.fs,
+                "/cut",
+                &inventory,
+                args.cut_manifest,
+                args.relation,
+            )
+            .expect("build source history inventory");
+            extra_pinned.insert(
+                CARRIER_CUT_INVENTORY_PATH.to_owned(),
+                serialize_authoritative_inventory_jcs(&inventory)
+                    .expect("serialize inventory")
+                    .into_bytes(),
+            );
+            extra_pinned.insert(
+                CARRIER_SOURCE_HISTORY_PATH.to_owned(),
+                serde_json::to_vec(&source_history).expect("serialize source history"),
+            );
+        } else {
+            let redacted = build_winners_only_redacted_history(
+                args.relation,
+                args.cut_id,
+                args.restricted_canaries,
+            );
+            extra_pinned.insert(
+                CARRIER_SOURCE_HISTORY_PATH.to_owned(),
+                serde_json::to_vec(&redacted).expect("serialize redacted history"),
+            );
+        }
+        (segments, extra_pinned)
+    }
+
+    fn execute_pr01_baseline(
+        resolved: &ken_history::ResolvedCut,
+        relation: &str,
+        ir: &QueryIr,
+        base_digest: &str,
+        branch_schema: &BranchRelationSchema,
+    ) -> (String, Vec<String>, String) {
+        let ir_digest = query_ir_digest_hex(ir).expect("ir digest");
+        let ctx = ExecContext::with_scopes([relation.to_owned()]);
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let silver_rows =
+            decode_silver_rows(&resolved.rows, branch_schema, &mut tracker, &ctx).expect("decode");
+        let plan = AdmittedPlan {
+            query_ir_digest: ir_digest,
+            cut_digest: resolved.cut_id.clone(),
+            catalog_digest: base_digest.to_owned(),
+            obligations: Vec::new(),
+        };
+        let provider = BranchCutProvider::for_baseline(&resolved.cut_id, relation, silver_rows);
+        let output_rows = execute_with_budget(&plan, ir, &provider, &ctx, ExactBudget::default())
+            .expect("execute baseline");
+        let expected_result_digest =
+            canonical_result_digest_hex(&output_rows).expect("result digest");
+        let expected_lineage_refs: Vec<String> = output_rows
+            .iter()
+            .flat_map(|r| r.evidence_refs.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let baseline_receipt = emit_derivation_receipt(
+            &plan,
+            ir,
+            &ctx,
+            &output_rows,
+            ExecutionMetadata {
+                invocation_id: "ken-wasm-deterministic".to_owned(),
+                physical_plan_id: "ken-wasm-in-memory".to_owned(),
+                elapsed_ms: 0,
+                cache_hit: false,
+            },
+        )
+        .expect("emit baseline receipt");
+        (
+            expected_result_digest,
+            expected_lineage_refs,
+            baseline_receipt.derivation_digest,
+        )
+    }
+
+    fn build_pr01_carrier(
+        namespace: &str,
+        relation: &str,
+        files: &[FixtureFile],
+        complete_history: bool,
+        restricted_canaries: &[String],
+    ) -> BuiltPr01Carrier {
+        let (fs, capture_inputs, cut_files) = mount_pr01_cut(files);
+        let cut_manifest = capture_manifest(&fs, namespace, &capture_inputs).expect("capture");
+        let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
+        let ir = build_grouped_sum_ir(relation);
+        let (base_json, evidence_json, base_digest, branch_schema) = build_pr01_catalog(relation);
+        let (expected_result_digest, expected_lineage_refs, derivation_digest) =
+            execute_pr01_baseline(&resolved, relation, &ir, &base_digest, &branch_schema);
+
+        let (segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+            namespace,
+            relation,
+            branch_schema: &branch_schema,
+            cut_manifest: &cut_manifest,
+            fs: &fs,
+            cut_id: &resolved.cut_id,
+            expected_result_digest: &expected_result_digest,
+            complete_history,
+            restricted_canaries,
+        });
+
+        let profile_digest =
+            profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
+        let inputs = BaselineCarrierInputs {
+            query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+            base_catalog_json: base_json,
+            evidence_catalog_json: evidence_json,
+            numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                profile: EXACT_PROFILE_ID.to_owned(),
+                digest: Some(profile_digest),
+            })
+            .expect("numeric profile json"),
+            execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            })
+            .expect("exec profile json"),
+            resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                resolver_version: RESOLVER_VERSION.to_owned(),
+            })
+            .expect("res profile json"),
+            coverage_manifest_json: serde_json::to_vec(&json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": segments,
+            }))
+            .expect("coverage manifest json"),
+            cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                .expect("cut manifest jcs")
+                .into_bytes(),
+            cut_files,
+            expected_result_json: serde_json::to_vec(&json!({
+                "resultDigest": expected_result_digest,
+                "derivationDigest": derivation_digest,
+            }))
+            .expect("expected result json"),
+            expected_lineage_json: serde_json::to_vec(&json!({
+                "lineageRefs": expected_lineage_refs,
+            }))
+            .expect("expected lineage json"),
+        };
+
+        let (artifact_digest, carrier_bytes, carrier_b64) =
+            build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                inputs,
+                extra_pinned,
+                &WasmLimits::default(),
+            )
+            .expect("build PR01 carrier");
+        let bundle = decode_carrier_v2(&carrier_bytes, BundleLimitsV2::default())
+            .expect("decode PR01 carrier");
+
+        BuiltPr01Carrier {
+            artifact_digest,
+            carrier_bytes,
+            carrier_b64,
+            bundle,
+        }
+    }
+
+    fn invoke_reader_op(
+        carrier_b64: &str,
+        action: ReaderActionRequest,
+    ) -> (Vec<u8>, EvaluateReaderOperationResult) {
+        let req = WasmRequest {
+            version: WASM_REQUEST_VERSION.to_owned(),
+            limits: None,
+            operation: WasmOperation::EvaluateReaderOperation(Box::new(
+                EvaluateReaderOperationRequest {
+                    carrier_base64: carrier_b64.to_owned(),
+                    request: action,
+                },
+            )),
+        };
+        let req_bytes = serde_json::to_vec(&req).expect("encode request");
+        let resp_bytes = execute_request_bytes(&req_bytes, &AtomicBool::new(false));
+        let parsed: WasmResponse = serde_json::from_slice(&resp_bytes).expect("parse WasmResponse");
+        let WasmResponse::Ok { version, result } = parsed else {
+            panic!("expected WasmResponse::Ok, got {parsed:?}");
+        };
+        assert_eq!(version, WASM_RESPONSE_VERSION);
+        let op_res: EvaluateReaderOperationResult =
+            serde_json::from_value(result).expect("decode EvaluateReaderOperationResult");
+        (resp_bytes, op_res)
+    }
+
+    fn extract_group_totals(rows: &[ken_wasm::WireRowOutput]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let group = row.fields["group"].as_str().expect("group string");
+            assert_eq!(
+                row.fields["total"]["$type"].as_str(),
+                Some("ken.int/v1"),
+                "exact total must stay tagged ken.int/v1"
+            );
+            let total = row.fields["total"]["value"]
+                .as_str()
+                .expect("exact integer decimal text");
+            out.insert(group.to_owned(), total.to_owned());
+        }
+        out
+    }
+
+    fn extract_browser_totals(rows: &[JsonValue]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let group = row["fields"]["group"].as_str().expect("group string");
+            assert_eq!(row["fields"]["total"]["$type"].as_str(), Some("ken.int/v1"));
+            let total = row["fields"]["total"]["value"]
+                .as_str()
+                .expect("exact integer text");
+            out.insert(group.to_owned(), total.to_owned());
+        }
+        out
+    }
+
+    fn assert_announced_matches_visible(step: &BrowserStepSnapshot) {
+        assert!(
+            !step.live_announcement.trim().is_empty(),
+            "step {:?} must publish a non-empty ARIA live announcement",
+            step.step
+        );
+        assert!(
+            step.live_announcement.contains(&step.badge_text)
+                || step
+                    .operation_label
+                    .as_deref()
+                    .is_some_and(|lbl| step.live_announcement.contains(lbl)),
+            "step {:?}: ARIA live announcement {:?} must agree with visible badge {:?} / op {:?}",
+            step.step,
+            step.live_announcement,
+            step.badge_text,
+            step.operation_label
+        );
+    }
+
+    mod golden {
+        use super::*;
+
+        fn assert_wasm_parity_for_filter_and_retract(
+            carrier_b64: &str,
+            fx: &CompleteHistoryFixture,
+            filter_bytes: &[u8],
+            retract_bytes: &[u8],
+        ) {
+            let Some(wasm_path) = ensure_compiled_wasm() else {
+                return;
+            };
+            let wasm_bytes = fs::read(wasm_path).expect("read compiled wasm");
+            verify_zero_host_imports(&wasm_bytes).expect("zero host imports");
+
+            let filter_req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::EvaluateReaderOperation(Box::new(
+                    EvaluateReaderOperationRequest {
+                        carrier_base64: carrier_b64.to_owned(),
+                        request: ReaderActionRequest::FilterResultRows {
+                            scenario_id: "filter-hide-g1".to_owned(),
+                            exclude_field_equals: BTreeMap::from([(
+                                "group".to_owned(),
+                                "g1".to_owned(),
+                            )]),
+                            retract_evidence_refs: Vec::new(),
+                        },
+                    },
+                )),
+            };
+            let wasm_filter =
+                run_headless_node_wasm(wasm_path, &serde_json::to_vec(&filter_req).expect("req"));
+            assert_eq!(wasm_filter, filter_bytes);
+
+            let retract_req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::EvaluateReaderOperation(Box::new(
+                    EvaluateReaderOperationRequest {
+                        carrier_base64: carrier_b64.to_owned(),
+                        request: ReaderActionRequest::RetractSourceAssertion {
+                            scenario_id: "retract-r1-correction".to_owned(),
+                            targets: vec![ReaderRetractionTarget {
+                                fact_id: fx.retract_correction_target.fact_id.clone(),
+                                run: fx.retract_correction_target.run.clone(),
+                                seq: fx.retract_correction_target.seq.clone(),
+                            }],
+                        },
+                    },
+                )),
+            };
+            let wasm_retract =
+                run_headless_node_wasm(wasm_path, &serde_json::to_vec(&retract_req).expect("req"));
+            assert_eq!(wasm_retract, retract_bytes);
+        }
+
+        fn assert_retract_both_and_questions(
+            carrier_b64: &str,
+            fx: &CompleteHistoryFixture,
+            base_fp: &str,
+            base_bytes: &[u8],
+        ) {
+            let (_, retracted_both) = invoke_reader_op(
+                carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "retract-both-r1".to_owned(),
+                    targets: vec![
+                        ReaderRetractionTarget {
+                            fact_id: fx.retract_predecessor_target.fact_id.clone(),
+                            run: fx.retract_predecessor_target.run.clone(),
+                            seq: fx.retract_predecessor_target.seq.clone(),
+                        },
+                        ReaderRetractionTarget {
+                            fact_id: fx.retract_correction_target.fact_id.clone(),
+                            run: fx.retract_correction_target.run.clone(),
+                            seq: fx.retract_correction_target.seq.clone(),
+                        },
+                    ],
+                },
+            );
+            assert_eq!(
+                extract_group_totals(&retracted_both.rows),
+                fx.expected_retracted_both_totals
+            );
+
+            let (_, asked) = invoke_reader_op(
+                carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_eq!(
+                asked.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(
+                extract_group_totals(&asked.rows),
+                fx.expected_supported_question_totals
+            );
+            assert_ne!(
+                asked.request_footprint_digest.as_deref(),
+                Some(base_fp),
+                "new SQL question must derive a fresh footprint digest"
+            );
+
+            for bad_sql in &fx.unsupported_question_sqls {
+                let (_, bad_res) = invoke_reader_op(
+                    carrier_b64,
+                    ReaderActionRequest::AskQuestion {
+                        sql: bad_sql.clone(),
+                    },
+                );
+                assert_ne!(
+                    bad_res.evidence_coverage_status,
+                    ReaderCoverageStatus::Established
+                );
+                assert_eq!(bad_res.rows, Vec::new());
+                assert!(bad_res.result_digest.is_none());
+            }
+
+            let (reset_bytes, reset) = invoke_reader_op(carrier_b64, ReaderActionRequest::Baseline);
+            assert_eq!(reset_bytes, base_bytes);
+            assert_eq!(
+                extract_group_totals(&reset.rows),
+                fx.expected_baseline_totals
+            );
+        }
+
+        #[test]
+        fn complete_history_separates_filter_from_source_retraction_and_reset_restores_15() {
+            let fx = load_fixture().complete_history_pr01;
+            let built = build_pr01_carrier(&fx.namespace, &fx.relation, &fx.files, true, &[]);
+
+            let (base_bytes, baseline) =
+                invoke_reader_op(&built.carrier_b64, ReaderActionRequest::Baseline);
+            assert_eq!(
+                baseline.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(baseline.replay_match, ReplayMatchStatus::Matched);
+            assert!(!baseline.is_counterfactual);
+            assert!(baseline.hypothetical_label.is_none());
+            assert_eq!(
+                extract_group_totals(&baseline.rows),
+                fx.expected_baseline_totals
+            );
+            let base_fp = baseline
+                .request_footprint_digest
+                .as_deref()
+                .expect("baseline request footprint digest");
+            assert_eq!(base_fp.len(), 64);
+
+            let mut exclude = BTreeMap::new();
+            exclude.insert("group".to_owned(), "g1".to_owned());
+            let (filter_bytes, filtered) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::FilterResultRows {
+                    scenario_id: "filter-hide-g1".to_owned(),
+                    exclude_field_equals: exclude,
+                    retract_evidence_refs: Vec::new(),
+                },
+            );
+            assert_eq!(filtered.operation_label, RESULT_FILTER_OPERATION_LABEL);
+            assert!(filtered.is_counterfactual);
+            assert!(filtered.hypothetical_label.is_some());
+            assert_eq!(
+                filtered.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(
+                extract_group_totals(&filtered.rows),
+                fx.expected_filtered_g1_totals
+            );
+            assert!(filtered.rehearsal_receipt.is_some());
+            let filter_fp = filtered
+                .request_footprint_digest
+                .as_deref()
+                .expect("filter request footprint digest");
+            assert_ne!(filter_fp, base_fp);
+
+            let (retract_bytes, retracted) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "retract-r1-correction".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: fx.retract_correction_target.fact_id.clone(),
+                        run: fx.retract_correction_target.run.clone(),
+                        seq: fx.retract_correction_target.seq.clone(),
+                    }],
+                },
+            );
+            assert_eq!(retracted.operation_label, RETRACT_SOURCE_ASSERTION_LABEL);
+            assert!(retracted.is_counterfactual);
+            assert!(retracted.hypothetical_label.is_some());
+            assert_eq!(
+                retracted.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(
+                extract_group_totals(&retracted.rows),
+                fx.expected_retracted_correction_totals
+            );
+            assert!(retracted.scenario_digest.is_some());
+            let g1_delta = retracted
+                .delta_summary
+                .iter()
+                .find(|d| d.group == "g1")
+                .expect("g1 delta entry");
+            assert_eq!(g1_delta.baseline.as_deref(), Some("15"));
+            assert_eq!(g1_delta.current.as_deref(), Some("10"));
+            assert_eq!(
+                g1_delta.delta.as_deref(),
+                Some(fx.expected_retracted_correction_delta_g1.as_str())
+            );
+            let retract_fp = retracted
+                .request_footprint_digest
+                .as_deref()
+                .expect("retract request footprint digest");
+            assert_ne!(retract_fp, base_fp);
+            assert_ne!(retract_fp, filter_fp);
+            assert_ne!(retracted.result_digest, filtered.result_digest);
+
+            assert_retract_both_and_questions(&built.carrier_b64, &fx, base_fp, &base_bytes);
+            assert_wasm_parity_for_filter_and_retract(
+                &built.carrier_b64,
+                &fx,
+                &filter_bytes,
+                &retract_bytes,
+            );
+        }
+
+        fn assert_golden_retract_and_reset_steps(
+            s_base: &BrowserStepSnapshot,
+            s_filter: &BrowserStepSnapshot,
+            s_retract: &BrowserStepSnapshot,
+            s_reset: &BrowserStepSnapshot,
+            fx: &CompleteHistoryFixture,
+        ) {
+            assert_eq!(
+                s_retract.operation_kind.as_deref(),
+                Some("retractSourceAssertion")
+            );
+            assert_eq!(
+                s_retract.operation_label.as_deref(),
+                Some(RETRACT_SOURCE_ASSERTION_LABEL)
+            );
+            assert!(s_retract.is_counterfactual);
+            assert!(s_retract.hypothetical_banner_visible);
+            assert!(s_retract.document_title.contains("HYPOTHETICAL"));
+            assert_eq!(
+                extract_browser_totals(&s_retract.rows),
+                fx.expected_retracted_correction_totals
+            );
+            assert!(s_retract.table_cells.contains(&"10".to_owned()));
+            assert!(
+                s_retract
+                    .delta_texts
+                    .iter()
+                    .any(|t| t.contains("-5") && t.contains("g1")),
+                "expected exact -5 delta for g1, got {:?}",
+                s_retract.delta_texts
+            );
+            assert_ne!(
+                s_retract.request_footprint_digest,
+                s_base.request_footprint_digest
+            );
+            assert_ne!(
+                s_retract.request_footprint_digest,
+                s_filter.request_footprint_digest
+            );
+            assert_announced_matches_visible(s_retract);
+
+            assert_eq!(s_reset.status, "verified");
+            assert!(s_reset.badge_is_green);
+            assert!(!s_reset.is_counterfactual);
+            assert!(!s_reset.hypothetical_banner_visible);
+            assert!(!s_reset.document_title.contains("HYPOTHETICAL"));
+            assert_eq!(
+                extract_browser_totals(&s_reset.rows),
+                fx.expected_baseline_totals
+            );
+            assert!(s_reset.table_cells.contains(&"15".to_owned()));
+            assert_announced_matches_visible(s_reset);
+        }
+
+        fn assert_golden_keyboard_steps(
+            report: &BrowserInteractionReport,
+            fx: &CompleteHistoryFixture,
+        ) {
+            let find_step = |name: &str| -> &BrowserStepSnapshot {
+                report
+                    .steps
+                    .iter()
+                    .find(|s| s.step == name)
+                    .unwrap_or_else(|| panic!("missing browser step {name:?}"))
+            };
+
+            let s_base = find_step("baseline");
+            assert_eq!(s_base.status, "verified");
+            assert!(s_base.badge_is_green);
+            assert!(!s_base.is_counterfactual);
+            assert!(!s_base.hypothetical_banner_visible);
+            assert_eq!(
+                s_base.evidence_coverage_status.as_deref(),
+                Some("established")
+            );
+            assert_ne!(s_base.evidence_coverage_summary, "");
+            assert_ne!(s_base.visible_detail, "");
+            assert!(
+                s_base
+                    .cov_baseline_text
+                    .contains("Published baseline query")
+            );
+            assert!(
+                s_base
+                    .cov_filter_text
+                    .contains(RESULT_FILTER_OPERATION_LABEL)
+            );
+            assert_eq!(
+                extract_browser_totals(&s_base.rows),
+                fx.expected_baseline_totals
+            );
+            assert_announced_matches_visible(s_base);
+
+            let s_filter = find_step("filter-g1");
+            assert_eq!(s_filter.operation_kind.as_deref(), Some("filterResultRows"));
+            assert_eq!(
+                s_filter.operation_label.as_deref(),
+                Some(RESULT_FILTER_OPERATION_LABEL)
+            );
+            assert!(s_filter.is_counterfactual);
+            assert!(s_filter.hypothetical_banner_visible);
+            assert!(
+                s_filter
+                    .hypothetical_banner_text
+                    .contains(RESULT_FILTER_OPERATION_LABEL)
+            );
+            assert!(s_filter.document_title.contains("HYPOTHETICAL"));
+            assert_eq!(
+                extract_browser_totals(&s_filter.rows),
+                fx.expected_filtered_g1_totals
+            );
+            assert!(!s_filter.table_cells.contains(&"g1".to_owned()));
+            assert_ne!(
+                s_filter.request_footprint_digest,
+                s_base.request_footprint_digest
+            );
+            assert_announced_matches_visible(s_filter);
+
+            assert_golden_retract_and_reset_steps(
+                s_base,
+                s_filter,
+                find_step("retract-correction"),
+                find_step("reset"),
+                fx,
+            );
+        }
+
+        #[test]
+        fn keyboard_only_offline_browser_filters_g1_retracts_correction_to_10_and_resets_to_15() {
+            let Some((wasm_path, chrome_bin)) = require_browser_harness() else {
+                return;
+            };
+            let fx = load_fixture().complete_history_pr01;
+            let wasm_bytes = fs::read(&wasm_path).expect("read compiled wasm");
+            verify_zero_host_imports(&wasm_bytes).expect("zero host imports");
+
+            let built = build_pr01_carrier(&fx.namespace, &fx.relation, &fx.files, true, &[]);
+            let dir = scratch_dir("golden-keyboard");
+            let html_path = dir.join("pr01-complete-history.html");
+            let doc = write_offline_html_reader_v2_to_path(
+                &built.bundle,
+                HtmlCarrierProfile::V1,
+                &OfflineReaderShellSpec {
+                    title: fx.title.clone(),
+                    shell_version: HTML_OFFLINE_READER_SHELL_VERSION.to_owned(),
+                    static_summary: fx.static_summary.clone(),
+                    auto_replay: true,
+                },
+                &wasm_bytes,
+                &html_path,
+                OfflineReaderLimits::default(),
+            )
+            .expect("write complete-history offline HTML");
+
+            let extracted = extract_carrier_bytes_from_html(
+                &doc.html_bytes,
+                HtmlCarrierProfile::V1,
+                HtmlCarrierLimits::default(),
+            )
+            .expect("T06 extraction");
+            assert_eq!(extracted.carrier_bytes, built.carrier_bytes);
+            assert_eq!(doc.artifact_digest, built.artifact_digest);
+
+            let report = run_browser_interaction("golden-keyboard", &html_path, &chrome_bin);
+            assert_eq!(report.mode, "golden-keyboard");
+            assert_eq!(report.external_network_requests, Vec::<JsonValue>::new());
+            assert_eq!(report.csp_violations, Vec::<JsonValue>::new());
+            assert_eq!(report.console_errors, Vec::<String>::new());
+            assert!(
+                !report.keyboard_transcript.is_empty(),
+                "keyboard transcript must record Tab/Enter navigation steps"
+            );
+            assert_golden_keyboard_steps(&report, &fx);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        fn assert_no_canary_in_text(text: &str, canaries: &[String], context: &str) {
+            for canary in canaries {
+                assert!(
+                    !text.contains(canary),
+                    "{context} must NEVER expose restricted ID {canary:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn winners_only_keeps_resolved_total_refuses_source_retraction_without_leaking_restricted_ids_and_rejects_unsupported_questions()
+         {
+            let fx = load_fixture().winners_only_pr01;
+            let built = build_pr01_carrier(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                false,
+                &fx.restricted_canary_ids,
+            );
+
+            let (base_bytes, baseline) =
+                invoke_reader_op(&built.carrier_b64, ReaderActionRequest::Baseline);
+            let base_json = std::str::from_utf8(&base_bytes).expect("utf8");
+            assert_eq!(
+                baseline.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(baseline.replay_match, ReplayMatchStatus::Matched);
+            assert_eq!(
+                extract_group_totals(&baseline.rows),
+                fx.expected_baseline_totals
+            );
+            assert!(
+                baseline
+                    .evidence_coverage_summary
+                    .to_ascii_lowercase()
+                    .contains("resolved")
+            );
+            let retract_cap = baseline
+                .available_operations
+                .iter()
+                .find(|c| c.operation_kind == "retractSourceAssertion")
+                .expect("retractSourceAssertion capability entry");
+            assert_eq!(retract_cap.status, ReaderCoverageStatus::RequiresEvidence);
+            assert_no_canary_in_text(base_json, &fx.restricted_canary_ids, "baseline response");
+
+            let (retract_bytes, retracted) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "retract-on-winners-only".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: fx.restricted_canary_ids[0].clone(),
+                        run: fx.restricted_canary_ids[1].clone(),
+                        seq: "1".to_owned(),
+                    }],
+                },
+            );
+            let retract_json = std::str::from_utf8(&retract_bytes).expect("utf8");
+            assert_eq!(retracted.operation_label, RETRACT_SOURCE_ASSERTION_LABEL);
+            assert_eq!(
+                retracted.evidence_coverage_status,
+                ReaderCoverageStatus::RequiresEvidence
+            );
+            assert_eq!(retracted.rows, Vec::new());
+            assert!(retracted.result_digest.is_none());
+            assert!(retracted.rehearsal_receipt.is_none());
+            let reason = retracted
+                .safe_reason
+                .as_deref()
+                .expect("safe reason for RequiresEvidence");
+            assert!(reason.to_ascii_lowercase().contains("history"));
+            assert_no_canary_in_text(
+                retract_json,
+                &fx.restricted_canary_ids,
+                "winners-only retraction refusal",
+            );
+
+            for sql in &fx.unsupported_question_sqls {
+                let (q_bytes, q_res) = invoke_reader_op(
+                    &built.carrier_b64,
+                    ReaderActionRequest::AskQuestion { sql: sql.clone() },
+                );
+                let q_json = std::str::from_utf8(&q_bytes).expect("utf8");
+                assert_ne!(
+                    q_res.evidence_coverage_status,
+                    ReaderCoverageStatus::Established
+                );
+                assert_eq!(q_res.rows, Vec::new());
+                assert!(q_res.result_digest.is_none());
+                assert!(q_res.safe_reason.is_some());
+                assert_no_canary_in_text(
+                    q_json,
+                    &fx.restricted_canary_ids,
+                    "unsupported question response",
+                );
+            }
+        }
+
+        fn assert_winners_only_browser_steps(
+            win_report: &BrowserInteractionReport,
+            win_fx: &WinnersOnlyFixture,
+        ) {
+            let find_win = |name: &str| -> &BrowserStepSnapshot {
+                win_report
+                    .steps
+                    .iter()
+                    .find(|s| s.step == name)
+                    .unwrap_or_else(|| panic!("missing winners step {name:?}"))
+            };
+
+            let w_base = find_win("baseline");
+            assert_eq!(w_base.status, "verified");
+            assert!(w_base.badge_is_green);
+            assert_eq!(
+                extract_browser_totals(&w_base.rows),
+                win_fx.expected_baseline_totals
+            );
+            assert!(
+                w_base
+                    .cov_retract_text
+                    .to_ascii_lowercase()
+                    .contains("history required")
+            );
+            assert_announced_matches_visible(w_base);
+
+            let w_filter = find_win("filter-g1");
+            assert_eq!(
+                w_filter.operation_label.as_deref(),
+                Some(RESULT_FILTER_OPERATION_LABEL)
+            );
+            assert!(w_filter.is_counterfactual);
+            assert_eq!(
+                extract_browser_totals(&w_filter.rows),
+                win_fx.expected_filtered_g1_totals
+            );
+            assert_announced_matches_visible(w_filter);
+
+            let w_retract = find_win("retract-unavailable");
+            assert_eq!(w_retract.status, "requires-evidence");
+            assert!(!w_retract.badge_is_green);
+            assert_eq!(w_retract.rows, Vec::<JsonValue>::new());
+            assert_eq!(w_retract.table_cells, Vec::<String>::new());
+            assert!(
+                w_retract
+                    .live_announcement
+                    .to_ascii_lowercase()
+                    .contains("history required")
+            );
+            assert_announced_matches_visible(w_retract);
+            assert_no_canary_in_text(
+                &w_retract.page_text,
+                &win_fx.restricted_canary_ids,
+                "restricted view DOM",
+            );
+            assert_no_canary_in_text(
+                &w_retract.live_announcement,
+                &win_fx.restricted_canary_ids,
+                "restricted view announcement",
+            );
+
+            let w_unsupported = find_win("unsupported-question");
+            assert!(
+                w_unsupported.status == "requires-evidence" || w_unsupported.status == "rejected"
+            );
+            assert!(!w_unsupported.badge_is_green);
+            assert_eq!(w_unsupported.rows, Vec::<JsonValue>::new());
+            assert_eq!(w_unsupported.table_cells, Vec::<String>::new());
+            assert_announced_matches_visible(w_unsupported);
+        }
+
+        #[test]
+        fn winners_only_keyboard_browser_and_rapid_switch_stress_prevent_stale_green_and_leaks() {
+            let Some((wasm_path, chrome_bin)) = require_browser_harness() else {
+                return;
+            };
+            let fx = load_fixture();
+            let wasm_bytes = fs::read(&wasm_path).expect("read compiled wasm");
+            verify_zero_host_imports(&wasm_bytes).expect("zero host imports");
+
+            let dir = scratch_dir("boundary-winners-stress");
+
+            let win_fx = &fx.winners_only_pr01;
+            let win_built = build_pr01_carrier(
+                &win_fx.namespace,
+                &win_fx.relation,
+                &win_fx.files,
+                false,
+                &win_fx.restricted_canary_ids,
+            );
+            let win_html = dir.join("pr01-winners-only.html");
+            let _ = write_offline_html_reader_v2_to_path(
+                &win_built.bundle,
+                HtmlCarrierProfile::V1,
+                &OfflineReaderShellSpec {
+                    title: win_fx.title.clone(),
+                    shell_version: HTML_OFFLINE_READER_SHELL_VERSION.to_owned(),
+                    static_summary: win_fx.static_summary.clone(),
+                    auto_replay: true,
+                },
+                &wasm_bytes,
+                &win_html,
+                OfflineReaderLimits::default(),
+            )
+            .expect("write winners-only HTML");
+
+            let win_report =
+                run_browser_interaction("winners-only-keyboard", &win_html, &chrome_bin);
+            assert_eq!(
+                win_report.external_network_requests,
+                Vec::<JsonValue>::new()
+            );
+            assert_eq!(win_report.csp_violations, Vec::<JsonValue>::new());
+            assert_eq!(win_report.console_errors, Vec::<String>::new());
+            assert_winners_only_browser_steps(&win_report, win_fx);
+
+            let comp_fx = &fx.complete_history_pr01;
+            let comp_built = build_pr01_carrier(
+                &comp_fx.namespace,
+                &comp_fx.relation,
+                &comp_fx.files,
+                true,
+                &[],
+            );
+            let comp_html = dir.join("pr01-stress.html");
+            let _ = write_offline_html_reader_v2_to_path(
+                &comp_built.bundle,
+                HtmlCarrierProfile::V1,
+                &OfflineReaderShellSpec {
+                    title: comp_fx.title.clone(),
+                    shell_version: HTML_OFFLINE_READER_SHELL_VERSION.to_owned(),
+                    static_summary: comp_fx.static_summary.clone(),
+                    auto_replay: true,
+                },
+                &wasm_bytes,
+                &comp_html,
+                OfflineReaderLimits::default(),
+            )
+            .expect("write stress HTML");
+
+            let stress_comp =
+                run_browser_interaction("rapid-switch-stress", &comp_html, &chrome_bin);
+            assert_eq!(
+                stress_comp.external_network_requests,
+                Vec::<JsonValue>::new()
+            );
+            assert_eq!(stress_comp.csp_violations, Vec::<JsonValue>::new());
+            assert_eq!(stress_comp.console_errors, Vec::<String>::new());
+            let final_comp = stress_comp
+                .final_step
+                .as_ref()
+                .expect("stress final_step snapshot");
+            assert!(
+                final_comp.status == "rejected" || final_comp.status == "requires-evidence",
+                "rapid switch ending on unsupported question must settle on refusal, got {:?}",
+                final_comp.status
+            );
+            assert!(!final_comp.badge_is_green);
+            assert_eq!(final_comp.rows, Vec::<JsonValue>::new());
+            assert_eq!(final_comp.table_cells, Vec::<String>::new());
+            assert_announced_matches_visible(final_comp);
+            assert!(
+                stress_comp.stale_responses_dropped.unwrap_or(0) > 0,
+                "stress test must witness at least one dropped stale worker response"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}

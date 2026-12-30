@@ -94,7 +94,10 @@ pub const CARRIER_CUT_FILES_PREFIX: &str = "inputs/cut/files/";
 /// Standard relative path for the optional in-memory segment rows snapshot inside `PinnedInput`.
 pub const CARRIER_SEGMENTS_PATH: &str = "inputs/evidence/segments.json";
 
-const IN_MEMORY_CUT_ROOT: &str = "/ken-wasm-cut";
+/// Standard relative path for the optional Bronze `SourceHistoryInventory` inside `PinnedInput`.
+pub const CARRIER_SOURCE_HISTORY_PATH: &str = "inputs/evidence/source_history.json";
+
+pub(crate) const IN_MEMORY_CUT_ROOT: &str = "/ken-wasm-cut";
 
 /// Wire DTO for the `NumericProfile` entry inside a `.ken` v2 carrier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,7 +432,7 @@ fn validate_carrier_profiles(
     })
 }
 
-fn load_verified_catalog_pair(
+pub(crate) fn load_verified_catalog_pair(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     numeric_profile: NumericProfile,
@@ -1359,7 +1362,7 @@ fn get_singleton_role_bytes<'a>(
         })
 }
 
-fn parse_singleton_role_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_singleton_role_json<T: serde::de::DeserializeOwned>(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     role: BundleRoleV2,
@@ -1385,7 +1388,7 @@ fn parse_singleton_role_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn parse_pinned_cut_manifest(
+pub(crate) fn parse_pinned_cut_manifest(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<CutManifest, WasmAdapterError> {
     let bytes = pinned
@@ -1408,7 +1411,7 @@ fn parse_pinned_cut_manifest(
     })
 }
 
-fn parse_pinned_inventory(
+pub(crate) fn parse_pinned_inventory(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<AuthoritativeInventory, WasmAdapterError> {
     let bytes = pinned
@@ -1495,7 +1498,7 @@ fn parse_pinned_segments(
     })
 }
 
-fn mount_in_memory_cut_fs(
+pub(crate) fn mount_in_memory_cut_fs(
     pinned: &BTreeMap<&str, &[u8]>,
     max_cut_files: usize,
 ) -> Result<MemoryFilesystem, WasmAdapterError> {
@@ -1753,15 +1756,19 @@ struct ExpectedLineageRefsDoc {
     lineage_refs: Option<Vec<String>>,
 }
 
-struct LoadedInvestigationInputs {
-    query_ir: QueryIr,
-    query_ir_digest: String,
-    base_catalog_digest: String,
-    branch_schema: BranchRelationSchema,
-    numeric_profile: NumericProfile,
-    numeric_profile_digest: String,
-    fs: MemoryFilesystem,
-    cut_manifest: CutManifest,
+pub(crate) struct LoadedInvestigationInputs {
+    pub(crate) query_ir: QueryIr,
+    pub(crate) query_ir_digest: String,
+    pub(crate) base_catalog_digest: String,
+    pub(crate) evidence_catalog_digest: String,
+    pub(crate) relation_catalog: BTreeMap<String, RelationMeta>,
+    pub(crate) branch_schema: BranchRelationSchema,
+    pub(crate) numeric_profile: NumericProfile,
+    pub(crate) numeric_profile_digest: String,
+    pub(crate) resolution_profile_digest: String,
+    pub(crate) resolver_version: String,
+    pub(crate) fs: MemoryFilesystem,
+    pub(crate) cut_manifest: CutManifest,
 }
 
 fn collect_scanned_relations(node: &QueryNode, out: &mut BTreeSet<String>) {
@@ -1797,7 +1804,7 @@ fn extract_single_scan_relation(node: &QueryNode) -> Result<String, WasmAdapterE
     })
 }
 
-fn load_investigation_evaluator_inputs(
+pub(crate) fn load_investigation_evaluator_inputs(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     limits: &WasmLimits,
@@ -1845,8 +1852,17 @@ fn load_investigation_evaluator_inputs(
         ));
     }
 
+    let resolver_version = parse_singleton_role_json::<CarrierResolutionProfileDoc>(
+        bundle,
+        files_by_path,
+        BundleRoleV2::ResolutionProfile,
+    )
+    .map_or_else(|_| "ken.resolver/v1".to_owned(), |d| d.resolver_version);
+    let resolution_profile_digest = canonical_resolution_profile_digest_hex(&resolver_version)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+
     let relation = extract_single_scan_relation(&query_ir.root)?;
-    let (base_catalog_digest, _evidence_catalog_digest, _relation_catalog, branch_schema) =
+    let (base_catalog_digest, evidence_catalog_digest, relation_catalog, branch_schema) =
         load_verified_catalog_pair(bundle, files_by_path, numeric_profile, &relation)?;
 
     let pinned_entries: BTreeMap<&str, &[u8]> = bundle
@@ -1867,15 +1883,19 @@ fn load_investigation_evaluator_inputs(
         query_ir,
         query_ir_digest,
         base_catalog_digest,
+        evidence_catalog_digest,
+        relation_catalog,
         branch_schema,
         numeric_profile,
         numeric_profile_digest,
+        resolution_profile_digest,
+        resolver_version,
         fs,
         cut_manifest,
     })
 }
 
-fn resolve_investigation_cut_cancellable(
+pub(crate) fn resolve_investigation_cut_cancellable(
     loaded: &LoadedInvestigationInputs,
     limits: &WasmLimits,
     cancel: &CancelSignal<'_>,
@@ -1920,14 +1940,14 @@ fn resolve_investigation_cut_cancellable(
     })
 }
 
-struct ExecutedInvestigation {
-    rows: Vec<ken_exec::Row>,
-    result_digest: String,
-    lineage_refs: Vec<String>,
-    receipt: DerivationReceipt,
+pub(crate) struct ExecutedInvestigation {
+    pub(crate) rows: Vec<ken_exec::Row>,
+    pub(crate) result_digest: String,
+    pub(crate) lineage_refs: Vec<String>,
+    pub(crate) receipt: DerivationReceipt,
 }
 
-fn execute_resolved_investigation(
+pub(crate) fn execute_resolved_investigation(
     loaded: &LoadedInvestigationInputs,
     resolved: &ken_history::ResolvedCut,
     relation: &str,
@@ -2110,7 +2130,7 @@ pub(crate) fn replay_investigation_from_carrier_with_signal(
     })
 }
 
-fn compare_withheld_expected_commitments(
+pub(crate) fn compare_withheld_expected_commitments(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     recomputed_receipt: &DerivationReceipt,
@@ -2214,6 +2234,25 @@ pub fn build_baseline_investigation_carrier_v2_base64(
     inputs: BaselineCarrierInputs,
     limits: &WasmLimits,
 ) -> Result<(String, Vec<u8>, String), WasmAdapterError> {
+    build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+        inputs,
+        BTreeMap::new(),
+        limits,
+    )
+}
+
+/// Packages checked local baseline inputs plus additional `PinnedInput` entries (such as
+/// [`CARRIER_CUT_INVENTORY_PATH`] or [`CARRIER_SOURCE_HISTORY_PATH`]) into a self-contained,
+/// offline-complete baseline `.ken` v2 binary carrier (`T10`, `PR01`).
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] if carrier construction or encoding violates `limits`.
+pub fn build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+    inputs: BaselineCarrierInputs,
+    extra_pinned_inputs: BTreeMap<String, Vec<u8>>,
+    limits: &WasmLimits,
+) -> Result<(String, Vec<u8>, String), WasmAdapterError> {
     let mut entries = vec![
         embedded_entry(
             BundleRoleV2::Query,
@@ -2270,6 +2309,13 @@ pub fn build_baseline_investigation_carrier_v2_base64(
         entries.push(BundleEntryInputV2::Embedded {
             role: BundleRoleV2::PinnedInput,
             path: format!("{CARRIER_CUT_FILES_PREFIX}{logical_name}"),
+            bytes,
+        });
+    }
+    for (path, bytes) in extra_pinned_inputs {
+        entries.push(BundleEntryInputV2::Embedded {
+            role: BundleRoleV2::PinnedInput,
+            path,
             bytes,
         });
     }

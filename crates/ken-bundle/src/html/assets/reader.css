@@ -173,17 +173,121 @@ body {
 }
 
 .ken-badge[data-ken-status="cancelled"],
-.ken-badge[data-ken-status="running"] {
+.ken-badge[data-ken-status="running"],
+.ken-badge[data-ken-status="requires-evidence"],
+.ken-badge[data-ken-status="hypothetical"],
+.ken-badge[data-ken-status="ad-hoc"] {
   background: var(--warning-bg);
   color: var(--warning);
   border-color: var(--warning-border);
 }
 
 .ken-badge[data-ken-status="unavailable"],
-.ken-badge[data-ken-status="mismatch"] {
+.ken-badge[data-ken-status="mismatch"],
+.ken-badge[data-ken-status="rejected"] {
   background: var(--destructive-bg);
   color: var(--destructive);
   border-color: var(--destructive-border);
+}
+
+.ken-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ken-hypothetical {
+  margin-top: 0.75rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-weight: 700;
+}
+
+.ken-op-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.ken-question-form {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+.ken-label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+
+.ken-question-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.ken-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9rem;
+}
+
+.ken-input:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.ken-cov-list,
+.ken-delta-list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 0.75rem;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.ken-cov-list li,
+.ken-delta-list li {
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--background);
+  font-size: 0.92rem;
+}
+
+.ken-cov-list li[data-ken-cov-status="established"] {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.ken-cov-list li[data-ken-cov-status="requiresEvidence"] {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.ken-cov-list li[data-ken-cov-status="rejected"] {
+  border-color: var(--destructive-border);
+  background: var(--destructive-bg);
+  color: var(--destructive);
 }
 
 .ken-grid {
