@@ -18,7 +18,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -41,8 +41,17 @@ const REQUIRED_WASM_EXPORTS = [
 ];
 
 function findChromeBinary() {
-  if (process.env.KEN_CHROME_BIN && existsSync(process.env.KEN_CHROME_BIN)) {
-    return process.env.KEN_CHROME_BIN;
+  const explicit =
+    typeof process.env.KEN_CHROME_BIN === "string"
+      ? process.env.KEN_CHROME_BIN.trim()
+      : "";
+  if (explicit.length > 0) {
+    if (existsSync(explicit) && statSync(explicit).isFile()) {
+      return explicit;
+    }
+    throw new Error(
+      `KEN_CHROME_BIN is set to a nonexistent or non-file path: ${explicit}`
+    );
   }
   const candidates = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -160,6 +169,13 @@ class CdpSession {
   }
 
   send(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
+    if (this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(
+        new Error(
+          `CDP ${method}: WebSocket is not open (readyState=${this.ws.readyState})`
+        )
+      );
+    }
     return new Promise((resolvePromise, rejectPromise) => {
       const id = this.nextId++;
       const timer = setTimeout(() => {
@@ -179,7 +195,17 @@ class CdpSession {
       if (sessionId) {
         payload.sessionId = sessionId;
       }
-      this.ws.send(JSON.stringify(payload));
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rejectPromise(
+          new Error(
+            `CDP ${method}: WebSocket send failed: ${err && err.message ? err.message : String(err)}`
+          )
+        );
+      }
     });
   }
 
@@ -246,9 +272,23 @@ async function openColdOfflineBrowser(chromeBin, htmlPath) {
     const httpBase = browserWsUrl
       .replace(/^ws:/, "http:")
       .replace(/\/devtools\/browser\/.*$/, "");
-    const versionResp = await fetch(`${httpBase}/json/version`);
+    const versionResp = await fetch(`${httpBase}/json/version`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!versionResp.ok) {
+      throw new Error(
+        `Chrome DevTools /json/version returned HTTP ${versionResp.status} ${versionResp.statusText}`
+      );
+    }
     const versionInfo = await versionResp.json();
-    const targetsResp = await fetch(`${httpBase}/json/list`);
+    const targetsResp = await fetch(`${httpBase}/json/list`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!targetsResp.ok) {
+      throw new Error(
+        `Chrome DevTools /json/list returned HTTP ${targetsResp.status} ${targetsResp.statusText}`
+      );
+    }
     const targets = await targetsResp.json();
     const pageTarget = targets.find((t) => t.type === "page");
     if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
@@ -257,8 +297,55 @@ async function openColdOfflineBrowser(chromeBin, htmlPath) {
 
     const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
     await new Promise((res, rej) => {
-      ws.onopen = res;
-      ws.onerror = (e) => rej(new Error(`WebSocket error: ${String(e)}`));
+      const wsOpenTimeoutMs = 15000;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          ws.onopen = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          rej(
+            new Error(
+              `timed out after ${wsOpenTimeoutMs}ms waiting for Chrome DevTools WebSocket to open`
+            )
+          );
+        }
+      }, wsOpenTimeoutMs);
+      ws.onopen = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          res();
+        }
+      };
+      ws.onerror = (e) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          rej(
+            new Error(
+              `Chrome DevTools WebSocket error during connect: ${e && e.message ? e.message : String(e)}`
+            )
+          );
+        }
+      };
+      ws.onclose = (ev) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          rej(
+            new Error(
+              `Chrome DevTools WebSocket closed before open (code=${ev && ev.code !== undefined ? ev.code : "unknown"})`
+            )
+          );
+        }
+      };
     });
     const cdp = new CdpSession(ws);
 
@@ -501,6 +588,7 @@ async function runColdVsWarm(htmlPath, warmRepeats, chromeBin) {
     workerTelemetry: cold0.workerTelemetry,
     externalNetworkRequests: cold0.externalNetworkRequests,
     cspViolations: cold0.cspViolations,
+    consoleErrors: [...cold0.consoleErrors],
   });
 
   // Cold run 1 in a second fresh Chrome profile, followed by `warmRepeats` warm replays
@@ -522,6 +610,7 @@ async function runColdVsWarm(htmlPath, warmRepeats, chromeBin) {
         (r) => !isAllowedOfflineUrl(r.url, session.fileUrl)
       ),
       cspViolations: [...cold1Snap.readerCspViolations, ...session.cdpCspLogs],
+      consoleErrors: [...session.consoleErrors],
     });
 
     for (let i = 0; i < warmRepeats; i += 1) {
@@ -544,6 +633,7 @@ async function runColdVsWarm(htmlPath, warmRepeats, chromeBin) {
           (r) => !isAllowedOfflineUrl(r.url, session.fileUrl)
         ),
         cspViolations: [...warmSnap.readerCspViolations, ...session.cdpCspLogs],
+        consoleErrors: [...session.consoleErrors],
       });
     }
 
@@ -561,6 +651,7 @@ async function runColdVsWarm(htmlPath, warmRepeats, chromeBin) {
       wasmBuildSha256: cold0.wasmBuildSha256,
       coldRuns,
       warmRuns,
+      consoleErrors: [...cold0.consoleErrors, ...session.consoleErrors],
     };
   } finally {
     session.cdp.close();
