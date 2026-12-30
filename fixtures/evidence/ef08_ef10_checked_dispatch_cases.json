@@ -1,0 +1,248 @@
+{
+  "format": "ken.test-fixture.f07-checked-dispatch/v1",
+  "probes": ["EF08", "EF10"],
+  "issue": "flyingrobots/ken#89",
+  "description": "Checked execution admission and dispatch boundary cases over gh_profile_repo_daily: golden two-day single-scan execution (330 views), post-admission mutation matrix (cut advancement, plan/parameter swap, contract/profile swap, scope drift, token expiry), static/coverage refusal zero-scan matrix, cancellation and budget exhaustion matrix, and EF10 audience grant & diagnostic redaction isolation.",
+  "catalog": "fixtures/gh-profile/catalog_v2.json",
+  "frozenCut": "fixtures/gh-profile/frozen_cut.json",
+  "golden": {
+    "id": "ef08_two_day_ken_established_single_scan",
+    "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+    "expectedViewsSum": 330,
+    "expectedScanCount": 1,
+    "expectedEvidenceRefs": ["ev-gh-003", "ev-gh-004"]
+  },
+  "admissionRefusalCases": [
+    {
+      "id": "ef08_admit_three_day_missing_coverage",
+      "scenario": "missing_day_three_coverage",
+      "expectedStatus": "requiresEvidence",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_open_disjointness_obligation",
+      "scenario": "open_disjointness_obligation",
+      "expectedStatus": "requiresEvidence",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_static_e042_non_additive_sum",
+      "scenario": "static_e042_rejection",
+      "expectedStatus": "rejected",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_unestablished_manifest_claim",
+      "scenario": "unestablished_manifest_claim",
+      "expectedStatus": "requiresEvidence",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_revoked_issuer",
+      "scenario": "revoked_issuer",
+      "expectedStatus": "rejected",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_stale_trust_snapshot",
+      "scenario": "stale_trust_snapshot",
+      "expectedStatus": "requiresEvidence",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_relation_scope_denied",
+      "scenario": "relation_scope_denied",
+      "expectedStatus": "rejected",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_observation_not_permitted",
+      "scenario": "observation_not_permitted",
+      "expectedStatus": "rejected",
+      "expectedScans": 0
+    },
+    {
+      "id": "ef08_admit_numeric_profile_digest_tampered",
+      "scenario": "numeric_profile_digest_tampered",
+      "expectedStatus": "rejected",
+      "expectedScans": 0
+    }
+  ],
+  "dispatchMutationCases": [
+    {
+      "id": "ef08_dispatch_cut_advanced",
+      "mutation": "advance_cut_digest",
+      "expectedErrorCode": "SUBJECT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_plan_range_widened",
+      "mutation": "widen_plan_to_three_days",
+      "expectedErrorCode": "PLAN_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_parameter_changed",
+      "mutation": "mutate_query_parameter",
+      "expectedErrorCode": "PLAN_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_provider_kind_swapped",
+      "mutation": "swap_provider_kind",
+      "expectedErrorCode": "SUBJECT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_namespace_swapped",
+      "mutation": "swap_namespace",
+      "expectedErrorCode": "SUBJECT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_resolver_version_swapped",
+      "mutation": "swap_resolver_version",
+      "expectedErrorCode": "SUBJECT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_base_catalog_swapped",
+      "mutation": "swap_base_catalog_digest",
+      "expectedErrorCode": "SUBJECT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_companion_catalog_swapped",
+      "mutation": "swap_companion_catalog_digest",
+      "expectedErrorCode": "SUBJECT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_trust_snapshot_rotated",
+      "mutation": "rotate_trust_snapshot_digest",
+      "expectedErrorCode": "CONTRACT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_admission_policy_rotated",
+      "mutation": "rotate_admission_policy_digest",
+      "expectedErrorCode": "CONTRACT_MISMATCH",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_token_expired",
+      "mutation": "advance_dispatch_time_past_horizon",
+      "expectedErrorCode": "STALE_ADMISSION_TOKEN",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_exec_scope_revoked",
+      "mutation": "revoke_exec_context_scope",
+      "expectedErrorCode": "ACCESS_DENIED",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_exec_scope_drifted",
+      "mutation": "widen_exec_context_scope",
+      "expectedErrorCode": "ACCESS_DENIED",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_audience_grant_revoked",
+      "mutation": "revoke_audience_grant",
+      "expectedErrorCode": "ACCESS_DENIED",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    },
+    {
+      "id": "ef08_dispatch_pre_cancelled",
+      "mutation": "cancel_before_dispatch",
+      "expectedErrorCode": "CANCELLED",
+      "expectedScans": 0,
+      "expectedReceipt": false
+    }
+  ],
+  "cancellationAndBudgetMatrix": [
+    {
+      "id": "ef08_cancel_pre_dispatch",
+      "mode": "cancel_before_dispatch",
+      "expectedErrorCode": "CANCELLED",
+      "expectedScans": 0,
+      "expectedCompleteResult": false
+    },
+    {
+      "id": "ef08_cancel_before_inner_scan",
+      "mode": "cancel_before_inner_scan",
+      "expectedErrorCode": "CANCELLED",
+      "expectedScans": 1,
+      "expectedCompleteResult": false
+    },
+    {
+      "id": "ef08_cancel_after_inner_scan_mid_pipeline",
+      "mode": "cancel_after_inner_scan",
+      "expectedErrorCode": "CANCELLED",
+      "expectedScans": 1,
+      "expectedCompleteResult": false
+    },
+    {
+      "id": "ef08_budget_exhausted_mid_group",
+      "mode": "tight_exact_budget",
+      "expectedErrorCode": "EXEC_ERROR",
+      "expectedScans": 1,
+      "expectedCompleteResult": false
+    }
+  ],
+  "audienceGrantCases": [
+    {
+      "id": "ef10_entitled_audience_receives_result",
+      "audience": "audience:internal-analytics",
+      "grant": "entitled",
+      "disclosurePolicy": "fullInternal",
+      "expectedAllowed": true,
+      "expectedScans": 1,
+      "expectedViewsSum": 330
+    },
+    {
+      "id": "ef10_unentitled_audience_denied_zero_scans_redacted",
+      "audience": "audience:external-partner",
+      "grant": "denied",
+      "disclosurePolicy": "redactedGeneric",
+      "expectedAllowed": false,
+      "expectedScans": 0,
+      "forbiddenLeakSubstrings": [
+        "gh_profile_repo_daily",
+        "flyingrobots/ken",
+        "1111111111111111",
+        "audience:external-partner"
+      ]
+    },
+    {
+      "id": "ef10_cross_audience_token_replay_denied_zero_scans_redacted",
+      "audience": "audience:external-partner",
+      "grant": "entitled",
+      "disclosurePolicy": "redactedGeneric",
+      "replayFromEntitledToken": true,
+      "expectedAllowed": false,
+      "expectedScans": 0,
+      "forbiddenLeakSubstrings": [
+        "gh_profile_repo_daily",
+        "flyingrobots/ken",
+        "audience:internal-analytics",
+        "1111111111111111"
+      ]
+    }
+  ]
+}

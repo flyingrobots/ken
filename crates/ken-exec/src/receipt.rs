@@ -129,6 +129,26 @@ pub fn emit_derivation_receipt(
     rows: &[Row],
     metadata: ExecutionMetadata,
 ) -> Result<DerivationReceipt, ExecError> {
+    emit_derivation_receipt_parts(
+        &plan.query_ir_digest,
+        &plan.cut_digest,
+        &plan.catalog_digest,
+        ir,
+        ctx,
+        rows,
+        metadata,
+    )
+}
+
+pub(crate) fn emit_derivation_receipt_parts(
+    query_ir_digest: &str,
+    cut_digest: &str,
+    catalog_digest: &str,
+    ir: &QueryIr,
+    ctx: &ExecContext,
+    rows: &[Row],
+    metadata: ExecutionMetadata,
+) -> Result<DerivationReceipt, ExecError> {
     let profile = parse_numeric_profile(&ir.numeric_profile)?;
     let numeric_profile_digest = profile_digest_hex(profile)?;
     let result_digest = canonical_result_digest_hex(rows)?;
@@ -141,9 +161,9 @@ pub fn emit_derivation_receipt(
     let lineage_refs: Vec<String> = lineage_set.into_iter().collect();
 
     let derivation_digest = compute_derivation_digest(
-        &plan.query_ir_digest,
-        &plan.cut_digest,
-        &plan.catalog_digest,
+        query_ir_digest,
+        cut_digest,
+        catalog_digest,
         profile.id(),
         &numeric_profile_digest,
         &ir.execution_profile,
@@ -156,9 +176,9 @@ pub fn emit_derivation_receipt(
         version: DERIVATION_RECEIPT_VERSION.to_owned(),
         derivation_digest,
         result_digest,
-        query_ir_digest: plan.query_ir_digest.clone(),
-        cut_digest: plan.cut_digest.clone(),
-        catalog_digest: plan.catalog_digest.clone(),
+        query_ir_digest: query_ir_digest.to_owned(),
+        cut_digest: cut_digest.to_owned(),
+        catalog_digest: catalog_digest.to_owned(),
         numeric_profile_id: profile.id().to_owned(),
         numeric_profile_digest,
         execution_profile: ir.execution_profile.clone(),
