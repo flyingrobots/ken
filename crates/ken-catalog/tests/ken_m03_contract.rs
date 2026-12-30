@@ -782,6 +782,149 @@ mod ken_m03_contract {
         }
 
         #[test]
+        fn malformed_temporal_directives_fail_closed() {
+            // Oracle: docs/adr/0000-g0-audit.md (`@temporal(role:)`) and `catalog::TemporalRole`.
+            let cases = shared_cases();
+            let case = &cases["compositeKeyCase"];
+            let base = load_catalog_v2_json(&case["baseCatalog"].to_string())
+                .expect("composite base catalog loads");
+            let opts = WesleyLoweringOptions::default();
+
+            // Both ratified TemporalRole values are accepted.
+            for valid_role in ["EVENT_TIME", "OBSERVATION_TIME"] {
+                let mut valid_ir = case["wesleyIr"].clone();
+                find_field_mut(find_type_mut(&mut valid_ir, "Order"), "day")["directives"]["temporal"] =
+                    json!({ "role": valid_role });
+                lower_wesley_ir_json(&valid_ir.to_string(), &base, &opts).unwrap_or_else(|err| {
+                    panic!("valid @temporal role {valid_role} failed: {err}")
+                });
+            }
+
+            let malformed_cases = [
+                json!({}),
+                json!({ "role": null }),
+                json!({ "role": 42 }),
+                json!({ "role": "" }),
+                json!({ "role": "   " }),
+                json!({ "role": "event_time" }),
+                json!({ "role": "INGEST_TIME" }),
+                json!({ "role": "EVENT_TIME", "extra": true }),
+                json!("EVENT_TIME"),
+            ];
+
+            for bad_directive in malformed_cases {
+                let mut bad_ir = case["wesleyIr"].clone();
+                find_field_mut(find_type_mut(&mut bad_ir, "Order"), "day")["directives"]["temporal"] =
+                    bad_directive.clone();
+                let err = lower_wesley_ir_json(&bad_ir.to_string(), &base, &opts)
+                    .expect_err("malformed @temporal directive must fail closed");
+                assert!(
+                    matches!(
+                        &err,
+                        WesleyLoweringError::MalformedDirective {
+                            coordinate,
+                            directive,
+                            ..
+                        } if coordinate == "Order.day" && directive == "temporal"
+                    ),
+                    "expected MalformedDirective for Order.day @temporal on {bad_directive}, got {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn malformed_measure_directives_fail_closed() {
+            // Oracle: docs/adr/0000-g0-audit.md (`@measure(kind:, unit:, additiveAcross:, law:)`),
+            // docs/adr/rfc-01-semantic-types.md, and `catalog::MeasureLaw`.
+            let cases = shared_cases();
+            let case = &cases["compositeKeyCase"];
+            let base = load_catalog_v2_json(&case["baseCatalog"].to_string())
+                .expect("composite base catalog loads");
+            let opts = WesleyLoweringOptions::default();
+
+            // Valid NON_ADDITIVE and RATIO directives with empty additiveAcross are accepted.
+            for valid_measure in [
+                json!({
+                    "kind": "UniqueVisitorCount",
+                    "unit": "count",
+                    "additiveAcross": [],
+                    "law": "NON_ADDITIVE"
+                }),
+                json!({
+                    "kind": "ConversionRate",
+                    "unit": "ratio",
+                    "additiveAcross": [],
+                    "law": "RATIO"
+                }),
+                json!({
+                    "kind": "OrderAmountCents",
+                    "unit": "cent",
+                    "additiveAcross": [],
+                    "law": "SUM"
+                }),
+            ] {
+                let mut valid_ir = case["wesleyIr"].clone();
+                find_field_mut(find_type_mut(&mut valid_ir, "Order"), "cents")["directives"]["measure"] =
+                    valid_measure.clone();
+                lower_wesley_ir_json(&valid_ir.to_string(), &base, &opts)
+                    .unwrap_or_else(|err| panic!("valid @measure {valid_measure} failed: {err}"));
+            }
+
+            let malformed_cases = [
+                // Missing required keys.
+                json!({}),
+                json!({ "unit": "cent", "additiveAcross": ["id"], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "additiveAcross": ["id"], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": ["id"] }),
+                // Unknown key.
+                json!({
+                    "kind": "OrderAmountCents",
+                    "unit": "cent",
+                    "additiveAcross": ["id"],
+                    "law": "SUM",
+                    "extra": true
+                }),
+                // Wrong value types and empty/control strings.
+                json!({ "kind": 123, "unit": "cent", "additiveAcross": ["id"], "law": "SUM" }),
+                json!({ "kind": "", "unit": "cent", "additiveAcross": ["id"], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": false, "additiveAcross": ["id"], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "  ", "additiveAcross": ["id"], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": "id", "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": [42], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": [""], "law": "SUM" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": ["id"], "law": 1 }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": ["id"], "law": "sum" }),
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": ["id"], "law": "AVERAGE" }),
+                // Duplicate additiveAcross dimensions and incompatible law/additiveAcross combinations.
+                json!({ "kind": "OrderAmountCents", "unit": "cent", "additiveAcross": ["id", "id"], "law": "SUM" }),
+                json!({ "kind": "UniqueVisitorCount", "unit": "count", "additiveAcross": ["id"], "law": "NON_ADDITIVE" }),
+                json!({ "kind": "ConversionRate", "unit": "ratio", "additiveAcross": ["id"], "law": "RATIO" }),
+                // Non-object argument.
+                json!("SUM"),
+            ];
+
+            for bad_directive in malformed_cases {
+                let mut bad_ir = case["wesleyIr"].clone();
+                find_field_mut(find_type_mut(&mut bad_ir, "Order"), "cents")["directives"]["measure"] =
+                    bad_directive.clone();
+                let err = lower_wesley_ir_json(&bad_ir.to_string(), &base, &opts)
+                    .expect_err("malformed @measure directive must fail closed");
+                assert!(
+                    matches!(
+                        &err,
+                        WesleyLoweringError::MalformedDirective {
+                            coordinate,
+                            directive,
+                            ..
+                        } if coordinate == "Order.cents" && directive == "measure"
+                    ),
+                    "expected MalformedDirective for Order.cents @measure on {bad_directive}, got {err:?}"
+                );
+            }
+        }
+
+        #[test]
         fn unresolved_coordinates_nullable_grains_and_duplicate_declarations_fail_closed() {
             // Oracle: RFC 11 §J01–J02 completeness, grain non-nullability, and uniqueness checks.
             let base = load_catalog_v2_json(CUSTOMER_ORDER_BASE_FIXTURE)
