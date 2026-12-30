@@ -135,9 +135,18 @@ pub(crate) fn remove_stale_lock_file(root: &Path) -> Result<bool, StoreError> {
     }
 }
 
-/// Creates a directory (and missing parents) with `0o700` restricted permissions on Unix,
-/// rejecting symbolic links and non-directory targets.
+/// Creates a directory (and any missing parent directories) with `0o700` restricted
+/// permissions on Unix, rejecting symbolic links and non-directory targets, and syncs
+/// the containing parent directory of every newly created directory while leaving
+/// already-existing ancestors untouched.
 pub(crate) fn create_restricted_dir(path: &Path) -> Result<(), StoreError> {
+    create_restricted_dir_with_sync(path, &mut sync_directory)
+}
+
+fn create_restricted_dir_with_sync<F>(path: &Path, sync_fn: &mut F) -> Result<(), StoreError>
+where
+    F: FnMut(&Path) -> Result<(), StoreError>,
+{
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -147,21 +156,10 @@ pub(crate) fn create_restricted_dir(path: &Path) -> Result<(), StoreError> {
                         .to_owned(),
                 });
             }
+            set_restricted_dir_permissions(path)?;
+            return verify_restricted_dir_mode(path);
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(path).map_err(|source| StoreError::Io {
-                operation: "create_restricted_dir",
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => {
             return Err(StoreError::Io {
                 operation: "stat_restricted_dir",
@@ -170,8 +168,94 @@ pub(crate) fn create_restricted_dir(path: &Path) -> Result<(), StoreError> {
             });
         }
     }
-    set_restricted_dir_permissions(path)?;
-    verify_restricted_dir_mode(path)
+
+    let missing = collect_missing_dir_chain(path)?;
+    for dir in &missing {
+        create_single_restricted_dir(dir)?;
+        set_restricted_dir_permissions(dir)?;
+        verify_restricted_dir_mode(dir)?;
+        let parent_to_sync = match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        sync_fn(parent_to_sync)?;
+    }
+    Ok(())
+}
+
+fn collect_missing_dir_chain(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let mut missing = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        // Reject symlinks on the target path itself, while following OS-level symlinks
+        // on already-existing ancestors (e.g. `/tmp` or `/var` on macOS) and leaving
+        // those pre-existing ancestors untouched.
+        let stat_res = if current == path {
+            fs::symlink_metadata(current)
+        } else {
+            fs::metadata(current)
+        };
+        match stat_res {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(StoreError::DisallowedFileType {
+                        path: current.to_path_buf(),
+                        detail: "restricted store directory ancestor must be a directory"
+                            .to_owned(),
+                    });
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                cursor = current.parent();
+            }
+            Err(source) => {
+                return Err(StoreError::Io {
+                    operation: "stat_restricted_dir_ancestor",
+                    path: current.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    missing.reverse();
+    Ok(missing)
+}
+
+fn create_single_restricted_dir(path: &Path) -> Result<(), StoreError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path).map_err(|source| StoreError::Io {
+                operation: "stat_restricted_dir",
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::DisallowedFileType {
+                    path: path.to_path_buf(),
+                    detail: "restricted store directory path must be a real directory, not a symlink or file"
+                        .to_owned(),
+                });
+            }
+            Ok(())
+        }
+        Err(source) => Err(StoreError::Io {
+            operation: "create_restricted_dir",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 #[cfg(unix)]
@@ -466,4 +550,101 @@ pub(crate) fn list_sorted_filenames(dir: &Path) -> Result<Vec<String>, StoreErro
     }
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Result<Self, std::io::Error> {
+            let seq = FS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("ken-fs-ops-{label}-{}-{seq}", std::process::id()));
+            if path.exists() {
+                fs::remove_dir_all(&path)?;
+            }
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn create_restricted_dir_syncs_parent_of_every_newly_created_directory_and_leaves_existing_ancestors_untouched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = ScratchDir::new("cr6-sync-parents")?;
+        let existing_parent = scratch.path().join("existing");
+        fs::create_dir(&existing_parent)?;
+
+        let a = existing_parent.join("a");
+        let b = a.join("b");
+        let root = b.join("root");
+
+        let mut synced = Vec::new();
+        create_restricted_dir_with_sync(&root, &mut |dir| {
+            synced.push(dir.to_path_buf());
+            sync_directory(dir)
+        })?;
+
+        assert_eq!(
+            synced,
+            vec![existing_parent, a, b],
+            "must sync the containing parent of every newly created directory in creation order"
+        );
+
+        // Calling again on an already-existing directory must not issue parent syncs.
+        let mut second_synced = Vec::new();
+        create_restricted_dir_with_sync(&root, &mut |dir| {
+            second_synced.push(dir.to_path_buf());
+            sync_directory(dir)
+        })?;
+        assert!(
+            second_synced.is_empty(),
+            "already-existing directory should not re-sync ancestors"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn create_restricted_dir_propagates_parent_sync_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = ScratchDir::new("cr6-sync-fail")?;
+        let target = scratch.path().join("new-root");
+        let res = create_restricted_dir_with_sync(&target, &mut |dir| {
+            Err(StoreError::Io {
+                operation: "sync_dir",
+                path: dir.to_path_buf(),
+                source: std::io::Error::other("injected parent sync failure"),
+            })
+        });
+        assert!(
+            matches!(
+                res,
+                Err(StoreError::Io {
+                    operation: "sync_dir",
+                    ref path,
+                    ..
+                }) if path == scratch.path()
+            ),
+            "expected propagated parent sync error on scratch root, got: {res:?}"
+        );
+        Ok(())
+    }
 }

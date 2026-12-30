@@ -893,6 +893,15 @@ impl CheckedCellContributions {
                 found: min_distinct_units,
             });
         }
+        let distinct_units = u64::try_from(contributions.len()).unwrap_or(u64::MAX);
+        if distinct_units < min_distinct_units {
+            return Err(UnitResolutionError::InvalidIdentifier {
+                field: "contributions",
+                detail: format!(
+                    "stored distinct unit count {distinct_units} was below min_distinct_units {min_distinct_units}"
+                ),
+            });
+        }
         let mut cell_total_minor_units: i128 = 0;
         for (unit, amount) in &contributions {
             if unit.domain() != validated_spec.domain()
@@ -1534,5 +1543,55 @@ mod tests {
                 Err(UnitResolutionError::InvalidUnitSpec { .. })
             ));
         }
+    }
+
+    #[test]
+    fn reconstruct_verified_rejects_stored_cell_below_min_distinct_units_with_matching_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unit_spec = ProtectionUnitSpec::new("domain.employee", vec!["employee_id".to_owned()])?;
+        let bounds = ExactContributionBounds::new(0, 50)?;
+        let unit = ProtectedUnitKey::new(
+            "domain.employee",
+            vec![UnitKeyValue::String("u01".to_owned())],
+        )?;
+        let contributions = BTreeMap::from([(unit, 10_i128)]);
+        let min_distinct_units = 5_u64;
+        let cut_digest = "a".repeat(64);
+        let matching_digest = compute_contribution_map_digest_from_fields(
+            "cell.undersized",
+            &cut_digest,
+            "bonus_minor_units",
+            "EVENT_TIME",
+            &unit_spec,
+            min_distinct_units,
+            bounds,
+            &contributions,
+            10_i128,
+        )?;
+
+        let res = CheckedCellContributions::reconstruct_verified(
+            "cell.undersized".to_owned(),
+            cut_digest,
+            "bonus_minor_units".to_owned(),
+            "EVENT_TIME".to_owned(),
+            &unit_spec,
+            min_distinct_units,
+            bounds,
+            contributions,
+            1,
+            0,
+            &matching_digest,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(UnitResolutionError::InvalidIdentifier {
+                    field: "contributions",
+                    ..
+                })
+            ),
+            "expected InvalidIdentifier on contributions when distinct_units < min_distinct_units, got: {res:?}"
+        );
+        Ok(())
     }
 }
