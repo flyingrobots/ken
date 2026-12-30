@@ -42,6 +42,7 @@ pub mod evidence;
 pub mod footprint;
 pub mod ir;
 pub mod ir_v2;
+pub mod join_coverage;
 pub mod join_typecheck;
 pub mod operations;
 pub mod sql;
@@ -94,6 +95,26 @@ pub use ir_v2::{
     decode_query_ir_v2_json, decode_query_ir_v2_json_with_limits, decode_versioned_query_ir_json,
     decode_versioned_query_ir_json_with_limits, query_ir_v2_digest_hex,
     query_ir_v2_digest_hex_with_limits, validate_ir_v2, validate_ir_v2_with_limits,
+};
+pub use join_coverage::{
+    CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
+    CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
+    DEFAULT_MAX_DISTINCT_KEYS, DEFAULT_MAX_JOIN_SCAN_ROWS, DEFAULT_MAX_WITNESS_BYTES,
+    JOIN_CHECKED_CONTEXT_DOMAIN, JOIN_DECISION_DOMAIN, JOIN_KEY_DEMAND_DOMAIN,
+    JOIN_MATCH_WITNESS_DOMAIN, JOIN_PREDICATE_BINDING_DOMAIN, JoinCoverageBudget,
+    JoinCoverageError, JoinCoverageGapReason, JoinCoverageRejectionReason, JoinDispatchError,
+    JoinEstablishedObligation, JoinEvidenceProducerAuth, JoinEvidenceProvider,
+    JoinKeyDomainBinding, JoinKeyMultiplicity, JoinKeyScalar, JoinKeyTuple, JoinMatchCoverageMode,
+    JoinMatchInventoryRecord, JoinMatchReconstructionProof, JoinMatchWitness,
+    JoinMatchWitnessProof, JoinProducerRequest, JoinProducerSigningMode, JoinProviderError,
+    JoinProviderScanEvent, JoinProviderScanMode, JoinProviderScanRequest, JoinSubjectBinding,
+    JoinWitnessVerifier, LeftInputEvidence, OfflineJoinWitnessVerifier, ProducedJoinEvidence,
+    ReconstructedLeftDemand, RightMatchEvidence, admit_join_checked,
+    canonical_join_match_witness_bytes, compute_demanded_keys_digest,
+    compute_local_predicates_digest, decode_join_match_witness_json, dispatch_checked_join,
+    eval_local_operand_filters, extract_key_tuple, join_match_witness_digest_hex,
+    produce_join_evidence, reconstruct_left_key_demand, revalidate_join_dispatch,
+    run_if_join_checked_admitted, validate_join_match_witness,
 };
 pub use join_typecheck::{
     AuthorizedJoin, JoinAuthorizationPolicy, JoinInputSubject, JoinObligationKind,
