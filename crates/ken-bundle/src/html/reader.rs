@@ -312,6 +312,29 @@ fn validate_wasm_bytes(wasm_bytes: &[u8], max_wasm_bytes: usize) -> Result<(), H
     Ok(())
 }
 
+/// Pinned asset digests for the compiled-in offline executable HTML reader (`T08`, `U07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OfflineReaderAssetDigests {
+    /// Default compiled-in shell version string (`ken.shell-offline-reader/v1`).
+    pub shell_version: &'static str,
+    /// Exact CSP SHA-256 pin (`sha256-...`) of the inlined `reader.css` stylesheet.
+    pub style_sha256_integrity: String,
+    /// Exact CSP SHA-256 pin (`sha256-...`) of the inlined `reader.js` bootstrap script.
+    pub script_sha256_integrity: String,
+    /// Lowercase hex SHA-256 digest of the inlined `worker.js` Web Worker source.
+    pub worker_sha256: String,
+}
+
+/// Computes the exact digests of the compiled-in offline reader assets (`U07`).
+pub(crate) fn offline_reader_asset_digests() -> OfflineReaderAssetDigests {
+    OfflineReaderAssetDigests {
+        shell_version: HTML_OFFLINE_READER_SHELL_VERSION,
+        style_sha256_integrity: format!("sha256-{}", sha256_base64(READER_CSS.as_bytes())),
+        script_sha256_integrity: format!("sha256-{}", sha256_base64(READER_JS.as_bytes())),
+        worker_sha256: sha256_hex(WORKER_JS.as_bytes()),
+    }
+}
+
 fn sha256_base64(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_base64_standard(&digest, 64).unwrap_or_default()

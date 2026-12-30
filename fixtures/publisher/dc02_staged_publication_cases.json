@@ -1,0 +1,41 @@
+{
+  "version": "ken.dc02-staged-publication-cases/v1",
+  "description": "Synthetic DC02 / U07 test vectors covering deterministic carrier rebuilds, per-surface synthetic protected markers, unused blobs, trailing content, changed readers, and nested-carrier depth/size boundaries.",
+  "syntheticMarkers": {
+    "fallback": "SYNTH_MARKER_FALLBACK_9F2A",
+    "tooltip": "SYNTH_MARKER_TOOLTIP_8E1B",
+    "path": "SYNTH_MARKER_PATH_7D3C",
+    "queryLiteral": "SYNTH_MARKER_QUERY_LITERAL_6C4D",
+    "branchNote": "SYNTH_MARKER_BRANCH_NOTE_5B5E",
+    "nestedFile": "SYNTH_MARKER_NESTED_FILE_4A6F",
+    "credentialToken": "Bearer SYNTH_SECRET_TOKEN_3970",
+    "privateUrl": "https://internal.corp.example/private/payroll"
+  },
+  "shells": {
+    "inertHtml": {
+      "title": "Public Quarterly Payroll Summary",
+      "shellVersion": "ken.shell-inert/v1",
+      "staticSummary": "Unverified static summary: approved quarterly department totals only."
+    },
+    "offlineReaderHtml": {
+      "title": "Public Quarterly Payroll Offline Reader",
+      "shellVersion": "ken.shell-offline-reader/v1",
+      "staticSummary": "Unverified static summary: run offline WASM verification to confirm approved department totals.",
+      "autoReplay": true
+    }
+  },
+  "policyTemplates": {
+    "kenBinaryOutputShape": "carrier.ken/v2",
+    "kenBinaryTemplate": "template.ken-carrier-v2/v1",
+    "inertHtmlOutputShape": "carrier.html-inert/v1",
+    "inertHtmlTemplate": "template.html-inert-v1/v1",
+    "offlineReaderOutputShape": "carrier.html-offline-reader/v1",
+    "offlineReaderTemplate": "template.html-offline-reader-v1/v1"
+  },
+  "stressLimits": {
+    "maxNestingDepth": 2,
+    "maxJsonDepth": 16,
+    "tightDecodedBytes": 4096,
+    "tightWorkSteps": 3
+  }
+}

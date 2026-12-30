@@ -71,6 +71,7 @@ mod linkage;
 pub mod policy;
 pub mod projection;
 pub mod residual_classes;
+pub mod staging;
 pub mod unit_resolution;
 
 pub use authority::{
@@ -123,6 +124,15 @@ pub use residual_classes::{
     KnownUnitDisclosure, ModeledCell, ModeledCellRole, RESIDUAL_PARTITION_DOMAIN,
     ResidualClassError, ResidualClassOutcome, ResidualClassReason, ResidualClassReport,
     ResidualClassRequest, ResidualClassSummary, evaluate_residual_classes,
+};
+pub use staging::{
+    ApprovedOfflineReaderAssets, RendererApproval, STAGED_BYTE_INVENTORY_DOMAIN,
+    STAGED_BYTE_INVENTORY_VERSION, STAGED_CANDIDATE_DOMAIN, STAGED_RENDERER_BINDING_DOMAIN,
+    StagedByteInventory, StagedByteRegion, StagedCarrierKind, StagedEntryKind,
+    StagedPublicationCandidate, StagingBlockReason, StagingError, StagingLimits, StagingOutcome,
+    StagingRequest, StagingTarget, SurfaceCategory, SurfaceViolationKind,
+    approved_offline_reader_assets, build_bundle_v2_from_staged_projection, stage_publication,
+    verify_and_stage_candidate_bytes,
 };
 pub use unit_resolution::{
     CONTRIBUTION_MAP_DOMAIN, CellResolutionRequest, CheckedCellContributions, ContributionRecord,

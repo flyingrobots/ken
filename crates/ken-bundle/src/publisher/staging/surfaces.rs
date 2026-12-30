@@ -1,0 +1,1159 @@
+//! Bounded, execution-free surface inspection for synthetic protected markers,
+//! `U06` private derivation leaks, access tokens/credentials, and private URLs
+//! across every primary and alternate publication surface (`RFC 12` §3, `DC02`, `U07`).
+
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::collections::BTreeSet;
+
+use serde_json::Value as JsonValue;
+
+use crate::html::decode_base64_bounded;
+use crate::v2::BundleRoleV2;
+
+use super::super::projection::StagedProjection;
+use super::inventory::{
+    StagedCarrierKind, StagingBlockReason, StagingLimits, SurfaceCategory, SurfaceViolationKind,
+};
+
+/// Base64 prefix of the 8-byte `.ken` carrier magic `b"KENBUND\0"` (`"S0VOQlVORA"`).
+const KEN_MAGIC_BASE64_PREFIX: &str = "S0VOQlVORA";
+
+/// Bounded execution budget and finding collector shared across reparsing and surface scans.
+pub(crate) struct StagingBudget {
+    work_steps: u64,
+    max_work_steps: u64,
+    total_decoded_bytes: usize,
+    max_total_decoded_bytes: usize,
+    pub(crate) deny_reasons: BTreeSet<StagingBlockReason>,
+    pub(crate) review_reasons: BTreeSet<StagingBlockReason>,
+}
+
+impl StagingBudget {
+    /// Creates a fresh bounded inspection budget from `limits` and the policy's byte/work caps.
+    pub(crate) fn new(
+        limits: &StagingLimits,
+        policy_max_bytes: usize,
+        policy_max_work: u64,
+    ) -> Self {
+        let max_total_decoded_bytes = limits.max_total_decoded_bytes.min(policy_max_bytes);
+        let max_work_steps = limits.max_work_steps.min(policy_max_work);
+        Self {
+            work_steps: 0,
+            max_work_steps,
+            total_decoded_bytes: 0,
+            max_total_decoded_bytes,
+            deny_reasons: BTreeSet::new(),
+            review_reasons: BTreeSet::new(),
+        }
+    }
+
+    /// Consumes one bounded analysis work step; returns `false` if exhausted.
+    pub(crate) fn tick(&mut self) -> bool {
+        let next = self.work_steps.saturating_add(1);
+        self.work_steps = next;
+        if next > self.max_work_steps {
+            self.review_reasons
+                .insert(StagingBlockReason::WorkBudgetExhausted {
+                    limit_kind: "work_steps",
+                    limit: self.max_work_steps,
+                    actual: next,
+                });
+            return false;
+        }
+        true
+    }
+
+    /// Reserves `additional_bytes` from the cumulative decoded-byte budget before allocation.
+    pub(crate) fn reserve_decoded_bytes(
+        &mut self,
+        additional_bytes: usize,
+        limit_kind: &'static str,
+    ) -> bool {
+        let Some(next) = self.total_decoded_bytes.checked_add(additional_bytes) else {
+            self.review_reasons
+                .insert(StagingBlockReason::DecodedSizeLimitExceeded {
+                    limit_kind,
+                    limit: self.max_total_decoded_bytes,
+                    actual: usize::MAX,
+                });
+            return false;
+        };
+        if next > self.max_total_decoded_bytes {
+            self.review_reasons
+                .insert(StagingBlockReason::DecodedSizeLimitExceeded {
+                    limit_kind,
+                    limit: self.max_total_decoded_bytes,
+                    actual: next,
+                });
+            return false;
+        }
+        self.total_decoded_bytes = next;
+        true
+    }
+
+    /// Returns total work steps consumed so far.
+    #[must_use]
+    pub(crate) const fn work_steps(&self) -> u64 {
+        self.work_steps
+    }
+
+    /// Returns remaining cumulative decoded byte allowance.
+    #[must_use]
+    pub(crate) const fn remaining_decoded_bytes(&self) -> usize {
+        self.max_total_decoded_bytes
+            .saturating_sub(self.total_decoded_bytes)
+    }
+
+    /// Records a `Deny`-class staging failure reason.
+    pub(crate) fn push_deny(&mut self, reason: StagingBlockReason) {
+        self.deny_reasons.insert(reason);
+    }
+
+    /// Records a `Review`-class staging failure reason.
+    pub(crate) fn push_review(&mut self, reason: StagingBlockReason) {
+        self.review_reasons.insert(reason);
+    }
+}
+
+/// Protected marker and private-derivation leak matcher harvested from the staging request.
+pub(crate) struct MarkerMatcher {
+    explicit_markers: Vec<String>,
+    private_leaks: Vec<String>,
+}
+
+impl MarkerMatcher {
+    /// Builds a matcher combining caller-supplied `protected_markers` with every private
+    /// digest, lineage reference, scenario ID, and branch note from `staged_projection`.
+    pub(crate) fn build(
+        protected_markers: &BTreeSet<String>,
+        staged_projection: Option<&StagedProjection>,
+    ) -> Self {
+        let explicit_markers: Vec<String> = protected_markers
+            .iter()
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .collect();
+        let mut private_set = BTreeSet::new();
+        if let Some(proj) = staged_projection {
+            let map = proj.private_mapping();
+            let orig = map.original_checked_receipt();
+            for s in [
+                map.original_cut_digest(),
+                map.original_derivation_digest(),
+                orig.checked_receipt_digest.as_str(),
+                orig.decision_digest.as_str(),
+                orig.context_binding_digest.as_str(),
+                orig.derivation_receipt.catalog_digest.as_str(),
+            ] {
+                if !s.is_empty() {
+                    private_set.insert(s.to_owned());
+                }
+            }
+            for r in map.original_lineage_refs() {
+                if !r.is_empty() {
+                    private_set.insert(r.clone());
+                }
+            }
+            for cell in map.cell_mappings() {
+                for r in cell.private_evidence_refs() {
+                    if !r.is_empty() {
+                        private_set.insert(r.clone());
+                    }
+                }
+            }
+            if let Some(branch) = map.branch_mapping() {
+                for s in [
+                    branch.private_parent_cut_digest(),
+                    branch.private_parent_derivation_digest(),
+                    branch.private_scenario_id(),
+                ] {
+                    if !s.is_empty() {
+                        private_set.insert(s.to_owned());
+                    }
+                }
+                for opt in [
+                    branch.private_overlay_digest(),
+                    branch.private_rehearsal_digest(),
+                    branch.private_branch_note(),
+                ] {
+                    if let Some(s) = opt
+                        && !s.is_empty()
+                    {
+                        private_set.insert(s.to_owned());
+                    }
+                }
+            }
+        }
+        Self {
+            explicit_markers,
+            private_leaks: private_set.into_iter().collect(),
+        }
+    }
+}
+
+/// Inspects a single logical surface string for synthetic protected markers, `U06` private
+/// leaks, access tokens/credentials, and private/external URLs.
+pub(crate) fn inspect_text_surface(
+    text: &str,
+    surface: SurfaceCategory,
+    location: &str,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) {
+    if !budget.tick() || text.is_empty() {
+        return;
+    }
+    check_text_against_rules(text, surface, location, matcher, budget);
+    if matches!(
+        surface,
+        SurfaceCategory::Fallback
+            | SurfaceCategory::Tooltip
+            | SurfaceCategory::HtmlComment
+            | SurfaceCategory::HtmlAttribute
+            | SurfaceCategory::Metadata
+    ) && text.contains('&')
+    {
+        let decoded = decode_html_entities_bounded(text, text.len());
+        if decoded != text {
+            check_text_against_rules(&decoded, surface, location, matcher, budget);
+        }
+    }
+}
+
+fn check_text_against_rules(
+    text: &str,
+    surface: SurfaceCategory,
+    location: &str,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) {
+    for marker in &matcher.explicit_markers {
+        if text.contains(marker.as_str()) {
+            budget.push_deny(StagingBlockReason::ProtectedMarkerDetected {
+                surface,
+                location: location.to_owned(),
+                violation: SurfaceViolationKind::SyntheticProtectedMarker,
+            });
+        }
+    }
+    for leak in &matcher.private_leaks {
+        if text.contains(leak.as_str()) {
+            budget.push_deny(StagingBlockReason::ProtectedMarkerDetected {
+                surface,
+                location: location.to_owned(),
+                violation: SurfaceViolationKind::PrivateDerivationLeak,
+            });
+        }
+    }
+    if contains_credential_or_access_token(text) {
+        budget.push_deny(StagingBlockReason::ProtectedMarkerDetected {
+            surface,
+            location: location.to_owned(),
+            violation: SurfaceViolationKind::CredentialOrAccessToken,
+        });
+    }
+    if contains_private_or_external_url(text) {
+        budget.push_deny(StagingBlockReason::ProtectedMarkerDetected {
+            surface,
+            location: location.to_owned(),
+            violation: SurfaceViolationKind::PrivateOrExternalUrl,
+        });
+    }
+}
+
+/// Detects access tokens, API keys, private key headers, and credential assignments in every mode.
+pub(crate) fn contains_credential_or_access_token(text: &str) -> bool {
+    const CASE_SENSITIVE_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk_live_",
+        "sk_test_",
+        "xoxb-",
+        "xoxp-",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+    ];
+    const LOWER_PATTERNS: &[&str] = &[
+        "bearer ",
+        "authorization:",
+        "access_token=",
+        "api_key=",
+        "apikey=",
+        "client_secret=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+    ];
+    for prefix in CASE_SENSITIVE_PREFIXES {
+        if text.contains(prefix) {
+            return true;
+        }
+    }
+    if contains_aws_access_key_id(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    for pat in LOWER_PATTERNS {
+        if lower.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_aws_access_key_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while let Some(end) = i.checked_add(20) {
+        if end > bytes.len() {
+            break;
+        }
+        if bytes.get(i..i.saturating_add(4)) == Some(b"AKIA")
+            && bytes.get(i.saturating_add(4)..end).is_some_and(|rest| {
+                rest.iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        {
+            return true;
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Detects private or external URLs forbidden in every release mode (`RFC 12` §3).
+pub(crate) fn contains_private_or_external_url(text: &str) -> bool {
+    const URL_SCHEMES: &[&str] = &[
+        "http://",
+        "https://",
+        "ftp://",
+        "ftps://",
+        "file://",
+        "ws://",
+        "wss://",
+        "s3://",
+        "gs://",
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "redis://",
+        "mongodb://",
+        "ssh://",
+        "ldap://",
+        "mailto:",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for scheme in URL_SCHEMES {
+        if lower.contains(scheme) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes common named and numeric HTML character references into a bounded buffer
+/// so entity-obfuscated markers (e.g. `&#x53;YNTH_...`) cannot bypass surface checks.
+pub(crate) fn decode_html_entities_bounded(input: &str, max_out_bytes: usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len().min(max_out_bytes));
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < max_out_bytes {
+        if bytes.get(i) == Some(&b'&')
+            && let Some((decoded_char, consumed)) = parse_html_entity(bytes, i)
+        {
+            out.push(decoded_char);
+            i = i.saturating_add(consumed);
+            continue;
+        }
+        if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_html_entity(bytes: &[u8], start: usize) -> Option<(char, usize)> {
+    let tail = bytes.get(start..)?;
+    let max_scan = tail.len().min(16);
+    let semi_rel = tail.get(..max_scan)?.iter().position(|&b| b == b';')?;
+    let body = std::str::from_utf8(tail.get(1..semi_rel)?).ok()?;
+    let consumed = semi_rel.checked_add(1)?;
+    let ch = match body {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ if body.starts_with("#x") || body.starts_with("#X") => {
+            let code = u32::from_str_radix(body.get(2..)?, 16).ok()?;
+            char::from_u32(code)?
+        }
+        _ if body.starts_with('#') => {
+            let code = body.get(1..)?.parse::<u32>().ok()?;
+            char::from_u32(code)?
+        }
+        _ => return None,
+    };
+    Some((ch, consumed))
+}
+
+/// Measures JSON nesting depth in a single zero-allocation pass before parsing.
+pub(crate) fn measure_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<usize, usize> {
+    let mut depth: usize = 0;
+    let mut peak: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > peak {
+                    peak = depth;
+                }
+                if depth > max_depth {
+                    return Err(depth);
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(peak)
+}
+
+/// Inspects a JSON bundle entry payload with bounded depth and semantic surface tagging.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_json_entry_bytes(
+    bytes: &[u8],
+    role: BundleRoleV2,
+    entry_path: &str,
+    carrier_nesting_depth: usize,
+    allow_nested_carriers: bool,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+) {
+    if !budget.tick() {
+        return;
+    }
+    if let Err(actual_depth) = measure_json_nesting_depth(bytes, limits.max_json_depth) {
+        budget.push_review(StagingBlockReason::NestingDepthExceeded {
+            limit_kind: "json_depth",
+            limit: limits.max_json_depth,
+            actual: actual_depth,
+        });
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
+                SurfaceCategory::NestedFile
+            } else {
+                SurfaceCategory::BundlePayload
+            };
+            inspect_text_surface(text, surface, entry_path, matcher, budget);
+        }
+        return;
+    };
+    let base_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
+        SurfaceCategory::NestedFile
+    } else {
+        SurfaceCategory::BundlePayload
+    };
+    walk_json_value(
+        &val,
+        role,
+        entry_path,
+        base_surface,
+        carrier_nesting_depth,
+        allow_nested_carriers,
+        false,
+        0,
+        matcher,
+        limits,
+        budget,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_json_value(
+    value: &JsonValue,
+    role: BundleRoleV2,
+    location: &str,
+    surface: SurfaceCategory,
+    carrier_nesting_depth: usize,
+    allow_nested_carriers: bool,
+    in_query_literal: bool,
+    depth: usize,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+) {
+    if !budget.tick() {
+        return;
+    }
+    if depth > limits.max_json_depth {
+        budget.push_review(StagingBlockReason::NestingDepthExceeded {
+            limit_kind: "json_depth",
+            limit: limits.max_json_depth,
+            actual: depth,
+        });
+        return;
+    }
+    match value {
+        JsonValue::String(s) => {
+            let effective_surface =
+                if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
+                    SurfaceCategory::NestedFile
+                } else if in_query_literal {
+                    SurfaceCategory::QueryLiteral
+                } else {
+                    surface
+                };
+            inspect_text_surface(s, effective_surface, location, matcher, budget);
+            inspect_possible_base64_nested_carrier(
+                s,
+                location,
+                carrier_nesting_depth,
+                allow_nested_carriers,
+                matcher,
+                limits,
+                budget,
+            );
+        }
+        JsonValue::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                if !budget.tick() {
+                    return;
+                }
+                let child_loc = format!("{location}[{idx}]");
+                walk_json_value(
+                    item,
+                    role,
+                    &child_loc,
+                    surface,
+                    carrier_nesting_depth,
+                    allow_nested_carriers,
+                    in_query_literal,
+                    depth.saturating_add(1),
+                    matcher,
+                    limits,
+                    budget,
+                );
+            }
+        }
+        JsonValue::Object(map) => {
+            let is_literal_node = role == BundleRoleV2::Query
+                && (map
+                    .get("op")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|k| k.eq_ignore_ascii_case("literal"))
+                    || map
+                        .get("kind")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case("literal"))
+                    || map.contains_key("Literal"));
+            for (key, child) in map {
+                if !budget.tick() {
+                    return;
+                }
+                let child_loc = format!("{location}.{key}");
+                let child_surface =
+                    classify_json_key_surface(key, role, surface, carrier_nesting_depth);
+                inspect_text_surface(key, child_surface, &child_loc, matcher, budget);
+                let child_in_literal = in_query_literal
+                    || is_literal_node
+                    || (role == BundleRoleV2::Query
+                        && (key == "literal" || key == "Literal" || key == "parameters"));
+                walk_json_value(
+                    child,
+                    role,
+                    &child_loc,
+                    child_surface,
+                    carrier_nesting_depth,
+                    allow_nested_carriers,
+                    child_in_literal,
+                    depth.saturating_add(1),
+                    matcher,
+                    limits,
+                    budget,
+                );
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+    }
+}
+
+fn classify_json_key_surface(
+    key: &str,
+    role: BundleRoleV2,
+    inherited: SurfaceCategory,
+    carrier_nesting_depth: usize,
+) -> SurfaceCategory {
+    if carrier_nesting_depth > 0 {
+        return SurfaceCategory::NestedFile;
+    }
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tooltip"
+            | "tooltips"
+            | "hover"
+            | "hovercard"
+            | "hover_card"
+            | "hovertext"
+            | "hover_text"
+            | "titleattr"
+    ) {
+        return SurfaceCategory::Tooltip;
+    }
+    if matches!(
+        lower.as_str(),
+        "branchnote" | "branch_note" | "scenarionote" | "scenario_note" | "rationale"
+    ) || (matches!(
+        role,
+        BundleRoleV2::BranchReceipt
+            | BundleRoleV2::AssertionOverlay
+            | BundleRoleV2::BaselineReceipt
+            | BundleRoleV2::ExpectedExplanation
+    ) && matches!(lower.as_str(), "note" | "notes" | "comment" | "comments"))
+    {
+        return SurfaceCategory::BranchNote;
+    }
+    if matches!(
+        lower.as_str(),
+        "path"
+            | "sourcepath"
+            | "source_path"
+            | "filepath"
+            | "file_path"
+            | "locator"
+            | "uri"
+            | "url"
+            | "href"
+            | "src"
+    ) {
+        return SurfaceCategory::Path;
+    }
+    if matches!(
+        lower.as_str(),
+        "author" | "scenarioid" | "scenario_id" | "errordetail" | "error_detail"
+    ) {
+        return SurfaceCategory::Metadata;
+    }
+    inherited
+}
+
+fn inspect_possible_base64_nested_carrier(
+    text: &str,
+    location: &str,
+    carrier_nesting_depth: usize,
+    allow_nested_carriers: bool,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+) {
+    let trimmed = text.trim();
+    if !trimmed.starts_with(KEN_MAGIC_BASE64_PREFIX) {
+        return;
+    }
+    if !allow_nested_carriers {
+        budget.push_deny(StagingBlockReason::DisallowedNestedCarrier {
+            path: location.to_owned(),
+        });
+    }
+    let next_depth = carrier_nesting_depth.saturating_add(1);
+    if next_depth > limits.max_nesting_depth {
+        budget.push_review(StagingBlockReason::NestingDepthExceeded {
+            limit_kind: "carrier_nesting_depth",
+            limit: limits.max_nesting_depth,
+            actual: next_depth,
+        });
+        return;
+    }
+    let est_decoded = trimmed.len().div_ceil(4).saturating_mul(3);
+    if !budget.reserve_decoded_bytes(est_decoded, "total_decoded_bytes") {
+        return;
+    }
+    if let Ok(decoded) = decode_base64_bounded(
+        trimmed.as_bytes(),
+        limits.html.max_encoded_payload_bytes,
+        est_decoded,
+    ) {
+        let lossy = String::from_utf8_lossy(&decoded);
+        inspect_text_surface(
+            &lossy,
+            SurfaceCategory::NestedFile,
+            location,
+            matcher,
+            budget,
+        );
+    }
+}
+
+struct HtmlSurfaceScanState {
+    carrier_kind: StagedCarrierKind,
+    is_nested_html: bool,
+    script_count: usize,
+    style_count: usize,
+    in_fallback_element: bool,
+    in_noscript: bool,
+}
+
+/// Scans an HTML document without execution to detect hidden comments, unused blobs,
+/// unexpected `<script>` / `<template>` / `hidden` elements, and protected markers across
+/// every fallback, tooltip, attribute, and metadata surface.
+pub(crate) fn inspect_html_document_surfaces(
+    html: &str,
+    carrier_kind: StagedCarrierKind,
+    is_nested_html: bool,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) {
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    let mut state = HtmlSurfaceScanState {
+        carrier_kind,
+        is_nested_html,
+        script_count: 0,
+        style_count: 0,
+        in_fallback_element: false,
+        in_noscript: false,
+    };
+
+    while pos < bytes.len() {
+        if !budget.tick() {
+            return;
+        }
+        let Some(rel_lt) = bytes
+            .get(pos..)
+            .and_then(|s| s.iter().position(|&b| b == b'<'))
+        else {
+            if let Some(text) = html.get(pos..) {
+                let surface = fallback_or_nested(
+                    state.is_nested_html,
+                    state.in_fallback_element || state.in_noscript,
+                );
+                inspect_text_surface(text, surface, "html.text", matcher, budget);
+            }
+            break;
+        };
+        let lt = pos.saturating_add(rel_lt);
+        if lt > pos
+            && let Some(text) = html.get(pos..lt)
+        {
+            let surface = fallback_or_nested(
+                state.is_nested_html,
+                state.in_fallback_element || state.in_noscript,
+            );
+            inspect_text_surface(text, surface, "html.text", matcher, budget);
+        }
+
+        let tail = bytes.get(lt..).unwrap_or(&[]);
+        if tail.starts_with(b"<!--") {
+            pos = scan_html_comment_surface(html, lt, tail, state.is_nested_html, matcher, budget);
+            continue;
+        }
+
+        let Some(gt_rel) = find_tag_close(tail) else {
+            break;
+        };
+        let tag_end = lt.saturating_add(gt_rel).saturating_add(1);
+        let tag_slice = html.get(lt..tag_end).unwrap_or("");
+        pos = handle_html_tag_surface(html, lt, tag_end, tag_slice, &mut state, matcher, budget);
+    }
+}
+
+fn scan_html_comment_surface(
+    html: &str,
+    lt: usize,
+    tail: &[u8],
+    is_nested_html: bool,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) -> usize {
+    let end_rel = find_subslice(tail, b"-->").map(|idx| idx.saturating_add(3));
+    let end = end_rel.map_or(html.len(), |r| lt.saturating_add(r));
+    let comment_body = html.get(lt..end).unwrap_or("");
+    if !is_nested_html {
+        budget.push_deny(StagingBlockReason::HiddenAlternateRepresentation {
+            location: format!("html.comment@{lt}"),
+            detail: "html comments are forbidden in staged publications".to_owned(),
+        });
+    }
+    let surf = if is_nested_html {
+        SurfaceCategory::NestedFile
+    } else {
+        SurfaceCategory::HtmlComment
+    };
+    inspect_text_surface(comment_body, surf, "html.comment", matcher, budget);
+    end
+}
+
+fn handle_html_tag_surface(
+    html: &str,
+    lt: usize,
+    tag_end: usize,
+    tag_slice: &str,
+    state: &mut HtmlSurfaceScanState,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) -> usize {
+    if tag_slice.starts_with("</") {
+        let close_name = extract_tag_name(tag_slice.get(2..).unwrap_or(""));
+        if matches!(
+            close_name.as_str(),
+            "title" | "h1" | "p" | "main" | "section"
+        ) {
+            state.in_fallback_element = false;
+        }
+        if close_name == "noscript" {
+            state.in_noscript = false;
+        }
+        return tag_end;
+    }
+    if tag_slice.starts_with("<!") || tag_slice.starts_with("<?") {
+        return tag_end;
+    }
+
+    let tag_name = extract_tag_name(tag_slice.get(1..).unwrap_or(""));
+    let attrs = extract_tag_attributes(tag_slice);
+
+    if tag_name == "template" && !state.is_nested_html {
+        budget.push_deny(StagingBlockReason::UnusedBlob {
+            location: format!("html.template@{lt}"),
+            detail: "<template> element is forbidden in staged publications".to_owned(),
+        });
+    }
+    if attrs.iter().any(|(k, _)| k == "hidden") && !state.is_nested_html {
+        budget.push_deny(StagingBlockReason::HiddenAlternateRepresentation {
+            location: format!("html.{tag_name}@{lt}"),
+            detail: "hidden attribute element is forbidden in staged publications".to_owned(),
+        });
+    }
+
+    inspect_html_tag_attributes(&tag_name, &attrs, state.is_nested_html, matcher, budget);
+
+    if matches!(tag_name.as_str(), "title" | "h1" | "p") {
+        state.in_fallback_element = true;
+        return tag_end;
+    }
+    if tag_name == "noscript" {
+        state.in_noscript = true;
+        return tag_end;
+    }
+    if tag_name == "script" {
+        return scan_script_body_surface(html, lt, tag_end, &attrs, state, matcher, budget);
+    }
+    if tag_name == "style" {
+        return scan_style_body_surface(html, lt, tag_end, state, matcher, budget);
+    }
+    tag_end
+}
+
+fn scan_script_body_surface(
+    html: &str,
+    lt: usize,
+    tag_end: usize,
+    attrs: &[(String, String)],
+    state: &mut HtmlSurfaceScanState,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) -> usize {
+    state.script_count = state.script_count.saturating_add(1);
+    let script_id = attrs
+        .iter()
+        .find(|(k, _)| k == "id")
+        .map(|(_, v)| v.as_str());
+    let script_type = attrs
+        .iter()
+        .find(|(k, _)| k == "type")
+        .map(|(_, v)| v.as_str());
+    let close_end = find_close_tag_ci(html, tag_end, "</script>");
+    let body_end = close_end.map_or(html.len(), |(s, _)| s);
+    let next_pos = close_end.map_or(html.len(), |(_, e)| e);
+
+    if !state.is_nested_html
+        && !is_approved_script_slot(
+            state.carrier_kind,
+            script_id,
+            script_type,
+            state.script_count,
+        )
+    {
+        budget.push_deny(StagingBlockReason::UnusedBlob {
+            location: format!("html.script#{}@{lt}", state.script_count),
+            detail: format!("unexpected <script> element (id={script_id:?}, type={script_type:?})"),
+        });
+        if let Some(body) = html.get(tag_end..body_end) {
+            inspect_text_surface(
+                body,
+                SurfaceCategory::Script,
+                &format!("html.script#{}", state.script_count),
+                matcher,
+                budget,
+            );
+        }
+    }
+    next_pos
+}
+
+fn scan_style_body_surface(
+    html: &str,
+    lt: usize,
+    tag_end: usize,
+    state: &mut HtmlSurfaceScanState,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) -> usize {
+    state.style_count = state.style_count.saturating_add(1);
+    let close_end = find_close_tag_ci(html, tag_end, "</style>");
+    let body_end = close_end.map_or(html.len(), |(s, _)| s);
+    let next_pos = close_end.map_or(html.len(), |(_, e)| e);
+    if !state.is_nested_html
+        && (state.carrier_kind == StagedCarrierKind::HtmlInertV1 || state.style_count > 1)
+    {
+        budget.push_deny(StagingBlockReason::UnusedBlob {
+            location: format!("html.style#{}@{lt}", state.style_count),
+            detail: "unexpected <style> element in staged HTML document".to_owned(),
+        });
+    }
+    if let Some(body) = html.get(tag_end..body_end) {
+        let surf = if state.is_nested_html {
+            SurfaceCategory::NestedFile
+        } else {
+            SurfaceCategory::Style
+        };
+        inspect_text_surface(body, surf, "html.style", matcher, budget);
+    }
+    next_pos
+}
+
+const fn fallback_or_nested(is_nested_html: bool, is_fallback: bool) -> SurfaceCategory {
+    if is_nested_html {
+        SurfaceCategory::NestedFile
+    } else if is_fallback {
+        SurfaceCategory::Fallback
+    } else {
+        SurfaceCategory::Metadata
+    }
+}
+
+fn is_approved_script_slot(
+    carrier_kind: StagedCarrierKind,
+    id: Option<&str>,
+    script_type: Option<&str>,
+    script_count: usize,
+) -> bool {
+    match carrier_kind {
+        StagedCarrierKind::KenBinaryV2 => false,
+        StagedCarrierKind::HtmlInertV1 => {
+            script_count == 1
+                && id == Some(crate::html::HTML_PAYLOAD_ELEMENT_ID)
+                && script_type == Some(crate::html::HTML_PAYLOAD_MIME_TYPE)
+        }
+        StagedCarrierKind::HtmlOfflineReaderV1 => match script_count {
+            1 => {
+                id == Some(crate::html::HTML_PAYLOAD_ELEMENT_ID)
+                    && script_type == Some(crate::html::HTML_PAYLOAD_MIME_TYPE)
+            }
+            2 => {
+                id == Some(crate::html::HTML_WASM_ELEMENT_ID)
+                    && script_type == Some(crate::html::HTML_WASM_MIME_TYPE)
+            }
+            3 => {
+                id == Some(crate::html::HTML_WORKER_SOURCE_ELEMENT_ID)
+                    && script_type == Some(crate::html::HTML_WORKER_SOURCE_MIME_TYPE)
+            }
+            4 => id.is_none() && script_type.is_none(),
+            _ => false,
+        },
+    }
+}
+
+fn inspect_html_tag_attributes(
+    tag_name: &str,
+    attrs: &[(String, String)],
+    is_nested_html: bool,
+    matcher: &MarkerMatcher,
+    budget: &mut StagingBudget,
+) {
+    for (name, value) in attrs {
+        let surface = if is_nested_html {
+            SurfaceCategory::NestedFile
+        } else if matches!(
+            name.as_str(),
+            "title" | "data-tooltip" | "data-hover" | "aria-description" | "alt" | "data-title"
+        ) {
+            SurfaceCategory::Tooltip
+        } else if matches!(name.as_str(), "href" | "src" | "action") {
+            SurfaceCategory::Path
+        } else if tag_name == "meta" && name == "content" {
+            SurfaceCategory::Metadata
+        } else {
+            SurfaceCategory::HtmlAttribute
+        };
+        inspect_text_surface(
+            value,
+            surface,
+            &format!("html.<{tag_name}>@{name}"),
+            matcher,
+            budget,
+        );
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_tag_close(tail: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in tail.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_tag_name(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn extract_tag_attributes(tag: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = tag.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len()
+        && bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        i = i.saturating_add(1);
+    }
+    while i < bytes.len() {
+        while i < bytes.len()
+            && bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+        {
+            i = i.saturating_add(1);
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && bytes
+                .get(i)
+                .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'=' && *b != b'>' && *b != b'/')
+        {
+            i = i.saturating_add(1);
+        }
+        let name = tag.get(name_start..i).unwrap_or("").to_ascii_lowercase();
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        let mut value = String::new();
+        if bytes.get(i) == Some(&b'=') {
+            i = i.saturating_add(1);
+            while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i = i.saturating_add(1);
+            }
+            if let Some(&q) = bytes.get(i)
+                && (q == b'"' || q == b'\'')
+            {
+                i = i.saturating_add(1);
+                let val_start = i;
+                while i < bytes.len() && bytes.get(i) != Some(&q) {
+                    i = i.saturating_add(1);
+                }
+                tag.get(val_start..i).unwrap_or("").clone_into(&mut value);
+                if i < bytes.len() {
+                    i = i.saturating_add(1);
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len()
+                    && bytes
+                        .get(i)
+                        .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
+                {
+                    i = i.saturating_add(1);
+                }
+                tag.get(val_start..i).unwrap_or("").clone_into(&mut value);
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name, value));
+        }
+    }
+    attrs
+}
+
+/// Finds a case-insensitive closing tag starting at `from`, returning `(body_end, after_close_tag)`.
+pub(crate) fn find_close_tag_ci(
+    html: &str,
+    from: usize,
+    needle_lower: &str,
+) -> Option<(usize, usize)> {
+    let hay = html.get(from..)?.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    for rel in 0..=hay.len().saturating_sub(needle.len()) {
+        let slice = hay.get(rel..rel.saturating_add(needle.len()))?;
+        if slice.eq_ignore_ascii_case(needle) {
+            let start = from.checked_add(rel)?;
+            let end = start.checked_add(needle.len())?;
+            return Some((start, end));
+        }
+    }
+    None
+}
