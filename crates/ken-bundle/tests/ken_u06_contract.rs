@@ -34,7 +34,7 @@ mod ken_u06_contract {
         resolve_cell_contributions,
     };
     use ken_canon::{ExactInt, canonicalize_value_jcs};
-    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_catalog::{CheckedCatalogPair, EvidenceRole, load_checked_catalog_pair_json};
     use ken_compiler::containment::{
         ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
     };
@@ -391,17 +391,23 @@ mod ken_u06_contract {
         )])
     }
 
-    fn synthetic_restricted_policy(pair: &CheckedCatalogPair) -> ReleaseAuthorizer {
+    fn synthetic_policy_with_options(
+        pair: &CheckedCatalogPair,
+        audience: &str,
+        mode_wire: &str,
+        department_class: &str,
+        allowed_fields: &[&str],
+    ) -> ReleaseAuthorizer {
         let grant_json = json!({
-            "grantId": "grant-restricted-summary",
+            "grantId": format!("grant-{mode_wire}-{audience}"),
             "effect": "allow",
             "effectiveInterval": {
                 "notBeforeEpochSecs": 1_767_225_600,
                 "notAfterEpochSecs": 1_798_761_600
             },
-            "mode": "restricted_aggregate",
+            "mode": mode_wire,
             "principals": ["analyst.alice"],
-            "audience": AUDIENCE_RESTRICTED,
+            "audience": audience,
             "purpose": "purpose.restricted-summary",
             "destination": "dest.partner-drop",
             "operations": ["export_summary"],
@@ -410,14 +416,14 @@ mod ken_u06_contract {
                 "sidecarDigest": pair.companion_digest()
             },
             "scopes": ["PrivatePayroll"],
-            "allowedFields": ["department", "quarter", "payroll_total_cents"],
+            "allowedFields": allowed_fields,
             "allowedRelationships": [],
             "allowedOutputShapes": ["claim.projected/v1"],
             "allowedTemplates": ["template.restricted-sum/v1"],
             "distributionConditions": ["cond.no-redistribution"]
         });
         let classifications_json = json!({
-            "department": "public",
+            "department": department_class,
             "quarter": "public",
             "payroll_total_cents": "protected",
             "employee_id": "forbidden",
@@ -440,7 +446,7 @@ mod ken_u06_contract {
                 "notAfterEpochSecs": 1_798_761_600
             },
             "permittedPrincipals": ["analyst.alice"],
-            "permittedAudiences": [AUDIENCE_RESTRICTED],
+            "permittedAudiences": [audience],
             "permittedPurposes": ["purpose.restricted-summary"],
             "permittedDestinations": ["dest.partner-drop"],
             "distributionConditions": ["cond.no-redistribution"],
@@ -452,9 +458,9 @@ mod ken_u06_contract {
             "permittedCutScopes": ["PrivatePayroll"],
             "unitOfProtection": "employee_id",
             "identityDomains": ["domain.employee.synthetic"],
-            "exportableFields": ["department", "quarter", "payroll_total_cents"],
+            "exportableFields": allowed_fields,
             "exportableRelationships": [],
-            "permittedTransformations": ["identity", "group_key", "agg_sum"],
+            "permittedTransformations": ["identity", "group_key", "agg_sum", "surface_attachment"],
             "permittedOperations": ["export_summary"],
             "permittedOutputShapes": ["claim.projected/v1"],
             "permittedTemplates": ["template.restricted-sum/v1"],
@@ -477,6 +483,16 @@ mod ken_u06_contract {
         let mut registry = TrustedPolicyRegistry::new(["ken.policy-owner.synthetic/v1"]);
         registry.register_policy(policy).expect("register policy");
         ReleaseAuthorizer::new(registry)
+    }
+
+    fn synthetic_restricted_policy(pair: &CheckedCatalogPair) -> ReleaseAuthorizer {
+        synthetic_policy_with_options(
+            pair,
+            AUDIENCE_RESTRICTED,
+            "restricted_aggregate",
+            "public",
+            &["department", "quarter", "payroll_total_cents"],
+        )
     }
 
     fn private_aggregate_query() -> QueryIr {
@@ -620,25 +636,33 @@ mod ken_u06_contract {
         }
     }
 
-    fn evaluate_u02_disclosure(
-        pair: &CheckedCatalogPair,
-        authorizer: &ReleaseAuthorizer,
+    struct DisclosureEvalOpts<'a> {
+        query: QueryIr,
+        audience: &'a str,
+        mode: ReleaseMode,
+        requested_fields: BTreeSet<String>,
         extra_surfaces: Vec<SurfaceAttachment>,
         stable_references: Vec<StableReference>,
-        principal: &str,
+        principal: &'a str,
+    }
+
+    fn evaluate_u02_disclosure_with_options(
+        pair: &CheckedCatalogPair,
+        authorizer: &ReleaseAuthorizer,
+        opts: DisclosureEvalOpts<'_>,
     ) -> DisclosureDecision {
         let candidate = CandidateQuerySpec {
             dataset_id: "PrivatePayrollSummary".to_owned(),
-            query: private_aggregate_query(),
+            query: opts.query,
             hidden_joins: Vec::new(),
-            extra_surfaces,
-            stable_references,
+            extra_surfaces: opts.extra_surfaces,
+            stable_references: opts.stable_references,
         };
         let req = ReleaseAuthRequest {
             policy_id: "policy.dc02.u06.synthetic".to_owned(),
             policy_revision: 1,
-            principal: principal.to_owned(),
-            audience: AUDIENCE_RESTRICTED.to_owned(),
+            principal: opts.principal.to_owned(),
+            audience: opts.audience.to_owned(),
             purpose: "purpose.restricted-summary".to_owned(),
             destination: "dest.partner-drop".to_owned(),
             operation: "export_summary".to_owned(),
@@ -646,12 +670,8 @@ mod ken_u06_contract {
                 .expect("catalog pair binding"),
             provider_namespace: NAMESPACE.to_owned(),
             scope: "PrivatePayroll".to_owned(),
-            mode: ReleaseMode::RestrictedAggregate,
-            requested_fields: BTreeSet::from([
-                "department".to_owned(),
-                "quarter".to_owned(),
-                "payroll_total_cents".to_owned(),
-            ]),
+            mode: opts.mode,
+            requested_fields: opts.requested_fields,
             requested_relationships: BTreeSet::new(),
             requested_transformations: BTreeSet::from([
                 "identity".to_owned(),
@@ -677,6 +697,32 @@ mod ken_u06_contract {
                 &DisclosureContext::default(),
             )
             .expect("evaluate U02 disclosure")
+    }
+
+    fn evaluate_u02_disclosure(
+        pair: &CheckedCatalogPair,
+        authorizer: &ReleaseAuthorizer,
+        extra_surfaces: Vec<SurfaceAttachment>,
+        stable_references: Vec<StableReference>,
+        principal: &str,
+    ) -> DisclosureDecision {
+        evaluate_u02_disclosure_with_options(
+            pair,
+            authorizer,
+            DisclosureEvalOpts {
+                query: private_aggregate_query(),
+                audience: AUDIENCE_RESTRICTED,
+                mode: ReleaseMode::RestrictedAggregate,
+                requested_fields: BTreeSet::from([
+                    "department".to_owned(),
+                    "quarter".to_owned(),
+                    "payroll_total_cents".to_owned(),
+                ]),
+                extra_surfaces,
+                stable_references,
+                principal,
+            },
+        )
     }
 
     fn payroll_field_types() -> BTreeMap<(String, String), SemanticType> {
@@ -762,10 +808,26 @@ mod ken_u06_contract {
         pair: &CheckedCatalogPair,
         history: &FixturePrivateHistory,
     ) -> CheckedExecutionResult {
-        let ir = private_aggregate_query();
+        execute_private_history_checked_for_audience(pair, history, AUDIENCE_RESTRICTED)
+    }
+
+    fn execute_private_history_checked_for_audience(
+        pair: &CheckedCatalogPair,
+        history: &FixturePrivateHistory,
+        audience: &str,
+    ) -> CheckedExecutionResult {
+        execute_private_history_checked_custom(pair, history, audience, &private_aggregate_query())
+    }
+
+    fn execute_private_history_checked_custom(
+        pair: &CheckedCatalogPair,
+        history: &FixturePrivateHistory,
+        audience: &str,
+        ir: &QueryIr,
+    ) -> CheckedExecutionResult {
         let catalog_pair =
             PinnedCatalogPair::new(pair.base_digest(), pair.companion_digest()).expect("pair");
-        let scope = ScopeBinding::new(AUDIENCE_RESTRICTED, POPULATION_SCOPE).expect("scope");
+        let scope = ScopeBinding::new(audience, POPULATION_SCOPE).expect("scope");
         let exact_profile_digest =
             profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
         let subject = EvidenceSubject {
@@ -798,7 +860,7 @@ mod ken_u06_contract {
             allowed_verifier_profiles: vec![VERIFIER_PROFILE_ID.to_owned()],
             allowed_providers: vec![PROVIDER_KIND.to_owned()],
             allowed_namespaces: vec![NAMESPACE.to_owned()],
-            allowed_audiences: vec![AUDIENCE_RESTRICTED.to_owned()],
+            allowed_audiences: vec![audience.to_owned()],
             allowed_layers: vec![Layer::Silver],
             allowed_relations: vec!["PrivatePayroll".to_owned()],
             allowed_claim_kinds: vec![CompletenessKind::CompleteRelation],
@@ -901,7 +963,7 @@ mod ken_u06_contract {
         let att = OfflineTrustVerifier::sign_attestation(
             &witness,
             &trust_snapshot_digest,
-            AUDIENCE_RESTRICTED,
+            audience,
             &history.issuer_key_id,
             KEN_HMAC_SHA256_ALG,
             &history.issuer_secret_hex,
@@ -954,7 +1016,7 @@ mod ken_u06_contract {
         )]);
 
         let auth = CheckedAuthorization {
-            audience: AUDIENCE_RESTRICTED.to_owned(),
+            audience: audience.to_owned(),
             population_scope: POPULATION_SCOPE.to_owned(),
             grant: AudienceGrant::Entitled,
             authorized_relations: BTreeSet::from(["PrivatePayroll".to_owned()]),
@@ -976,7 +1038,7 @@ mod ken_u06_contract {
         let field_types = payroll_field_types();
         let admission = admit_checked_query(
             &CheckedAdmissionRequest {
-                ir: &ir,
+                ir,
                 operation: OperationKind::Query,
                 requested_observations: &[ObservationKind::Values, ObservationKind::Lineage],
                 subject: &subject,
@@ -1059,7 +1121,7 @@ mod ken_u06_contract {
         };
         let dispatch_req = CheckedDispatchRequest::with_default_budget(
             &checked_ctx,
-            &ir,
+            ir,
             &contracts,
             &exec_ctx,
             metadata,
@@ -2552,6 +2614,765 @@ mod ken_u06_contract {
                 );
             }
             assert_eq!(mapping_digests.len(), 32);
+        }
+
+        /// F-11 regression: a caller holding an `Allow` under `RestrictedAggregate` cannot
+        /// escalate `ProjectionRequest::release_mode` to `FullDisclosure` (neither on a report
+        /// nor to export private parent digests on a `ReplayableBranch`).
+        #[test]
+        fn release_mode_escalation_beyond_disclosure_decision_is_denied() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            assert_eq!(disclosure.verdict(), ReleaseVerdict::Allow);
+            assert_eq!(
+                disclosure.authority_decision().release_mode(),
+                ReleaseMode::RestrictedAggregate
+            );
+            assert_eq!(
+                disclosure.authority_decision().audience(),
+                AUDIENCE_RESTRICTED
+            );
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+
+            let outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::FullDisclosure,
+                spec: spec.clone(),
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate escalated release_mode");
+
+            match outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::ReleaseModeMismatch {
+                            authorized: ReleaseMode::RestrictedAggregate,
+                            requested: ReleaseMode::FullDisclosure,
+                        }),
+                        "expected ReleaseModeMismatch, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "escalating RestrictedAggregate decision to FullDisclosure must be Denied"
+                    );
+                }
+            }
+
+            // Escalation on ReplayableBranch with private parent digests must also be Denied
+            // with both ReleaseModeMismatch and ForbiddenParentLink.
+            let branch_provenance = PrivateBranchProvenance {
+                parent_cut_digest: fixture.branch_boundary.private_parent_cut_digest.clone(),
+                parent_derivation_digest: fixture
+                    .branch_boundary
+                    .private_parent_derivation_digest
+                    .clone(),
+                overlay_digest: None,
+                rehearsal_digest: None,
+                scenario_id: fixture.branch_boundary.private_scenario_id.clone(),
+                branch_note: None,
+                parent_reference_domain: fixture.branch_boundary.parent_reference_domain.clone(),
+                parent_link_required_for_full_replay: true,
+            };
+            let branch_outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::FullDisclosure,
+                spec,
+                target: PublicationTarget::ReplayableBranch {
+                    authorized_parent: Some(AuthorizedPublicParentRef {
+                        parent_projected_cut_digest: fixture
+                            .branch_boundary
+                            .private_parent_cut_digest
+                            .clone(),
+                        parent_claim_digest: fixture
+                            .branch_boundary
+                            .private_parent_derivation_digest
+                            .clone(),
+                        public_branch_label: "escalated-parent".to_owned(),
+                        authorized_relationship: "rel.parent_link".to_owned(),
+                    }),
+                },
+                branch_provenance: Some(branch_provenance),
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate escalated ReplayableBranch");
+
+            match branch_outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::ReleaseModeMismatch {
+                            authorized: ReleaseMode::RestrictedAggregate,
+                            requested: ReleaseMode::FullDisclosure,
+                        }),
+                        "expected ReleaseModeMismatch, got {deny_reasons:?}"
+                    );
+                    assert!(
+                        deny_reasons
+                            .iter()
+                            .any(|r| matches!(r, ProjectionReason::ForbiddenParentLink { .. })),
+                        "expected ForbiddenParentLink under RestrictedAggregate authority, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "escalated ReplayableBranch exporting private parent digests must be Denied"
+                    );
+                }
+            }
+        }
+
+        /// F-11 regression: a private execution receipt executed for a different audience
+        /// than the bound `DisclosureDecision` must be denied fail-closed.
+        #[test]
+        fn receipt_audience_mismatch_against_disclosure_decision_is_denied() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            assert_eq!(disclosure.verdict(), ReleaseVerdict::Allow);
+
+            let exec_other_audience = execute_private_history_checked_for_audience(
+                &pair,
+                &fixture.paired_histories.history_alpha,
+                "audience.internal-admin",
+            );
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+
+            let outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_other_audience,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate mismatched audience receipt");
+
+            match outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::AudienceBindingMismatch {
+                            authorized: AUDIENCE_RESTRICTED.to_owned(),
+                            observed: "audience.internal-admin".to_owned(),
+                        }),
+                        "expected AudienceBindingMismatch, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "receipt from audience.internal-admin must not stage under audience.partner-summary decision"
+                    );
+                }
+            }
+        }
+
+        /// F-12 regression: a lexicographically earlier `Public` surface sharing the same
+        /// `output_alias` must not shadow a `Protected`/`Forbidden`/`Unknown` entry.
+        #[test]
+        fn public_surface_cannot_shadow_protected_entry_sharing_alias() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            // Query with two Protected measures so one can be smuggled into approved_labels
+            // while the other remains a valid approved_measure.
+            let two_measure_query = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Group {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "PrivatePayroll".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    keys: vec![
+                        GroupKey {
+                            alias: "department".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "department".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                        GroupKey {
+                            alias: "quarter".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "quarter".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                    ],
+                    measures: vec![
+                        Measure {
+                            alias: "payroll_total_cents".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(Expr::Field {
+                                field_id: "payroll_total_cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        Measure {
+                            alias: "payroll_mirror_cents".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(Expr::Field {
+                                field_id: "payroll_total_cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                },
+            };
+            // Attach a Public extra surface whose logical_location == "payroll_total_cents"
+            // (< "rows.col.payroll_total_cents" in BTreeMap order).
+            let shadowing_surface = SurfaceAttachment {
+                logical_location: "payroll_total_cents".to_owned(),
+                surface_kind: SurfaceKind::Metadata,
+                source_fields: BTreeSet::new(),
+                stable_references: BTreeSet::new(),
+                explicit_roles: BTreeSet::from([EvidenceRole::Public]),
+                association_label: None,
+                unclassified: false,
+            };
+            let disclosure = evaluate_u02_disclosure_with_options(
+                &pair,
+                &authorizer,
+                DisclosureEvalOpts {
+                    query: two_measure_query.clone(),
+                    audience: AUDIENCE_RESTRICTED,
+                    mode: ReleaseMode::RestrictedAggregate,
+                    requested_fields: BTreeSet::from([
+                        "department".to_owned(),
+                        "quarter".to_owned(),
+                        "payroll_total_cents".to_owned(),
+                    ]),
+                    extra_surfaces: vec![shadowing_surface],
+                    stable_references: Vec::new(),
+                    principal: "analyst.alice",
+                },
+            );
+            assert_eq!(
+                disclosure.verdict(),
+                ReleaseVerdict::Allow,
+                "U02 disclosure should allow RestrictedAggregate: deny={:?}, review={:?}",
+                disclosure.deny_reasons(),
+                disclosure.review_reasons()
+            );
+            // Confirm shadowing precondition: two entries share output_alias == "payroll_total_cents",
+            // with the lexicographically earlier one Public and the later one Protected.
+            let matching_classes: Vec<_> = disclosure
+                .inventory()
+                .entries()
+                .values()
+                .filter(|e| e.output_alias == "payroll_total_cents")
+                .map(|e| (e.logical_location.as_str(), e.effective_classification))
+                .collect();
+            assert_eq!(matching_classes.len(), 2);
+            assert_eq!(matching_classes[0].0, "payroll_total_cents");
+            assert_eq!(
+                matching_classes[0].1,
+                ken_bundle::publisher::FieldClassification::Public
+            );
+            assert_eq!(matching_classes[1].0, "rows.col.payroll_total_cents");
+            assert_eq!(
+                matching_classes[1].1,
+                ken_bundle::publisher::FieldClassification::Protected
+            );
+
+            let exec_alpha = execute_private_history_checked_custom(
+                &pair,
+                &fixture.paired_histories.history_alpha,
+                AUDIENCE_RESTRICTED,
+                &two_measure_query,
+            );
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = ProjectionSpec {
+                public_relation: fixture.public_inputs.public_relation.clone(),
+                approved_labels: vec![
+                    ApprovedColumnSpec {
+                        source_field: "department".to_owned(),
+                        public_label: "department".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    ApprovedColumnSpec {
+                        source_field: "quarter".to_owned(),
+                        public_label: "quarter".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    // Attempt to export Protected column as a public label via Public alias shadow!
+                    ApprovedColumnSpec {
+                        source_field: "payroll_total_cents".to_owned(),
+                        public_label: "leaked_total_label".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                ],
+                approved_measures: vec![ApprovedColumnSpec {
+                    source_field: "payroll_mirror_cents".to_owned(),
+                    public_label: "total_comp_cents".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+                approved_cell_keys: None,
+                require_all_approved_cells: false,
+                checked_cell_anchors: BTreeMap::new(),
+                public_query,
+            };
+
+            let outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate shadowed protected label");
+
+            match outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.iter().any(|r| matches!(
+                            r,
+                            ProjectionReason::UnapprovedSourceColumn { source_field, .. }
+                                if source_field == "payroll_total_cents"
+                        )),
+                        "expected UnapprovedSourceColumn for shadowed protected column, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "Public surface sharing alias 'payroll_total_cents' must not shadow Protected row entry"
+                    );
+                }
+            }
+        }
+
+        /// F-13 regression: `IndependentSummary` must cross-check all projected columns against
+        /// `assessment.summary_disclosure_decision.inventory()`.
+        #[test]
+        fn independent_summary_cross_checks_projected_columns_against_summary_inventory() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let full_authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &full_authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            assert_eq!(disclosure.verdict(), ReleaseVerdict::Allow);
+
+            // Build an independent summary disclosure decision that only covers `quarter` and
+            // `payroll_total_cents` (omitting `department`).
+            let summary_query_without_dept = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Group {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "PrivatePayroll".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    keys: vec![GroupKey {
+                        alias: "quarter".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "quarter".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![Measure {
+                        alias: "payroll_total_cents".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(Expr::Field {
+                            field_id: "payroll_total_cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            };
+            let summary_authorizer = synthetic_policy_with_options(
+                &pair,
+                AUDIENCE_RESTRICTED,
+                "restricted_aggregate",
+                "public",
+                &["quarter", "payroll_total_cents"],
+            );
+            let summary_disclosure = evaluate_u02_disclosure_with_options(
+                &pair,
+                &summary_authorizer,
+                DisclosureEvalOpts {
+                    query: summary_query_without_dept,
+                    audience: AUDIENCE_RESTRICTED,
+                    mode: ReleaseMode::RestrictedAggregate,
+                    requested_fields: BTreeSet::from([
+                        "quarter".to_owned(),
+                        "payroll_total_cents".to_owned(),
+                    ]),
+                    extra_surfaces: Vec::new(),
+                    stable_references: Vec::new(),
+                    principal: "analyst.alice",
+                },
+            );
+            assert_eq!(summary_disclosure.verdict(), ReleaseVerdict::Allow);
+
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+
+            let outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::IndependentSummary {
+                    assessment: IndependentSummaryAssessment {
+                        assessment_id: "assess.u06.missing-summary-col".to_owned(),
+                        summary_disclosure_decision: &summary_disclosure,
+                        residual_partition_digest: None,
+                    },
+                },
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate summary inventory missing projected column");
+
+            match outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.iter().any(|r| matches!(
+                            r,
+                            ProjectionReason::UnapprovedSourceColumn { source_field, .. }
+                                if source_field == "department"
+                        )),
+                        "expected UnapprovedSourceColumn for department missing from summary inventory, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "IndependentSummary must deny projected columns missing from summary inventory"
+                    );
+                }
+            }
+        }
+
+        /// F-13 + F-11 regression: `IndependentSummary` must verify `summary_disclosure_decision`
+        /// authority `release_mode` and `audience` match the projection request and private receipt.
+        #[test]
+        fn independent_summary_mismatched_summary_authority_mode_or_audience_is_denied() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            assert_eq!(disclosure.verdict(), ReleaseVerdict::Allow);
+
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+
+            // Case A: summary_disclosure authorized for FullDisclosure while request is RestrictedAggregate.
+            let full_disc_authorizer = synthetic_policy_with_options(
+                &pair,
+                AUDIENCE_RESTRICTED,
+                "full_disclosure",
+                "public",
+                &["department", "quarter", "payroll_total_cents"],
+            );
+            let summary_full_disc = evaluate_u02_disclosure_with_options(
+                &pair,
+                &full_disc_authorizer,
+                DisclosureEvalOpts {
+                    query: private_aggregate_query(),
+                    audience: AUDIENCE_RESTRICTED,
+                    mode: ReleaseMode::FullDisclosure,
+                    requested_fields: BTreeSet::from([
+                        "department".to_owned(),
+                        "quarter".to_owned(),
+                        "payroll_total_cents".to_owned(),
+                    ]),
+                    extra_surfaces: Vec::new(),
+                    stable_references: Vec::new(),
+                    principal: "analyst.alice",
+                },
+            );
+            assert_eq!(summary_full_disc.verdict(), ReleaseVerdict::Allow);
+
+            let outcome_mode = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec: spec.clone(),
+                target: PublicationTarget::IndependentSummary {
+                    assessment: IndependentSummaryAssessment {
+                        assessment_id: "assess.u06.wrong-mode".to_owned(),
+                        summary_disclosure_decision: &summary_full_disc,
+                        residual_partition_digest: None,
+                    },
+                },
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate mismatched summary mode");
+
+            match outcome_mode {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::ReleaseModeMismatch {
+                            authorized: ReleaseMode::FullDisclosure,
+                            requested: ReleaseMode::RestrictedAggregate,
+                        }),
+                        "expected ReleaseModeMismatch on summary authority, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!("mismatched summary release_mode must be Denied");
+                }
+            }
+
+            // Case B: summary_disclosure authorized for a different audience.
+            let other_aud_authorizer = synthetic_policy_with_options(
+                &pair,
+                "audience.other-partner",
+                "restricted_aggregate",
+                "public",
+                &["department", "quarter", "payroll_total_cents"],
+            );
+            let summary_other_aud = evaluate_u02_disclosure_with_options(
+                &pair,
+                &other_aud_authorizer,
+                DisclosureEvalOpts {
+                    query: private_aggregate_query(),
+                    audience: "audience.other-partner",
+                    mode: ReleaseMode::RestrictedAggregate,
+                    requested_fields: BTreeSet::from([
+                        "department".to_owned(),
+                        "quarter".to_owned(),
+                        "payroll_total_cents".to_owned(),
+                    ]),
+                    extra_surfaces: Vec::new(),
+                    stable_references: Vec::new(),
+                    principal: "analyst.alice",
+                },
+            );
+            assert_eq!(summary_other_aud.verdict(), ReleaseVerdict::Allow);
+
+            let outcome_aud = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::IndependentSummary {
+                    assessment: IndependentSummaryAssessment {
+                        assessment_id: "assess.u06.wrong-audience".to_owned(),
+                        summary_disclosure_decision: &summary_other_aud,
+                        residual_partition_digest: None,
+                    },
+                },
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate mismatched summary audience");
+
+            match outcome_aud {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::AudienceBindingMismatch {
+                            authorized: "audience.other-partner".to_owned(),
+                            observed: AUDIENCE_RESTRICTED.to_owned(),
+                        }),
+                        "expected AudienceBindingMismatch on summary authority, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!("mismatched summary audience must be Denied");
+                }
+            }
+        }
+
+        /// F-14 regression: `check_no_private_digest_leak` must block staging if private
+        /// `trust_snapshot_digest`, `admission_policy_digest`, `scope_digest`, or distinct
+        /// private `query_ir_digest` appears in the staged projected bytes.
+        #[test]
+        fn private_trust_policy_scope_and_query_ir_digests_cannot_leak_into_projected_bytes() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let anchors = resolve_u03_anchors(&fixture.paired_histories.history_alpha);
+
+            let private_digests = [
+                (
+                    "originalTrustSnapshotDigest",
+                    exec_alpha.receipt.trust_snapshot_digest.as_str(),
+                ),
+                (
+                    "originalAdmissionPolicyDigest",
+                    exec_alpha.receipt.admission_policy_digest.as_str(),
+                ),
+                (
+                    "originalScopeDigest",
+                    exec_alpha.receipt.scope_digest.as_str(),
+                ),
+                (
+                    "originalQueryIrDigest",
+                    exec_alpha
+                        .receipt
+                        .derivation_receipt
+                        .query_ir_digest
+                        .as_str(),
+                ),
+            ];
+
+            for (expected_label, digest) in private_digests {
+                let leaky_relation = format!("PublicSummary_{digest}");
+                let public_query = public_replay_query(&leaky_relation);
+                let mut spec = build_spec(&fixture, public_query, anchors.clone());
+                spec.public_relation = leaky_relation;
+
+                let outcome = build_projected_claim(&ProjectionRequest {
+                    private_source: &exec_alpha,
+                    disclosure_decision: &disclosure,
+                    release_mode: ReleaseMode::RestrictedAggregate,
+                    spec,
+                    target: PublicationTarget::RestrictedAggregateReport,
+                    branch_provenance: None,
+                    limits: default_limits(),
+                    exec_budget: ExactBudget::default(),
+                })
+                .expect("evaluate private digest leak");
+
+                match outcome {
+                    ProjectionOutcome::Blocked {
+                        verdict,
+                        deny_reasons,
+                        ..
+                    } => {
+                        assert_eq!(
+                            verdict,
+                            ReleaseVerdict::Deny,
+                            "leaked {expected_label} must yield Deny"
+                        );
+                        assert!(
+                            deny_reasons.iter().any(|r| matches!(
+                                r,
+                                ProjectionReason::PrivateDigestLeakDetected { detail }
+                                    if detail.contains(expected_label)
+                            )),
+                            "expected PrivateDigestLeakDetected naming {expected_label}, got {deny_reasons:?}"
+                        );
+                    }
+                    ProjectionOutcome::Staged(_) => {
+                        panic!(
+                            "private {expected_label} leaked into staged projected bytes without denial"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -200,6 +200,20 @@ pub enum ProjectionReason {
     },
     /// Bound `U02` disclosure inventory base catalog disagreed with the private execution receipt.
     CatalogBindingMismatch,
+    /// Caller-supplied `release_mode` disagreed with the mode bound in the `U02` authority decision.
+    ReleaseModeMismatch {
+        /// Release mode authorized by the bound `U02` decision.
+        authorized: ReleaseMode,
+        /// Release mode requested by the caller.
+        requested: ReleaseMode,
+    },
+    /// Private execution receipt audience disagreed with the audience bound in the `U02` authority decision.
+    AudienceBindingMismatch {
+        /// Audience authorized by the bound `U02` decision.
+        authorized: String,
+        /// Audience observed on the verified private execution receipt.
+        observed: String,
+    },
     /// Private `F07` checked execution receipt failed independent cryptographic verification.
     PrivateReceiptVerificationFailed {
         /// Verification failure detail.
@@ -589,6 +603,26 @@ fn validate_column_spec(
     Ok(())
 }
 
+fn check_authority_binding(
+    request: &ProjectionRequest<'_>,
+    decision: &DisclosureDecision,
+    deny_reasons: &mut Vec<ProjectionReason>,
+) {
+    let auth = decision.authority_decision();
+    if request.release_mode != auth.release_mode() {
+        deny_reasons.push(ProjectionReason::ReleaseModeMismatch {
+            authorized: auth.release_mode(),
+            requested: request.release_mode,
+        });
+    }
+    if request.private_source.receipt.audience != auth.audience() {
+        deny_reasons.push(ProjectionReason::AudienceBindingMismatch {
+            authorized: auth.audience().to_owned(),
+            observed: request.private_source.receipt.audience.clone(),
+        });
+    }
+}
+
 fn check_disclosure_and_receipt(
     request: &ProjectionRequest<'_>,
     deny_reasons: &mut Vec<ProjectionReason>,
@@ -603,6 +637,8 @@ fn check_disclosure_and_receipt(
             verdict: ReleaseVerdict::Review,
         }),
     }
+
+    check_authority_binding(request, request.disclosure_decision, deny_reasons);
 
     if request
         .disclosure_decision
@@ -626,7 +662,12 @@ fn check_disclosure_and_receipt(
         });
     }
 
-    if request.release_mode == ReleaseMode::RestrictedAggregate
+    if (request.release_mode == ReleaseMode::RestrictedAggregate
+        || request
+            .disclosure_decision
+            .authority_decision()
+            .release_mode()
+            == ReleaseMode::RestrictedAggregate)
         && request.spec.public_query.numeric_profile != EXACT_PROFILE_ID
     {
         deny_reasons.push(
@@ -703,7 +744,13 @@ fn check_replayable_branch_target(
         deny_reasons.push(ProjectionReason::MissingBranchProvenance);
         return Ok(blocked_stub);
     };
-    if request.release_mode == ReleaseMode::RestrictedAggregate {
+    let auth_mode = request
+        .disclosure_decision
+        .authority_decision()
+        .release_mode();
+    if request.release_mode == ReleaseMode::RestrictedAggregate
+        || auth_mode == ReleaseMode::RestrictedAggregate
+    {
         deny_reasons.push(ProjectionReason::ForbiddenParentLink {
             detail:
                 "restricted_aggregate mode forbids full branch publication over private parent links"
@@ -719,7 +766,8 @@ fn check_replayable_branch_target(
         return Ok(blocked_stub);
     };
     parent_ref.validate()?;
-    if request.release_mode != ReleaseMode::FullDisclosure
+    if (request.release_mode != ReleaseMode::FullDisclosure
+        || auth_mode != ReleaseMode::FullDisclosure)
         && (parent_ref.parent_projected_cut_digest == bp.parent_cut_digest
             || parent_ref.parent_claim_digest == bp.parent_derivation_digest)
     {
@@ -778,6 +826,21 @@ fn check_independent_summary_target(
             });
         }
     }
+    check_authority_binding(
+        request,
+        assessment.summary_disclosure_decision,
+        deny_reasons,
+    );
+    check_columns_against_inventory(
+        assessment.summary_disclosure_decision.inventory(),
+        &request.spec,
+        assessment
+            .summary_disclosure_decision
+            .authority_decision()
+            .release_mode(),
+        deny_reasons,
+        review_reasons,
+    );
     if assessment
         .summary_disclosure_decision
         .inventory()
@@ -930,23 +993,41 @@ fn check_columns_against_disclosure_inventory(
     deny_reasons: &mut Vec<ProjectionReason>,
     review_reasons: &mut Vec<ProjectionReason>,
 ) {
-    let inventory = request.disclosure_decision.inventory();
-    for col in &request.spec.approved_labels {
+    check_columns_against_inventory(
+        request.disclosure_decision.inventory(),
+        &request.spec,
+        request
+            .disclosure_decision
+            .authority_decision()
+            .release_mode(),
+        deny_reasons,
+        review_reasons,
+    );
+}
+
+fn check_columns_against_inventory(
+    inventory: &super::super::inventory::DisclosureInventory,
+    spec: &ProjectionSpec,
+    release_mode: ReleaseMode,
+    deny_reasons: &mut Vec<ProjectionReason>,
+    review_reasons: &mut Vec<ProjectionReason>,
+) {
+    for col in &spec.approved_labels {
         check_one_column_classification(
             inventory,
             &col.source_field,
             true,
-            request.release_mode,
+            release_mode,
             deny_reasons,
             review_reasons,
         );
     }
-    for col in &request.spec.approved_measures {
+    for col in &spec.approved_measures {
         check_one_column_classification(
             inventory,
             &col.source_field,
             false,
-            request.release_mode,
+            release_mode,
             deny_reasons,
             review_reasons,
         );
@@ -961,38 +1042,45 @@ fn check_one_column_classification(
     deny_reasons: &mut Vec<ProjectionReason>,
     review_reasons: &mut Vec<ProjectionReason>,
 ) {
-    let Some(entry) = inventory.entry_by_alias(source_field) else {
+    let mut matched = false;
+    for entry in inventory
+        .entries()
+        .values()
+        .filter(|entry| entry.output_alias == source_field)
+    {
+        matched = true;
+        match entry.effective_classification {
+            FieldClassification::Public => {}
+            FieldClassification::Protected => {
+                if release_mode == ReleaseMode::PublicMaterial
+                    || (release_mode == ReleaseMode::RestrictedAggregate && is_label)
+                {
+                    deny_reasons.push(ProjectionReason::UnapprovedSourceColumn {
+                        source_field: source_field.to_owned(),
+                        detail: "protected column cannot serve as a public label in restricted_aggregate or public_material mode"
+                            .to_owned(),
+                    });
+                }
+            }
+            FieldClassification::Forbidden => {
+                deny_reasons.push(ProjectionReason::UnapprovedSourceColumn {
+                    source_field: source_field.to_owned(),
+                    detail: "forbidden column cannot be projected".to_owned(),
+                });
+            }
+            FieldClassification::Unknown => {
+                review_reasons.push(ProjectionReason::UnapprovedSourceColumn {
+                    source_field: source_field.to_owned(),
+                    detail: "column classification is unknown and requires review".to_owned(),
+                });
+            }
+        }
+    }
+    if !matched {
         deny_reasons.push(ProjectionReason::UnapprovedSourceColumn {
             source_field: source_field.to_owned(),
             detail: "source column is not present in the bound U02 disclosure inventory".to_owned(),
         });
-        return;
-    };
-    match entry.effective_classification {
-        FieldClassification::Public => {}
-        FieldClassification::Protected => {
-            if release_mode == ReleaseMode::PublicMaterial
-                || (release_mode == ReleaseMode::RestrictedAggregate && is_label)
-            {
-                deny_reasons.push(ProjectionReason::UnapprovedSourceColumn {
-                    source_field: source_field.to_owned(),
-                    detail: "protected column cannot serve as a public label in restricted_aggregate or public_material mode"
-                        .to_owned(),
-                });
-            }
-        }
-        FieldClassification::Forbidden => {
-            deny_reasons.push(ProjectionReason::UnapprovedSourceColumn {
-                source_field: source_field.to_owned(),
-                detail: "forbidden column cannot be projected".to_owned(),
-            });
-        }
-        FieldClassification::Unknown => {
-            review_reasons.push(ProjectionReason::UnapprovedSourceColumn {
-                source_field: source_field.to_owned(),
-                detail: "column classification is unknown and requires review".to_owned(),
-            });
-        }
     }
 }
 
@@ -1197,7 +1285,19 @@ fn check_no_private_digest_leak(
         ("originalFootprintDigest", orig.footprint_digest.as_str()),
         ("originalManifestDigest", orig.manifest_digest.as_str()),
         ("originalDecisionDigest", orig.decision_digest.as_str()),
+        (
+            "originalTrustSnapshotDigest",
+            orig.trust_snapshot_digest.as_str(),
+        ),
+        (
+            "originalAdmissionPolicyDigest",
+            orig.admission_policy_digest.as_str(),
+        ),
+        ("originalScopeDigest", orig.scope_digest.as_str()),
     ];
+    if orig_deriv.query_ir_digest != claim.public_receipt.query_ir_digest {
+        forbidden_digests.push(("originalQueryIrDigest", orig_deriv.query_ir_digest.as_str()));
+    }
     for w in &orig.accepted_witness_digests {
         forbidden_digests.push(("originalWitnessDigest", w.as_str()));
     }
@@ -1247,5 +1347,215 @@ fn build_blocked_outcome(
         },
         deny_reasons,
         review_reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::inventory::{
+        DependencyGraphSnapshot, DisclosureInventory, DisclosureInventorySpec, FieldProvenance,
+        InventoryError, SurfaceKind,
+    };
+    use super::*;
+
+    fn inventory_with_entries(
+        entries: Vec<(&str, &str, FieldClassification)>,
+    ) -> Result<DisclosureInventory, InventoryError> {
+        let mut map = BTreeMap::new();
+        for (location, alias, classification) in entries {
+            map.insert(
+                location.to_owned(),
+                FieldProvenance {
+                    output_alias: alias.to_owned(),
+                    logical_location: location.to_owned(),
+                    surface_kind: SurfaceKind::RowField,
+                    transformations: BTreeSet::new(),
+                    value_dependencies: BTreeSet::new(),
+                    hidden_dependencies: BTreeSet::new(),
+                    channels: BTreeSet::new(),
+                    own_roles: BTreeSet::new(),
+                    propagated_roles: BTreeSet::new(),
+                    identity_domains: BTreeSet::new(),
+                    effective_classification: classification,
+                    stable_references: BTreeSet::new(),
+                },
+            );
+        }
+        DisclosureInventory::from_spec(DisclosureInventorySpec {
+            dataset_id: "ds.test".to_owned(),
+            base_catalog_digest: "1".repeat(64),
+            companion_digest: "2".repeat(64),
+            entries: map,
+            associations: BTreeMap::new(),
+            stable_references: BTreeSet::new(),
+            before_projection_graph: None,
+            after_projection_graph: DependencyGraphSnapshot {
+                stage: "after".to_owned(),
+                visible_fields: BTreeSet::new(),
+                hidden_context_dependencies: BTreeSet::new(),
+                edges: BTreeSet::new(),
+            },
+            simplification_audits: Vec::new(),
+            work_steps: 1,
+        })
+    }
+
+    #[test]
+    fn public_entry_cannot_shadow_forbidden_entry_with_same_alias() -> Result<(), InventoryError> {
+        let inv = inventory_with_entries(vec![
+            ("a.header.region", "region", FieldClassification::Public),
+            ("z.table.region", "region", FieldClassification::Forbidden),
+        ])?;
+        let mut deny = Vec::new();
+        let mut review = Vec::new();
+        check_one_column_classification(
+            &inv,
+            "region",
+            true,
+            ReleaseMode::RestrictedAggregate,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(review, Vec::new());
+        assert_eq!(deny.len(), 1);
+        assert!(matches!(
+            &deny[0],
+            ProjectionReason::UnapprovedSourceColumn { source_field, detail }
+                if source_field == "region" && detail.contains("forbidden")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn public_entry_cannot_shadow_unknown_entry_with_same_alias() -> Result<(), InventoryError> {
+        let inv = inventory_with_entries(vec![
+            ("a.header.region", "region", FieldClassification::Public),
+            ("z.table.region", "region", FieldClassification::Unknown),
+        ])?;
+        let mut deny = Vec::new();
+        let mut review = Vec::new();
+        check_one_column_classification(
+            &inv,
+            "region",
+            true,
+            ReleaseMode::RestrictedAggregate,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(deny, Vec::new());
+        assert_eq!(review.len(), 1);
+        assert!(matches!(
+            &review[0],
+            ProjectionReason::UnapprovedSourceColumn { source_field, detail }
+                if source_field == "region" && detail.contains("unknown")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_alias_with_unknown_and_forbidden_preserves_deny_over_review()
+    -> Result<(), InventoryError> {
+        let inv = inventory_with_entries(vec![
+            ("a.header.region", "region", FieldClassification::Public),
+            ("m.meta.region", "region", FieldClassification::Unknown),
+            ("z.table.region", "region", FieldClassification::Forbidden),
+        ])?;
+        let mut deny = Vec::new();
+        let mut review = Vec::new();
+        check_one_column_classification(
+            &inv,
+            "region",
+            true,
+            ReleaseMode::RestrictedAggregate,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(deny.len(), 1);
+        assert_eq!(review.len(), 1);
+        let outcome = build_blocked_outcome(deny, review);
+        assert!(matches!(
+            outcome,
+            ProjectionOutcome::Blocked {
+                verdict: ReleaseVerdict::Deny,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn public_entry_cannot_shadow_protected_entry_across_modes() -> Result<(), InventoryError> {
+        let inv = inventory_with_entries(vec![
+            ("a.header.metric", "metric", FieldClassification::Public),
+            ("z.table.metric", "metric", FieldClassification::Protected),
+        ])?;
+
+        // Protected label in RestrictedAggregate -> Deny.
+        let mut deny = Vec::new();
+        let mut review = Vec::new();
+        check_one_column_classification(
+            &inv,
+            "metric",
+            true,
+            ReleaseMode::RestrictedAggregate,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(deny.len(), 1);
+        assert_eq!(review, Vec::new());
+
+        // Protected measure in PublicMaterial -> Deny.
+        deny.clear();
+        check_one_column_classification(
+            &inv,
+            "metric",
+            false,
+            ReleaseMode::PublicMaterial,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(deny.len(), 1);
+        assert_eq!(review, Vec::new());
+
+        // Protected measure in RestrictedAggregate -> allowed.
+        deny.clear();
+        check_one_column_classification(
+            &inv,
+            "metric",
+            false,
+            ReleaseMode::RestrictedAggregate,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(deny, Vec::new());
+        assert_eq!(review, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_alias_is_denied() -> Result<(), InventoryError> {
+        let inv = inventory_with_entries(vec![(
+            "rows.col.department",
+            "department",
+            FieldClassification::Public,
+        )])?;
+        let mut deny = Vec::new();
+        let mut review = Vec::new();
+        check_one_column_classification(
+            &inv,
+            "missing_col",
+            true,
+            ReleaseMode::RestrictedAggregate,
+            &mut deny,
+            &mut review,
+        );
+        assert_eq!(deny.len(), 1);
+        assert_eq!(review, Vec::new());
+        assert!(matches!(
+            &deny[0],
+            ProjectionReason::UnapprovedSourceColumn { source_field, .. }
+                if source_field == "missing_col"
+        ));
+        Ok(())
     }
 }
