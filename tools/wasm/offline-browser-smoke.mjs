@@ -96,27 +96,74 @@ class CdpSession {
       if (msg.id && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
         if (msg.error) {
           entry.reject(new Error(`CDP ${entry.method}: ${JSON.stringify(msg.error)}`));
         } else {
           entry.resolve(msg.result);
         }
       } else {
+        if (
+          msg.method === "Target.detachedFromTarget" &&
+          msg.params &&
+          msg.params.sessionId
+        ) {
+          this.rejectSessionPending(
+            msg.params.sessionId,
+            `CDP target session detached: ${msg.params.sessionId}`
+          );
+        }
         for (const fn of this.listeners) {
           fn(msg);
         }
       }
     };
+    this.ws.onclose = () => {
+      this.rejectAllPending("CDP WebSocket closed");
+    };
+    this.ws.onerror = () => {
+      this.rejectAllPending("CDP WebSocket error");
+    };
+  }
+
+  rejectSessionPending(sessionId, reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.sessionId === sessionId) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`${entry.method}: ${reason}`));
+      }
+    }
+  }
+
+  rejectAllPending(reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`${entry.method}: ${reason}`));
+    }
   }
 
   onEvent(fn) {
     this.listeners.push(fn);
   }
 
-  send(method, params = {}, sessionId = undefined) {
+  send(method, params = {}, sessionId = undefined, timeoutMs = 15000) {
     return new Promise((resolvePromise, rejectPromise) => {
       const id = this.nextId++;
-      this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, method });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          rejectPromise(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        method,
+        sessionId,
+        timer,
+      });
       const payload = { id, method, params };
       if (sessionId) {
         payload.sessionId = sessionId;
@@ -657,13 +704,13 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
             `(() => { window.__kenReader.cancel("stress-cancel-cycle-${i}"); return true; })()`
           );
           await cdp
-            .send("Debugger.resume", {}, paused.sessionId)
+            .send("Debugger.resume", {}, paused.sessionId, 2000)
             .catch(() => {});
         } else {
           // Release the worker to begin executing WASM and cancel immediately
           // in flight, testing late/stale worker completion suppression.
           const resumePromise = cdp
-            .send("Debugger.resume", {}, paused.sessionId)
+            .send("Debugger.resume", {}, paused.sessionId, 2000)
             .catch(() => {});
           await cdp.evalJson(
             `(() => { window.__kenReader.cancel("stress-cancel-cycle-${i}"); return true; })()`
