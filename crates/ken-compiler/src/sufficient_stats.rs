@@ -577,8 +577,8 @@ pub fn derive_query_output_schema(
     catalog: &BTreeMap<String, RelationMeta>,
     field_types: &BTreeMap<(String, String), SemanticType>,
 ) -> Result<Vec<ObservedColumn>, SufficientStatsError> {
-    let cols = derive_node_output_schema(&ir.root, catalog, field_types)?;
-    Ok(cols)
+    let observed_types = collect_ir_field_types(&ir.root, catalog)?;
+    derive_node_output_schema(&ir.root, catalog, &observed_types, field_types)
 }
 
 /// Validates structural invariants of a [`SufficientStatsCohort`] payload under `limits`.
@@ -1211,9 +1211,152 @@ fn compute_rewrite_plan_digest(
 // Output schema derivation for ken.observed-values/v1
 // ---------------------------------------------------------------------------
 
+struct FieldTypeScope {
+    direct_base_fields: BTreeMap<String, String>,
+    post_group: bool,
+}
+
+fn collect_ir_field_types(
+    node: &QueryNode,
+    catalog: &BTreeMap<String, RelationMeta>,
+) -> Result<BTreeMap<String, SemanticType>, SufficientStatsError> {
+    let mut observed = BTreeMap::new();
+    let _ = collect_node_field_types(node, catalog, &mut observed)?;
+    Ok(observed)
+}
+
+fn collect_node_field_types(
+    node: &QueryNode,
+    catalog: &BTreeMap<String, RelationMeta>,
+    observed: &mut BTreeMap<String, SemanticType>,
+) -> Result<FieldTypeScope, SufficientStatsError> {
+    match node {
+        QueryNode::Scan { relation } => {
+            let rel = catalog.get(&relation.name).ok_or_else(|| {
+                SufficientStatsError::UnknownCatalogItem {
+                    context: "relation",
+                    name: relation.name.clone(),
+                }
+            })?;
+            let direct_base_fields = rel
+                .fields
+                .keys()
+                .map(|field_id| (field_id.clone(), field_id.clone()))
+                .collect();
+            Ok(FieldTypeScope {
+                direct_base_fields,
+                post_group: false,
+            })
+        }
+        QueryNode::Filter { input, predicate } => {
+            let scope = collect_node_field_types(input, catalog, observed)?;
+            if !scope.post_group {
+                collect_expr_field_types(predicate, &scope.direct_base_fields, observed);
+            }
+            Ok(scope)
+        }
+        QueryNode::Sort { input, keys } => {
+            let scope = collect_node_field_types(input, catalog, observed)?;
+            if !scope.post_group {
+                for key in keys {
+                    collect_expr_field_types(&key.expr, &scope.direct_base_fields, observed);
+                }
+            }
+            Ok(scope)
+        }
+        QueryNode::Limit { input, .. } => collect_node_field_types(input, catalog, observed),
+        QueryNode::Group {
+            input,
+            keys,
+            measures,
+        } => {
+            let scope = collect_node_field_types(input, catalog, observed)?;
+            if !scope.post_group {
+                for key in keys {
+                    collect_expr_field_types(&key.expr, &scope.direct_base_fields, observed);
+                }
+                for expr in measures.iter().filter_map(|m| m.expr.as_ref()) {
+                    collect_expr_field_types(expr, &scope.direct_base_fields, observed);
+                }
+            }
+            Ok(FieldTypeScope {
+                direct_base_fields: BTreeMap::new(),
+                post_group: true,
+            })
+        }
+        QueryNode::Project { input, fields } => {
+            let scope = collect_node_field_types(input, catalog, observed)?;
+            let mut next_direct = BTreeMap::new();
+            if !scope.post_group {
+                for field in fields {
+                    collect_expr_field_types(&field.expr, &scope.direct_base_fields, observed);
+                    if let Expr::Field { field_id, .. } = &field.expr
+                        && let Some(base_field) = scope.direct_base_fields.get(field_id)
+                    {
+                        next_direct.insert(field.alias.clone(), base_field.clone());
+                    }
+                }
+            }
+            Ok(FieldTypeScope {
+                direct_base_fields: next_direct,
+                post_group: scope.post_group,
+            })
+        }
+    }
+}
+
+fn collect_expr_field_types(
+    expr: &Expr,
+    direct_base_fields: &BTreeMap<String, String>,
+    observed: &mut BTreeMap<String, SemanticType>,
+) {
+    match expr {
+        Expr::Field {
+            field_id,
+            semantic_type,
+        } => {
+            if *semantic_type != SemanticType::Null
+                && let Some(base_field) = direct_base_fields.get(field_id)
+            {
+                // Prefer non-String explicit types when SQL frontend uses String as placeholder.
+                observed
+                    .entry(base_field.clone())
+                    .and_modify(|existing| {
+                        if *existing == SemanticType::String
+                            && *semantic_type != SemanticType::String
+                        {
+                            *existing = *semantic_type;
+                        }
+                    })
+                    .or_insert(*semantic_type);
+            }
+        }
+        Expr::Literal { .. } | Expr::AggregateRef { .. } => {}
+        Expr::Compare { left, right, .. } => {
+            collect_expr_field_types(left, direct_base_fields, observed);
+            collect_expr_field_types(right, direct_base_fields, observed);
+        }
+        Expr::Boolean { args, .. } => {
+            for arg in args {
+                collect_expr_field_types(arg, direct_base_fields, observed);
+            }
+        }
+        Expr::IsNull { input, .. } | Expr::Like { input, .. } => {
+            collect_expr_field_types(input, direct_base_fields, observed);
+        }
+        Expr::In { input, values, .. } => {
+            collect_expr_field_types(input, direct_base_fields, observed);
+            for value in values {
+                collect_expr_field_types(value, direct_base_fields, observed);
+            }
+        }
+    }
+}
+
 fn derive_node_output_schema(
     node: &QueryNode,
     catalog: &BTreeMap<String, RelationMeta>,
+    observed_types: &BTreeMap<String, SemanticType>,
     field_types: &BTreeMap<(String, String), SemanticType>,
 ) -> Result<Vec<ObservedColumn>, SufficientStatsError> {
     match node {
@@ -1228,7 +1371,12 @@ fn derive_node_output_schema(
             for meta in rel.fields.values() {
                 cols.push(ObservedColumn {
                     name: meta.field_id.clone(),
-                    semantic_type: resolve_field_semantic_type(&rel.name, meta, None, field_types),
+                    semantic_type: resolve_field_semantic_type(
+                        &rel.name,
+                        meta,
+                        observed_types.get(&meta.field_id).copied(),
+                        field_types,
+                    ),
                     nullable: true,
                     unit: Some(meta.unit.clone()),
                     currency: meta.currency.clone(),
@@ -1239,13 +1387,16 @@ fn derive_node_output_schema(
         }
         QueryNode::Filter { input, .. }
         | QueryNode::Sort { input, .. }
-        | QueryNode::Limit { input, .. } => derive_node_output_schema(input, catalog, field_types),
+        | QueryNode::Limit { input, .. } => {
+            derive_node_output_schema(input, catalog, observed_types, field_types)
+        }
         QueryNode::Group {
             input,
             keys,
             measures,
         } => {
-            let child_cols = derive_node_output_schema(input, catalog, field_types)?;
+            let child_cols =
+                derive_node_output_schema(input, catalog, observed_types, field_types)?;
             let child_map: BTreeMap<&str, &ObservedColumn> =
                 child_cols.iter().map(|c| (c.name.as_str(), c)).collect();
 
@@ -1261,7 +1412,8 @@ fn derive_node_output_schema(
             Ok(out)
         }
         QueryNode::Project { input, fields } => {
-            let child_cols = derive_node_output_schema(input, catalog, field_types)?;
+            let child_cols =
+                derive_node_output_schema(input, catalog, observed_types, field_types)?;
             let child_map: BTreeMap<&str, &ObservedColumn> =
                 child_cols.iter().map(|c| (c.name.as_str(), c)).collect();
 
@@ -1409,4 +1561,300 @@ fn resolve_field_semantic_type(
         };
     }
     observed.unwrap_or(SemanticType::String)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::EvidenceSubject;
+    use crate::ir::{
+        DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, GroupKey, Measure, NullsOrder,
+        RelationRef, SortDirection, SortKey,
+    };
+
+    fn test_digest(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    fn ledger_catalog() -> BTreeMap<String, RelationMeta> {
+        let fields = BTreeMap::from([
+            (
+                "cohort".to_owned(),
+                FieldMeta {
+                    field_id: "cohort".to_owned(),
+                    quantity_kind: "CohortId".to_owned(),
+                    unit: "id".to_owned(),
+                    currency: None,
+                    temporal_role: None,
+                    law: MeasureLaw::NonAdditive,
+                    additive_across: BTreeSet::new(),
+                },
+            ),
+            (
+                "bucket".to_owned(),
+                FieldMeta {
+                    field_id: "bucket".to_owned(),
+                    quantity_kind: "BucketId".to_owned(),
+                    unit: "id".to_owned(),
+                    currency: None,
+                    temporal_role: None,
+                    law: MeasureLaw::NonAdditive,
+                    additive_across: BTreeSet::new(),
+                },
+            ),
+            (
+                "amount".to_owned(),
+                FieldMeta {
+                    field_id: "amount".to_owned(),
+                    quantity_kind: "LedgerAmount".to_owned(),
+                    unit: "USD".to_owned(),
+                    currency: Some("USD".to_owned()),
+                    temporal_role: None,
+                    law: MeasureLaw::Sum,
+                    additive_across: BTreeSet::from(["cohort".to_owned(), "bucket".to_owned()]),
+                },
+            ),
+        ]);
+        BTreeMap::from([(
+            "ledger".to_owned(),
+            RelationMeta {
+                name: "ledger".to_owned(),
+                grain: vec!["cohort".to_owned(), "bucket".to_owned()],
+                fields,
+            },
+        )])
+    }
+
+    fn test_subject() -> EvidenceSubject {
+        EvidenceSubject {
+            provider_kind: "parley-vous".to_owned(),
+            namespace: "test".to_owned(),
+            native_cut_digest: test_digest(0x11),
+            resolver_version: "resolver/v1".to_owned(),
+            catalog_digest: test_digest(0x22),
+            evidence_catalog_digest: None,
+            numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+            numeric_profile_digest: test_digest(0x33),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            scope_digest: test_digest(0x44),
+        }
+    }
+
+    fn exact_ir(root: QueryNode) -> QueryIr {
+        QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root,
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        }
+    }
+
+    fn scan_ledger() -> QueryNode {
+        QueryNode::Scan {
+            relation: RelationRef {
+                layer: Layer::Silver,
+                name: "ledger".to_owned(),
+                schema_digest: None,
+            },
+        }
+    }
+
+    #[test]
+    fn sum_exact_rational_without_field_type_overrides_derives_exact_rational_schema()
+    -> Result<(), SufficientStatsError> {
+        // Oracle: CR-15 — typed SUM(amount) over additive ExactRational field with empty
+        // `field_types` must preserve SemanticType::ExactRational in output_schema so
+        // observed-values validation matches the rewritten measure spec (e.g. 1/2 + 1/3 = 5/6).
+        let catalog = ledger_catalog();
+        let ir = exact_ir(QueryNode::Group {
+            input: Box::new(scan_ledger()),
+            keys: Vec::new(),
+            measures: vec![Measure {
+                alias: "total_amount".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "amount".to_owned(),
+                    semantic_type: SemanticType::ExactRational,
+                }),
+                semantic_type: SemanticType::ExactRational,
+            }],
+        });
+
+        let empty_overrides = BTreeMap::new();
+        let schema = derive_query_output_schema(&ir, &catalog, &empty_overrides)?;
+        assert_eq!(schema.len(), 1);
+        assert_eq!(schema[0].name, "total_amount");
+        assert_eq!(schema[0].semantic_type, SemanticType::ExactRational);
+        assert_eq!(schema[0].unit.as_deref(), Some("USD"));
+        assert_eq!(schema[0].currency.as_deref(), Some("USD"));
+
+        let subject = test_subject();
+        let request = FootprintRequest::query(&subject, &catalog, vec![ObservationKind::Values]);
+        let analysis = analyze_sufficient_stats_rewrite(
+            &ir,
+            &request,
+            &DomainBudget::DEFAULT,
+            SufficientStatsRewritePolicy::Enabled,
+        )?;
+        let Some(plan) = analysis.rewrite.as_eligible() else {
+            return Err(SufficientStatsError::InvalidCohort {
+                segment_id: "test".to_owned(),
+                reason: "expected eligible rewrite plan".to_owned(),
+            });
+        };
+        assert_eq!(plan.measures.len(), 1);
+        assert_eq!(
+            plan.measures[0].output_semantic_type,
+            SemanticType::ExactRational
+        );
+        assert_eq!(plan.output_schema.len(), 1);
+        assert_eq!(
+            plan.output_schema[0].semantic_type,
+            SemanticType::ExactRational
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_field_types_override_takes_precedence_over_ir_field_type()
+    -> Result<(), SufficientStatsError> {
+        // Oracle: explicit `field_types` overrides remain authoritative over IR-inferred types
+        // in both directions (ExactRational -> ExactInt and ExactInt -> ExactRational).
+        let catalog = ledger_catalog();
+        let rational_ir = exact_ir(QueryNode::Group {
+            input: Box::new(scan_ledger()),
+            keys: Vec::new(),
+            measures: vec![Measure {
+                alias: "total_amount".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "amount".to_owned(),
+                    semantic_type: SemanticType::ExactRational,
+                }),
+                semantic_type: SemanticType::ExactRational,
+            }],
+        });
+        let int_override = BTreeMap::from([(
+            ("ledger".to_owned(), "amount".to_owned()),
+            SemanticType::ExactInt,
+        )]);
+        let schema_int = derive_query_output_schema(&rational_ir, &catalog, &int_override)?;
+        assert_eq!(schema_int.len(), 1);
+        assert_eq!(schema_int[0].semantic_type, SemanticType::ExactInt);
+
+        let int_ir = exact_ir(QueryNode::Group {
+            input: Box::new(scan_ledger()),
+            keys: Vec::new(),
+            measures: vec![Measure {
+                alias: "total_amount".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "amount".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        });
+        let rational_override = BTreeMap::from([(
+            ("ledger".to_owned(), "amount".to_owned()),
+            SemanticType::ExactRational,
+        )]);
+        let schema_rat = derive_query_output_schema(&int_ir, &catalog, &rational_override)?;
+        assert_eq!(schema_rat.len(), 1);
+        assert_eq!(schema_rat[0].semantic_type, SemanticType::ExactRational);
+        Ok(())
+    }
+
+    #[test]
+    fn non_string_group_key_and_filter_placeholder_preserve_ir_types_without_overrides()
+    -> Result<(), SufficientStatsError> {
+        // Oracle: pre-group Filter String placeholders are refined by typed Group expressions,
+        // and non-String group keys preserve their IR semantic type without overrides.
+        let catalog = ledger_catalog();
+        let ir = exact_ir(QueryNode::Group {
+            input: Box::new(QueryNode::Filter {
+                input: Box::new(scan_ledger()),
+                predicate: Expr::IsNull {
+                    input: Box::new(Expr::Field {
+                        field_id: "amount".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    negated: true,
+                },
+            }),
+            keys: vec![GroupKey {
+                alias: "bucket".to_owned(),
+                expr: Expr::Field {
+                    field_id: "bucket".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+            }],
+            measures: vec![Measure {
+                alias: "total_amount".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "amount".to_owned(),
+                    semantic_type: SemanticType::ExactRational,
+                }),
+                semantic_type: SemanticType::ExactRational,
+            }],
+        });
+
+        let schema = derive_query_output_schema(&ir, &catalog, &BTreeMap::new())?;
+        assert_eq!(schema.len(), 2);
+        assert_eq!(schema[0].name, "bucket");
+        assert_eq!(schema[0].semantic_type, SemanticType::ExactInt);
+        assert_eq!(schema[1].name, "total_amount");
+        assert_eq!(schema[1].semantic_type, SemanticType::ExactRational);
+        Ok(())
+    }
+
+    #[test]
+    fn post_group_alias_shadowing_base_field_does_not_clobber_base_type()
+    -> Result<(), SufficientStatsError> {
+        // Oracle: post-group operators (e.g. Sort) reference group output aliases, never base
+        // Scan columns, so an alias reusing `"amount"` for COUNT(*) must not overwrite base
+        // `"amount"`'s ExactRational type.
+        let catalog = ledger_catalog();
+        let ir = exact_ir(QueryNode::Sort {
+            input: Box::new(QueryNode::Group {
+                input: Box::new(scan_ledger()),
+                keys: Vec::new(),
+                measures: vec![
+                    Measure {
+                        alias: "amount".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    Measure {
+                        alias: "total_amount".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(Expr::Field {
+                            field_id: "amount".to_owned(),
+                            semantic_type: SemanticType::ExactRational,
+                        }),
+                        semantic_type: SemanticType::ExactRational,
+                    },
+                ],
+            }),
+            keys: vec![SortKey {
+                expr: Expr::Field {
+                    field_id: "amount".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                direction: SortDirection::Asc,
+                nulls: NullsOrder::Last,
+            }],
+        });
+
+        let schema = derive_query_output_schema(&ir, &catalog, &BTreeMap::new())?;
+        assert_eq!(schema.len(), 2);
+        assert_eq!(schema[0].name, "amount");
+        assert_eq!(schema[0].semantic_type, SemanticType::ExactInt);
+        assert_eq!(schema[1].name, "total_amount");
+        assert_eq!(schema[1].semantic_type, SemanticType::ExactRational);
+        Ok(())
+    }
 }
