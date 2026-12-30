@@ -5,10 +5,11 @@
 //! - Tracking HTML comments, raw-text/RCDATA elements, `<script>` data state
 //!   (rejecting HTML5 double-escaped `<!-- <script>` script comments), `<template>`,
 //!   `<noscript>`, and foreign `<svg>`/`<math>` contexts.
-//! - Rejecting `<plaintext>`, `<frameset>`, `<select>`, `<![CDATA[`, NUL bytes, non-UTF-8, unclosed elements,
-//!   duplicate attributes on `<script>` or marker-bearing elements, entity-obfuscated
-//!   payload markers, duplicate payload elements, and duplicate `id` attributes
-//!   across the entire document.
+//! - Rejecting `<plaintext>`, `<frameset>`, `<select>`, `<![CDATA[`, NUL bytes,
+//!   `0x1B` escape bytes, non-UTF-8 `<meta>` charset declarations, non-UTF-8, unclosed
+//!   elements, duplicate attributes on `<script>`, charset-bearing `<meta>`, or
+//!   marker-bearing elements, entity-obfuscated payload markers, duplicate payload
+//!   elements, and duplicate `id` attributes across the entire document.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -98,12 +99,20 @@ pub(crate) fn locate_single_inert_payload(
             detail: "document must not contain NUL bytes".to_owned(),
         });
     }
+    if html_bytes.contains(&0x1B) {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail:
+                "escape byte (0x1B) is forbidden to prevent ISO-2022 encoding-switch divergence"
+                    .to_owned(),
+        });
+    }
 
     let mut pos: usize = if html_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
         0
     };
+    prescan_meta_charset_declarations(html_bytes, pos, limits)?;
     let mut depths = ContextDepths::default();
     let mut found_payload: Option<PayloadSpan> = None;
 
@@ -178,6 +187,10 @@ fn handle_start_tag(
         return Err(HtmlCarrierError::AmbiguousHtml {
             detail: format!("<{}> element is forbidden", parsed.tag),
         });
+    }
+
+    if parsed.tag == "meta" {
+        validate_meta_charset_attrs(&parsed.attrs, parsed.first_duplicate.as_deref())?;
     }
 
     let marker_check = inspect_payload_markers(&parsed.attrs)?;
@@ -1200,7 +1213,12 @@ fn try_decode_entity_at(input: &str, pos: usize) -> Option<(char, usize)> {
         return try_decode_numeric_entity(tail, pos);
     }
 
-    let semi_rel = tail.find(';')?;
+    let search_len = tail.len().min(17);
+    let semi_rel = tail
+        .as_bytes()
+        .get(..search_len)?
+        .iter()
+        .position(|&b| b == b';')?;
     if !(2..=16).contains(&semi_rel) {
         return None;
     }
@@ -1295,4 +1313,374 @@ const fn hex_digit_value(byte: u8) -> Option<u8> {
         },
         _ => None,
     }
+}
+
+/// Prescans the first 1024 bytes after `start` (WHATWG HTML5 §13.2.3.3 window) for any
+/// `<meta>` charset declaration, including those hidden inside `<title>`/`<script>`/`<style>`.
+fn prescan_meta_charset_declarations(
+    bytes: &[u8],
+    start: usize,
+    limits: HtmlCarrierLimits,
+) -> Result<(), HtmlCarrierError> {
+    const WHATWG_PRESCAN_BYTES: usize = 1024;
+    let prescan_end = start.saturating_add(WHATWG_PRESCAN_BYTES).min(bytes.len());
+    let mut pos = start;
+
+    while pos < prescan_end {
+        let Some(lt_rel) = bytes
+            .get(pos..prescan_end)
+            .and_then(|window| window.iter().position(|&b| b == b'<'))
+        else {
+            break;
+        };
+        let Some(lt) = pos.checked_add(lt_rel) else {
+            break;
+        };
+        let tail = bytes.get(lt..prescan_end).unwrap_or(&[]);
+        if tail.starts_with(b"<!--") {
+            let Some(after_comment) = prescan_skip_comment(bytes, lt, prescan_end) else {
+                break;
+            };
+            pos = after_comment;
+            continue;
+        }
+        if starts_with_ignore_ascii_case(tail, b"<meta")
+            && matches!(
+                tail.get(5),
+                Some(&b) if is_whatwg_ascii_whitespace(b) || b == b'/'
+            )
+        {
+            let tag_scan_end = lt.saturating_add(limits.max_tag_bytes).min(bytes.len());
+            let Some(attr_start) = lt.checked_add(5) else {
+                break;
+            };
+            let (attrs, first_dup, after_tag) =
+                prescan_parse_meta_attrs(bytes, attr_start, tag_scan_end);
+            validate_meta_charset_attrs(&attrs, first_dup.as_deref())?;
+            pos = after_tag;
+            continue;
+        }
+        let Some(next) = lt.checked_add(1) else {
+            break;
+        };
+        pos = next;
+    }
+
+    Ok(())
+}
+
+/// Skips an HTML comment within `prescan_end` for WHATWG §13.2.3.3 charset prescanning.
+fn prescan_skip_comment(bytes: &[u8], start: usize, prescan_end: usize) -> Option<usize> {
+    let mut pos = start.checked_add(4)?;
+    let after_open = bytes.get(pos..prescan_end)?;
+    if after_open.starts_with(b">") {
+        return pos.checked_add(1);
+    }
+    if after_open.starts_with(b"->") {
+        return pos.checked_add(2);
+    }
+    while pos < prescan_end {
+        let tail = bytes.get(pos..prescan_end)?;
+        if tail.starts_with(b"-->") {
+            return pos.checked_add(3);
+        }
+        if tail.starts_with(b"--!>") {
+            return pos.checked_add(4);
+        }
+        pos = pos.checked_add(1)?;
+    }
+    None
+}
+
+/// Advances `pos` past WHATWG ASCII whitespace (and optionally `/`) within `limit_end`.
+fn prescan_skip_sep(bytes: &[u8], mut pos: usize, limit_end: usize, skip_slash: bool) -> usize {
+    while pos < limit_end {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+        if !(is_whatwg_ascii_whitespace(b) || (skip_slash && b == b'/')) {
+            break;
+        }
+        pos = pos.saturating_add(1);
+    }
+    pos
+}
+
+/// Reads one quoted or unquoted attribute value during `<meta>` prescanning.
+fn prescan_read_attr_value(bytes: &[u8], pos: usize, limit_end: usize) -> (String, usize) {
+    let pos = prescan_skip_sep(bytes, pos, limit_end, false);
+    if pos >= limit_end {
+        return (String::new(), pos);
+    }
+    match bytes.get(pos) {
+        Some(&q @ (b'"' | b'\'')) => {
+            let val_start = pos.saturating_add(1);
+            let mut end = val_start;
+            while end < limit_end && bytes.get(end) != Some(&q) {
+                end = end.saturating_add(1);
+            }
+            let val = bytes
+                .get(val_start..end)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("")
+                .to_owned();
+            let next = if end < limit_end && bytes.get(end) == Some(&q) {
+                end.saturating_add(1)
+            } else {
+                end
+            };
+            (val, next)
+        }
+        Some(_) => {
+            let val_start = pos;
+            let mut end = pos;
+            while end < limit_end {
+                let Some(&b) = bytes.get(end) else {
+                    break;
+                };
+                if is_whatwg_ascii_whitespace(b) || b == b'>' {
+                    break;
+                }
+                end = end.saturating_add(1);
+            }
+            let val = bytes
+                .get(val_start..end)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("")
+                .to_owned();
+            (val, end)
+        }
+        None => (String::new(), pos),
+    }
+}
+
+/// Parses `<meta>` tag attributes leniently during the WHATWG §13.2.3.3 prescan window.
+fn prescan_parse_meta_attrs(
+    bytes: &[u8],
+    mut pos: usize,
+    limit_end: usize,
+) -> (BTreeMap<String, String>, Option<String>, usize) {
+    let mut attrs = BTreeMap::new();
+    let mut first_dup = None;
+
+    while pos < limit_end {
+        pos = prescan_skip_sep(bytes, pos, limit_end, true);
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+        if pos >= limit_end || b == b'>' {
+            return (attrs, first_dup, pos.saturating_add(1).min(limit_end));
+        }
+
+        let name_start = pos;
+        while pos < limit_end {
+            let Some(&nb) = bytes.get(pos) else {
+                break;
+            };
+            if is_whatwg_ascii_whitespace(nb) || matches!(nb, b'=' | b'>' | b'/') {
+                break;
+            }
+            pos = pos.saturating_add(1);
+        }
+        if pos == name_start {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        let attr_name = bytes
+            .get(name_start..pos)
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        pos = prescan_skip_sep(bytes, pos, limit_end, false);
+        let value = if pos < limit_end && bytes.get(pos) == Some(&b'=') {
+            let (val, next) = prescan_read_attr_value(bytes, pos.saturating_add(1), limit_end);
+            pos = next;
+            val
+        } else {
+            String::new()
+        };
+
+        match attrs.entry(attr_name) {
+            Entry::Occupied(entry) => {
+                if first_dup.is_none() {
+                    first_dup = Some(entry.key().clone());
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+        }
+    }
+
+    (attrs, first_dup, pos)
+}
+
+/// Validates `<meta>` charset attributes (`charset` and `http-equiv="content-type"`),
+/// requiring any declared charset to be strictly `utf-8` without duplicate or entity-obfuscated attributes.
+fn validate_meta_charset_attrs(
+    attrs: &BTreeMap<String, String>,
+    first_duplicate: Option<&str>,
+) -> Result<(), HtmlCarrierError> {
+    let charset_raw = attrs.get("charset").map(String::as_str);
+    let http_equiv_raw = attrs.get("http-equiv").map(String::as_str);
+    let content_raw = attrs.get("content").map(String::as_str);
+
+    let touches_charset_meta = charset_raw.is_some()
+        || http_equiv_raw.is_some()
+        || matches!(first_duplicate, Some("charset" | "http-equiv" | "content"));
+    if touches_charset_meta && let Some(dup_attr) = first_duplicate {
+        return Err(HtmlCarrierError::DuplicateAttribute {
+            tag: "meta".to_owned(),
+            attribute: dup_attr.to_owned(),
+        });
+    }
+
+    if let Some(raw_charset) = charset_raw {
+        let decoded = decode_html_entities(raw_charset);
+        reject_if_entity_obfuscated("charset", Some(raw_charset), Some(&decoded))?;
+        validate_utf8_charset_label(raw_charset)?;
+    }
+
+    if let Some(raw_equiv) = http_equiv_raw {
+        let decoded_equiv = decode_html_entities(raw_equiv);
+        let raw_is_ct =
+            trim_whatwg_ascii_whitespace(raw_equiv).eq_ignore_ascii_case("content-type");
+        let decoded_is_ct =
+            trim_whatwg_ascii_whitespace(&decoded_equiv).eq_ignore_ascii_case("content-type");
+        if raw_is_ct || decoded_is_ct {
+            reject_if_entity_obfuscated("http-equiv", Some(raw_equiv), Some(&decoded_equiv))?;
+            if let Some(raw_content) = content_raw {
+                let decoded_content = decode_html_entities(raw_content);
+                reject_if_entity_obfuscated("content", Some(raw_content), Some(&decoded_content))?;
+                validate_content_type_charset(raw_content)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates every `charset=...` parameter inside a `<meta http-equiv="content-type">` `content`
+/// attribute per WHATWG HTML5 §13.2.3.3, rejecting any non-UTF-8, empty, or unterminated value.
+fn validate_content_type_charset(content: &str) -> Result<(), HtmlCarrierError> {
+    const NEEDLE: &[u8] = b"charset";
+    let bytes = content.as_bytes();
+    let mut pos: usize = 0;
+
+    while pos < bytes.len() {
+        let tail = bytes.get(pos..).unwrap_or(&[]);
+        if !starts_with_ignore_ascii_case(tail, NEEDLE) {
+            pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "offset overflow scanning meta content-type".to_owned(),
+            })?;
+            continue;
+        }
+        let mut scan = pos
+            .checked_add(NEEDLE.len())
+            .ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "offset overflow scanning meta content-type".to_owned(),
+            })?;
+        while let Some(&b) = bytes.get(scan) {
+            if !is_whatwg_ascii_whitespace(b) {
+                break;
+            }
+            scan = scan.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "offset overflow scanning meta content-type".to_owned(),
+            })?;
+        }
+        if bytes.get(scan) != Some(&b'=') {
+            pos = scan;
+            continue;
+        }
+        scan = scan.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "offset overflow scanning meta content-type".to_owned(),
+        })?;
+        while let Some(&b) = bytes.get(scan) {
+            if !is_whatwg_ascii_whitespace(b) {
+                break;
+            }
+            scan = scan.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "offset overflow scanning meta content-type".to_owned(),
+            })?;
+        }
+
+        let Some(&first) = bytes.get(scan) else {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: "empty charset parameter in content-type meta is forbidden".to_owned(),
+            });
+        };
+
+        let (label, next_pos) = if first == b'"' || first == b'\'' {
+            let val_start = scan.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "offset overflow scanning quoted charset".to_owned(),
+            })?;
+            let Some(close_rel) = bytes
+                .get(val_start..)
+                .and_then(|rest| rest.iter().position(|&b| b == first))
+            else {
+                return Err(HtmlCarrierError::AmbiguousHtml {
+                    detail: "unterminated quoted charset parameter in content-type meta".to_owned(),
+                });
+            };
+            let close_pos =
+                val_start
+                    .checked_add(close_rel)
+                    .ok_or(HtmlCarrierError::MalformedHtml {
+                        detail: "offset overflow closing quoted charset".to_owned(),
+                    })?;
+            let label =
+                content
+                    .get(val_start..close_pos)
+                    .ok_or(HtmlCarrierError::MalformedHtml {
+                        detail: "invalid quoted charset slice".to_owned(),
+                    })?;
+            let after = close_pos
+                .checked_add(1)
+                .ok_or(HtmlCarrierError::MalformedHtml {
+                    detail: "offset overflow advancing past quoted charset".to_owned(),
+                })?;
+            (label, after)
+        } else {
+            let val_start = scan;
+            let mut end = scan;
+            while let Some(&b) = bytes.get(end) {
+                if is_whatwg_ascii_whitespace(b) || b == b';' {
+                    break;
+                }
+                end = end.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                    detail: "offset overflow scanning unquoted charset".to_owned(),
+                })?;
+            }
+            let label = content
+                .get(val_start..end)
+                .ok_or(HtmlCarrierError::MalformedHtml {
+                    detail: "invalid unquoted charset slice".to_owned(),
+                })?;
+            (label, end)
+        };
+
+        validate_utf8_charset_label(label)?;
+        pos = next_pos;
+    }
+
+    Ok(())
+}
+
+/// Validates that a declared HTML charset label is strictly `utf-8` (ASCII case-insensitive
+/// after trimming WHATWG ASCII whitespace).
+fn validate_utf8_charset_label(raw: &str) -> Result<(), HtmlCarrierError> {
+    let trimmed = trim_whatwg_ascii_whitespace(raw);
+    if trimmed.eq_ignore_ascii_case("utf-8") {
+        Ok(())
+    } else {
+        Err(HtmlCarrierError::AmbiguousHtml {
+            detail: format!("non-utf-8 charset declaration {raw:?} is forbidden"),
+        })
+    }
+}
+
+/// Trims leading and trailing WHATWG ASCII whitespace characters (`\t`, `\n`, `\x0c`, `\r`, `' '`).
+fn trim_whatwg_ascii_whitespace(input: &str) -> &str {
+    input.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
 }
