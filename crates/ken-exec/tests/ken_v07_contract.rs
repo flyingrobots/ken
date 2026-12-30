@@ -1,0 +1,2811 @@
+//! Acceptance contract tests for `V07` — Re-admit both join inputs after a source
+//! retraction (`RFC-11` §J07; `RFC-13` §2–§3; `ADR-0002`; `ADR-0004`; `flyingrobots/ken#126`).
+//!
+//! Structured into `ken_v07_contract::golden` and `ken_v07_contract::boundary`
+//! so `cargo test --test ken_v07_contract`, `cargo test ken_v07_contract::golden`,
+//! and `cargo test ken_v07_contract::boundary` run the exact acceptance probes.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_v07_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_compiler::evidence::{
+        AuthorityKind, AuthorityRef, COVERAGE_WITNESS_DOMAIN, CanonicalValue, CompletenessKind,
+        CoverageDecisionStatus, CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION, EvidenceSubject,
+        ObservationKind, PopulationDomain, TypedFieldRef, WitnessCheckResult,
+    };
+    use ken_compiler::join_coverage::{
+        JOIN_MATCH_WITNESS_DOMAIN, JoinEvidenceProducerAuth, JoinKeyDomainBinding,
+        JoinKeyMultiplicity, JoinKeyScalar, JoinKeyTuple, JoinMatchCoverageMode, JoinMatchWitness,
+        JoinMatchWitnessProof, JoinProducerSigningMode, OfflineJoinWitnessVerifier,
+        RightMatchEvidence, compute_demanded_keys_digest, compute_local_predicates_digest,
+        join_match_witness_digest_hex,
+    };
+    use ken_compiler::operations::{SourceHistoryRole, SourceRoleCoverageState};
+    use ken_compiler::sql::parse_sql_to_ir;
+    use ken_compiler::trust::{
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
+        TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
+        WitnessProof, trust_snapshot_digest_hex,
+    };
+    use ken_compiler::{
+        AggregateOp, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_V2_VERSION,
+        DiagnosticDisclosurePolicy, ExprV2, JOIN_EXECUTION_PROFILE_V2, JoinAuthorizationPolicy,
+        JoinDirection, JoinEqualityPair, JoinKind, JoinNode, JoinOperand, JoinSide, Layer,
+        MeasureV2, ProjectedFieldV2, QueryIrV2, QueryNodeV2, RelationRef, SemanticType,
+        decode_query_ir_json, query_ir_v2_digest_hex,
+    };
+    use ken_exec::{
+        BranchRelationSchema, ExecContext, ExecutionMetadata, JOIN_RECEIPT_VERSION,
+        JoinBranchBudgets, JoinBranchCoverageSource, JoinBranchExecError,
+        JoinBranchExecutionOutput, JoinBranchOutcome, JoinBranchParleyInputs,
+        JoinBranchPolicyInputs, JoinBranchRefusalReason, JoinBranchWitnessStore,
+        JoinReceiptComparisonKind, JoinReceiptEvidenceState, JoinReceiptSubjectKind,
+        OBSERVED_JOIN_BRANCH_ID, ParleyJoinBaselineRequest, ParleyJoinBranchRequest,
+        SuppliedJoinBranchWitnesses, branch_id_for_scenario, compute_join_scenario_digest,
+        decode_join_receipt_json, encode_join_receipt_json, execute_parley_join_baseline,
+        orchestrate_parley_join_branch, orchestrate_parley_join_branch_with_store,
+        verify_join_receipt, verify_join_receipt_json,
+    };
+    use ken_history::{
+        AssertionOverlay, AssertionOverlayTarget, AuthoritativeInventory, CaptureInput,
+        CutFileSource, CutManifest, OverlayBinding, PARLEY_PROVIDER_KIND,
+        build_source_history_inventory_from_cut, capture_manifest,
+        compute_assertion_overlay_digest, compute_inventory_scope_digest,
+        pin_authoritative_inventory, scan_verified_cut,
+    };
+    use ken_numeric::{EXACT_PROFILE_ID, NumericProfile, profile_digest_hex};
+    use parley_vous_core::digest::sha256_hex;
+    use parley_vous_core::memory::MemoryFilesystem;
+    use parley_vous_core::port::{Access, ByteWindow, Filesystem, UnixNanos};
+    use serde::Deserialize;
+
+    const BASE_CATALOG_JSON: &str =
+        include_str!("../../../vectors/evidence_catalog_v1_customer_order_base.json");
+    const COMPANION_CATALOG_JSON: &str =
+        include_str!("../../../vectors/evidence_catalog_v1_customer_order_companion.json");
+    const V07_FIXTURE_JSON: &str =
+        include_str!("../../../fixtures/joins/j07_join_branch_earlier_buyer_cases.json");
+
+    const ADMISSION_POLICY_DIGEST: &str =
+        "7777777777777777777777777777777777777777777777777777777777777777";
+    const RESOLVER_VERSION: &str = "ken.resolver/v1";
+    const ISSUER_ID: &str = "ken.join-evidence-attester/v1";
+    const VERIFIER_PROFILE_ID: &str = "ken.verifier/v1";
+    const AUDIENCE: &str = "audience:internal-analytics";
+    const KEY_ID: &str = "key-v07-active-2026";
+    const SECRET_HEX: &str = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff";
+
+    const VALID_FROM: &str = "2026-01-01T00:00:00Z";
+    const CUT_TIME: &str = "2026-06-15T12:00:00Z";
+    const EVAL_TIME: &str = "2026-06-15T12:00:00Z";
+    const DISPATCH_TIME: &str = "2026-06-15T12:05:00Z";
+    const VALID_UNTIL: &str = "2026-12-31T23:59:59Z";
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureFile {
+        logical_name: String,
+        source: CutFileSource,
+        lines: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureTarget {
+        fact_id: String,
+        run: String,
+        seq: u64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SingleExpected {
+        baseline_forward_demanded_keys: Vec<String>,
+        branch_forward_demanded_keys: Vec<String>,
+        baseline_left_join_sum_cents: i64,
+        branch_left_join_sum_cents: i64,
+        baseline_reverse_anti_customers: Vec<String>,
+        branch_reverse_anti_customers: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SingleDataset {
+        namespace: String,
+        authorization_scope: String,
+        files: Vec<FixtureFile>,
+        scenario_id: String,
+        target_relation: String,
+        targets: Vec<FixtureTarget>,
+        expected: SingleExpected,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SiblingScenarioSpec {
+        scenario_id: String,
+        target_relation: String,
+        targets: Vec<FixtureTarget>,
+        expected_forward_demanded_keys: Vec<String>,
+        expected_left_join_sum_cents: i64,
+        expected_reverse_anti_customers: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SiblingDataset {
+        namespace: String,
+        authorization_scope: String,
+        files: Vec<FixtureFile>,
+        scenarios: Vec<SiblingScenarioSpec>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct V07Datasets {
+        earlier_buyer: SingleDataset,
+        tombstone_restore: SingleDataset,
+        sibling_scenarios: SiblingDataset,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct V07Fixture {
+        provider: String,
+        authority_id: String,
+        datasets: V07Datasets,
+    }
+
+    struct MountedCut {
+        fs: MemoryFilesystem,
+        root: String,
+        namespace: String,
+        authorization_scope: String,
+        inventory: AuthoritativeInventory,
+        manifest: CutManifest,
+        cut_id: String,
+        scope_digest: String,
+        source_snapshots: BTreeMap<String, (Vec<u8>, String)>,
+    }
+
+    fn load_fixture() -> V07Fixture {
+        serde_json::from_str(V07_FIXTURE_JSON).expect("parse J07 fixture JSON")
+    }
+
+    fn load_catalog_pair() -> CheckedCatalogPair {
+        load_checked_catalog_pair_json(BASE_CATALOG_JSON, COMPANION_CATALOG_JSON)
+            .expect("valid RFC 11 Customer/Order catalog pair")
+    }
+
+    fn ts(raw: &str) -> UtcTimestamp {
+        UtcTimestamp::parse(raw).expect("valid UTC timestamp")
+    }
+
+    fn default_metadata(tag: &str) -> ExecutionMetadata {
+        ExecutionMetadata {
+            invocation_id: format!("inv-v07-{tag}"),
+            physical_plan_id: format!("plan-v07-{tag}"),
+            elapsed_ms: 4,
+            cache_hit: false,
+        }
+    }
+
+    fn snapshot_source_files(
+        fs: &MemoryFilesystem,
+        root: &str,
+        logical_names: &[String],
+    ) -> BTreeMap<String, (Vec<u8>, String)> {
+        let mut out = BTreeMap::new();
+        for name in logical_names {
+            let path = format!("{root}/{name}");
+            let meta = fs.metadata(&path).expect("stat source file");
+            let len = u32::try_from(meta.byte_len()).expect("len fits u32");
+            let bytes = fs
+                .read_at(&path, ByteWindow::new(0, len))
+                .expect("read source file bytes");
+            let digest = sha256_hex(&bytes);
+            out.insert(name.clone(), (bytes, digest));
+        }
+        out
+    }
+
+    fn mount_cut(
+        root: &str,
+        authority_id: &str,
+        namespace: &str,
+        authorization_scope: &str,
+        files: &[FixtureFile],
+    ) -> MountedCut {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        let mut inputs = Vec::new();
+        let mut names = Vec::new();
+
+        for file in files {
+            let path = format!("{root}/{}", file.logical_name);
+            if let Some((parent, _)) = path.rsplit_once('/')
+                && !parent.is_empty()
+            {
+                fs.create_dir_all(parent, Access::Default)
+                    .expect("create parent dir");
+            }
+            let mut bytes = Vec::new();
+            for line in &file.lines {
+                bytes.extend_from_slice(line.as_bytes());
+                bytes.push(b'\n');
+            }
+            fs.create_new(&path, &bytes, Access::Default)
+                .expect("write fixture file");
+            inputs.push(CaptureInput {
+                logical_name: file.logical_name.clone(),
+                path,
+                source: file.source,
+            });
+            names.push(file.logical_name.clone());
+        }
+
+        let inventory = pin_authoritative_inventory(&fs, namespace, authority_id, &inputs)
+            .expect("pin authoritative inventory");
+        let manifest = capture_manifest(&fs, namespace, &inputs).expect("capture manifest");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("scan cut");
+        let scope_digest = compute_inventory_scope_digest(&inventory.digest, authorization_scope)
+            .expect("compute scope digest");
+        let source_snapshots = snapshot_source_files(&fs, root, &names);
+
+        MountedCut {
+            fs,
+            root: root.to_owned(),
+            namespace: namespace.to_owned(),
+            authorization_scope: authorization_scope.to_owned(),
+            inventory,
+            manifest,
+            cut_id: scanned.cut_id,
+            scope_digest,
+            source_snapshots,
+        }
+    }
+
+    fn assert_source_files_unchanged(mounted: &MountedCut) {
+        let names: Vec<String> = mounted.source_snapshots.keys().cloned().collect();
+        let after = snapshot_source_files(&mounted.fs, &mounted.root, &names);
+        assert_eq!(
+            after, mounted.source_snapshots,
+            "immutable Parley-vous source bytes must never be mutated by branch execution"
+        );
+    }
+
+    fn build_overlay(
+        mounted: &MountedCut,
+        provider: &str,
+        scenario_id: &str,
+        relation: &str,
+        targets: &[FixtureTarget],
+    ) -> AssertionOverlay {
+        let overlay_targets: Vec<AssertionOverlayTarget> = targets
+            .iter()
+            .map(|t| {
+                AssertionOverlayTarget::new(t.fact_id.clone(), t.run.clone(), t.seq)
+                    .expect("valid overlay target")
+            })
+            .collect();
+        AssertionOverlay::new(
+            scenario_id,
+            OverlayBinding {
+                base_cut_digest: mounted.cut_id.clone(),
+                provider: provider.to_owned(),
+                namespace: mounted.namespace.clone(),
+                relation: relation.to_owned(),
+                scope_digest: mounted.scope_digest.clone(),
+            },
+            overlay_targets,
+        )
+        .expect("valid assertion overlay")
+    }
+
+    fn typed_field(field_id: &str, semantic_type: SemanticType) -> TypedFieldRef {
+        TypedFieldRef {
+            field_id: field_id.to_owned(),
+            semantic_type,
+            unit: None,
+            currency: None,
+            temporal_role: None,
+        }
+    }
+
+    fn customer_schema() -> BranchRelationSchema {
+        BranchRelationSchema {
+            relation: "Customer".to_owned(),
+            fact_id_field: None,
+            fields: vec![
+                typed_field("id", SemanticType::String),
+                typed_field("region", SemanticType::String),
+            ],
+        }
+    }
+
+    fn order_schema() -> BranchRelationSchema {
+        BranchRelationSchema {
+            relation: "Order".to_owned(),
+            fact_id_field: None,
+            fields: vec![
+                typed_field("id", SemanticType::String),
+                typed_field("buyer", SemanticType::String),
+                typed_field("cents", SemanticType::ExactInt),
+            ],
+        }
+    }
+
+    fn build_trust_and_verifiers(
+        namespace: &str,
+    ) -> (
+        TrustSnapshot,
+        String,
+        OfflineTrustVerifier,
+        OfflineJoinWitnessVerifier,
+    ) {
+        let mut ev_verifier = OfflineTrustVerifier::new();
+        let ev_key_digest = ev_verifier
+            .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+            .expect("register trust key");
+        let mut match_verifier = OfflineJoinWitnessVerifier::new();
+        let match_key_digest = match_verifier
+            .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+            .expect("register match key");
+        assert_eq!(ev_key_digest, match_key_digest);
+
+        let scope = AuthorityScope {
+            allowed_authority_kinds: vec![AuthorityKind::Attested, AuthorityKind::Reconstructed],
+            allowed_verifier_profiles: vec![VERIFIER_PROFILE_ID.to_owned()],
+            allowed_providers: vec![PARLEY_PROVIDER_KIND.to_owned()],
+            allowed_namespaces: vec![namespace.to_owned()],
+            allowed_audiences: vec![AUDIENCE.to_owned()],
+            allowed_layers: vec![Layer::Silver],
+            allowed_relations: vec!["Customer".to_owned(), "Order".to_owned()],
+            allowed_claim_kinds: vec![
+                CompletenessKind::CompleteRelation,
+                CompletenessKind::CompleteKeySet,
+                CompletenessKind::EmptyCompleteRange,
+            ],
+            allowed_scope_digests: Vec::new(),
+        };
+        let snapshot = TrustSnapshot {
+            format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+            snapshot_id: "trust-v07-2026".to_owned(),
+            valid_from: VALID_FROM.to_owned(),
+            valid_until: VALID_UNTIL.to_owned(),
+            freshness_policy: FreshnessPolicy::OfflinePinned,
+            require_pinned_snapshot_digest: true,
+            require_witness_expiry: true,
+            authorities: vec![TrustedAuthority {
+                issuer_id: ISSUER_ID.to_owned(),
+                scope,
+                pinned_keys: vec![TrustedKey {
+                    key_id: KEY_ID.to_owned(),
+                    algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                    key_digest: ev_key_digest,
+                    status: KeyStatus::Active,
+                }],
+                valid_from: Some(VALID_FROM.to_owned()),
+                valid_until: Some(VALID_UNTIL.to_owned()),
+                revoked: false,
+            }],
+            revoked_issuers: Vec::new(),
+            revoked_key_ids: Vec::new(),
+            snapshot_digest: None,
+        };
+        let digest = trust_snapshot_digest_hex(&snapshot).expect("trust snapshot digest");
+        (snapshot, digest, ev_verifier, match_verifier)
+    }
+
+    fn build_producer_auth(trust_snapshot_digest: &str) -> JoinEvidenceProducerAuth {
+        JoinEvidenceProducerAuth {
+            issuer_id: ISSUER_ID.to_owned(),
+            verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+            trust_snapshot_digest: trust_snapshot_digest.to_owned(),
+            valid_from: ts(VALID_FROM),
+            valid_until: ts(VALID_UNTIL),
+            signing_mode: JoinProducerSigningMode::Attested {
+                key_id: KEY_ID.to_owned(),
+                algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                secret_hex: SECRET_HEX.to_owned(),
+            },
+        }
+    }
+
+    fn build_checked_auth(
+        population_scope: &str,
+        disclosure_policy: DiagnosticDisclosurePolicy,
+    ) -> CheckedAuthorization {
+        CheckedAuthorization {
+            audience: AUDIENCE.to_owned(),
+            grant: AudienceGrant::Entitled,
+            population_scope: population_scope.to_owned(),
+            permitted_observations: BTreeSet::from([
+                ObservationKind::Values,
+                ObservationKind::RowMultiplicity,
+                ObservationKind::RowOrder,
+                ObservationKind::Lineage,
+            ]),
+            authorized_relations: BTreeSet::from(["Customer".to_owned(), "Order".to_owned()]),
+            disclosure_policy,
+        }
+    }
+
+    fn build_join_auth() -> JoinAuthorizationPolicy {
+        JoinAuthorizationPolicy::deny_all()
+            .with_allowed("purchase", JoinKind::Inner, JoinDirection::Forward)
+            .with_allowed("purchase", JoinKind::Left, JoinDirection::Forward)
+            .with_allowed("purchase", JoinKind::Anti, JoinDirection::Forward)
+            .with_allowed("purchase", JoinKind::Anti, JoinDirection::Reverse)
+    }
+
+    fn forward_left_sum_cents_ir(catalog_pair: &CheckedCatalogPair) -> QueryIrV2 {
+        QueryIrV2 {
+            version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+            companion_digest: catalog_pair.companion_digest().to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Left,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Forward,
+                    left: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Order".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    right: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Customer".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    equality_pairs: vec![JoinEqualityPair {
+                        left_field: "buyer".to_owned(),
+                        right_field: "id".to_owned(),
+                    }],
+                })),
+                keys: Vec::new(),
+                measures: vec![MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        }
+    }
+
+    fn forward_inner_sum_cents_ir(catalog_pair: &CheckedCatalogPair) -> QueryIrV2 {
+        let mut ir = forward_left_sum_cents_ir(catalog_pair);
+        if let QueryNodeV2::Group { input, .. } = &mut ir.root
+            && let QueryNodeV2::Join(join) = input.as_mut()
+        {
+            join.kind = JoinKind::Inner;
+        }
+        ir
+    }
+
+    fn reverse_anti_nonbuyers_ir(catalog_pair: &CheckedCatalogPair) -> QueryIrV2 {
+        QueryIrV2 {
+            version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+            companion_digest: catalog_pair.companion_digest().to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Anti,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Reverse,
+                    left: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Customer".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    right: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Order".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    equality_pairs: vec![JoinEqualityPair {
+                        left_field: "id".to_owned(),
+                        right_field: "buyer".to_owned(),
+                    }],
+                })),
+                fields: vec![ProjectedFieldV2 {
+                    alias: "customer_id".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "id".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                }],
+            },
+        }
+    }
+
+    fn keys_as_strings(keys: &[JoinKeyTuple]) -> Vec<String> {
+        keys.iter()
+            .map(|tuple| match tuple.components.as_slice() {
+                [JoinKeyScalar::String(s)] => s.clone(),
+                other => panic!("expected single string key tuple, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn extract_sum_cents(receipt: &ken_exec::JoinReceipt) -> i64 {
+        assert_eq!(receipt.rows.len(), 1, "expected 1 ungrouped sum row");
+        match receipt.rows[0].fields.get("total_cents") {
+            Some(CanonicalValue::ExactInt(i)) => {
+                i.as_str().parse::<i64>().expect("parse exact sum cents")
+            }
+            other => panic!("expected ExactInt total_cents, got {other:?}"),
+        }
+    }
+
+    fn extract_customer_ids(receipt: &ken_exec::JoinReceipt) -> Vec<String> {
+        receipt
+            .rows
+            .iter()
+            .map(|row| match row.fields.get("customer_id") {
+                Some(CanonicalValue::String(s)) => s.clone(),
+                other => panic!("expected String customer_id, got {other:?}"),
+            })
+            .collect()
+    }
+
+    mod golden {
+        use super::*;
+
+        /// Acceptance probe (`flyingrobots/ken#126` `ken_v07_contract::golden`; `RFC-11` §J07):
+        /// Retracting the latest order 2 observation restores buyer B. Reverse anti changes
+        /// from B and C to C alone while the left-join total stays 600 cents.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "end-to-end J07 acceptance probe verifying both forward left and reverse anti branches"
+        )]
+        fn earlier_buyer_retraction_changes_reverse_anti_to_c_while_left_join_stays_600() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-earlier-buyer",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+
+            // 1. Forward LEFT join: Order LEFT JOIN Customer + SUM(cents)
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let left_baseline = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("left-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline forward left join succeeds");
+
+            assert_eq!(
+                keys_as_strings(&left_baseline.demanded_keys),
+                ds.expected.baseline_forward_demanded_keys
+            );
+            assert_eq!(
+                extract_sum_cents(&left_baseline.receipt),
+                ds.expected.baseline_left_join_sum_cents
+            );
+            assert_eq!(
+                left_baseline.receipt.subject_kind,
+                JoinReceiptSubjectKind::Observed
+            );
+            let baseline_left_bytes = left_baseline.canonical_receipt_json.clone();
+            let baseline_left_digest = left_baseline.receipt.receipt_digest.clone();
+
+            let left_branch_outcome = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &left_baseline.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("left-branch"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+
+            let left_branch = left_branch_outcome
+                .as_executed()
+                .expect("regenerated forward left join branch must execute cleanly");
+            assert!(left_branch.is_counterfactual);
+            assert_eq!(
+                keys_as_strings(&left_branch.baseline_demanded_keys),
+                ds.expected.baseline_forward_demanded_keys
+            );
+            assert_eq!(
+                keys_as_strings(&left_branch.branch_demanded_keys),
+                ds.expected.branch_forward_demanded_keys
+            );
+            assert_eq!(
+                extract_sum_cents(&left_branch.branch_receipt),
+                ds.expected.branch_left_join_sum_cents
+            );
+            assert_eq!(
+                left_branch.receipt_comparison.kind,
+                JoinReceiptComparisonKind::EqualValuesDistinctEvidence
+            );
+            assert!(left_branch.receipt_comparison.result_digests_equal);
+            assert!(!left_branch.receipt_comparison.lineage_digests_equal);
+            assert!(!left_branch.receipt_comparison.receipt_digests_equal);
+
+            let expected_overlay_digest =
+                compute_assertion_overlay_digest(&overlay).expect("overlay digest");
+            let expected_scenario_digest = compute_join_scenario_digest(
+                &mounted.cut_id,
+                &expected_overlay_digest,
+                RESOLVER_VERSION,
+            )
+            .expect("scenario digest");
+            let expected_branch_id =
+                branch_id_for_scenario(&expected_scenario_digest).expect("branch id");
+            assert_eq!(left_branch.branch_id, expected_branch_id);
+            assert_ne!(left_branch.branch_id, OBSERVED_JOIN_BRANCH_ID);
+            assert_eq!(
+                left_branch.branch_receipt.subject_kind,
+                JoinReceiptSubjectKind::Hypothetical {
+                    scenario_id: ds.scenario_id.clone(),
+                    scenario_digest: expected_scenario_digest.clone(),
+                    baseline_receipt_digest: baseline_left_digest.clone(),
+                }
+            );
+            assert_eq!(
+                left_branch.branch_receipt.ordered_subjects[0].branch_id,
+                expected_branch_id
+            );
+            assert_eq!(
+                left_branch.branch_receipt.ordered_subjects[1].branch_id,
+                expected_branch_id
+            );
+            assert_eq!(
+                left_branch.branch_receipt.ordered_subjects[0].native_cut_digest,
+                mounted.cut_id
+            );
+
+            // Verify Order 2 lineage restored buyer B (run-j07:11) and matched Customer B.
+            let ord2_contrib = left_branch.branch_receipt.row_lineages[0]
+                .contributors
+                .iter()
+                .find(|c| {
+                    c.left_grain.values == vec![ken_exec::GrainScalar::String("2".to_owned())]
+                })
+                .expect("Order 2 contributor present in grouped left-join lineage");
+            assert!(
+                ord2_contrib
+                    .left_evidence_refs
+                    .iter()
+                    .any(|r| r.starts_with("parley:ord-2:run-j07:11@")),
+                "Order 2 must cite earlier buyer-B assertion seq 11, got {:?}",
+                ord2_contrib.left_evidence_refs
+            );
+            assert!(
+                ord2_contrib
+                    .right_evidence_refs
+                    .iter()
+                    .any(|r| r.starts_with("parley:cust-B:run-j07:2@")),
+                "Order 2 must now match Customer B, got {:?}",
+                ord2_contrib.right_evidence_refs
+            );
+            assert_eq!(
+                ord2_contrib.evidence,
+                JoinReceiptEvidenceState::Matched {
+                    right_grain: ken_exec::GrainKey {
+                        fields: vec!["id".to_owned()],
+                        values: vec![ken_exec::GrainScalar::String("B".to_owned())],
+                    }
+                }
+            );
+
+            // Canonical JSON verification & immutable baseline check.
+            verify_join_receipt(&left_branch.branch_receipt).expect("branch receipt self-verifies");
+            let round_tripped =
+                verify_join_receipt_json(&left_branch.canonical_branch_receipt_json)
+                    .expect("branch receipt JSON round-trips");
+            assert_eq!(round_tripped, left_branch.branch_receipt);
+            assert_eq!(
+                encode_join_receipt_json(&left_baseline.receipt).expect("re-encode baseline"),
+                baseline_left_bytes
+            );
+            assert_eq!(left_baseline.receipt.receipt_digest, baseline_left_digest);
+
+            // 2. Reverse ANTI join: Customer ANTI JOIN Order (reversed)
+            let anti_ir = reverse_anti_nonbuyers_ir(&catalog_pair);
+            let anti_policy = JoinBranchPolicyInputs {
+                ir: &anti_ir,
+                ..left_policy
+            };
+
+            let anti_baseline = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &cust_schema,
+                    right_schema: &ord_schema,
+                    policy: anti_policy,
+                    desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("anti-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline reverse anti join succeeds");
+
+            assert_eq!(
+                extract_customer_ids(&anti_baseline.receipt),
+                ds.expected.baseline_reverse_anti_customers
+            );
+            let baseline_anti_bytes = anti_baseline.canonical_receipt_json.clone();
+            let baseline_anti_digest = anti_baseline.receipt.receipt_digest.clone();
+
+            let anti_branch_outcome = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &cust_schema,
+                        right_schema: &ord_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: anti_policy,
+                    baseline_receipt: &anti_baseline.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("anti-branch"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+
+            let anti_branch = anti_branch_outcome
+                .as_executed()
+                .expect("regenerated reverse anti branch must execute cleanly");
+            assert_eq!(
+                extract_customer_ids(&anti_branch.branch_receipt),
+                ds.expected.branch_reverse_anti_customers
+            );
+            assert_eq!(
+                anti_branch.receipt_comparison.kind,
+                JoinReceiptComparisonKind::ValuesDiffer
+            );
+            assert!(matches!(
+                anti_branch.execution_output,
+                JoinBranchExecutionOutput::Anti(_)
+            ));
+            assert_eq!(
+                anti_branch.branch_receipt.subject_kind,
+                JoinReceiptSubjectKind::Hypothetical {
+                    scenario_id: ds.scenario_id.clone(),
+                    scenario_digest: expected_scenario_digest,
+                    baseline_receipt_digest: baseline_anti_digest.clone(),
+                }
+            );
+            // Multiplicity for B changed 0 -> 1, A changed 2 -> 1, C stayed 0.
+            let mult_map: BTreeMap<String, u64> = anti_branch
+                .branch_key_multiplicities
+                .iter()
+                .map(|m| match m.key.components.as_slice() {
+                    [JoinKeyScalar::String(s)] => (s.clone(), m.right_match_count),
+                    other => panic!("unexpected key tuple {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                mult_map,
+                BTreeMap::from([
+                    ("A".to_owned(), 1),
+                    ("B".to_owned(), 1),
+                    ("C".to_owned(), 0),
+                ])
+            );
+
+            assert_eq!(
+                encode_join_receipt_json(&anti_baseline.receipt).expect("re-encode anti baseline"),
+                baseline_anti_bytes
+            );
+            assert_eq!(anti_baseline.receipt.receipt_digest, baseline_anti_digest);
+            assert_source_files_unchanged(&mounted);
+        }
+
+        /// Fuzz/stress requirement (`flyingrobots/ken#126`): retracting a winning tombstone on
+        /// Order 2 restores buyer B, expanding K from {A} to {A, B}, raising left-join sum
+        /// from 400 to 600, and narrowing reverse anti from [B, C] to [C].
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "end-to-end tombstone restoration probe verifying both forward left and reverse anti"
+        )]
+        fn tombstone_restoration_rebuilds_keys_and_updates_left_and_anti_joins() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.tombstone_restore;
+            let mounted = mount_cut(
+                "/j07-tombstone",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let left_base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("tomb-left-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("tombstone baseline forward left join succeeds");
+            assert_eq!(
+                extract_sum_cents(&left_base.receipt),
+                ds.expected.baseline_left_join_sum_cents
+            );
+            assert_eq!(
+                keys_as_strings(&left_base.demanded_keys),
+                ds.expected.baseline_forward_demanded_keys
+            );
+
+            let left_branch = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &left_base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("tomb-left-branch"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            let left_exec = left_branch
+                .as_executed()
+                .expect("tombstone restoration forward left branch executes");
+            assert_eq!(
+                keys_as_strings(&left_exec.branch_demanded_keys),
+                ds.expected.branch_forward_demanded_keys
+            );
+            assert_eq!(
+                extract_sum_cents(&left_exec.branch_receipt),
+                ds.expected.branch_left_join_sum_cents
+            );
+            assert_eq!(
+                left_exec.receipt_comparison.kind,
+                JoinReceiptComparisonKind::ValuesDiffer
+            );
+
+            // Reverse anti on tombstone restore: [B, C] -> [C]
+            let anti_ir = reverse_anti_nonbuyers_ir(&catalog_pair);
+            let anti_policy = JoinBranchPolicyInputs {
+                ir: &anti_ir,
+                ..left_policy
+            };
+            let anti_base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &cust_schema,
+                    right_schema: &ord_schema,
+                    policy: anti_policy,
+                    desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("tomb-anti-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("tombstone baseline reverse anti succeeds");
+            assert_eq!(
+                extract_customer_ids(&anti_base.receipt),
+                ds.expected.baseline_reverse_anti_customers
+            );
+
+            let anti_branch = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &cust_schema,
+                        right_schema: &ord_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: anti_policy,
+                    baseline_receipt: &anti_base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("tomb-anti-branch"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            let anti_exec = anti_branch
+                .as_executed()
+                .expect("tombstone restoration reverse anti executes");
+            assert_eq!(
+                extract_customer_ids(&anti_exec.branch_receipt),
+                ds.expected.branch_reverse_anti_customers
+            );
+            assert_source_files_unchanged(&mounted);
+        }
+
+        /// Fuzz/stress & Risks (`flyingrobots/ken#126`):
+        /// Alternate sibling scenarios S1 and S2 sharing ONE observed cut and ONE
+        /// `JoinBranchWitnessStore`, observing every witness lookup key to prove distinct
+        /// branch-scoped keys and zero stale cut-only cache reuse.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "alternating sibling-scenario probe auditing witness lookup keys across two rounds"
+        )]
+        fn alternating_sibling_scenarios_sharing_one_cut_observe_distinct_lookup_keys() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.sibling_scenarios;
+            let mounted = mount_cut(
+                "/j07-siblings",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+
+            let s1_spec = &ds.scenarios[0];
+            let s2_spec = &ds.scenarios[1];
+            let overlay_s1 = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &s1_spec.scenario_id,
+                &s1_spec.target_relation,
+                &s1_spec.targets,
+            );
+            let overlay_s2 = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &s2_spec.scenario_id,
+                &s2_spec.target_relation,
+                &s2_spec.targets,
+            );
+
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+            let anti_ir = reverse_anti_nonbuyers_ir(&catalog_pair);
+            let anti_policy = JoinBranchPolicyInputs {
+                ir: &anti_ir,
+                ..left_policy
+            };
+
+            let left_base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("sib-left-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("sibling baseline left join");
+
+            let anti_base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &cust_schema,
+                    right_schema: &ord_schema,
+                    policy: anti_policy,
+                    desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("sib-anti-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("sibling baseline reverse anti");
+
+            // Seed store with baseline witnesses to prove branches NEVER hit baseline keys.
+            let mut store = JoinBranchWitnessStore::new();
+            store.insert(
+                left_base.witness_lookup_key.clone(),
+                left_base.produced_evidence.clone(),
+                "baseline_seed",
+            );
+            store.insert(
+                anti_base.witness_lookup_key.clone(),
+                anti_base.produced_evidence.clone(),
+                "baseline_seed",
+            );
+
+            // Alternate S1 -> S2 -> S1 -> S2 on both forward left and reverse anti!
+            let mut s1_left_digests = Vec::new();
+            let mut s2_left_digests = Vec::new();
+            let mut s1_anti_digests = Vec::new();
+            let mut s2_anti_digests = Vec::new();
+
+            for round in 0..2 {
+                for (spec, overlay, left_acc, anti_acc) in [
+                    (
+                        s1_spec,
+                        &overlay_s1,
+                        &mut s1_left_digests,
+                        &mut s1_anti_digests,
+                    ),
+                    (
+                        s2_spec,
+                        &overlay_s2,
+                        &mut s2_left_digests,
+                        &mut s2_anti_digests,
+                    ),
+                ] {
+                    let left_out = orchestrate_parley_join_branch_with_store(
+                        &mounted.fs,
+                        &mounted.root,
+                        &ParleyJoinBranchRequest {
+                            parley: JoinBranchParleyInputs {
+                                inventory: &mounted.inventory,
+                                manifest: &mounted.manifest,
+                                overlay,
+                                authorization_scope: &mounted.authorization_scope,
+                                left_schema: &ord_schema,
+                                right_schema: &cust_schema,
+                                targeted_source_history: None,
+                                sibling_source_history: None,
+                                admission_token: None,
+                            },
+                            policy: left_policy,
+                            baseline_receipt: &left_base.receipt,
+                            coverage_source: JoinBranchCoverageSource::Regenerate {
+                                desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                                producer_auth: &producer_auth,
+                            },
+                            exec_ctx: &exec_ctx,
+                            budgets: JoinBranchBudgets::DEFAULT,
+                            metadata: default_metadata(&format!("sib-left-r{round}")),
+                        },
+                        &ev_verifier,
+                        &match_verifier,
+                        Some(&mut store),
+                    );
+                    let left_exec = left_out
+                        .as_executed()
+                        .expect("sibling left branch executes");
+                    assert_eq!(
+                        keys_as_strings(&left_exec.branch_demanded_keys),
+                        spec.expected_forward_demanded_keys
+                    );
+                    assert_eq!(
+                        extract_sum_cents(&left_exec.branch_receipt),
+                        spec.expected_left_join_sum_cents
+                    );
+                    assert_eq!(
+                        left_exec.receipt_comparison.kind,
+                        JoinReceiptComparisonKind::EqualValuesDistinctEvidence
+                    );
+                    left_acc.push((
+                        left_exec.branch_receipt.receipt_digest.clone(),
+                        left_exec.witness_lookup_key.clone(),
+                    ));
+
+                    let anti_out = orchestrate_parley_join_branch_with_store(
+                        &mounted.fs,
+                        &mounted.root,
+                        &ParleyJoinBranchRequest {
+                            parley: JoinBranchParleyInputs {
+                                inventory: &mounted.inventory,
+                                manifest: &mounted.manifest,
+                                overlay,
+                                authorization_scope: &mounted.authorization_scope,
+                                left_schema: &cust_schema,
+                                right_schema: &ord_schema,
+                                targeted_source_history: None,
+                                sibling_source_history: None,
+                                admission_token: None,
+                            },
+                            policy: anti_policy,
+                            baseline_receipt: &anti_base.receipt,
+                            coverage_source: JoinBranchCoverageSource::Regenerate {
+                                desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                                producer_auth: &producer_auth,
+                            },
+                            exec_ctx: &exec_ctx,
+                            budgets: JoinBranchBudgets::DEFAULT,
+                            metadata: default_metadata(&format!("sib-anti-r{round}")),
+                        },
+                        &ev_verifier,
+                        &match_verifier,
+                        Some(&mut store),
+                    );
+                    let anti_exec = anti_out
+                        .as_executed()
+                        .expect("sibling anti branch executes");
+                    assert_eq!(
+                        extract_customer_ids(&anti_exec.branch_receipt),
+                        spec.expected_reverse_anti_customers
+                    );
+                    anti_acc.push((
+                        anti_exec.branch_receipt.receipt_digest.clone(),
+                        anti_exec.witness_lookup_key.clone(),
+                    ));
+                }
+            }
+
+            // S1 and S2 share one observed cut, yet produce distinct lookup keys and receipts!
+            assert_eq!(s1_left_digests[0], s1_left_digests[1]);
+            assert_eq!(s2_left_digests[0], s2_left_digests[1]);
+            assert_ne!(s1_left_digests[0].0, s2_left_digests[0].0);
+            assert_ne!(s1_left_digests[0].1, s2_left_digests[0].1);
+            assert_eq!(
+                s1_left_digests[0].1.native_cut_digest,
+                s2_left_digests[0].1.native_cut_digest
+            );
+            assert_ne!(
+                s1_left_digests[0].1.branch_id,
+                s2_left_digests[0].1.branch_id
+            );
+            assert_ne!(
+                s1_left_digests[0].1.demanded_keys_digest,
+                s2_left_digests[0].1.demanded_keys_digest
+            );
+
+            assert_eq!(s1_anti_digests[0], s1_anti_digests[1]);
+            assert_eq!(s2_anti_digests[0], s2_anti_digests[1]);
+            assert_ne!(s1_anti_digests[0].0, s2_anti_digests[0].0);
+            assert_ne!(
+                s1_anti_digests[0].1.branch_id,
+                s2_anti_digests[0].1.branch_id
+            );
+
+            // Store holds 6 distinct keys: 2 baseline + 2 S1 + 2 S2 (never collapsed by cut).
+            assert_eq!(store.entry_count(), 6);
+            let store_lookups: Vec<_> = store
+                .lookup_events()
+                .iter()
+                .filter(|e| e.source_label == "store_lookup")
+                .collect();
+            // Round 0: 4 misses (S1 left, S1 anti, S2 left, S2 anti); Round 1: 4 exact branch hits.
+            assert_eq!(store_lookups.len(), 8);
+            assert!(store_lookups[..4].iter().all(|e| !e.hit));
+            assert!(store_lookups[4..].iter().all(|e| e.hit));
+            assert_source_files_unchanged(&mounted);
+        }
+
+        /// Fuzz/stress requirement (`flyingrobots/ken#126`): permute Bronze history record
+        /// ordering across multiple permutations and verify branch key sets, multiplicities,
+        /// output rows, and canonical value/lineage semantics remain invariant.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "history-permutation invariance probe across forward left and reverse anti"
+        )]
+        fn permuted_history_lines_yield_invariant_branch_keys_and_results() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let anti_ir = reverse_anti_nonbuyers_ir(&catalog_pair);
+
+            let base_lines: Vec<String> = ds
+                .files
+                .iter()
+                .flat_map(|f| f.lines.iter().cloned())
+                .collect();
+
+            // Deterministic permutations (forward, reversed, rotated by 2, interleaved).
+            let permutations: Vec<Vec<String>> = vec![
+                base_lines.clone(),
+                base_lines.iter().rev().cloned().collect(),
+                {
+                    let mut rot = base_lines.clone();
+                    rot.rotate_left(2);
+                    rot
+                },
+                {
+                    let mut inter = Vec::with_capacity(base_lines.len());
+                    for step in [0, 3, 6, 1, 4, 2, 5] {
+                        if let Some(line) = base_lines.get(step) {
+                            inter.push(line.clone());
+                        }
+                    }
+                    inter
+                },
+            ];
+
+            let mut expected_left_result_digest: Option<String> = None;
+            let mut expected_anti_result_digest: Option<String> = None;
+
+            for (idx, perm_lines) in permutations.iter().enumerate() {
+                let single_file = vec![FixtureFile {
+                    logical_name: "history/all_events.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: perm_lines.clone(),
+                }];
+                let mounted = mount_cut(
+                    &format!("/j07-perm-{idx}"),
+                    &fixture.authority_id,
+                    &ds.namespace,
+                    &ds.authorization_scope,
+                    &single_file,
+                );
+                let overlay = build_overlay(
+                    &mounted,
+                    &fixture.provider,
+                    &ds.scenario_id,
+                    &ds.target_relation,
+                    &ds.targets,
+                );
+
+                let left_policy = JoinBranchPolicyInputs {
+                    ir: &left_ir,
+                    catalog_pair: &catalog_pair,
+                    join_authorization: &join_auth,
+                    checked_authorization: &checked_auth,
+                    trust_snapshot: &trust_snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    cut_timestamp: ts(CUT_TIME),
+                    resolver_version: RESOLVER_VERSION,
+                    evaluation_time: ts(EVAL_TIME),
+                    dispatch_time: ts(DISPATCH_TIME),
+                    live_revocation_verified: false,
+                };
+                let left_base = execute_parley_join_baseline(
+                    &mounted.fs,
+                    &mounted.root,
+                    &ParleyJoinBaselineRequest {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        policy: left_policy,
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                        exec_ctx: &exec_ctx,
+                        budgets: JoinBranchBudgets::DEFAULT,
+                        metadata: default_metadata("perm-left-base"),
+                    },
+                    &ev_verifier,
+                    &match_verifier,
+                )
+                .expect("perm baseline left join");
+
+                let left_branch = orchestrate_parley_join_branch(
+                    &mounted.fs,
+                    &mounted.root,
+                    &ParleyJoinBranchRequest {
+                        parley: JoinBranchParleyInputs {
+                            inventory: &mounted.inventory,
+                            manifest: &mounted.manifest,
+                            overlay: &overlay,
+                            authorization_scope: &mounted.authorization_scope,
+                            left_schema: &ord_schema,
+                            right_schema: &cust_schema,
+                            targeted_source_history: None,
+                            sibling_source_history: None,
+                            admission_token: None,
+                        },
+                        policy: left_policy,
+                        baseline_receipt: &left_base.receipt,
+                        coverage_source: JoinBranchCoverageSource::Regenerate {
+                            desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                            producer_auth: &producer_auth,
+                        },
+                        exec_ctx: &exec_ctx,
+                        budgets: JoinBranchBudgets::DEFAULT,
+                        metadata: default_metadata("perm-left-branch"),
+                    },
+                    &ev_verifier,
+                    &match_verifier,
+                );
+                let left_exec = left_branch.as_executed().expect("perm left executes");
+                assert_eq!(
+                    keys_as_strings(&left_exec.branch_demanded_keys),
+                    vec!["A".to_owned(), "B".to_owned()]
+                );
+                assert_eq!(extract_sum_cents(&left_exec.branch_receipt), 600);
+                if let Some(ref exp) = expected_left_result_digest {
+                    assert_eq!(&left_exec.branch_receipt.result_digest, exp);
+                } else {
+                    expected_left_result_digest =
+                        Some(left_exec.branch_receipt.result_digest.clone());
+                }
+
+                let anti_policy = JoinBranchPolicyInputs {
+                    ir: &anti_ir,
+                    ..left_policy
+                };
+                let anti_base = execute_parley_join_baseline(
+                    &mounted.fs,
+                    &mounted.root,
+                    &ParleyJoinBaselineRequest {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        left_schema: &cust_schema,
+                        right_schema: &ord_schema,
+                        policy: anti_policy,
+                        desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                        producer_auth: &producer_auth,
+                        exec_ctx: &exec_ctx,
+                        budgets: JoinBranchBudgets::DEFAULT,
+                        metadata: default_metadata("perm-anti-base"),
+                    },
+                    &ev_verifier,
+                    &match_verifier,
+                )
+                .expect("perm baseline reverse anti");
+
+                let anti_branch = orchestrate_parley_join_branch(
+                    &mounted.fs,
+                    &mounted.root,
+                    &ParleyJoinBranchRequest {
+                        parley: JoinBranchParleyInputs {
+                            inventory: &mounted.inventory,
+                            manifest: &mounted.manifest,
+                            overlay: &overlay,
+                            authorization_scope: &mounted.authorization_scope,
+                            left_schema: &cust_schema,
+                            right_schema: &ord_schema,
+                            targeted_source_history: None,
+                            sibling_source_history: None,
+                            admission_token: None,
+                        },
+                        policy: anti_policy,
+                        baseline_receipt: &anti_base.receipt,
+                        coverage_source: JoinBranchCoverageSource::Regenerate {
+                            desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                            producer_auth: &producer_auth,
+                        },
+                        exec_ctx: &exec_ctx,
+                        budgets: JoinBranchBudgets::DEFAULT,
+                        metadata: default_metadata("perm-anti-branch"),
+                    },
+                    &ev_verifier,
+                    &match_verifier,
+                );
+                let anti_exec = anti_branch.as_executed().expect("perm anti executes");
+                assert_eq!(
+                    extract_customer_ids(&anti_exec.branch_receipt),
+                    vec!["C".to_owned()]
+                );
+                if let Some(ref exp) = expected_anti_result_digest {
+                    assert_eq!(&anti_exec.branch_receipt.result_digest, exp);
+                } else {
+                    expected_anti_result_digest =
+                        Some(anti_exec.branch_receipt.result_digest.clone());
+                }
+            }
+        }
+
+        /// Verifies forward `INNER` join also re-admits cleanly when Order 2 restores buyer B
+        /// (inner sum stays 300 cents while Order 2 matches Customer B instead of Customer A).
+        #[test]
+        fn forward_inner_join_re_admits_earlier_buyer_with_distinct_lineage() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-inner",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+
+            let inner_ir = forward_inner_sum_cents_ir(&catalog_pair);
+            let policy = JoinBranchPolicyInputs {
+                ir: &inner_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("inner-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline forward inner join");
+            assert_eq!(extract_sum_cents(&base.receipt), 300);
+
+            let out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("inner-branch"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            let exec = out.as_executed().expect("forward inner branch executes");
+            assert_eq!(extract_sum_cents(&exec.branch_receipt), 300);
+            assert_eq!(
+                keys_as_strings(&exec.branch_demanded_keys),
+                vec!["A".to_owned(), "B".to_owned()]
+            );
+            assert_eq!(
+                exec.receipt_comparison.kind,
+                JoinReceiptComparisonKind::EqualValuesDistinctEvidence
+            );
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        /// Acceptance probe (`flyingrobots/ken#126` `ken_v07_contract::boundary`; `RFC-11` §J07):
+        /// A baseline-only witness for A cannot cover the newly required forward lookup for B.
+        /// The branch remains unverified and the baseline receipt stays identical.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "J07 boundary probe constructing both raw baseline and branch-bound partial A-only witnesses"
+        )]
+        fn baseline_only_witness_for_a_cannot_cover_newly_required_forward_lookup_for_b() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-boundary-witness",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let baseline = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("bound-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline forward left join succeeds");
+            assert_eq!(
+                keys_as_strings(&baseline.demanded_keys),
+                vec!["A".to_owned()]
+            );
+            let baseline_bytes_before = baseline.canonical_receipt_json.clone();
+            let baseline_digest_before = baseline.receipt.receipt_digest.clone();
+
+            // Subcase A: Supply the raw baseline-only witness verbatim (branch:main, K = {A}).
+            let raw_baseline_outcome = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &baseline.receipt,
+                    coverage_source: JoinBranchCoverageSource::Supplied(
+                        SuppliedJoinBranchWitnesses {
+                            left_witness: &baseline.produced_evidence.left_witness,
+                            left_proof: &baseline.produced_evidence.left_proof,
+                            right_evidence: RightMatchEvidence::Witnessed {
+                                witness: &baseline.produced_evidence.match_witness,
+                                proof: &baseline.produced_evidence.match_proof,
+                                full_right_coverage: None,
+                            },
+                        },
+                    ),
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("bound-raw-stale"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+
+            assert!(raw_baseline_outcome.as_executed().is_none());
+            assert_eq!(raw_baseline_outcome.counts().branch_join_executions, 0);
+            assert_eq!(raw_baseline_outcome.counts().branch_left_exec_scans, 0);
+            assert_eq!(raw_baseline_outcome.counts().branch_right_exec_scans, 0);
+            match &raw_baseline_outcome {
+                JoinBranchOutcome::Rejected {
+                    reason:
+                        JoinBranchRefusalReason::CoverageRejected {
+                            rejections, gaps, ..
+                        },
+                    baseline_demanded_keys,
+                    branch_demanded_keys,
+                    ..
+                } => {
+                    assert_eq!(
+                        keys_as_strings(baseline_demanded_keys),
+                        vec!["A".to_owned()]
+                    );
+                    assert_eq!(
+                        keys_as_strings(branch_demanded_keys),
+                        vec!["A".to_owned(), "B".to_owned()]
+                    );
+                    assert!(
+                        !rejections.is_empty(),
+                        "stale baseline witness must trigger branch/content rejections"
+                    );
+                    assert!(
+                        gaps.iter().any(|g| matches!(
+                            g,
+                            ken_compiler::join_coverage::JoinCoverageGapReason::MissingDemandedKeys { missing_keys }
+                                if keys_as_strings(missing_keys) == vec!["B".to_owned()]
+                        )),
+                        "gaps must also identify newly required missing key B, got {gaps:?}"
+                    );
+                }
+                other => {
+                    panic!("expected Rejected with CoverageRejected + missing key B, got {other:?}")
+                }
+            }
+
+            // Subcase B: Even with a valid branch-bound left witness AND a validly signed
+            // branch-bound match witness covering ONLY key A (withholding buyer B), offline
+            // admission MUST return RequiresEvidence naming missing key B!
+            let regen_ref = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &baseline.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("bound-ref"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            let ref_exec = regen_ref.as_executed().expect("reference branch");
+
+            let scope_binding = checked_auth.scope_binding().expect("scope binding");
+            let numeric_digest =
+                profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
+            let left_content_digest = ref_exec
+                .branch_receipt
+                .match_evidence
+                .left_input_content_digest
+                .clone();
+
+            // Sign a valid F05 left witness for the branch's complete left rows.
+            let branch_left_witness = CoverageWitness {
+                format: COVERAGE_WITNESS_DOMAIN.to_owned(),
+                witness_id: "w-left-branch-only-a-test".to_owned(),
+                subject: EvidenceSubject {
+                    provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
+                    namespace: ds.namespace.clone(),
+                    native_cut_digest: mounted.cut_id.clone(),
+                    resolver_version: RESOLVER_VERSION.to_owned(),
+                    catalog_digest: catalog_pair.base_digest().to_owned(),
+                    evidence_catalog_digest: Some(catalog_pair.companion_digest().to_owned()),
+                    numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: numeric_digest.clone(),
+                    execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                    scope_digest: scope_binding.scope_digest().to_owned(),
+                },
+                layer: Layer::Silver,
+                relation: "Order".to_owned(),
+                claim_kind: CompletenessKind::CompleteRelation,
+                domain: PopulationDomain {
+                    equalities: Vec::new(),
+                    key_sets: Vec::new(),
+                    intervals: Vec::new(),
+                    null_constraints: Vec::new(),
+                    temporal_role: None,
+                    unrestricted: true,
+                },
+                check_result: WitnessCheckResult::Verified,
+                covered_content_digests: vec![left_content_digest.clone()],
+                check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                authority_ref: AuthorityRef {
+                    authority_kind: AuthorityKind::Attested,
+                    issuer_id: ISSUER_ID.to_owned(),
+                    verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                    trust_snapshot_digest: Some(trust_digest.clone()),
+                    valid_from: Some(VALID_FROM.to_owned()),
+                    valid_until: Some(VALID_UNTIL.to_owned()),
+                },
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+                witness_digest: None,
+                signatures: Vec::new(),
+                metadata: None,
+            };
+            let branch_left_proof = WitnessProof::Attestation(
+                OfflineTrustVerifier::sign_attestation(
+                    &branch_left_witness,
+                    &trust_digest,
+                    AUDIENCE,
+                    KEY_ID,
+                    KEN_HMAC_SHA256_ALG,
+                    SECRET_HEX,
+                )
+                .expect("sign branch left witness"),
+            );
+
+            // Build a branch-bound match witness covering ONLY buyer A (withholding buyer B).
+            let key_a_only: Vec<JoinKeyMultiplicity> = ref_exec
+                .branch_key_multiplicities
+                .iter()
+                .filter(|m| m.key.components == vec![JoinKeyScalar::String("A".to_owned())])
+                .cloned()
+                .collect();
+            assert_eq!(key_a_only.len(), 1);
+            let left_pred =
+                compute_local_predicates_digest("Order", &[], &BTreeMap::new()).expect("left pred");
+            let right_pred = compute_local_predicates_digest("Customer", &[], &BTreeMap::new())
+                .expect("right pred");
+            let key_domains = vec![JoinKeyDomainBinding {
+                left_field: "buyer".to_owned(),
+                right_field: "id".to_owned(),
+                physical_type: "String".to_owned(),
+                identity_domain: "storeA.customer/v1".to_owned(),
+            }];
+            let demanded_a_only_digest = compute_demanded_keys_digest(
+                "Order",
+                "Customer",
+                &key_domains,
+                &left_pred,
+                &[key_a_only[0].key.clone()],
+            )
+            .expect("digest K={A}");
+            let ir_digest = query_ir_v2_digest_hex(&left_ir).expect("ir v2 digest");
+            let mut partial_match_witness = JoinMatchWitness {
+                format: JOIN_MATCH_WITNESS_DOMAIN.to_owned(),
+                witness_id: "w-match-branch-only-a".to_owned(),
+                obligation_id: ref_exec.branch_receipt.match_evidence.obligation_id.clone(),
+                query_ir_digest: ir_digest,
+                relationship: "purchase".to_owned(),
+                join_kind: JoinKind::Left,
+                direction: JoinDirection::Forward,
+                ordered_subjects: [
+                    ref_exec.left_subject.clone(),
+                    ref_exec.right_subject.clone(),
+                ],
+                base_catalog_digest: catalog_pair.base_digest().to_owned(),
+                evidence_catalog_digest: catalog_pair.companion_digest().to_owned(),
+                numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                numeric_profile_digest: numeric_digest,
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                audience: AUDIENCE.to_owned(),
+                scope_digest: scope_binding.scope_digest().to_owned(),
+                effective_valid_from: ts(VALID_FROM),
+                effective_valid_until: ts(VALID_UNTIL),
+                left_predicates_digest: left_pred,
+                right_predicates_digest: right_pred,
+                key_domains,
+                left_input_content_digest: left_content_digest,
+                left_filtered_row_count: 3,
+                demanded_keys_digest: demanded_a_only_digest,
+                coverage_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                right_full_content_digest: None,
+                right_total_row_count: None,
+                key_multiplicities: key_a_only,
+                check_result: WitnessCheckResult::Verified,
+                check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                authority_ref: AuthorityRef {
+                    authority_kind: AuthorityKind::Attested,
+                    issuer_id: ISSUER_ID.to_owned(),
+                    verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                    trust_snapshot_digest: Some(trust_digest.clone()),
+                    valid_from: Some(VALID_FROM.to_owned()),
+                    valid_until: Some(VALID_UNTIL.to_owned()),
+                },
+                witness_digest: None,
+                metadata: None,
+            };
+            let partial_digest = join_match_witness_digest_hex(
+                &partial_match_witness,
+                &ken_compiler::JoinCoverageBudget::DEFAULT,
+            )
+            .expect("partial witness digest");
+            partial_match_witness.witness_digest = Some(partial_digest);
+            let partial_proof = JoinMatchWitnessProof::Attestation(
+                OfflineJoinWitnessVerifier::sign_match_attestation(
+                    &partial_match_witness,
+                    &trust_digest,
+                    AUDIENCE,
+                    KEY_ID,
+                    KEN_HMAC_SHA256_ALG,
+                    SECRET_HEX,
+                    &ken_compiler::JoinCoverageBudget::DEFAULT,
+                )
+                .expect("sign partial branch match witness"),
+            );
+
+            let withheld_b_outcome = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &baseline.receipt,
+                    coverage_source: JoinBranchCoverageSource::Supplied(
+                        SuppliedJoinBranchWitnesses {
+                            left_witness: &branch_left_witness,
+                            left_proof: &branch_left_proof,
+                            right_evidence: RightMatchEvidence::Witnessed {
+                                witness: &partial_match_witness,
+                                proof: &partial_proof,
+                                full_right_coverage: None,
+                            },
+                        },
+                    ),
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("bound-withheld-b"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+
+            assert_eq!(
+                withheld_b_outcome.status(),
+                CoverageDecisionStatus::RequiresEvidence
+            );
+            assert!(withheld_b_outcome.as_executed().is_none());
+            assert_eq!(withheld_b_outcome.counts().branch_join_executions, 0);
+            assert_eq!(withheld_b_outcome.counts().branch_left_exec_scans, 0);
+            assert_eq!(withheld_b_outcome.counts().branch_right_exec_scans, 0);
+            match &withheld_b_outcome {
+                JoinBranchOutcome::RequiresEvidence {
+                    reason:
+                        JoinBranchRefusalReason::CoverageGap {
+                            missing_demanded_keys,
+                            ..
+                        },
+                    baseline_demanded_keys,
+                    branch_demanded_keys,
+                    ..
+                } => {
+                    assert_eq!(
+                        keys_as_strings(baseline_demanded_keys),
+                        vec!["A".to_owned()]
+                    );
+                    assert_eq!(
+                        keys_as_strings(branch_demanded_keys),
+                        vec!["A".to_owned(), "B".to_owned()]
+                    );
+                    assert_eq!(
+                        keys_as_strings(missing_demanded_keys),
+                        vec!["B".to_owned()],
+                        "newly required buyer B must be reported as uncovered"
+                    );
+                }
+                other => panic!("expected RequiresEvidence naming missing buyer B, got {other:?}"),
+            }
+
+            // Baseline receipt bytes and digest remain 100% identical!
+            assert_eq!(
+                encode_join_receipt_json(&baseline.receipt).expect("re-encode baseline"),
+                baseline_bytes_before
+            );
+            assert_eq!(baseline.receipt.receipt_digest, baseline_digest_before);
+            verify_join_receipt(&baseline.receipt).expect("baseline receipt remains valid");
+            assert_source_files_unchanged(&mounted);
+        }
+
+        /// Known failure mode (`flyingrobots/ken#126`): supplying a baseline reverse-anti
+        /// witness (even though K={A,B,C} did not change) or a sibling branch's witness
+        /// sharing the same observed cut MUST fail closed with zero join executions.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "stale reverse-anti and cross-sibling witness refusal probe"
+        )]
+        fn baseline_reverse_anti_and_sibling_branch_witnesses_refused() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.sibling_scenarios;
+            let mounted = mount_cut(
+                "/j07-boundary-sibling",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+
+            let overlay_s1 = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenarios[0].scenario_id,
+                &ds.scenarios[0].target_relation,
+                &ds.scenarios[0].targets,
+            );
+            let overlay_s2 = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenarios[1].scenario_id,
+                &ds.scenarios[1].target_relation,
+                &ds.scenarios[1].targets,
+            );
+
+            let anti_ir = reverse_anti_nonbuyers_ir(&catalog_pair);
+            let anti_policy = JoinBranchPolicyInputs {
+                ir: &anti_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+            let anti_base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &cust_schema,
+                    right_schema: &ord_schema,
+                    policy: anti_policy,
+                    desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("sib-refuse-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline reverse anti");
+
+            // Supplying baseline reverse-anti witness to S1 must be rejected (branch_id mismatch).
+            let stale_anti = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay_s1,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &cust_schema,
+                        right_schema: &ord_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: anti_policy,
+                    baseline_receipt: &anti_base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Supplied(
+                        SuppliedJoinBranchWitnesses {
+                            left_witness: &anti_base.produced_evidence.left_witness,
+                            left_proof: &anti_base.produced_evidence.left_proof,
+                            right_evidence: RightMatchEvidence::Witnessed {
+                                witness: &anti_base.produced_evidence.match_witness,
+                                proof: &anti_base.produced_evidence.match_proof,
+                                full_right_coverage: anti_base
+                                    .produced_evidence
+                                    .right_full_witness
+                                    .as_ref()
+                                    .map(|(w, p)| (w, p)),
+                            },
+                        },
+                    ),
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("sib-stale-anti"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert_eq!(stale_anti.status(), CoverageDecisionStatus::Rejected);
+            assert_eq!(stale_anti.counts().branch_join_executions, 0);
+
+            // Capture S1's verified witness in a store and attempt to supply it to S2.
+            let mut store = JoinBranchWitnessStore::new();
+            let s1_out = orchestrate_parley_join_branch_with_store(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay_s1,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &cust_schema,
+                        right_schema: &ord_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: anti_policy,
+                    baseline_receipt: &anti_base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::FullRightRelation,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("sib-s1-capture"),
+                },
+                &ev_verifier,
+                &match_verifier,
+                Some(&mut store),
+            );
+            let s1_exec = s1_out.as_executed().expect("S1 executes");
+            let s1_evidence = store
+                .lookup(&s1_exec.witness_lookup_key)
+                .expect("S1 witness captured in store")
+                .clone();
+
+            // Supplying S1's witness to sibling S2 sharing the same observed cut MUST reject.
+            let cross_sibling = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay_s2,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &cust_schema,
+                        right_schema: &ord_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: anti_policy,
+                    baseline_receipt: &anti_base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Supplied(
+                        SuppliedJoinBranchWitnesses {
+                            left_witness: &s1_evidence.left_witness,
+                            left_proof: &s1_evidence.left_proof,
+                            right_evidence: RightMatchEvidence::Witnessed {
+                                witness: &s1_evidence.match_witness,
+                                proof: &s1_evidence.match_proof,
+                                full_right_coverage: s1_evidence
+                                    .right_full_witness
+                                    .as_ref()
+                                    .map(|(w, p)| (w, p)),
+                            },
+                        },
+                    ),
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("sib-s1-onto-s2"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert_eq!(cross_sibling.status(), CoverageDecisionStatus::Rejected);
+            assert_eq!(cross_sibling.counts().branch_join_executions, 0);
+        }
+
+        /// Safe intermediate state (`flyingrobots/ken#126`):
+        /// The initial single-relation profile continues to refuse joined rehearsals, and
+        /// nested hypothetical branching / unrelated overlay relations / cancellation fail closed.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "v1 closure and v2 guard boundary probe covering profile, nesting, relation, and cancel"
+        )]
+        fn single_relation_v1_remains_closed_and_invalid_v2_requests_fail_closed() {
+            // V1 IR and SQL frontends remain strictly closed to JOIN.
+            let v1_join_json = r#"{
+                "version": "data-query-ir/v1",
+                "numericProfile": "bunny.exact/v1",
+                "executionProfile": "ken.exec/v1",
+                "parameters": {},
+                "root": {"op": "join"}
+            }"#;
+            assert!(
+                decode_query_ir_json(v1_join_json).is_err(),
+                "v1 QueryIr must continue refusing join nodes"
+            );
+            assert!(
+                parse_sql_to_ir("SELECT * FROM Order JOIN Customer ON Order.buyer = Customer.id")
+                    .is_err(),
+                "v1 SQL frontend must continue refusing JOIN"
+            );
+            // V2 join receipt decoder continues refusing legacy v1 receipts.
+            let legacy_v1_receipt = br#"{"version": "ken.derivation-receipt/v1"}"#;
+            assert!(decode_join_receipt_json(legacy_v1_receipt).is_err());
+            assert_eq!(JOIN_RECEIPT_VERSION, "ken.join-receipt/v1");
+
+            // Mount J07 earlier-buyer fixture to test v2 refusal boundaries.
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-boundary-guards",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("guard-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline succeeds");
+
+            // 1. Non-v2 execution profile rejected with zero scans.
+            let mut v1_profile_ir = left_ir.clone();
+            v1_profile_ir.execution_profile = "ken.exec/v1".to_owned();
+            let v1_profile_out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: JoinBranchPolicyInputs {
+                        ir: &v1_profile_ir,
+                        ..left_policy
+                    },
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("guard-v1"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(matches!(
+                v1_profile_out,
+                JoinBranchOutcome::Rejected {
+                    reason: JoinBranchRefusalReason::UnsupportedProfile { .. },
+                    ..
+                }
+            ));
+            assert_eq!(v1_profile_out.counts().branch_join_executions, 0);
+
+            // 2. Nested hypothetical branching (passing a hypothetical receipt as baseline) refused.
+            let branch_once = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("guard-branch-once"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            let branch_receipt = &branch_once
+                .as_executed()
+                .expect("branch once")
+                .branch_receipt;
+
+            let nested_out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: branch_receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("guard-nested"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(matches!(
+                nested_out,
+                JoinBranchOutcome::Rejected {
+                    reason: JoinBranchRefusalReason::InvalidBaselineReceipt { .. },
+                    ..
+                }
+            ));
+            assert_eq!(nested_out.counts().branch_join_executions, 0);
+
+            // 3. Unrelated overlay relation refused with zero scans, and redacted diagnostic leaks nothing.
+            let bad_rel_overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                "j07-unrelated-relation",
+                "Invoice",
+                &ds.targets,
+            );
+            let bad_rel_out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &bad_rel_overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("guard-bad-rel"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(matches!(
+                bad_rel_out,
+                JoinBranchOutcome::Rejected {
+                    reason: JoinBranchRefusalReason::ScopeBindingMismatch {
+                        field: "overlay.relation",
+                        ..
+                    },
+                    ..
+                }
+            ));
+            let diag = bad_rel_out.consumer_diagnostic();
+            assert!(!diag.message.contains("Invoice"));
+            assert!(!diag.message.contains("ord-2"));
+            assert!(!diag.message.contains(&mounted.cut_id));
+
+            // 4. Cooperative cancellation stops immediately before any scan.
+            let cancelled_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            cancelled_ctx.cancel();
+            let cancelled_out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &cancelled_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("guard-cancel"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(matches!(
+                cancelled_out,
+                JoinBranchOutcome::Failed {
+                    error: JoinBranchExecError::Cancelled,
+                    ..
+                }
+            ));
+            assert_eq!(cancelled_out.counts().branch_join_executions, 0);
+            assert_eq!(cancelled_out.counts().evidence_left_scans, 0);
+        }
+
+        /// Verifies F08 source-history role completeness on BOTH targeted (`Order`) and
+        /// sibling (`Customer`) join operands, and confirms `RedactedGeneric` diagnostics
+        /// hide private keys and fact identifiers on missing coverage.
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "F08 dual-operand source-history completeness and redaction boundary probe"
+        )]
+        fn redacted_sibling_or_targeted_source_history_blocks_before_join_execution() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-boundary-history",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("hist-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline succeeds");
+
+            let order_hist = build_source_history_inventory_from_cut(
+                &mounted.fs,
+                &mounted.root,
+                &mounted.inventory,
+                &mounted.manifest,
+                "Order",
+            )
+            .expect("build Order source history");
+            let cust_hist = build_source_history_inventory_from_cut(
+                &mounted.fs,
+                &mounted.root,
+                &mounted.inventory,
+                &mounted.manifest,
+                "Customer",
+            )
+            .expect("build Customer source history");
+
+            // Complete histories on both operands execute cleanly.
+            let ok_out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: Some(&order_hist),
+                        sibling_source_history: Some(&cust_hist),
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("hist-ok"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(ok_out.as_executed().is_some());
+
+            // Redact a role on sibling relation Customer -> RequiresEvidence, zero join scans,
+            // and redacted consumer diagnostic leaks no fact_id or relation detail.
+            let mut redacted_cust = cust_hist;
+            for entry in &mut redacted_cust.entries {
+                if entry.fact_id == "cust-B" && entry.role == SourceHistoryRole::Considered {
+                    entry.state = SourceRoleCoverageState::Redacted;
+                }
+            }
+            let blocked_out = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: Some(&order_hist),
+                        sibling_source_history: Some(&redacted_cust),
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("hist-redacted"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert_eq!(
+                blocked_out.status(),
+                CoverageDecisionStatus::RequiresEvidence
+            );
+            assert_eq!(blocked_out.counts().branch_join_executions, 0);
+            assert_eq!(blocked_out.counts().evidence_left_scans, 0);
+            let diag = blocked_out.consumer_diagnostic();
+            assert!(!diag.message.contains("cust-B"));
+            assert!(!diag.message.contains("Customer"));
+        }
+    }
+}
