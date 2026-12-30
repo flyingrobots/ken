@@ -45,9 +45,9 @@ mod ken_f08_contract {
         TrustedKey, UtcTimestamp, WitnessProof, trust_snapshot_digest_hex,
     };
     use ken_compiler::{
-        AudienceGrant, CheckedAuthorization, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy,
-        FieldMeta, Layer, MeasureLaw, QueryIr, RelationMeta, SemanticType, TemporalRole,
-        parse_sql_to_ir,
+        AudienceGrant, CheckedAuthorization, CheckedRefusalReason, DEFAULT_EXECUTION_PROFILE,
+        DiagnosticDisclosurePolicy, FieldMeta, Layer, MeasureLaw, QueryIr, RelationMeta,
+        SemanticType, TemporalRole, parse_sql_to_ir,
     };
     use ken_delta::{
         CheckedDeltaError, DeltaCoverageRequest, EXPLAIN_DELTA_VERSION, TransitionKind,
@@ -525,15 +525,23 @@ mod ken_f08_contract {
         domain: PopulationDomain,
         temporal_axis: Option<TemporalAxis>,
         rows: Vec<SegmentRow>,
+        explicit_content_digest: Option<String>,
         store: &mut CutBoundSegmentStore,
         segments: &mut Vec<SegmentDescriptor>,
         claims: &mut Vec<CoverageClaim>,
         inputs: &mut BTreeMap<String, ClaimVerificationInput>,
     ) {
         let seg_id = format!("seg-{tag}-{}", &subject.native_cut_digest[..8]);
-        let (content_digest, byte_length) = store
-            .register_segment_rows(&seg_id, rows)
-            .expect("register segment");
+        let (content_digest, byte_length) = if let Some(digest) = explicit_content_digest {
+            store
+                .register_verified_segment(&seg_id, digest.clone(), rows)
+                .expect("register verified segment");
+            (digest, 1_u64)
+        } else {
+            store
+                .register_segment_rows(&seg_id, rows)
+                .expect("register segment")
+        };
         let mut witness = CoverageWitness {
             format: COVERAGE_WITNESS_DOMAIN.to_owned(),
             witness_id: format!("wit-{tag}-{}", &subject.native_cut_digest[..8]),
@@ -607,6 +615,44 @@ mod ken_f08_contract {
         include_bronze_history: bool,
         silver_rows: &[SegmentRow],
     ) -> ManifestBundle {
+        make_manifest_bundle_with_bronze_digest(
+            subject,
+            trust_digest,
+            silver_domain,
+            include_bronze_history,
+            None,
+            silver_rows,
+        )
+    }
+
+    fn make_manifest_bundle_for_inventory(
+        subject: &EvidenceSubject,
+        trust_digest: &str,
+        silver_domain: PopulationDomain,
+        inventory: &SourceHistoryInventory,
+        silver_rows: &[SegmentRow],
+    ) -> ManifestBundle {
+        let digest = inventory
+            .canonical_digest_hex()
+            .expect("canonical inventory digest");
+        make_manifest_bundle_with_bronze_digest(
+            subject,
+            trust_digest,
+            silver_domain,
+            true,
+            Some(digest),
+            silver_rows,
+        )
+    }
+
+    fn make_manifest_bundle_with_bronze_digest(
+        subject: &EvidenceSubject,
+        trust_digest: &str,
+        silver_domain: PopulationDomain,
+        include_bronze_history: bool,
+        bronze_content_digest: Option<String>,
+        silver_rows: &[SegmentRow],
+    ) -> ManifestBundle {
         let mut store =
             CutBoundSegmentStore::new(PROVIDER_KIND, NAMESPACE, &subject.native_cut_digest)
                 .expect("cut store");
@@ -626,6 +672,7 @@ mod ken_f08_contract {
                 temporal_role: TemporalRole::EventTime,
             }),
             silver_rows.to_vec(),
+            None,
             &mut store,
             &mut segments,
             &mut claims,
@@ -641,6 +688,7 @@ mod ken_f08_contract {
                 unrestricted_domain(),
                 None,
                 silver_rows.to_vec(),
+                bronze_content_digest,
                 &mut store,
                 &mut segments,
                 &mut claims,
@@ -985,14 +1033,14 @@ mod ken_f08_contract {
             let s1 = subject_for_cut(CUT1_DIGEST);
             let silver_rows =
                 build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
-            let full = make_manifest_bundle(
+            let inventory = load_full_source_history(&env.fixture, CUT1_DIGEST);
+            let full = make_manifest_bundle_for_inventory(
                 &s1,
                 &env.trust_digest,
                 day_interval_domain("2026-01-03"),
-                true,
+                &inventory,
                 &silver_rows,
             );
-            let inventory = load_full_source_history(&env.fixture, CUT1_DIGEST);
 
             let v_query = OperationFootprintVariant::ValueQuery {
                 subject: s1.clone(),
@@ -1280,14 +1328,14 @@ mod ken_f08_contract {
             let s1 = subject_for_cut(CUT1_DIGEST);
             let silver_rows =
                 build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
-            let full = make_manifest_bundle(
+            let base = load_full_source_history(&env.fixture, CUT1_DIGEST);
+            let full = make_manifest_bundle_for_inventory(
                 &s1,
                 &env.trust_digest,
                 day_interval_domain("2026-01-03"),
-                true,
+                &base,
                 &silver_rows,
             );
-            let base = load_full_source_history(&env.fixture, CUT1_DIGEST);
             let base_digest = base.canonical_digest_hex().expect("base digest");
             let v_why = OperationFootprintVariant::Why {
                 subject: s1.clone(),
@@ -1348,13 +1396,6 @@ mod ken_f08_contract {
             let s1 = subject_for_cut(CUT1_DIGEST);
             let silver_rows =
                 build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
-            let full = make_manifest_bundle(
-                &s1,
-                &env.trust_digest,
-                day_interval_domain("2026-01-03"),
-                true,
-                &silver_rows,
-            );
             let base = load_full_source_history(&env.fixture, CUT1_DIGEST);
             let v_why = OperationFootprintVariant::Why {
                 subject: s1.clone(),
@@ -1376,9 +1417,16 @@ mod ken_f08_contract {
                         .cloned()
                         .collect(),
                 };
+                let filtered_bundle = make_manifest_bundle_for_inventory(
+                    &s1,
+                    &env.trust_digest,
+                    day_interval_domain("2026-01-03"),
+                    &filtered,
+                    &silver_rows,
+                );
                 for variant in [&v_why, &v_rehearsal] {
                     let out = admit_operation(
-                        &env.op_request(variant, full.as_single(Some(&filtered)), &auth),
+                        &env.op_request(variant, filtered_bundle.as_single(Some(&filtered)), &auth),
                         &env.verifier,
                     );
                     assert!(matches!(
@@ -1402,11 +1450,18 @@ mod ken_f08_contract {
                     cut_digest: base.cut_digest.clone(),
                     entries,
                 };
+                let redacted_bundle = make_manifest_bundle_for_inventory(
+                    &s1,
+                    &env.trust_digest,
+                    day_interval_domain("2026-01-03"),
+                    &redacted_inv,
+                    &silver_rows,
+                );
                 for variant in [&v_why, &v_rehearsal] {
                     let out = admit_operation(
                         &env.op_request(
                             variant,
-                            full.as_single(Some(&redacted_inv)),
+                            redacted_bundle.as_single(Some(&redacted_inv)),
                             &redacted_auth,
                         ),
                         &env.verifier,
@@ -1443,13 +1498,6 @@ mod ken_f08_contract {
             let s1 = subject_for_cut(CUT1_DIGEST);
             let silver_rows =
                 build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
-            let full = make_manifest_bundle(
-                &s1,
-                &env.trust_digest,
-                day_interval_domain("2026-01-03"),
-                true,
-                &silver_rows,
-            );
             let base = load_full_source_history(&env.fixture, CUT1_DIGEST);
             let v_rehearsal = OperationFootprintVariant::SourceRehearsal {
                 spec: load_rehearsal_spec(&env.fixture, &s1),
@@ -1465,11 +1513,18 @@ mod ken_f08_contract {
                     .cloned()
                     .collect(),
             };
+            let missing_competing_bundle = make_manifest_bundle_for_inventory(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                &missing_competing,
+                &silver_rows,
+            );
             assert!(matches!(
                 admit_operation(
                     &env.op_request(
                         &v_rehearsal,
-                        full.as_single(Some(&missing_competing)),
+                        missing_competing_bundle.as_single(Some(&missing_competing)),
                         &auth
                     ),
                     &env.verifier,
@@ -1493,9 +1548,20 @@ mod ken_f08_contract {
                 cut_digest: base.cut_digest.clone(),
                 entries: missing_target_entries,
             };
+            let missing_target_bundle = make_manifest_bundle_for_inventory(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                &missing_target,
+                &silver_rows,
+            );
             assert!(matches!(
                 admit_operation(
-                    &env.op_request(&v_rehearsal, full.as_single(Some(&missing_target)), &auth),
+                    &env.op_request(
+                        &v_rehearsal,
+                        missing_target_bundle.as_single(Some(&missing_target)),
+                        &auth
+                    ),
                     &env.verifier,
                 ),
                 OperationAdmissionOutcome::RequiresEvidence {
@@ -1677,14 +1743,14 @@ mod ken_f08_contract {
             let s2 = subject_for_cut(CUT2_DIGEST);
             let silver_rows =
                 build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
-            let full = make_manifest_bundle(
+            let inv = load_full_source_history(&env.fixture, CUT1_DIGEST);
+            let full = make_manifest_bundle_for_inventory(
                 &s1,
                 &env.trust_digest,
                 day_interval_domain("2026-01-03"),
-                true,
+                &inv,
                 &silver_rows,
             );
-            let inv = load_full_source_history(&env.fixture, CUT1_DIGEST);
 
             let full_auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
             let v_val = OperationFootprintVariant::ValueQuery {
@@ -1812,6 +1878,470 @@ mod ken_f08_contract {
             let fp2 = make_fp(vec![t1, t2], vec!["fact:c".to_owned(), "fact:z".to_owned()]);
             assert_eq!(fp1.footprint_digest, fp2.footprint_digest);
             assert_eq!(fp1.operation_binding_digest, fp2.operation_binding_digest);
+        }
+
+        /// Oracle: F-5 — forged or unbound `SourceHistoryInventory` not covered by a verified
+        /// Bronze `ResolutionHistory` witness must be hard-`Rejected` (never `Admitted` or
+        /// `RequiresEvidence`).
+        #[test]
+        fn forged_or_unbound_source_history_inventory_is_hard_rejected() {
+            let env = F08Env::new();
+            let auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
+            let redacted_auth = full_authorization(DiagnosticDisclosurePolicy::RedactedGeneric);
+            let s1 = subject_for_cut(CUT1_DIGEST);
+            let silver_rows =
+                build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
+            // Bronze witness commits to silver_rows digest, NOT to the caller-supplied inventory.
+            let unbound = make_manifest_bundle(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                true,
+                &silver_rows,
+            );
+            let forged_inv = load_full_source_history(&env.fixture, CUT1_DIGEST);
+            let v_why = OperationFootprintVariant::Why {
+                subject: s1.clone(),
+                selector: load_why_selector(&env.fixture),
+                include_values: true,
+            };
+            let v_rehearsal = OperationFootprintVariant::SourceRehearsal {
+                spec: load_rehearsal_spec(&env.fixture, &s1),
+            };
+
+            for variant in [&v_why, &v_rehearsal] {
+                let out = admit_operation(
+                    &env.op_request(variant, unbound.as_single(Some(&forged_inv)), &auth),
+                    &env.verifier,
+                );
+                assert!(
+                    matches!(
+                        out,
+                        OperationAdmissionOutcome::Rejected {
+                            reason: OperationRefusalReason::CheckedAdmissionRefused {
+                                reason: CheckedRefusalReason::ContractBindingMismatch {
+                                    field: "sourceHistoryDigest",
+                                    ..
+                                }
+                            },
+                            ..
+                        }
+                    ),
+                    "unbound inventory must hard-reject, got: {out:?}"
+                );
+
+                let redacted_out = admit_operation(
+                    &env.op_request(
+                        variant,
+                        unbound.as_single(Some(&forged_inv)),
+                        &redacted_auth,
+                    ),
+                    &env.verifier,
+                );
+                assert_eq!(redacted_out.status(), CoverageDecisionStatus::Rejected);
+                let diag = redacted_out.consumer_diagnostic();
+                assert!(diag.redacted);
+                assert_eq!(diag.code, "UNAVAILABLE");
+            }
+
+            // Also verify tampering a legitimately attested incomplete inventory in memory
+            // (flipping Missing -> Complete) hard-rejects rather than admitting.
+            let mut incomplete_inv = forged_inv.clone();
+            for entry in &mut incomplete_inv.entries {
+                if entry.fact_id == "fact:ken:2026-01-02"
+                    && entry.role == SourceHistoryRole::Retracted
+                {
+                    entry.state = SourceRoleCoverageState::Missing;
+                }
+            }
+            let incomplete_bound = make_manifest_bundle_for_inventory(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                &incomplete_inv,
+                &silver_rows,
+            );
+            for variant in [&v_why, &v_rehearsal] {
+                let out = admit_operation(
+                    &env.op_request(
+                        variant,
+                        incomplete_bound.as_single(Some(&forged_inv)),
+                        &auth,
+                    ),
+                    &env.verifier,
+                );
+                assert!(matches!(
+                    out,
+                    OperationAdmissionOutcome::Rejected {
+                        reason: OperationRefusalReason::CheckedAdmissionRefused {
+                            reason: CheckedRefusalReason::ContractBindingMismatch {
+                                field: "sourceHistoryDigest",
+                                ..
+                            }
+                        },
+                        ..
+                    }
+                ));
+            }
+        }
+
+        /// Oracle: F-6 — `admit_explain_delta_operation` must preserve `Rejected` over
+        /// `RequiresEvidence` across `[before, after]`, including when `before` is `None` or
+        /// incomplete while `after` carries a tampered/rejected witness.
+        #[test]
+        fn explain_delta_preserves_rejected_precedence_over_missing_or_incomplete_before() {
+            let env = F08Env::new();
+            let auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
+            let s1 = subject_for_cut(CUT1_DIGEST);
+            let s2 = subject_for_cut(CUT2_DIGEST);
+            let eq = &env.fixture["equalTotalsDifferentLineage"];
+            let b_seg = build_segment_rows(eq["beforeRows"].as_array().unwrap());
+            let a_seg = build_segment_rows(eq["afterRows"].as_array().unwrap());
+
+            let partial_before = make_manifest_bundle(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-02"),
+                false,
+                &b_seg[..1],
+            );
+            let mut tampered_after = make_manifest_bundle(
+                &s2,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &a_seg,
+            );
+            for input in tampered_after.inputs.values_mut() {
+                input.witness.covered_content_digests = vec!["f".repeat(64)];
+            }
+            let mut tampered_before = make_manifest_bundle(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &b_seg,
+            );
+            for input in tampered_before.inputs.values_mut() {
+                input.witness.covered_content_digests = vec!["e".repeat(64)];
+            }
+
+            let cases = [
+                (
+                    None,
+                    Some(tampered_after.as_subject_input()),
+                    DeltaSubjectSlot::After,
+                    "after-side rejection must dominate missing before population",
+                ),
+                (
+                    Some(partial_before.as_subject_input()),
+                    Some(tampered_after.as_subject_input()),
+                    DeltaSubjectSlot::After,
+                    "after-side rejection must dominate before-side gap",
+                ),
+                (
+                    Some(tampered_before.as_subject_input()),
+                    None,
+                    DeltaSubjectSlot::Before,
+                    "before-side rejection must dominate missing after population",
+                ),
+            ];
+            for (before, after, expected_slot, msg) in cases {
+                let out = admit_explain_delta(
+                    &env.delta_request(&s1, &s2, before, after, Some(true), &auth),
+                    &env.verifier,
+                );
+                assert!(
+                    matches!(
+                        out,
+                        OperationAdmissionOutcome::Rejected {
+                            operation: OperationKind::ExplainDelta,
+                            reason: OperationRefusalReason::DeltaSideRejected { slot, .. },
+                            ..
+                        } if slot == expected_slot
+                    ),
+                    "{msg}, got: {out:?}"
+                );
+            }
+        }
+
+        /// Oracle: F-7 — `Why`, `ExplainDelta`, and `SourceRehearsal` must reject
+        /// `numericProfileId` and `executionProfile` mismatches with `ContractBindingMismatch`.
+        #[test]
+        fn why_delta_and_rehearsal_reject_profile_mismatches() {
+            let env = F08Env::new();
+            let auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
+            let s1 = subject_for_cut(CUT1_DIGEST);
+            let s2 = subject_for_cut(CUT2_DIGEST);
+            let silver_rows =
+                build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
+            let inv = load_full_source_history(&env.fixture, CUT1_DIGEST);
+            let b1 = make_manifest_bundle_for_inventory(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                &inv,
+                &silver_rows,
+            );
+            let b2 = make_manifest_bundle(
+                &s2,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &silver_rows,
+            );
+
+            for (field, mutate) in [
+                (
+                    "numericProfileId",
+                    (|s: &mut EvidenceSubject| {
+                        s.numeric_profile_id = ken_numeric::KEN_BINARY64_PROFILE_ID.to_owned();
+                    }) as fn(&mut EvidenceSubject),
+                ),
+                (
+                    "executionProfile",
+                    (|s: &mut EvidenceSubject| {
+                        s.execution_profile = "ken.exec/v999".to_owned();
+                    }) as fn(&mut EvidenceSubject),
+                ),
+            ] {
+                let mut bad_s1 = s1.clone();
+                let mut bad_s2 = s2.clone();
+                mutate(&mut bad_s1);
+                mutate(&mut bad_s2);
+                let v_why = OperationFootprintVariant::Why {
+                    subject: bad_s1.clone(),
+                    selector: load_why_selector(&env.fixture),
+                    include_values: true,
+                };
+                let v_delta = OperationFootprintVariant::ExplainDelta {
+                    spec: Box::new(DeltaComparisonSpec {
+                        before_subject: bad_s1.clone(),
+                        after_subject: bad_s2,
+                        explanation_version: DEFAULT_DELTA_EXPLANATION_VERSION.to_owned(),
+                        grain_fields: env.grain_fields.clone(),
+                        selector: None,
+                        require_lineage: true,
+                    }),
+                };
+                let v_rehearsal = OperationFootprintVariant::SourceRehearsal {
+                    spec: load_rehearsal_spec(&env.fixture, &bad_s1),
+                };
+                for (variant, evidence) in [
+                    (&v_why, b1.as_single(Some(&inv))),
+                    (
+                        &v_delta,
+                        OperationEvidenceBundle::OrderedPair {
+                            before: Some(b1.as_subject_input()),
+                            after: Some(b2.as_subject_input()),
+                            observed_values_equal: None,
+                        },
+                    ),
+                    (&v_rehearsal, b1.as_single(Some(&inv))),
+                ] {
+                    let out =
+                        admit_operation(&env.op_request(variant, evidence, &auth), &env.verifier);
+                    assert!(
+                        matches!(
+                            out,
+                            OperationAdmissionOutcome::Rejected {
+                                reason: OperationRefusalReason::CheckedAdmissionRefused {
+                                    reason: CheckedRefusalReason::ContractBindingMismatch {
+                                        field: observed,
+                                        ..
+                                    }
+                                },
+                                ..
+                            } if observed == field
+                        ),
+                        "{field} mismatch must reject with ContractBindingMismatch, got: {out:?}"
+                    );
+                }
+            }
+        }
+
+        /// Oracle: F-7 — `Why`, `ExplainDelta`, and `SourceRehearsal` must reject illegal
+        /// `SUM(ratio)` queries with `StaticTypeCheckFailed` even when
+        /// `required_disjointness_fields` is empty.
+        #[test]
+        fn why_delta_and_rehearsal_reject_illegal_ratio_sum() {
+            let env = F08Env::new();
+            let auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
+            let s1 = subject_for_cut(CUT1_DIGEST);
+            let s2 = subject_for_cut(CUT2_DIGEST);
+            let silver_rows =
+                build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
+            let inv = load_full_source_history(&env.fixture, CUT1_DIGEST);
+            let b1 = make_manifest_bundle_for_inventory(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                &inv,
+                &silver_rows,
+            );
+            let b2 = make_manifest_bundle(
+                &s2,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &silver_rows,
+            );
+
+            let mut ratio_catalog = env.catalog.clone();
+            ratio_catalog
+                .get_mut("gh_profile_repo_daily")
+                .unwrap()
+                .fields
+                .insert(
+                    "view_ratio".to_owned(),
+                    FieldMeta {
+                        field_id: "view_ratio".to_owned(),
+                        quantity_kind: "ratio".to_owned(),
+                        unit: "1".to_owned(),
+                        currency: None,
+                        temporal_role: None,
+                        law: MeasureLaw::Ratio,
+                        additive_across: BTreeSet::new(),
+                    },
+                );
+            let bad_ir =
+                parse_sql_to_ir("SELECT SUM(view_ratio) FROM gh_profile_repo_daily").unwrap();
+            let v_why = OperationFootprintVariant::Why {
+                subject: s1.clone(),
+                selector: load_why_selector(&env.fixture),
+                include_values: true,
+            };
+            let v_delta = OperationFootprintVariant::ExplainDelta {
+                spec: Box::new(DeltaComparisonSpec {
+                    before_subject: s1.clone(),
+                    after_subject: s2,
+                    explanation_version: DEFAULT_DELTA_EXPLANATION_VERSION.to_owned(),
+                    grain_fields: env.grain_fields.clone(),
+                    selector: None,
+                    require_lineage: true,
+                }),
+            };
+            let v_rehearsal = OperationFootprintVariant::SourceRehearsal {
+                spec: load_rehearsal_spec(&env.fixture, &s1),
+            };
+            for (variant, evidence) in [
+                (&v_why, b1.as_single(Some(&inv))),
+                (
+                    &v_delta,
+                    OperationEvidenceBundle::OrderedPair {
+                        before: Some(b1.as_subject_input()),
+                        after: Some(b2.as_subject_input()),
+                        observed_values_equal: None,
+                    },
+                ),
+                (&v_rehearsal, b1.as_single(Some(&inv))),
+            ] {
+                let mut req = env.op_request(variant, evidence, &auth);
+                req.ir = &bad_ir;
+                req.catalog = &ratio_catalog;
+                let out = admit_operation(&req, &env.verifier);
+                assert!(
+                    matches!(
+                        out,
+                        OperationAdmissionOutcome::Rejected {
+                            reason: OperationRefusalReason::CheckedAdmissionRefused {
+                                reason: CheckedRefusalReason::StaticTypeCheckFailed { .. }
+                            },
+                            ..
+                        }
+                    ),
+                    "SUM over MeasureLaw::Ratio must reject with StaticTypeCheckFailed, got: {out:?}"
+                );
+            }
+        }
+
+        /// Oracle: F-8 — workbench checked delta view must fail closed when `from_rows`/`to_rows`
+        /// are tampered or `result_digest`/`derivation_digest` is forged.
+        #[test]
+        fn workbench_checked_delta_view_rejects_tampered_rows_and_forged_digests() {
+            let env = F08Env::new();
+            let auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
+            let s1 = subject_for_cut(CUT1_DIGEST);
+            let s2 = subject_for_cut(CUT2_DIGEST);
+            let eq = &env.fixture["equalTotalsDifferentLineage"];
+            let b_json = eq["beforeRows"].as_array().unwrap();
+            let a_json = eq["afterRows"].as_array().unwrap();
+            let before = make_manifest_bundle(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &build_segment_rows(b_json),
+            );
+            let after = make_manifest_bundle(
+                &s2,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &build_segment_rows(a_json),
+            );
+            let admitted = admit_explain_delta(
+                &env.delta_request(
+                    &s1,
+                    &s2,
+                    Some(before.as_subject_input()),
+                    Some(after.as_subject_input()),
+                    Some(true),
+                    &auth,
+                ),
+                &env.verifier,
+            );
+            let delta_tok = admitted.as_admitted().expect("delta admitted");
+
+            let b_rows = build_exec_rows(b_json);
+            let a_rows = build_exec_rows(a_json);
+            let r1 = emit_v1_receipt(&env.ir, CUT1_DIGEST, &b_rows);
+            let r2 = emit_v1_receipt(&env.ir, CUT2_DIGEST, &a_rows);
+            let auth_ev = BTreeSet::from(["ev-gh-003".to_owned(), "ev-gh-004-v1".to_owned()]);
+
+            let mut tampered_b_rows = b_rows.clone();
+            let tracker = ExactTracker::new(ExactBudget::default());
+            tampered_b_rows[0].fields.insert(
+                "views".to_owned(),
+                Value::ExactInt(ExactBigInt::from_i128(999_999, &tracker).unwrap()),
+            );
+            assert!(matches!(
+                build_checked_explain_delta_view(
+                    delta_tok,
+                    &r1,
+                    &tampered_b_rows,
+                    &r2,
+                    &a_rows,
+                    &["day", "repo"],
+                    &auth_ev,
+                ),
+                Err(WorkbenchOperationError::CheckedDelta(
+                    CheckedDeltaError::ReceiptIntegrityMismatch {
+                        slot: DeltaSubjectSlot::Before,
+                        ..
+                    }
+                ))
+            ));
+
+            let mut forged_r2 = r2.clone();
+            forged_r2.derivation_digest = "a".repeat(64);
+            assert!(matches!(
+                build_checked_explain_delta_view(
+                    delta_tok,
+                    &r1,
+                    &b_rows,
+                    &forged_r2,
+                    &a_rows,
+                    &["day", "repo"],
+                    &auth_ev,
+                ),
+                Err(WorkbenchOperationError::CheckedDelta(
+                    CheckedDeltaError::ReceiptIntegrityMismatch {
+                        slot: DeltaSubjectSlot::After,
+                        ..
+                    }
+                ))
+            ));
         }
     }
 }
