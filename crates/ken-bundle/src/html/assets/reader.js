@@ -89,7 +89,7 @@
   function clearDeltaList() {
     if (deltaListEl) {
       deltaListEl.textContent = "";
-      deltaListEl.hidden = true;
+      deltaListEl.setAttribute("data-ken-visible", "false");
     }
   }
 
@@ -97,7 +97,7 @@
     if (isCounterfactual) {
       document.title = "[HYPOTHETICAL] " + baseTitle + " — " + (operationLabel || "Counterfactual");
       if (hypotheticalBannerEl) {
-        hypotheticalBannerEl.hidden = false;
+        hypotheticalBannerEl.setAttribute("data-ken-visible", "true");
         hypotheticalBannerEl.textContent =
           (label || "Hypothetical scenario") + " · observed baseline carrier is unchanged.";
       }
@@ -108,7 +108,7 @@
     } else {
       document.title = baseTitle;
       if (hypotheticalBannerEl) {
-        hypotheticalBannerEl.hidden = true;
+        hypotheticalBannerEl.setAttribute("data-ken-visible", "false");
         hypotheticalBannerEl.textContent = "";
       }
       setText(resultsHeadingEl, "Recomputed offline results");
@@ -287,7 +287,7 @@
     }
     deltaListEl.textContent = "";
     if (!Array.isArray(deltas) || deltas.length === 0) {
-      deltaListEl.hidden = true;
+      deltaListEl.setAttribute("data-ken-visible", "false");
       return;
     }
     for (let i = 0; i < deltas.length; i += 1) {
@@ -318,7 +318,7 @@
       }
       deltaListEl.appendChild(li);
     }
-    deltaListEl.hidden = false;
+    deltaListEl.setAttribute("data-ken-visible", "true");
   }
 
   function renderCoverageCapabilities(capabilities, activeOpKind, activeStatus, activeSummary) {
@@ -349,6 +349,7 @@
   }
 
   function enterUnavailable(reason) {
+    activeRunId += 1;
     cleanupActiveWorker(false);
     lastResult = null;
     lastError = String(reason || "WASM engine unavailable");
@@ -380,7 +381,6 @@
   }
 
   function simulateWorkerTermination() {
-    activeRunId += 1;
     enterUnavailable("worker terminated unexpectedly");
   }
 
@@ -594,7 +594,6 @@
         if (myRunId !== activeRunId) {
           return;
         }
-        activeRunId += 1;
         enterUnavailable("bounded worker exceeded timeout (" + timeoutMs + "ms)");
       }, timeoutMs);
 

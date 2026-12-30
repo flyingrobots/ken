@@ -407,7 +407,11 @@ async function snapshotStep(cdp, stepName) {
       operationKind: res ? res.operationKind : (reader.activeOperationKind || null),
       operationLabel: res ? res.operationLabel : (reader.activeOperationLabel || null),
       isCounterfactual: Boolean(res && res.isCounterfactual),
-      hypotheticalBannerVisible: Boolean(banner && !banner.hidden && banner.textContent.trim().length > 0),
+      hypotheticalBannerVisible: Boolean(
+        banner &&
+          banner.getAttribute("data-ken-visible") === "true" &&
+          banner.textContent.trim().length > 0
+      ),
       hypotheticalBannerText: banner ? banner.textContent.trim() : "",
       documentTitle: document.title,
       liveAnnouncement: announcer ? announcer.textContent.trim() : "",

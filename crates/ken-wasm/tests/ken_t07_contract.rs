@@ -79,10 +79,9 @@ mod ken_t07_contract {
         ExecuteQueryRequest, ExecuteQueryResult, InspectCarrierResult, ListProfilesResult,
         MAX_ABI_BUFFER_BYTES, ReplayScenarioRequest, ReplayScenarioResult, ScenarioCarrierInputs,
         WASM_ABI_VERSION, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmAdmittedPlan,
-        WasmBaseCatalogSpec, WasmBranchRelationSchema, WasmClaimVerificationInput,
-        WasmDeltaStrategy, WasmDisclosurePolicy, WasmErrorCode, WasmFieldMeta, WasmInspectError,
-        WasmLimits, WasmMeasureLaw, WasmOperation, WasmRelationMeta, WasmRequest,
-        WasmRequestBudgetOverrides, WasmResponse, WasmVerifierKey, WasmWitnessProof, WireRowInput,
+        WasmClaimVerificationInput, WasmDeltaStrategy, WasmDisclosurePolicy, WasmErrorCode,
+        WasmInspectError, WasmLimits, WasmOperation, WasmRequest, WasmRequestBudgetOverrides,
+        WasmResponse, WasmVerifierKey, WasmWitnessProof, WireRowInput,
         build_scenario_carrier_v2_base64, decode_base64_bounded, encode_base64,
         execute_request_bytes, execute_request_bytes_with_cancel_arc, inspect_wasm_module,
         ken_wasm_abi_version, ken_wasm_alloc, ken_wasm_dealloc, ken_wasm_execute,
@@ -293,11 +292,72 @@ mod ken_t07_contract {
             .is_ok_and(|o| o.status.success())
     }
 
+    fn allow_prebuilt_wasm() -> bool {
+        matches!(
+            std::env::var("KEN_ALLOW_PREBUILT_WASM").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    }
+
+    fn explicit_prebuilt_wasm_path() -> Option<PathBuf> {
+        std::env::var("KEN_PREBUILT_WASM_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MissingWasmTargetResolution {
+        UsePrebuilt(PathBuf),
+        Skip,
+        Fail(String),
+    }
+
+    /// Resolves what to do when `wasm32-unknown-unknown` is absent so tests NEVER
+    /// silently validate against a stale prebuilt `.wasm` artifact.
+    fn resolve_missing_wasm_target(
+        require_runtime: bool,
+        allow_prebuilt: bool,
+        explicit_prebuilt: Option<&Path>,
+        default_prebuilt: &Path,
+        path_exists: impl Fn(&Path) -> bool,
+    ) -> MissingWasmTargetResolution {
+        if let Some(explicit) = explicit_prebuilt {
+            return if path_exists(explicit) {
+                MissingWasmTargetResolution::UsePrebuilt(explicit.to_path_buf())
+            } else {
+                MissingWasmTargetResolution::Fail(format!(
+                    "KEN_PREBUILT_WASM_PATH={} was set, but no .wasm artifact exists at that path",
+                    explicit.display()
+                ))
+            };
+        }
+        if allow_prebuilt {
+            return if path_exists(default_prebuilt) {
+                MissingWasmTargetResolution::UsePrebuilt(default_prebuilt.to_path_buf())
+            } else {
+                MissingWasmTargetResolution::Fail(format!(
+                    "KEN_ALLOW_PREBUILT_WASM=1 was set, but no prebuilt .wasm artifact exists at {}",
+                    default_prebuilt.display()
+                ))
+            };
+        }
+        if require_runtime {
+            MissingWasmTargetResolution::Fail(
+                "KEN_REQUIRE_WASM_RUNTIME=1 set but optional wasm32-unknown-unknown target is not installed (refusing to silently use a stale prebuilt .wasm; set KEN_ALLOW_PREBUILT_WASM=1 or KEN_PREBUILT_WASM_PATH to opt in explicitly)".to_owned(),
+            )
+        } else {
+            MissingWasmTargetResolution::Skip
+        }
+    }
+
     fn ensure_compiled_wasm() -> Option<&'static PathBuf> {
         COMPILED_WASM
             .get_or_init(|| {
                 let root = repo_root();
-                let prebuilt = root.join("target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+                let default_prebuilt =
+                    root.join("target/wasm32-unknown-unknown/release/ken_wasm.wasm");
 
                 if !node_available() {
                     assert!(
@@ -321,14 +381,18 @@ mod ken_t07_contract {
                     });
 
                 if toolchain_bin.is_none() && !current_has_wasm {
-                    if prebuilt.is_file() {
-                        return Some(prebuilt);
-                    }
-                    assert!(
-                        !require_wasm_runtime(),
-                        "KEN_REQUIRE_WASM_RUNTIME=1 set but optional wasm32-unknown-unknown target is not installed"
-                    );
-                    return None;
+                    let explicit_prebuilt = explicit_prebuilt_wasm_path();
+                    return match resolve_missing_wasm_target(
+                        require_wasm_runtime(),
+                        allow_prebuilt_wasm(),
+                        explicit_prebuilt.as_deref(),
+                        &default_prebuilt,
+                        Path::is_file,
+                    ) {
+                        MissingWasmTargetResolution::UsePrebuilt(path) => Some(path),
+                        MissingWasmTargetResolution::Skip => None,
+                        MissingWasmTargetResolution::Fail(msg) => panic!("{msg}"),
+                    };
                 }
 
                 // Use a dedicated target subdir so parallel `cargo test` never contends on target/.
@@ -365,7 +429,11 @@ mod ken_t07_contract {
                     "failed to compile ken-wasm for wasm32-unknown-unknown"
                 );
                 let built = wasm_target_dir.join("wasm32-unknown-unknown/release/ken_wasm.wasm");
-                assert!(built.is_file(), "expected wasm artifact at {}", built.display());
+                assert!(
+                    built.is_file(),
+                    "expected wasm artifact at {}",
+                    built.display()
+                );
                 Some(built)
             })
             .as_ref()
@@ -597,18 +665,26 @@ mod ken_t07_contract {
 
     struct CarrierBuildOptions {
         bronze_segment_id: Option<String>,
+        extra_bronze_segments: usize,
+        extra_silver_segment_rows: usize,
         query_ir_override: Option<QueryIr>,
         tamper_base_catalog_bytes: Option<Vec<u8>>,
         tamper_evidence_catalog_bytes: Option<Vec<u8>>,
+        resolution_profile_resolver_version: Option<String>,
+        coverage_manifest_resolver_version: Option<String>,
     }
 
     impl Default for CarrierBuildOptions {
         fn default() -> Self {
             Self {
                 bronze_segment_id: Some("seg-bronze".to_owned()),
+                extra_bronze_segments: 0,
+                extra_silver_segment_rows: 0,
                 query_ir_override: None,
                 tamper_base_catalog_bytes: None,
                 tamper_evidence_catalog_bytes: None,
+                resolution_profile_resolver_version: None,
+                coverage_manifest_resolver_version: None,
             }
         }
     }
@@ -910,7 +986,9 @@ mod ken_t07_contract {
             provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
             namespace: ds.namespace.clone(),
             native_cut_digest: scanned.cut_id.clone(),
-            resolver_version: RESOLVER_VERSION.to_owned(),
+            resolver_version: options
+                .coverage_manifest_resolver_version
+                .unwrap_or_else(|| RESOLVER_VERSION.to_owned()),
             catalog_digest: base_cat_digest,
             evidence_catalog_digest: Some(ev_cat_digest),
             numeric_profile_id: profile.id().to_owned(),
@@ -926,15 +1004,29 @@ mod ken_t07_contract {
                 CanonicalValue::ExactInt(ExactInt::parse("15").expect("15")),
             ),
         ]);
+        let mut silver_row_maps = vec![sample_row_map.clone()];
+        for idx in 0..options.extra_silver_segment_rows {
+            silver_row_maps.push(BTreeMap::from([
+                (
+                    "group".to_owned(),
+                    CanonicalValue::String(format!("g-pad-{idx:04}")),
+                ),
+                (
+                    "value".to_owned(),
+                    CanonicalValue::ExactInt(ExactInt::parse("1").expect("1")),
+                ),
+            ]));
+        }
         let mut store =
             CutBoundSegmentStore::new(PARLEY_PROVIDER_KIND, &ds.namespace, &scanned.cut_id)
                 .expect("store");
         let (silver_digest, silver_len) = store
             .register_segment_rows(
                 "seg-silver",
-                vec![SegmentRow {
-                    values: sample_row_map.clone(),
-                }],
+                silver_row_maps
+                    .iter()
+                    .map(|m| SegmentRow { values: m.clone() })
+                    .collect(),
             )
             .expect("register silver");
         let bronze_digest = source_history
@@ -1034,7 +1126,7 @@ mod ken_t07_contract {
                 bronze_seg_id,
                 Layer::Bronze,
                 CompletenessKind::ResolutionHistory,
-                bronze_digest,
+                bronze_digest.clone(),
                 silver_len,
             ));
             coverage_claims.push(CoverageClaim {
@@ -1044,6 +1136,15 @@ mod ken_t07_contract {
                 establishment_kind: EstablishmentKind::Attested,
             });
             claims_map.insert("claim:bronze".to_owned(), bronze_claim);
+        }
+        for idx in 0..options.extra_bronze_segments {
+            segments.push(make_seg(
+                &format!("seg-bronze-extra-{idx:04}"),
+                Layer::Bronze,
+                CompletenessKind::ResolutionHistory,
+                bronze_digest.clone(),
+                silver_len,
+            ));
         }
 
         segments.push(make_seg(
@@ -1075,7 +1176,7 @@ mod ken_t07_contract {
         cov_manifest.manifest_digest = Some(manifest_digest_hex(&cov_manifest).expect("md"));
 
         let segments_doc = CarrierSegmentRowsDoc {
-            segments: BTreeMap::from([("seg-silver".to_owned(), vec![sample_row_map])]),
+            segments: BTreeMap::from([("seg-silver".to_owned(), silver_row_maps)]),
         };
 
         let base_catalog_json = options
@@ -1100,7 +1201,9 @@ mod ken_t07_contract {
                 })
                 .expect("exec json"),
                 resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
-                    resolver_version: RESOLVER_VERSION.to_owned(),
+                    resolver_version: options
+                        .resolution_profile_resolver_version
+                        .unwrap_or_else(|| RESOLVER_VERSION.to_owned()),
                 })
                 .expect("res json"),
                 coverage_manifest_json: serde_json::to_vec(&cov_manifest).expect("cov json"),
@@ -2331,7 +2434,7 @@ mod ken_t07_contract {
         }
 
         /// Regression (`J-2a`): Tampered `BaseCatalog` content with stale self-reported digests
-        /// (or legacy self-reported `WasmBaseCatalogSpec` payloads) must fail closed.
+        /// (or legacy self-reported base-catalog JSON payloads) must fail closed.
         #[test]
         fn j2_replay_rejects_tampered_base_catalog_with_stale_digest() {
             let fixture = load_fixture();
@@ -2363,35 +2466,30 @@ mod ken_t07_contract {
             let (resp, _) = execute_parity(&req_bytes, false);
             assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
 
-            // 2. Legacy self-reported WasmBaseCatalogSpec payload carrying stale digests is rejected.
-            let legacy_spec = WasmBaseCatalogSpec {
-                catalog_digest: base_digest,
-                evidence_catalog_digest: ev_digest,
-                relations: BTreeMap::from([(
-                    "items".to_owned(),
-                    WasmRelationMeta {
-                        name: "items".to_owned(),
-                        grain: vec!["group".to_owned()],
-                        fields: BTreeMap::from([(
-                            "group".to_owned(),
-                            WasmFieldMeta {
-                                field_id: "group".to_owned(),
-                                quantity_kind: "GroupId".to_owned(),
-                                unit: "dimension".to_owned(),
-                                currency: None,
-                                temporal_role: None,
-                                law: WasmMeasureLaw::NonAdditive,
-                                additive_across: Vec::new(),
-                            },
-                        )]),
-                    },
-                )]),
-                branch_schema: WasmBranchRelationSchema {
-                    relation: "items".to_owned(),
-                    fact_id_field: None,
-                    fields: Vec::new(),
+            // 2. Legacy self-reported base-catalog JSON payload carrying stale digests is rejected.
+            let legacy_spec = json!({
+                "catalogDigest": base_digest,
+                "evidenceCatalogDigest": ev_digest,
+                "relations": {
+                    "items": {
+                        "name": "items",
+                        "grain": ["group"],
+                        "fields": {
+                            "group": {
+                                "fieldId": "group",
+                                "quantityKind": "GroupId",
+                                "unit": "dimension",
+                                "law": "nonAdditive",
+                                "additiveAcross": []
+                            }
+                        }
+                    }
                 },
-            };
+                "branchSchema": {
+                    "relation": "items",
+                    "fields": []
+                }
+            });
             let (_, _, _, legacy_req) = build_restore_10_carrier_with_options(
                 &fixture,
                 NumericProfile::ExactV1,
@@ -2890,6 +2988,424 @@ mod ken_t07_contract {
             .expect("serialize having replay");
             let (having_resp, _) = execute_parity(&having_req_bytes, false);
             assert_error_response(&having_resp, WasmErrorCode::AttributionError);
+        }
+
+        /// Regression (`JB-1`): Replacing `profiles/resolution.json` with an unsupported
+        /// resolver version (`ken.resolver/v999`) must fail closed with `MalformedCarrier`
+        /// instead of stamping `H("ken.resolver/v999")` into an admitted `BranchReceipt`.
+        #[test]
+        fn jb1_replay_rejects_unsupported_resolution_profile_version() {
+            let fixture = load_fixture();
+            let (_, _, _, tampered_res_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    resolution_profile_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(tampered_res_req)),
+            })
+            .expect("serialize unsupported resolution profile replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`JB-1`): A `CoverageManifest.subject.resolverVersion` that disagrees
+        /// with `profiles/resolution.json` (`ken.resolver/v1`) must fail closed with
+        /// `MalformedCarrier` across native, C-ABI, and headless WASM execution.
+        #[test]
+        fn jb1_replay_rejects_coverage_manifest_resolver_version_mismatch() {
+            let fixture = load_fixture();
+            let (_, _, _, mismatched_cov_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    coverage_manifest_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(mismatched_cov_req)),
+            })
+            .expect("serialize mismatched coverage manifest resolverVersion replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`JB-1`): Even when both `profiles/resolution.json` and
+        /// `CoverageManifest.subject.resolverVersion` agree on an unsupported resolver
+        /// version (`ken.resolver/v999`), replay must fail closed with `MalformedCarrier`
+        /// instead of executing `ken.resolver/v1` while stamping `H("ken.resolver/v999")`.
+        #[test]
+        fn jb1_replay_rejects_synchronized_unsupported_resolver_version() {
+            let fixture = load_fixture();
+            let (_, _, _, forged_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    resolution_profile_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    coverage_manifest_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(forged_req)),
+            })
+            .expect("serialize synchronized unsupported resolver version replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`CR-10`): Declaring many `Layer::Bronze` segments in the coverage
+        /// manifest must not amplify `first_rows` clones past `WasmLimits` row or byte
+        /// ceilings; `build_in_memory_segment_store` must fail closed with
+        /// `BudgetExhausted` BEFORE cloning.
+        #[test]
+        fn cr10_replay_rejects_bronze_segment_clone_amplification_with_budget_exhausted() {
+            let fixture = load_fixture();
+            // 501 Silver rows * 250 Bronze segments = 125,250 cloned rows > 100,000 max_rows
+            // while remaining well under EvidenceLimits::DEFAULT.max_segments (1,024).
+            let (_, _, _, replay_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    extra_silver_segment_rows: 500,
+                    extra_bronze_segments: 249,
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            })
+            .expect("serialize CR-10 bronze amplification replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::BudgetExhausted);
+        }
+
+        /// Regression (`CR-10`, byte cap): Even when cumulative cloned rows remain below
+        /// `max_rows`, exceeding the tightened retained-byte ceiling must fail closed with
+        /// `BudgetExhausted` BEFORE cloning Bronze rows.
+        #[test]
+        fn cr10_replay_rejects_bronze_clone_exceeding_byte_cap_with_budget_exhausted() {
+            let fixture = load_fixture();
+            // 101 Silver rows * 100 Bronze segments = 10,100 rows (< 100,000 max_rows),
+            // but cumulative retained bytes exceed a tightened 256 KiB max_carrier_bytes cap
+            // while the encoded carrier itself stays well below 256 KiB.
+            let (_, carrier_bytes, _, replay_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    extra_silver_segment_rows: 100,
+                    extra_bronze_segments: 99,
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            assert!(
+                carrier_bytes.len() < 256 * 1024,
+                "carrier itself must fit under 256 KiB so byte cap trips in segment store (got {})",
+                carrier_bytes.len()
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: Some(WasmRequestBudgetOverrides {
+                    max_carrier_bytes: Some(256 * 1024),
+                    ..WasmRequestBudgetOverrides::default()
+                }),
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            })
+            .expect("serialize CR-10 byte-cap replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::BudgetExhausted);
+        }
+
+        /// Regression (`CR-11`): Scenario resolution budget refusals (e.g.
+        /// `max_scenario_targets = 0`) must map to `WasmErrorCode::BudgetExhausted`
+        /// with `refusalCode == "BUDGET_EXCEEDED"`, not `ScenarioRejected`.
+        #[test]
+        fn cr11_replay_maps_scenario_budget_exceeded_to_budget_exhausted() {
+            let fixture = load_fixture();
+            let (_, _, _, replay_req) = build_restore_10_carrier(&fixture, NumericProfile::ExactV1);
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: Some(WasmRequestBudgetOverrides {
+                    max_scenario_targets: Some(0),
+                    ..WasmRequestBudgetOverrides::default()
+                }),
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            })
+            .expect("serialize CR-11 scenario budget replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::BudgetExhausted);
+            match decode_response(&resp) {
+                WasmResponse::Error { error, .. } => {
+                    assert_eq!(error.refusal_code.as_deref(), Some("BUDGET_EXCEEDED"));
+                }
+                WasmResponse::Ok { .. } => panic!("expected BudgetExhausted error"),
+            }
+        }
+
+        /// Regression (`CR-12`): An inner `QueryNode::Limit` below `QueryNode::Group`
+        /// changes the aggregation population, so Silver-row additive attribution must
+        /// fail closed with `WasmErrorCode::AttributionError` instead of silently ignoring it.
+        #[test]
+        fn cr12_replay_rejects_inner_limit_below_group_for_silver_delta_strategy() {
+            let fixture = load_fixture();
+            let ds = &fixture.baseline_restore_10;
+            let inner_limit_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                root: QueryNode::Group {
+                    input: Box::new(QueryNode::Limit {
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: ds.relation.clone(),
+                                schema_digest: None,
+                            },
+                        }),
+                        count: 1,
+                    }),
+                    keys: vec![GroupKey {
+                        alias: "group".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![Measure {
+                        alias: "total".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(Expr::Field {
+                            field_id: "value".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+                parameters: BTreeMap::new(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            };
+            let (_, _, _, replay_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    query_ir_override: Some(inner_limit_ir),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            })
+            .expect("serialize CR-12 inner limit replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::AttributionError);
+        }
+
+        /// Regression (`CR-12` positive): An outer `QueryNode::Limit` strictly above
+        /// `QueryNode::Group` remains valid for `AdditiveWithRankBoundary`.
+        #[test]
+        fn cr12_replay_allows_outer_limit_above_group_for_additive_with_rank_boundary() {
+            let fixture = load_fixture();
+            let ds = &fixture.baseline_restore_10;
+            let outer_limit_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                root: QueryNode::Limit {
+                    input: Box::new(QueryNode::Sort {
+                        input: Box::new(QueryNode::Group {
+                            input: Box::new(QueryNode::Scan {
+                                relation: RelationRef {
+                                    layer: Layer::Silver,
+                                    name: ds.relation.clone(),
+                                    schema_digest: None,
+                                },
+                            }),
+                            keys: vec![GroupKey {
+                                alias: "group".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "group".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            }],
+                            measures: vec![Measure {
+                                alias: "total".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            }],
+                        }),
+                        keys: vec![SortKey {
+                            expr: Expr::AggregateRef {
+                                alias: "total".to_owned(),
+                                agg: AggregateOp::Sum,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            direction: SortDirection::Desc,
+                            nulls: NullsOrder::Last,
+                        }],
+                    }),
+                    count: 1,
+                },
+                parameters: BTreeMap::new(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            };
+            let (_, _, _, mut replay_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    query_ir_override: Some(outer_limit_ir),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            replay_req.delta_strategy = WasmDeltaStrategy::AdditiveWithRankBoundary {
+                grain_fields: vec!["group".to_owned()],
+                group_field: "group".to_owned(),
+                measure_field: "value".to_owned(),
+                rank_field: "group".to_owned(),
+                limit: 1,
+            };
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            })
+            .expect("serialize CR-12 outer limit replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            match decode_response(&resp) {
+                WasmResponse::Ok { .. } => {}
+                WasmResponse::Error { error, .. } => {
+                    panic!("expected outer Limit above Group to succeed, got {error:?}");
+                }
+            }
+        }
+
+        /// Regression (`CR-13`): A 500,000-digit tagged integer with `maxExactBits = 16`
+        /// must fail fast with `BudgetExhausted` via the decimal-digit pre-check before
+        /// invoking quadratic `BigInt::from_str` across native, C-ABI, and headless WASM.
+        #[test]
+        fn cr13_execute_query_rejects_huge_tagged_int_fast_with_budget_exhausted() {
+            let ir = build_grouped_sum_ir("huge_exact", NumericProfile::ExactV1);
+            let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
+            let digits = 500_000usize;
+            let huge_literal = "9".repeat(digits);
+            let expected_min_bits = (digits as u64 - 1) * 3 + 1;
+
+            let req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: Some(WasmRequestBudgetOverrides {
+                    max_exact_bits: Some(16),
+                    ..WasmRequestBudgetOverrides::default()
+                }),
+                operation: WasmOperation::ExecuteQuery(Box::new(ExecuteQueryRequest {
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: None,
+                    query_ir: ir,
+                    plan: WasmAdmittedPlan {
+                        query_ir_digest: ir_digest,
+                        cut_digest: "cut-cr13-huge-int".to_owned(),
+                        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                    },
+                    authorized_scopes: vec!["huge_exact".to_owned()],
+                    relation: "huge_exact".to_owned(),
+                    column_types: BTreeMap::from([
+                        ("group".to_owned(), SemanticType::String),
+                        ("value".to_owned(), SemanticType::ExactInt),
+                    ]),
+                    rows: vec![WireRowInput {
+                        fields: BTreeMap::from([
+                            ("group".to_owned(), JsonValue::String("g1".to_owned())),
+                            ("value".to_owned(), tagged_int_json(&huge_literal)),
+                        ]),
+                        evidence_refs: vec!["ev-cr13".to_owned()],
+                    }],
+                    carrier_base64: None,
+                })),
+            };
+            let req_bytes = serde_json::to_vec(&req).expect("serialize CR-13 request");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::BudgetExhausted);
+            match decode_response(&resp) {
+                WasmResponse::Error { error, .. } => {
+                    assert!(
+                        error
+                            .message
+                            .contains(&format!("actual {expected_min_bits}")),
+                        "expected fast digit-count lower bound {expected_min_bits} in error, got: {}",
+                        error.message
+                    );
+                }
+                WasmResponse::Ok { .. } => panic!("expected BudgetExhausted error"),
+            }
+        }
+
+        /// Regression (`CR-14`): When `wasm32-unknown-unknown` is absent, the contract
+        /// harness must NEVER silently fall back to a stale prebuilt `.wasm` artifact.
+        /// Without `KEN_ALLOW_PREBUILT_WASM=1` or `KEN_PREBUILT_WASM_PATH`, it must fail
+        /// when `KEN_REQUIRE_WASM_RUNTIME=1` and skip cleanly otherwise.
+        #[test]
+        fn cr14_missing_wasm_target_never_silently_uses_stale_prebuilt_artifact() {
+            let default_prebuilt =
+                Path::new("/fake/target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+            let explicit_prebuilt = Path::new("/fake/explicit/ken_wasm.wasm");
+
+            // Even when a stale prebuilt file exists on disk:
+            // 1. KEN_REQUIRE_WASM_RUNTIME=1 without explicit opt-in -> Fail.
+            assert!(matches!(
+                resolve_missing_wasm_target(true, false, None, default_prebuilt, |_| true),
+                MissingWasmTargetResolution::Fail(_)
+            ));
+            // 2. KEN_REQUIRE_WASM_RUNTIME unset without explicit opt-in -> Skip (never UsePrebuilt).
+            assert_eq!(
+                resolve_missing_wasm_target(false, false, None, default_prebuilt, |_| true),
+                MissingWasmTargetResolution::Skip
+            );
+            // 3. Explicit KEN_ALLOW_PREBUILT_WASM=1 with existing file -> UsePrebuilt(default).
+            assert_eq!(
+                resolve_missing_wasm_target(true, true, None, default_prebuilt, |_| true),
+                MissingWasmTargetResolution::UsePrebuilt(default_prebuilt.to_path_buf())
+            );
+            // 4. Explicit KEN_ALLOW_PREBUILT_WASM=1 with missing file -> Fail.
+            assert!(matches!(
+                resolve_missing_wasm_target(false, true, None, default_prebuilt, |_| false),
+                MissingWasmTargetResolution::Fail(_)
+            ));
+            // 5. Explicit KEN_PREBUILT_WASM_PATH with existing file -> UsePrebuilt(explicit).
+            assert_eq!(
+                resolve_missing_wasm_target(
+                    true,
+                    false,
+                    Some(explicit_prebuilt),
+                    default_prebuilt,
+                    |p| p == explicit_prebuilt
+                ),
+                MissingWasmTargetResolution::UsePrebuilt(explicit_prebuilt.to_path_buf())
+            );
+            // 6. Explicit KEN_PREBUILT_WASM_PATH with missing file -> Fail.
+            assert!(matches!(
+                resolve_missing_wasm_target(
+                    false,
+                    false,
+                    Some(explicit_prebuilt),
+                    default_prebuilt,
+                    |_| false
+                ),
+                MissingWasmTargetResolution::Fail(_)
+            ));
         }
     }
 }

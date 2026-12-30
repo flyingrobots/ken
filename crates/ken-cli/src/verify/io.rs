@@ -300,7 +300,8 @@ pub fn extract_carrier_bytes(
             Ok((bundle, envelope, carrier_sha256))
         }
         CarrierKind::Html => {
-            let decoded = decode_html_carrier_v2(bytes, HtmlCarrierProfile::V1, limits.html)?;
+            let effective_limits = crate::verify::effective_html_limits(limits);
+            let decoded = decode_html_carrier_v2(bytes, HtmlCarrierProfile::V1, effective_limits)?;
             let envelope = CarrierEnvelope {
                 carrier_kind: CarrierKind::Html,
                 shell_digest: Some(decoded.extracted.shell_digest),

@@ -37,37 +37,44 @@ mod ken_t08_contract {
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2,
         HTML_OFFLINE_READER_SHELL_VERSION, HTML_PAYLOAD_ELEMENT_ID, HTML_WASM_ELEMENT_ID,
         HTML_WORKER_SOURCE_ELEMENT_ID, HtmlCarrierError, HtmlCarrierLimits, HtmlCarrierProfile,
-        OfflineReaderDocument, OfflineReaderLimits, OfflineReaderShellSpec, decode_carrier_v2,
-        decode_html_carrier_v2, export_bundle_v2, extract_carrier_bytes_from_html,
-        render_offline_html_reader_v2, write_offline_html_reader_v2_to_path,
+        OfflineReaderDocument, OfflineReaderLimits, OfflineReaderShellSpec, ParentRefV2,
+        decode_carrier_v2, decode_html_carrier_v2, encode_carrier_v2, encode_manifest_v2_jcs,
+        export_bundle_v2, extract_carrier_bytes_from_html, render_offline_html_reader_v2,
+        verify_bundle_v2, write_offline_html_reader_v2_to_path,
     };
     use ken_canon::domain_digest_hex;
     use ken_compiler::evidence::TypedFieldRef;
     use ken_compiler::{
-        AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr,
-        GroupKey, Layer, Measure, NullsOrder, ProjectedField, QueryIr, QueryNode, RelationRef,
-        SemanticType, SortDirection, SortKey, query_ir_digest_hex,
+        AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE,
+        DiagnosticDisclosurePolicy, Expr, GroupKey, Layer, Measure, NullsOrder, ProjectedField,
+        QueryIr, QueryNode, RelationRef, SemanticType, SortDirection, SortKey, query_ir_digest_hex,
     };
+    use ken_delta::{BranchLineageRecord, BranchLineageRowRecord};
     use ken_exec::{
-        BranchCutProvider, BranchRelationSchema, ExecContext, ExecutionMetadata,
-        canonical_result_digest_hex, decode_silver_rows, emit_derivation_receipt,
+        BranchCutProvider, BranchRelationSchema, DerivationReceipt, ExecContext, ExecutionMetadata,
+        Row, canonical_result_digest_hex, decode_silver_rows, emit_derivation_receipt,
         execute_with_budget,
     };
     use ken_history::{
-        CaptureInput, CutFileSource, capture_manifest, resolve_verified_cut, serialize_manifest_jcs,
+        AssertionOverlay, AssertionOverlayTarget, CaptureInput, CutFileSource, OverlayBinding,
+        PARLEY_PROVIDER_KIND, ScenarioResolutionBudget, ScenarioResolutionOutcome,
+        ScenarioResolutionRequest, capture_manifest, compute_inventory_scope_digest,
+        pin_authoritative_inventory_from_manifest, resolve_parley_scenario, resolve_verified_cut,
+        serialize_assertion_overlay_jcs, serialize_manifest_jcs,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile,
         profile_digest_hex,
     };
     use ken_wasm::{
-        BaselineCarrierInputs, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
-        CarrierResolutionProfileDoc, ReplayInvestigationRequest, ReplayInvestigationResult,
-        ReplayMatchStatus, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmErrorCode, WasmLimits,
-        WasmOperation, WasmRequest, WasmRequestBudgetOverrides, WasmResponse,
-        build_baseline_investigation_carrier_v2_base64, decode_base64_bounded,
-        execute_request_bytes, replay_investigation_from_carrier_with_cancel_arc,
-        verify_zero_host_imports,
+        BaselineCarrierInputs, CARRIER_CUT_FILES_PREFIX, CARRIER_CUT_MANIFEST_PATH,
+        CarrierExecutionProfileDoc, CarrierNumericProfileDoc, CarrierResolutionProfileDoc,
+        ReplayInvestigationRequest, ReplayInvestigationResult, ReplayMatchStatus,
+        WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmErrorCode, WasmLimits, WasmOperation,
+        WasmRequest, WasmRequestBudgetOverrides, WasmResponse,
+        build_baseline_investigation_carrier_v2_base64, decode_base64_bounded, encode_base64,
+        encode_rows_to_wire, execute_request_bytes, replay_investigation_from_carrier,
+        replay_investigation_from_carrier_with_cancel_arc, verify_zero_host_imports,
     };
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
@@ -784,6 +791,387 @@ mod ken_t08_contract {
             expected_result_digest,
             expected_lineage_refs,
         }
+    }
+
+    struct ComputedBaselineArtifacts {
+        inputs_base: BaselineCarrierInputs,
+        output_rows: Vec<Row>,
+        baseline_receipt: DerivationReceipt,
+        expected_result_digest: String,
+        cut_manifest: ken_history::CutManifest,
+        fs: MemoryFilesystem,
+        ir: QueryIr,
+        plan: AdmittedPlan,
+        branch_schema: BranchRelationSchema,
+    }
+
+    fn compute_baseline_artifacts(fx: &BaselineTotalsFixture) -> ComputedBaselineArtifacts {
+        let (fs, capture_inputs, cut_files) = mount_synthetic_cut_files(&fx.files);
+        let cut_manifest = capture_manifest(&fs, &fx.namespace, &capture_inputs).expect("capture");
+        let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve baseline");
+        let ir = build_grouped_sum_ir(
+            &fx.relation,
+            NumericProfile::ExactV1.id(),
+            SemanticType::ExactInt,
+        );
+        let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
+        let catalog_pair = build_canonical_catalog_pair(&fx.relation, SemanticType::ExactInt);
+        let ctx = ExecContext::with_scopes([fx.relation.clone()]);
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let silver_rows = decode_silver_rows(
+            &resolved.rows,
+            &catalog_pair.branch_schema,
+            &mut tracker,
+            &ctx,
+        )
+        .expect("decode silver rows");
+        let plan = AdmittedPlan {
+            query_ir_digest: ir_digest,
+            cut_digest: resolved.cut_id.clone(),
+            catalog_digest: catalog_pair.base_digest,
+            obligations: Vec::new(),
+        };
+        let provider = BranchCutProvider::for_baseline(&resolved.cut_id, &fx.relation, silver_rows);
+        let output_rows = execute_with_budget(&plan, &ir, &provider, &ctx, ExactBudget::default())
+            .expect("execute baseline");
+        let expected_result_digest =
+            canonical_result_digest_hex(&output_rows).expect("result digest");
+        let expected_lineage_refs: Vec<String> = output_rows
+            .iter()
+            .flat_map(|r| r.evidence_refs.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let baseline_receipt = emit_derivation_receipt(
+            &plan,
+            &ir,
+            &ctx,
+            &output_rows,
+            ExecutionMetadata {
+                invocation_id: "ken-wasm-deterministic".to_owned(),
+                physical_plan_id: "ken-wasm-in-memory".to_owned(),
+                elapsed_ms: 0,
+                cache_hit: false,
+            },
+        )
+        .expect("emit baseline receipt");
+        let profile_digest = profile_digest_hex(NumericProfile::ExactV1).expect("profile digest");
+        let inputs_base = BaselineCarrierInputs {
+            query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+            base_catalog_json: catalog_pair.base_json,
+            evidence_catalog_json: catalog_pair.evidence_json,
+            numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                profile: NumericProfile::ExactV1.id().to_owned(),
+                digest: Some(profile_digest),
+            })
+            .expect("numeric profile json"),
+            execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            })
+            .expect("exec profile json"),
+            resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                resolver_version: RESOLVER_VERSION.to_owned(),
+            })
+            .expect("res profile json"),
+            coverage_manifest_json: serde_json::to_vec(&json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": fx.namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": [],
+            }))
+            .expect("coverage manifest json"),
+            cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                .expect("cut manifest jcs")
+                .into_bytes(),
+            cut_files,
+            expected_result_json: serde_json::to_vec(&json!({
+                "resultDigest": expected_result_digest,
+                "derivationDigest": baseline_receipt.derivation_digest,
+            }))
+            .expect("expected result json"),
+            expected_lineage_json: serde_json::to_vec(&json!({
+                "lineageRefs": expected_lineage_refs,
+            }))
+            .expect("expected lineage json"),
+        };
+        ComputedBaselineArtifacts {
+            inputs_base,
+            output_rows,
+            baseline_receipt,
+            expected_result_digest,
+            cut_manifest,
+            fs,
+            ir,
+            plan,
+            branch_schema: catalog_pair.branch_schema,
+        }
+    }
+
+    fn build_canonical_expected_result_json(rows: &[Row]) -> Vec<u8> {
+        let digest = canonical_result_digest_hex(rows).expect("canonical result digest");
+        let wire_rows = encode_rows_to_wire(rows).expect("encode wire rows");
+        serde_json::to_vec(&json!({
+            "version": "ken.expected-result/v1",
+            "resultDigest": digest,
+            "rowCount": wire_rows.len(),
+            "rows": wire_rows,
+        }))
+        .expect("serialize canonical expected result")
+    }
+
+    fn execute_counterfactual_branch_rows(
+        fx: &BaselineTotalsFixture,
+        computed: &ComputedBaselineArtifacts,
+    ) -> (AssertionOverlay, Vec<Row>) {
+        let inventory = pin_authoritative_inventory_from_manifest(
+            "ken.test-authority/v1",
+            &computed.cut_manifest,
+        )
+        .expect("pin inventory");
+        let scope_digest = compute_inventory_scope_digest(&inventory.digest, "public")
+            .expect("compute scope digest");
+        let overlay = AssertionOverlay::new(
+            "scn-t08-retract-r1-seq2",
+            OverlayBinding {
+                base_cut_digest: computed.plan.cut_digest.clone(),
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: fx.namespace.clone(),
+                relation: fx.relation.clone(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("valid target")],
+        )
+        .expect("build assertion overlay");
+
+        let scenario_outcome = resolve_parley_scenario(
+            &computed.fs,
+            "/cut",
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &computed.cut_manifest,
+                overlay: &overlay,
+                relation: &fx.relation,
+                authorization_scope: "public",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        let ScenarioResolutionOutcome::Resolved(resolved_scenario) = scenario_outcome else {
+            panic!("expected genuine counterfactual resolution, got {scenario_outcome:?}");
+        };
+        let ctx = ExecContext::with_scopes([fx.relation.clone()]);
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let branch_silver = decode_silver_rows(
+            &resolved_scenario.branch_rows,
+            &computed.branch_schema,
+            &mut tracker,
+            &ctx,
+        )
+        .expect("decode branch silver rows");
+        let branch_provider =
+            BranchCutProvider::for_baseline(&computed.plan.cut_digest, &fx.relation, branch_silver);
+        let branch_rows = execute_with_budget(
+            &computed.plan,
+            &computed.ir,
+            &branch_provider,
+            &ctx,
+            ExactBudget::default(),
+        )
+        .expect("execute branch");
+        let branch_result_digest =
+            canonical_result_digest_hex(&branch_rows).expect("branch result digest");
+        assert_ne!(
+            branch_result_digest, computed.expected_result_digest,
+            "counterfactual retraction of r1 (15 -> 10) must differ from observed baseline"
+        );
+        (overlay, branch_rows)
+    }
+
+    fn collect_shared_branch_entries(
+        shared_inputs: &BaselineCarrierInputs,
+    ) -> Vec<BundleEntryInputV2> {
+        let mut entries = vec![
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::Query,
+                path: "query/query.ir.json".to_owned(),
+                bytes: shared_inputs.query_ir_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaseCatalog,
+                path: "catalog/base.catalog.json".to_owned(),
+                bytes: shared_inputs.base_catalog_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::EvidenceCatalog,
+                path: "catalog/evidence.catalog.json".to_owned(),
+                bytes: shared_inputs.evidence_catalog_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::NumericProfile,
+                path: "profiles/numeric.json".to_owned(),
+                bytes: shared_inputs.numeric_profile_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExecutionProfile,
+                path: "profiles/execution.json".to_owned(),
+                bytes: shared_inputs.execution_profile_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ResolutionProfile,
+                path: "profiles/resolution.json".to_owned(),
+                bytes: shared_inputs.resolution_profile_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::CoverageManifest,
+                path: "evidence/coverage.manifest.json".to_owned(),
+                bytes: shared_inputs.coverage_manifest_json.clone(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: CARRIER_CUT_MANIFEST_PATH.to_owned(),
+                bytes: shared_inputs.cut_manifest_json.clone(),
+            },
+        ];
+        for (logical_name, bytes) in &shared_inputs.cut_files {
+            entries.push(BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: format!("{CARRIER_CUT_FILES_PREFIX}{logical_name}"),
+                bytes: bytes.clone(),
+            });
+        }
+        entries
+    }
+
+    fn embedded_v2(role: BundleRoleV2, path: &str, bytes: Vec<u8>) -> BundleEntryInputV2 {
+        BundleEntryInputV2::Embedded {
+            role,
+            path: path.to_owned(),
+            bytes,
+        }
+    }
+
+    fn export_parent_baseline_manifest(
+        shared_entries: &[BundleEntryInputV2],
+        shared_inputs: &BaselineCarrierInputs,
+    ) -> (String, Vec<u8>) {
+        let mut baseline_parent_entries = shared_entries.to_vec();
+        baseline_parent_entries.push(embedded_v2(
+            BundleRoleV2::ExpectedResult,
+            "expected/result.json",
+            shared_inputs.expected_result_json.clone(),
+        ));
+        baseline_parent_entries.push(embedded_v2(
+            BundleRoleV2::ExpectedLineage,
+            "expected/lineage.json",
+            shared_inputs.expected_lineage_json.clone(),
+        ));
+        let parent_bundle = export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            baseline_parent_entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export parent baseline bundle");
+        let parent_manifest_bytes =
+            encode_manifest_v2_jcs(&parent_bundle.manifest).expect("encode parent manifest");
+        (
+            parent_bundle.manifest.artifact_digest,
+            parent_manifest_bytes,
+        )
+    }
+
+    fn build_genuine_branch_carrier_b64(
+        fx: &BaselineTotalsFixture,
+        baseline_receipt_override: Option<Vec<u8>>,
+        branch_expected_override: Option<(Vec<u8>, Vec<u8>)>,
+    ) -> (String, String) {
+        let computed = compute_baseline_artifacts(fx);
+        let (overlay, branch_rows) = execute_counterfactual_branch_rows(fx, &computed);
+        let (branch_expected_result_json, branch_expected_lineage_json) = branch_expected_override
+            .unwrap_or_else(|| {
+                let res = build_canonical_expected_result_json(&branch_rows);
+                let lin_rec =
+                    BranchLineageRecord::from_rows(&branch_rows).expect("build branch lineage");
+                let lin = serde_json::to_vec(&lin_rec).expect("serialize branch lineage");
+                (res, lin)
+            });
+
+        let shared_inputs = computed.inputs_base;
+        let parent_entries = collect_shared_branch_entries(&shared_inputs);
+        let (parent_artifact_digest, parent_manifest_bytes) =
+            export_parent_baseline_manifest(&parent_entries, &shared_inputs);
+
+        let baseline_receipt_bytes = baseline_receipt_override.unwrap_or_else(|| {
+            serde_json::to_vec(&computed.baseline_receipt).expect("serialize baseline receipt")
+        });
+        let mut branch_entries = parent_entries;
+        branch_entries.extend([
+            embedded_v2(
+                BundleRoleV2::BaselineInput,
+                "parent/expected-result.json",
+                shared_inputs.expected_result_json,
+            ),
+            embedded_v2(
+                BundleRoleV2::BaselineInput,
+                "parent/expected-lineage.json",
+                shared_inputs.expected_lineage_json,
+            ),
+            embedded_v2(
+                BundleRoleV2::ExpectedResult,
+                "expected/result.json",
+                branch_expected_result_json,
+            ),
+            embedded_v2(
+                BundleRoleV2::ExpectedLineage,
+                "expected/lineage.json",
+                branch_expected_lineage_json,
+            ),
+            embedded_v2(
+                BundleRoleV2::AssertionOverlay,
+                "branch/overlay.json",
+                serialize_assertion_overlay_jcs(&overlay)
+                    .expect("overlay jcs")
+                    .into_bytes(),
+            ),
+            embedded_v2(
+                BundleRoleV2::BaselineReceipt,
+                "branch/baseline.receipt.json",
+                baseline_receipt_bytes,
+            ),
+            embedded_v2(
+                BundleRoleV2::BranchReceipt,
+                "branch/branch.receipt.json",
+                br#"{"placeholder":"withheld"}"#.to_vec(),
+            ),
+            embedded_v2(
+                BundleRoleV2::ParentManifest,
+                "parent/manifest.json",
+                parent_manifest_bytes,
+            ),
+        ]);
+        let branch_bundle = export_bundle_v2(
+            BundleKindV2::Branch,
+            Some(ParentRefV2 {
+                parent_artifact_digest,
+            }),
+            branch_entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export branch bundle");
+        assert!(
+            branch_bundle.manifest.offline_complete,
+            "genuine branch carrier must be offline-complete"
+        );
+        let _ = verify_bundle_v2(&branch_bundle, BundleLimitsV2::default())
+            .expect("verify branch bundle");
+        let carrier_bytes =
+            encode_carrier_v2(&branch_bundle, BundleLimitsV2::default()).expect("encode carrier");
+        (
+            encode_base64(&carrier_bytes),
+            computed.expected_result_digest,
+        )
     }
 
     fn build_sort_stress_files(cfg: &SortCancelStressFixture) -> Vec<FixtureFile> {
@@ -1757,6 +2145,435 @@ mod ken_t08_contract {
             assert_eq!(mismatch.external_network_requests, Vec::<JsonValue>::new());
 
             let _ = fs::remove_dir_all(&dir);
+        }
+
+        fn assert_baseline_commitment_match(
+            fx: &BaselineTotalsFixture,
+            expected_result_json: Vec<u8>,
+            expected_lineage_json: Vec<u8>,
+            expected_status: ReplayMatchStatus,
+            label: &str,
+        ) {
+            let mut inputs = compute_baseline_artifacts(fx).inputs_base;
+            inputs.expected_result_json = expected_result_json;
+            inputs.expected_lineage_json = expected_lineage_json;
+            let (_, _, b64) =
+                build_baseline_investigation_carrier_v2_base64(inputs, &WasmLimits::default())
+                    .expect("build baseline carrier");
+            let (_, resp) = invoke_native_replay_investigation(&b64, None, false);
+            let WasmResponse::Ok { result, .. } = resp else {
+                panic!("expected Ok response for {label}, got {resp:?}");
+            };
+            let parsed: ReplayInvestigationResult =
+                serde_json::from_value(result).expect("decode result");
+            assert_eq!(parsed.replay_match, expected_status, "{label}");
+        }
+
+        /// Oracle: `WASM-F1` — canonical `ken.branch-lineage/v1` (`BranchLineageRecord`) and
+        /// `ken.expected-result/v1` commitments must be strictly verified; forged or per-row
+        /// swapped lineage records alongside a matching `ExpectedResult` must report `Mismatch`.
+        #[test]
+        fn replay_investigation_verifies_canonical_branch_lineage_and_rejects_forged_lineage() {
+            let fx = load_fixture();
+            let base = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            let valid_canonical_result = build_canonical_expected_result_json(&base.output_rows);
+            let valid_lineage =
+                BranchLineageRecord::from_rows(&base.output_rows).expect("valid branch lineage");
+            let valid_lineage_json = serde_json::to_vec(&valid_lineage).expect("serialize lineage");
+
+            // 1. Valid canonical `ken.expected-result/v1` + valid `ken.branch-lineage/v1` -> Matched.
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                valid_canonical_result.clone(),
+                valid_lineage_json.clone(),
+                ReplayMatchStatus::Matched,
+                "valid canonical ken.expected-result/v1 + ken.branch-lineage/v1 must match",
+            );
+
+            // 2. Forged `ken.branch-lineage/v1` alongside matching `ExpectedResult` -> Mismatch.
+            let forged_lineage = BranchLineageRecord {
+                version: valid_lineage.version.clone(),
+                row_count: valid_lineage.row_count,
+                rows: vec![
+                    BranchLineageRowRecord {
+                        ordinal: 0,
+                        evidence_refs: vec![
+                            "parley:forged:run-x:99@0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+                        ],
+                    },
+                    valid_lineage.rows[1].clone(),
+                ],
+            };
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                valid_canonical_result.clone(),
+                serde_json::to_vec(&forged_lineage).expect("serialize forged lineage"),
+                ReplayMatchStatus::Mismatch,
+                "forged canonical ken.branch-lineage/v1 alongside matching ExpectedResult must report Mismatch",
+            );
+
+            // 3. Per-row swapped `ken.branch-lineage/v1` (same flat set, wrong row attribution) -> Mismatch.
+            let swapped_lineage = BranchLineageRecord {
+                version: valid_lineage.version.clone(),
+                row_count: valid_lineage.row_count,
+                rows: vec![
+                    BranchLineageRowRecord {
+                        ordinal: 0,
+                        evidence_refs: valid_lineage.rows[1].evidence_refs.clone(),
+                    },
+                    BranchLineageRowRecord {
+                        ordinal: 1,
+                        evidence_refs: valid_lineage.rows[0].evidence_refs.clone(),
+                    },
+                ],
+            };
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                valid_canonical_result.clone(),
+                serde_json::to_vec(&swapped_lineage).expect("serialize swapped lineage"),
+                ReplayMatchStatus::Mismatch,
+                "swapped per-row ken.branch-lineage/v1 must report Mismatch",
+            );
+
+            // 4. Forged row inside `ken.expected-result/v1` keeping matching `resultDigest` -> Mismatch.
+            let mut forged_result_val: JsonValue =
+                serde_json::from_slice(&valid_canonical_result).expect("parse canonical result");
+            forged_result_val["rows"][0]["fields"]["total"]["value"] =
+                JsonValue::String("999".to_owned());
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                serde_json::to_vec(&forged_result_val).expect("serialize forged expected result"),
+                valid_lineage_json,
+                ReplayMatchStatus::Mismatch,
+                "forged rows in ken.expected-result/v1 with unchanged resultDigest must report Mismatch",
+            );
+        }
+
+        /// Oracle: `WASM-F1` — corrupt JSON or unrecognized non-empty schemas in `ExpectedLineage`,
+        /// `ExpectedResult`, or `BaselineReceipt` must fail closed with `MalformedCarrier`.
+        #[test]
+        fn replay_investigation_fails_closed_on_corrupt_or_unrecognized_expected_commitments() {
+            let fx = load_fixture();
+
+            // 1. Corrupt JSON in ExpectedLineage alongside valid ExpectedResult -> MalformedCarrier.
+            let mut corrupt_lin_inputs =
+                compute_baseline_artifacts(&fx.baseline_grouped_totals).inputs_base;
+            corrupt_lin_inputs.expected_lineage_json = b"{not-valid-json".to_vec();
+            let (_, _, corrupt_lin_b64) = build_baseline_investigation_carrier_v2_base64(
+                corrupt_lin_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build corrupt lineage carrier");
+            let (_, corrupt_lin_resp) =
+                invoke_native_replay_investigation(&corrupt_lin_b64, None, false);
+            assert!(
+                matches!(
+                    corrupt_lin_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "corrupt ExpectedLineage JSON must fail closed with MalformedCarrier, got {corrupt_lin_resp:?}"
+            );
+
+            // 2. Corrupt JSON in ExpectedResult alongside valid ExpectedLineage -> MalformedCarrier.
+            let mut corrupt_res_inputs =
+                compute_baseline_artifacts(&fx.baseline_grouped_totals).inputs_base;
+            corrupt_res_inputs.expected_result_json = b"{not-valid-json".to_vec();
+            let (_, _, corrupt_res_b64) = build_baseline_investigation_carrier_v2_base64(
+                corrupt_res_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build corrupt result carrier");
+            let (_, corrupt_res_resp) =
+                invoke_native_replay_investigation(&corrupt_res_b64, None, false);
+            assert!(
+                matches!(
+                    corrupt_res_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "corrupt ExpectedResult JSON must fail closed with MalformedCarrier, got {corrupt_res_resp:?}"
+            );
+
+            // 3. Unrecognized non-empty schema in ExpectedLineage -> MalformedCarrier.
+            let mut unknown_lin_inputs =
+                compute_baseline_artifacts(&fx.baseline_grouped_totals).inputs_base;
+            unknown_lin_inputs.expected_lineage_json = br#"{"unexpectedField":["x"]}"#.to_vec();
+            let (_, _, unknown_lin_b64) = build_baseline_investigation_carrier_v2_base64(
+                unknown_lin_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build unrecognized lineage carrier");
+            let (_, unknown_lin_resp) =
+                invoke_native_replay_investigation(&unknown_lin_b64, None, false);
+            assert!(
+                matches!(
+                    unknown_lin_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "unrecognized ExpectedLineage schema must fail closed with MalformedCarrier, got {unknown_lin_resp:?}"
+            );
+
+            // 4. Unrecognized non-empty schema in ExpectedResult -> MalformedCarrier.
+            let mut unknown_res_inputs =
+                compute_baseline_artifacts(&fx.baseline_grouped_totals).inputs_base;
+            unknown_res_inputs.expected_result_json = br#"{"unexpectedField":"abc"}"#.to_vec();
+            let (_, _, unknown_res_b64) = build_baseline_investigation_carrier_v2_base64(
+                unknown_res_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build unrecognized result carrier");
+            let (_, unknown_res_resp) =
+                invoke_native_replay_investigation(&unknown_res_b64, None, false);
+            assert!(
+                matches!(
+                    unknown_res_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "unrecognized ExpectedResult schema must fail closed with MalformedCarrier, got {unknown_res_resp:?}"
+            );
+
+            // 5. Corrupt JSON in BaselineReceipt on a Branch carrier -> MalformedCarrier.
+            let (corrupt_br_b64, _) = build_genuine_branch_carrier_b64(
+                &fx.baseline_grouped_totals,
+                Some(b"{corrupt-receipt".to_vec()),
+                None,
+            );
+            let (_, corrupt_br_resp) =
+                invoke_native_replay_investigation(&corrupt_br_b64, None, false);
+            assert!(
+                matches!(
+                    corrupt_br_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "corrupt BaselineReceipt JSON must fail closed with MalformedCarrier, got {corrupt_br_resp:?}"
+            );
+        }
+
+        /// Oracle: `WASM-F1` — tampering any of `DerivationReceipt`'s semantic fields
+        /// (`lineage_refs`, `catalog_digest`, `row_count`, `authorized_scope`) while keeping
+        /// the `derivation_digest` string unchanged must be detected as `Mismatch`.
+        #[test]
+        fn replay_investigation_detects_tampered_baseline_receipt_semantic_fields() {
+            let fx = load_fixture();
+            let base = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+
+            let tampered_cases: Vec<(&str, DerivationReceipt)> = vec![
+                ("lineage_refs", {
+                    let mut r = base.baseline_receipt.clone();
+                    r.lineage_refs = vec!["parley:forged:run-a:99@deadbeef".to_owned()];
+                    r
+                }),
+                ("catalog_digest", {
+                    let mut r = base.baseline_receipt.clone();
+                    r.catalog_digest = "0".repeat(64);
+                    r
+                }),
+                ("row_count", {
+                    let mut r = base.baseline_receipt.clone();
+                    r.row_count = 999;
+                    r
+                }),
+                ("authorized_scope", {
+                    let mut r = base.baseline_receipt.clone();
+                    r.authorized_scope = vec!["other_relation".to_owned()];
+                    r
+                }),
+                ("numeric_profile_digest", {
+                    let mut r = base.baseline_receipt.clone();
+                    r.numeric_profile_digest = "1".repeat(64);
+                    r
+                }),
+                ("version", {
+                    let mut r = base.baseline_receipt.clone();
+                    r.version = "ken.derivation-receipt/v99".to_owned();
+                    r
+                }),
+            ];
+
+            for (label, tampered_receipt) in tampered_cases {
+                let bytes =
+                    serde_json::to_vec(&tampered_receipt).expect("serialize tampered receipt");
+                // Use withheld placeholder branch commitments so the assertion specifically
+                // exercises BaselineReceipt semantic-field verification (unmasked by WASM-F2).
+                let (branch_b64, _) = build_genuine_branch_carrier_b64(
+                    &fx.baseline_grouped_totals,
+                    Some(bytes),
+                    Some((
+                        br#"{"placeholder":"withheld"}"#.to_vec(),
+                        br#"{"placeholder":"withheld"}"#.to_vec(),
+                    )),
+                );
+                let (_, resp) = invoke_native_replay_investigation(&branch_b64, None, false);
+                let WasmResponse::Ok { result, .. } = resp else {
+                    panic!("expected Ok with Mismatch for tampered {label}, got {resp:?}");
+                };
+                let parsed: ReplayInvestigationResult =
+                    serde_json::from_value(result).expect("decode result");
+                assert_eq!(
+                    parsed.replay_match,
+                    ReplayMatchStatus::Mismatch,
+                    "tampered BaselineReceipt field {label} with unchanged derivation_digest must return Mismatch"
+                );
+            }
+        }
+
+        /// Oracle: `WASM-F2` — `ReplayInvestigation` on a genuine `BundleKindV2::Branch` carrier
+        /// (retracting `r1` 15 -> 10) evaluates ONLY observed baseline (`g1 = 15, g2 = 20`) and
+        /// compares ONLY `BaselineReceipt` (never branch-scoped `ExpectedResult`/`ExpectedLineage`),
+        /// returning `ReplayMatchStatus::Matched` when `BaselineReceipt` matches and `Mismatch`
+        /// when `BaselineReceipt` is tampered.
+        #[test]
+        fn replay_investigation_on_branch_carrier_matches_observed_baseline_not_counterfactual_expected()
+         {
+            let fx = load_fixture();
+            let (branch_b64, expected_baseline_digest) =
+                build_genuine_branch_carrier_b64(&fx.baseline_grouped_totals, None, None);
+
+            let (_, resp) = invoke_native_replay_investigation(&branch_b64, None, false);
+            let WasmResponse::Ok { result, .. } = resp else {
+                panic!("expected Ok response for genuine Branch carrier, got {resp:?}");
+            };
+            let parsed: ReplayInvestigationResult =
+                serde_json::from_value(result).expect("decode result");
+            assert_eq!(parsed.bundle_kind, BundleKindV2::Branch);
+            assert_eq!(parsed.scenario_status, "observed-baseline-from-branch");
+            assert_eq!(parsed.result_digest, expected_baseline_digest);
+            assert_eq!(
+                parsed.replay_match,
+                ReplayMatchStatus::Matched,
+                "ReplayInvestigation on genuine Branch carrier must match BaselineReceipt and not compare branch-scoped ExpectedResult/ExpectedLineage against observed baseline"
+            );
+
+            let mut observed_totals = BTreeMap::new();
+            for row in &parsed.rows {
+                let g = row.fields["group"].as_str().expect("group text");
+                let total = row.fields["total"]["value"].as_str().expect("exact int");
+                observed_totals.insert(g.to_owned(), total.to_owned());
+            }
+            assert_eq!(
+                observed_totals,
+                fx.baseline_grouped_totals.expected_group_totals
+            );
+
+            // Tampered BaselineReceipt on the genuine counterfactual Branch carrier -> Mismatch.
+            let mut tampered =
+                compute_baseline_artifacts(&fx.baseline_grouped_totals).baseline_receipt;
+            tampered.catalog_digest = "0".repeat(64);
+            let (tampered_b64, _) = build_genuine_branch_carrier_b64(
+                &fx.baseline_grouped_totals,
+                Some(serde_json::to_vec(&tampered).expect("serialize tampered")),
+                None,
+            );
+            let (_, tampered_resp) = invoke_native_replay_investigation(&tampered_b64, None, false);
+            let WasmResponse::Ok { result, .. } = tampered_resp else {
+                panic!(
+                    "expected Ok with Mismatch for tampered branch BaselineReceipt, got {tampered_resp:?}"
+                );
+            };
+            let tampered_parsed: ReplayInvestigationResult =
+                serde_json::from_value(result).expect("decode result");
+            assert_eq!(tampered_parsed.replay_match, ReplayMatchStatus::Mismatch);
+        }
+
+        /// Oracle: `WASM-F3` — `resolve_investigation_cut_cancellable` must enforce
+        /// `limits.scenario_budget.max_facts` during assertion parsing and `limits.max_rows`
+        /// on resolved rows, failing immediately with `BudgetExhausted`.
+        #[test]
+        fn replay_investigation_enforces_max_scenario_facts_and_max_rows_budget() {
+            let fx = load_fixture();
+            let built = build_synthetic_baseline_carrier(
+                &fx.baseline_grouped_totals.namespace,
+                &fx.baseline_grouped_totals.relation,
+                &fx.baseline_grouped_totals.files,
+                NumericProfile::ExactV1,
+                SemanticType::ExactInt,
+                None,
+            );
+
+            // 1. maxScenarioFacts = 1 over the 2-fact fixture (r1, r2) -> BudgetExhausted.
+            let (_, over_facts_resp) = invoke_native_replay_investigation(
+                &built.carrier_b64,
+                Some(WasmRequestBudgetOverrides {
+                    max_scenario_facts: Some(1),
+                    ..WasmRequestBudgetOverrides::default()
+                }),
+                false,
+            );
+            assert!(
+                matches!(
+                    over_facts_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::BudgetExhausted
+                ),
+                "maxScenarioFacts: 1 over 2-fact fixture must fail with BudgetExhausted, got {over_facts_resp:?}"
+            );
+
+            // 2. maxScenarioFacts = 2 over the 2-fact fixture (r1, r2) -> Ok + Matched.
+            let (_, at_limit_resp) = invoke_native_replay_investigation(
+                &built.carrier_b64,
+                Some(WasmRequestBudgetOverrides {
+                    max_scenario_facts: Some(2),
+                    ..WasmRequestBudgetOverrides::default()
+                }),
+                false,
+            );
+            let WasmResponse::Ok { result, .. } = at_limit_resp else {
+                panic!(
+                    "maxScenarioFacts: 2 over 2-fact fixture must succeed, got {at_limit_resp:?}"
+                );
+            };
+            let parsed: ReplayInvestigationResult =
+                serde_json::from_value(result).expect("decode result");
+            assert_eq!(parsed.replay_match, ReplayMatchStatus::Matched);
+
+            // 3. max_rows = 1 over 2 resolved rows -> BudgetExhausted.
+            let tight_rows_limits = WasmLimits {
+                max_rows: 1,
+                ..WasmLimits::default()
+            };
+            let row_err = replay_investigation_from_carrier(
+                &ReplayInvestigationRequest {
+                    carrier_base64: built.carrier_b64,
+                },
+                &tight_rows_limits,
+                &AtomicBool::new(false),
+            )
+            .expect_err("max_rows: 1 over 2 resolved rows must fail with BudgetExhausted");
+            assert_eq!(row_err.code, WasmErrorCode::BudgetExhausted);
+        }
+
+        /// Oracle: `JB-1` parity — `ReplayInvestigation` must validate
+        /// `BundleRoleV2::ResolutionProfile` against `PARLEY_RESOLVER_VERSION`
+        /// and fail closed with `MalformedCarrier` on an unsupported resolver version.
+        #[test]
+        fn replay_investigation_rejects_unsupported_resolver_version() {
+            let fx = load_fixture();
+            let mut computed = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            computed.inputs_base.resolution_profile_json =
+                serde_json::to_vec(&CarrierResolutionProfileDoc {
+                    resolver_version: "ken.resolver/v999".to_owned(),
+                })
+                .expect("serialize unsupported resolver profile");
+            let (_, _, bad_b64) = build_baseline_investigation_carrier_v2_base64(
+                computed.inputs_base,
+                &WasmLimits::default(),
+            )
+            .expect("build carrier with unsupported resolverVersion");
+
+            let (_, resp) = invoke_native_replay_investigation(&bad_b64, None, false);
+            assert!(
+                matches!(
+                    resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                            && error.message.contains("unsupported resolver version")
+                ),
+                "unsupported resolverVersion in ResolutionProfile must fail with MalformedCarrier, got {resp:?}"
+            );
         }
     }
 }

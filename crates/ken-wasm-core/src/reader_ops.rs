@@ -213,13 +213,7 @@ fn load_reader_carrier_context(
     let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
     cancel.check()?;
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
-    let baseline_match = compare_withheld_expected_commitments(
-        &bundle,
-        &files_by_path,
-        &baseline.receipt,
-        &baseline.result_digest,
-        &baseline.lineage_refs,
-    );
+    let baseline_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &baseline)?;
 
     let segments = parse_coverage_segments(&bundle, &files_by_path);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);

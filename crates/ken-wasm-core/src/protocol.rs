@@ -4,14 +4,10 @@
 use std::collections::BTreeMap;
 
 use ken_bundle::{BundleKindV2, BundleLimitsV2};
-use ken_compiler::evidence::TypedFieldRef;
 use ken_compiler::trust::{AttestationProof, ReconstructionProof, WitnessProof};
-use ken_compiler::{
-    AdmittedPlan, DiagnosticDisclosurePolicy, FieldMeta, MeasureLaw, QueryIr, RelationMeta,
-    SemanticType, TemporalRole,
-};
+use ken_compiler::{AdmittedPlan, DiagnosticDisclosurePolicy, QueryIr, SemanticType};
 use ken_delta::{BranchDeltaStatus, BranchReceipt, OrderStatKind};
-use ken_exec::{BranchRelationSchema, DerivationReceipt, ExecError, RehearsalReceipt};
+use ken_exec::{DerivationReceipt, ExecError, RehearsalReceipt};
 use ken_history::ScenarioResolutionBudget;
 use ken_numeric::{ExactBudget, ExactError};
 use serde::{Deserialize, Serialize};
@@ -394,128 +390,6 @@ pub struct WasmClaimVerificationInput {
     pub witness: ken_compiler::evidence::CoverageWitness,
     /// Associated attestation or reconstruction proof.
     pub proof: WasmWitnessProof,
-}
-
-/// Wire DTO for [`MeasureLaw`] inside a carrier's `BaseCatalog` entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WasmMeasureLaw {
-    /// Additive under `SUM` across declared `additive_across` dimensions.
-    Sum,
-    /// Not additive under `SUM`.
-    NonAdditive,
-    /// Derived ratio defined by numerator/denominator sufficient statistics.
-    Ratio,
-}
-
-impl From<WasmMeasureLaw> for MeasureLaw {
-    fn from(v: WasmMeasureLaw) -> Self {
-        match v {
-            WasmMeasureLaw::Sum => Self::Sum,
-            WasmMeasureLaw::NonAdditive => Self::NonAdditive,
-            WasmMeasureLaw::Ratio => Self::Ratio,
-        }
-    }
-}
-
-/// Wire DTO for `FieldMeta` inside a carrier's `BaseCatalog` entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WasmFieldMeta {
-    /// Stable field identifier.
-    pub field_id: String,
-    /// Semantic quantity kind.
-    pub quantity_kind: String,
-    /// Measurement unit.
-    pub unit: String,
-    /// Optional currency code.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub currency: Option<String>,
-    /// Optional temporal role.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temporal_role: Option<TemporalRole>,
-    /// Aggregation law (`sum`, `nonAdditive`, or `ratio`).
-    pub law: WasmMeasureLaw,
-    /// Dimensions across which aggregation is lawful.
-    #[serde(default)]
-    pub additive_across: Vec<String>,
-}
-
-impl From<WasmFieldMeta> for FieldMeta {
-    fn from(v: WasmFieldMeta) -> Self {
-        Self {
-            field_id: v.field_id,
-            quantity_kind: v.quantity_kind,
-            unit: v.unit,
-            currency: v.currency,
-            temporal_role: v.temporal_role,
-            law: v.law.into(),
-            additive_across: v.additive_across.into_iter().collect(),
-        }
-    }
-}
-
-/// Wire DTO for `RelationMeta` inside a carrier's `BaseCatalog` entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WasmRelationMeta {
-    /// Relation name.
-    pub name: String,
-    /// Ordered grain field identifiers.
-    pub grain: Vec<String>,
-    /// Field metadata keyed by field ID.
-    pub fields: BTreeMap<String, WasmFieldMeta>,
-}
-
-impl From<WasmRelationMeta> for RelationMeta {
-    fn from(v: WasmRelationMeta) -> Self {
-        Self {
-            name: v.name,
-            grain: v.grain,
-            fields: v
-                .fields
-                .into_iter()
-                .map(|(k, meta)| (k, meta.into()))
-                .collect(),
-        }
-    }
-}
-
-/// Wire DTO for [`BranchRelationSchema`] inside a carrier's `BaseCatalog` entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WasmBranchRelationSchema {
-    /// Scoped relation name.
-    pub relation: String,
-    /// Optional fact ID column populated from `SilverRow::fact_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fact_id_field: Option<String>,
-    /// Declared typed fields decoded from `SilverRow::payload`.
-    pub fields: Vec<TypedFieldRef>,
-}
-
-impl From<WasmBranchRelationSchema> for BranchRelationSchema {
-    fn from(v: WasmBranchRelationSchema) -> Self {
-        Self {
-            relation: v.relation,
-            fact_id_field: v.fact_id_field,
-            fields: v.fields,
-        }
-    }
-}
-
-/// Checked local base-catalog payload stored at `BundleRoleV2::BaseCatalog` for WASM replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WasmBaseCatalogSpec {
-    /// Catalog digest pinned in receipts and admission.
-    pub catalog_digest: String,
-    /// Evidence catalog digest paired with `catalog_digest`.
-    pub evidence_catalog_digest: String,
-    /// Semantic relation catalog keyed by relation name.
-    pub relations: BTreeMap<String, WasmRelationMeta>,
-    /// Typed Silver row decoding schema for the replayed relation.
-    pub branch_schema: WasmBranchRelationSchema,
 }
 
 /// Wire selector for [`ken_delta::BranchDeltaStrategy`].

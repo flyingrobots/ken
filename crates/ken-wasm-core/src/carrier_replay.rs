@@ -17,7 +17,7 @@ use ken_bundle::{
     PortableBundleV2, decode_carrier_v2, encode_carrier_v2, encode_manifest_v2_jcs,
     export_bundle_v2, verify_bundle_v2,
 };
-use ken_canon::decode_strict_json;
+use ken_canon::{decode_strict_json, domain_digest_hex};
 use ken_catalog::{
     CatalogV2, MeasureLaw as CatalogMeasureLaw, RelationLayer, TemporalRole as CatalogTemporalRole,
     load_checked_catalog_pair_json,
@@ -46,19 +46,21 @@ use ken_compiler::{
     RelationMeta, RelationRef, SemanticType, TemporalRole, query_ir_digest_hex,
 };
 use ken_delta::{
-    BranchAttributionRequest, BranchDeltaStrategy, BranchReceiptMetadata,
+    BranchAttributionRequest, BranchDeltaStrategy, BranchLineageRecord, BranchReceiptMetadata,
     attribute_executed_branch, canonical_resolution_profile_digest_hex,
     compute_branch_delta_digest_hex, compute_branch_lineage_digest_hex,
-    compute_branch_trace_digest_hex,
+    compute_branch_trace_digest_hex, verify_branch_lineage,
 };
 use ken_exec::{
-    BranchCutProvider, BranchExecError, BranchExecutionOutcome, BranchRelationSchema,
-    DerivationReceipt, ExecContext, ExecutionMetadata, InMemoryCutProvider, ParleyBranchRequest,
-    Row, Value, canonical_result_digest_hex, decode_silver_rows, emit_derivation_receipt,
-    execute_with_budget, orchestrate_parley_scenario_branch,
+    BranchCutProvider, BranchExecError, BranchExecutionOutcome, BranchRefusalReason,
+    BranchRelationSchema, DERIVATION_RESULT_DOMAIN, DerivationReceipt, ExecContext,
+    ExecutionMetadata, InMemoryCutProvider, ParleyBranchRequest, Row, Value,
+    canonical_result_digest_hex, decode_silver_rows, emit_derivation_receipt, execute_with_budget,
+    orchestrate_parley_scenario_branch, verify_derivation_receipt,
 };
 use ken_history::{
-    AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND, ScanError,
+    AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND,
+    PARLEY_RESOLVER_VERSION, ScanError, ScenarioRefusalReason,
     build_source_history_inventory_from_cut, compute_assertion_overlay_digest, parse_assertion,
     parse_assertion_overlay_json, parse_authoritative_inventory_json, parse_manifest_json,
     resolve_assertions, resolve_verified_cut, scan_verified_cut,
@@ -68,6 +70,7 @@ use ken_numeric::{ExactTracker, NumericProfile};
 use parley_vous_core::memory::MemoryFilesystem;
 use parley_vous_core::port::{Access, Filesystem, UnixNanos};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as JsonValue, json};
 
 use crate::adapter::CancelSignal;
 use crate::base64::{decode_base64_bounded, encode_base64};
@@ -122,7 +125,7 @@ pub struct CarrierExecutionProfileDoc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CarrierResolutionProfileDoc {
-    /// Parley-vous resolver version string (e.g. `ken.resolver/v1`).
+    /// Parley-vous resolver version string (must equal `ken.resolver/v1`).
     pub resolver_version: String,
 }
 
@@ -385,6 +388,7 @@ struct LoadedCarrierInputs {
 struct ValidatedCarrierProfiles {
     numeric_profile: NumericProfile,
     numeric_profile_digest: String,
+    resolver_version: String,
     resolution_profile_digest: String,
 }
 
@@ -421,6 +425,15 @@ fn validate_carrier_profiles(
 
     let res_doc: CarrierResolutionProfileDoc =
         parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::ResolutionProfile)?;
+    if res_doc.resolver_version != PARLEY_RESOLVER_VERSION {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "unsupported resolver version {:?}; expected {PARLEY_RESOLVER_VERSION:?}",
+                res_doc.resolver_version
+            ),
+        ));
+    }
     let resolution_profile_digest =
         canonical_resolution_profile_digest_hex(&res_doc.resolver_version)
             .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
@@ -428,6 +441,7 @@ fn validate_carrier_profiles(
     Ok(ValidatedCarrierProfiles {
         numeric_profile,
         numeric_profile_digest,
+        resolver_version: res_doc.resolver_version,
         resolution_profile_digest,
     })
 }
@@ -603,6 +617,7 @@ fn parse_verified_coverage_manifest(
     files_by_path: &BTreeMap<&str, &[u8]>,
     base_catalog_digest: &str,
     evidence_catalog_digest: &str,
+    expected_resolver_version: &str,
 ) -> Result<CoverageManifest, WasmAdapterError> {
     let coverage_manifest: CoverageManifest =
         parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::CoverageManifest)?;
@@ -622,6 +637,15 @@ fn parse_verified_coverage_manifest(
             format!(
                 "coverage manifest evidenceCatalogDigest {:?} disagrees with computed evidence catalog digest {evidence_catalog_digest:?}",
                 coverage_manifest.subject.evidence_catalog_digest
+            ),
+        ));
+    }
+    if coverage_manifest.subject.resolver_version != expected_resolver_version {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest resolverVersion {:?} disagrees with carrier resolution profile {expected_resolver_version:?}",
+                coverage_manifest.subject.resolver_version
             ),
         ));
     }
@@ -679,6 +703,7 @@ fn load_carrier_inputs(
         &files_by_path,
         &base_catalog_digest,
         &evidence_catalog_digest,
+        &profiles.resolver_version,
     )?;
     let trust_snapshot: TrustSnapshot =
         parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::TrustSnapshot)?;
@@ -747,8 +772,171 @@ fn load_carrier_inputs(
     })
 }
 
+/// Fixed, architecture-independent per-row accounting overhead for in-memory
+/// segment store budget checks (avoids 32-bit WASM vs 64-bit native divergence).
+const SEGMENT_ROW_OVERHEAD_BYTES: usize = 32;
+
+/// Fixed, architecture-independent per-field accounting overhead (`String` key +
+/// `CanonicalValue` enum header + `BTreeMap` node overhead).
+const SEGMENT_FIELD_OVERHEAD_BYTES: usize = 64;
+
+fn estimate_canonical_value_bytes(value: &CanonicalValue) -> Option<usize> {
+    let payload = match value {
+        CanonicalValue::Null | CanonicalValue::Bool(_) | CanonicalValue::Binary64Finite(_) => 8,
+        CanonicalValue::String(s) => s.len(),
+        CanonicalValue::ExactInt(i) => i.as_str().len(),
+        CanonicalValue::ExactRational(r) => r.num().len().checked_add(r.den().len())?,
+    };
+    SEGMENT_FIELD_OVERHEAD_BYTES.checked_add(payload)
+}
+
+fn estimate_segment_rows_bytes(rows: &[BTreeMap<String, CanonicalValue>]) -> Option<usize> {
+    let mut total: usize = 0;
+    for row in rows {
+        total = total.checked_add(SEGMENT_ROW_OVERHEAD_BYTES)?;
+        for (k, v) in row {
+            let entry_bytes = k.len().checked_add(estimate_canonical_value_bytes(v)?)?;
+            total = total.checked_add(entry_bytes)?;
+        }
+    }
+    Some(total)
+}
+
+struct SegmentRetentionTracker {
+    retained_rows: usize,
+    retained_bytes: usize,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl SegmentRetentionTracker {
+    fn new(limits: &WasmLimits) -> Self {
+        Self {
+            retained_rows: 0,
+            retained_bytes: 0,
+            max_rows: limits.max_rows,
+            max_bytes: limits
+                .bundle_limits
+                .max_carrier_bytes
+                .min(limits.max_request_bytes),
+        }
+    }
+
+    fn reserve(&mut self, add_rows: usize, add_bytes: usize) -> Result<(), WasmAdapterError> {
+        let next_rows = self.retained_rows.checked_add(add_rows).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained row count overflows max_rows ({})",
+                    self.max_rows
+                ),
+            )
+        })?;
+        if next_rows > self.max_rows {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained row count {next_rows} exceeds max_rows ({})",
+                    self.max_rows
+                ),
+            ));
+        }
+        let next_bytes = self.retained_bytes.checked_add(add_bytes).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained byte footprint overflows cap ({})",
+                    self.max_bytes
+                ),
+            )
+        })?;
+        if next_bytes > self.max_bytes {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained byte footprint {next_bytes} exceeds cap ({})",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.retained_rows = next_rows;
+        self.retained_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+fn register_bronze_segments(
+    store: &mut CutBoundSegmentStore,
+    loaded: &LoadedCarrierInputs,
+    first_non_empty_rows: Option<(&[BTreeMap<String, CanonicalValue>], usize)>,
+    tracker: &mut SegmentRetentionTracker,
+) -> Result<(), WasmAdapterError> {
+    let bronze_count = loaded
+        .coverage_manifest
+        .segments
+        .iter()
+        .filter(|seg| seg.layer == Layer::Bronze)
+        .count();
+    if bronze_count == 0 {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::RequiresEvidence,
+            "coverage manifest declares no Bronze segment for source history",
+        ));
+    }
+
+    if let Some((template_rows, template_bytes)) = first_non_empty_rows {
+        let total_bronze_rows = template_rows
+            .len()
+            .checked_mul(bronze_count)
+            .ok_or_else(|| {
+                WasmAdapterError::new(
+                    WasmErrorCode::BudgetExhausted,
+                    format!(
+                        "Bronze segment clone row count overflows max_rows ({})",
+                        tracker.max_rows
+                    ),
+                )
+            })?;
+        let total_bronze_bytes = template_bytes.checked_mul(bronze_count).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "Bronze segment clone byte footprint overflows cap ({})",
+                    tracker.max_bytes
+                ),
+            )
+        })?;
+        tracker.reserve(total_bronze_rows, total_bronze_bytes)?;
+    }
+
+    let bronze_digest = loaded
+        .source_history
+        .canonical_digest_hex()
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    for seg in &loaded.coverage_manifest.segments {
+        if seg.layer == Layer::Bronze {
+            let bronze_rows: Vec<SegmentRow> = first_non_empty_rows
+                .map(|(rows, _)| {
+                    rows.iter()
+                        .map(|values| SegmentRow {
+                            values: values.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            store
+                .register_verified_segment(&seg.segment_id, &bronze_digest, bronze_rows)
+                .map_err(|e| {
+                    WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string())
+                })?;
+        }
+    }
+    Ok(())
+}
+
 fn build_in_memory_segment_store(
     loaded: &LoadedCarrierInputs,
+    limits: &WasmLimits,
 ) -> Result<CutBoundSegmentStore, WasmAdapterError> {
     let mut store = CutBoundSegmentStore::new(
         PARLEY_PROVIDER_KIND,
@@ -756,42 +944,35 @@ fn build_in_memory_segment_store(
         &loaded.cut_id,
     )
     .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
-    let mut first_rows = Vec::new();
+    let mut tracker = SegmentRetentionTracker::new(limits);
+    let mut first_non_empty_rows: Option<(&[BTreeMap<String, CanonicalValue>], usize)> = None;
+
     for (seg_id, rows) in &loaded.segment_rows.segments {
+        let seg_bytes = estimate_segment_rows_bytes(rows).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment {seg_id:?} byte footprint overflows cap ({})",
+                    tracker.max_bytes
+                ),
+            )
+        })?;
+        tracker.reserve(rows.len(), seg_bytes)?;
+        if first_non_empty_rows.is_none() && !rows.is_empty() {
+            first_non_empty_rows = Some((rows.as_slice(), seg_bytes));
+        }
         let seg_rows: Vec<SegmentRow> = rows
             .iter()
             .map(|values| SegmentRow {
                 values: values.clone(),
             })
             .collect();
-        if first_rows.is_empty() {
-            first_rows.clone_from(&seg_rows);
-        }
         let _ = store
             .register_segment_rows(seg_id, seg_rows)
             .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
     }
-    let bronze_digest = loaded
-        .source_history
-        .canonical_digest_hex()
-        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
-    let mut bronze_count: usize = 0;
-    for seg in &loaded.coverage_manifest.segments {
-        if seg.layer == Layer::Bronze {
-            store
-                .register_verified_segment(&seg.segment_id, &bronze_digest, first_rows.clone())
-                .map_err(|e| {
-                    WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string())
-                })?;
-            bronze_count = bronze_count.saturating_add(1);
-        }
-    }
-    if bronze_count == 0 {
-        return Err(WasmAdapterError::new(
-            WasmErrorCode::RequiresEvidence,
-            "coverage manifest declares no Bronze segment for source history",
-        ));
-    }
+
+    register_bronze_segments(&mut store, loaded, first_non_empty_rows, &mut tracker)?;
     Ok(store)
 }
 
@@ -880,7 +1061,7 @@ fn run_in_memory_admission(
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
     let eval_time = UtcTimestamp::parse(&request.evaluation_time)
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::InvalidRequest, e.to_string()))?;
-    let store = build_in_memory_segment_store(loaded)?;
+    let store = build_in_memory_segment_store(loaded, limits)?;
     let variant = build_source_rehearsal_variant(loaded, scope_binding.scope_digest())?;
 
     let authorization = CheckedAuthorization {
@@ -941,7 +1122,6 @@ fn run_in_memory_admission(
         solver_config: &solver_config,
     };
 
-    let _ = limits;
     match admit_operation(&req, &verifier) {
         OperationAdmissionOutcome::Admitted(token) => Ok(*token),
         OperationAdmissionOutcome::RequiresEvidence {
@@ -993,9 +1173,16 @@ fn unwrap_branch_outcome(
             disclosure_policy,
             ..
         } => {
+            let code = match &reason {
+                BranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::BudgetExceeded { .. },
+                ) => WasmErrorCode::BudgetExhausted,
+                other if other.code() == "BUDGET_EXCEEDED" => WasmErrorCode::BudgetExhausted,
+                _ => WasmErrorCode::ScenarioRejected,
+            };
             let diag = reason.to_consumer_diagnostic(disclosure_policy);
             Err(WasmAdapterError::with_refusal(
-                WasmErrorCode::ScenarioRejected,
+                code,
                 reason.code(),
                 diag.message,
             ))
@@ -1058,6 +1245,17 @@ fn row_field_key(row: &Row) -> RowFieldKey {
         .collect()
 }
 
+fn contains_group(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Scan { .. } => false,
+        QueryNode::Group { .. } => true,
+        QueryNode::Filter { input, .. }
+        | QueryNode::Project { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => contains_group(input),
+    }
+}
+
 fn contains_group_or_project(node: &QueryNode) -> bool {
     match node {
         QueryNode::Scan { .. } => false,
@@ -1068,31 +1266,45 @@ fn contains_group_or_project(node: &QueryNode) -> bool {
     }
 }
 
-fn collect_query_filters(
+#[derive(Default)]
+struct QueryAttributionShape {
+    pre_group_filters: Vec<Expr>,
+    has_post_filter: bool,
+    has_inner_limit: bool,
+}
+
+fn inspect_query_attribution_shape(
     node: &QueryNode,
     below_group: bool,
-    pre_group: &mut Vec<Expr>,
-    has_post_filter: &mut bool,
+    shape: &mut QueryAttributionShape,
 ) {
     match node {
         QueryNode::Scan { .. } => {}
         QueryNode::Filter { input, predicate } => {
-            collect_query_filters(input, below_group, pre_group, has_post_filter);
+            inspect_query_attribution_shape(input, below_group, shape);
             if below_group && !contains_group_or_project(input) {
-                pre_group.push(predicate.clone());
+                shape.pre_group_filters.push(predicate.clone());
             } else if contains_group_or_project(input) {
-                *has_post_filter = true;
+                shape.has_post_filter = true;
             } else {
-                pre_group.push(predicate.clone());
+                shape.pre_group_filters.push(predicate.clone());
             }
         }
         QueryNode::Group { input, .. } => {
-            collect_query_filters(input, true, pre_group, has_post_filter);
+            inspect_query_attribution_shape(input, true, shape);
         }
-        QueryNode::Project { input, .. }
-        | QueryNode::Sort { input, .. }
-        | QueryNode::Limit { input, .. } => {
-            collect_query_filters(input, below_group, pre_group, has_post_filter);
+        QueryNode::Limit { input, .. } => {
+            // A Limit below Group (or a Limit with no Group below it when Silver-row
+            // additive/AVG/order-stat decomposition runs over all rows) changes the
+            // population seen by aggregation. Outer Limit strictly above Group stays
+            // valid for RankBoundary / AdditiveWithRankBoundary.
+            if below_group || !contains_group(input) {
+                shape.has_inner_limit = true;
+            }
+            inspect_query_attribution_shape(input, below_group, shape);
+        }
+        QueryNode::Project { input, .. } | QueryNode::Sort { input, .. } => {
+            inspect_query_attribution_shape(input, below_group, shape);
         }
     }
 }
@@ -1264,15 +1476,9 @@ fn run_branch_attribution(
         WasmDeltaStrategy::Unsupported { .. } => Vec::new(),
     };
 
-    let mut pre_group_filters = Vec::new();
-    let mut has_post_filter = false;
-    collect_query_filters(
-        &loaded.query_ir.root,
-        false,
-        &mut pre_group_filters,
-        &mut has_post_filter,
-    );
-    if has_post_filter
+    let mut shape = QueryAttributionShape::default();
+    inspect_query_attribution_shape(&loaded.query_ir.root, false, &mut shape);
+    if shape.has_post_filter
         && !matches!(
             strategy_wire,
             WasmDeltaStrategy::SilverDiffOnly { .. } | WasmDeltaStrategy::Unsupported { .. }
@@ -1283,19 +1489,26 @@ fn run_branch_attribution(
             "post-group or post-projection filter predicate is unsupported for Silver-row delta decomposition",
         ));
     }
+    if shape.has_inner_limit && strategy_accepts_silver_predicate(strategy_wire) {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            "inner or pre-group LIMIT is unsupported for Silver-row delta decomposition",
+        ));
+    }
 
-    let matching_keys =
-        if !pre_group_filters.is_empty() && strategy_accepts_silver_predicate(strategy_wire) {
-            Some(evaluate_silver_filter_keys(
-                loaded,
-                executed,
-                &pre_group_filters,
-                exec_ctx,
-                limits,
-            )?)
-        } else {
-            None
-        };
+    let matching_keys = if !shape.pre_group_filters.is_empty()
+        && strategy_accepts_silver_predicate(strategy_wire)
+    {
+        Some(evaluate_silver_filter_keys(
+            loaded,
+            executed,
+            &shape.pre_group_filters,
+            exec_ctx,
+            limits,
+        )?)
+    } else {
+        None
+    };
 
     let pred_closure = matching_keys
         .as_ref()
@@ -1738,9 +1951,12 @@ pub fn build_scenario_carrier_v2_base64(
     Ok((bundle.manifest.artifact_digest, carrier_bytes, carrier_b64))
 }
 
-/// Optional expected-result JSON commitment checked strictly *after* offline evaluation.
+const EXPECTED_RESULT_VERSION: &str = "ken.expected-result/v1";
+
+/// Optional lightweight expected-result digest commitment checked strictly *after*
+/// offline evaluation.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExpectedResultDigestDoc {
     #[serde(default)]
     result_digest: Option<String>,
@@ -1748,12 +1964,37 @@ struct ExpectedResultDigestDoc {
     derivation_digest: Option<String>,
 }
 
-/// Optional expected-lineage JSON commitment checked strictly *after* offline evaluation.
+/// Single output row inside a canonical `ken.expected-result/v1` document.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanonicalExpectedRowDoc {
+    fields: BTreeMap<String, JsonValue>,
+    evidence_refs: Vec<String>,
+}
+
+/// Canonical `ken.expected-result/v1` commitment checked strictly *after* offline evaluation.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanonicalExpectedResultDoc {
+    version: String,
+    result_digest: String,
+    row_count: usize,
+    rows: Vec<CanonicalExpectedRowDoc>,
+}
+
+/// Optional lightweight expected-lineage commitment checked strictly *after* offline evaluation.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExpectedLineageRefsDoc {
     #[serde(default)]
     lineage_refs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitmentComparison {
+    NotProvided,
+    Matched,
+    Mismatch,
 }
 
 pub(crate) struct LoadedInvestigationInputs {
@@ -1826,44 +2067,11 @@ pub(crate) fn load_investigation_evaluator_inputs(
         )
     })?;
 
-    let num_doc: CarrierNumericProfileDoc =
-        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::NumericProfile)?;
-    let (numeric_profile, numeric_profile_digest) =
-        verify_numeric_profile_binding(&num_doc.profile, num_doc.digest.as_deref())?;
-    if query_ir.numeric_profile != numeric_profile.id() {
-        return Err(WasmAdapterError::new(
-            WasmErrorCode::NumericProfileMismatch,
-            format!(
-                "query IR numericProfile {:?} disagrees with carrier numericProfile {:?}",
-                query_ir.numeric_profile,
-                numeric_profile.id()
-            ),
-        ));
-    }
-
-    let exec_doc: CarrierExecutionProfileDoc =
-        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::ExecutionProfile)?;
-    if exec_doc.profile != DEFAULT_EXECUTION_PROFILE
-        || query_ir.execution_profile != DEFAULT_EXECUTION_PROFILE
-    {
-        return Err(WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("unsupported execution profile {:?}", exec_doc.profile),
-        ));
-    }
-
-    let resolver_version = parse_singleton_role_json::<CarrierResolutionProfileDoc>(
-        bundle,
-        files_by_path,
-        BundleRoleV2::ResolutionProfile,
-    )
-    .map_or_else(|_| "ken.resolver/v1".to_owned(), |d| d.resolver_version);
-    let resolution_profile_digest = canonical_resolution_profile_digest_hex(&resolver_version)
-        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let profiles = validate_carrier_profiles(bundle, files_by_path, &query_ir)?;
 
     let relation = extract_single_scan_relation(&query_ir.root)?;
     let (base_catalog_digest, evidence_catalog_digest, relation_catalog, branch_schema) =
-        load_verified_catalog_pair(bundle, files_by_path, numeric_profile, &relation)?;
+        load_verified_catalog_pair(bundle, files_by_path, profiles.numeric_profile, &relation)?;
 
     let pinned_entries: BTreeMap<&str, &[u8]> = bundle
         .manifest
@@ -1886,10 +2094,10 @@ pub(crate) fn load_investigation_evaluator_inputs(
         evidence_catalog_digest,
         relation_catalog,
         branch_schema,
-        numeric_profile,
-        numeric_profile_digest,
-        resolution_profile_digest,
-        resolver_version,
+        numeric_profile: profiles.numeric_profile,
+        numeric_profile_digest: profiles.numeric_profile_digest,
+        resolution_profile_digest: profiles.resolution_profile_digest,
+        resolver_version: profiles.resolver_version,
         fs,
         cut_manifest,
     })
@@ -1921,6 +2129,7 @@ pub(crate) fn resolve_investigation_cut_cancellable(
     })?;
 
     let mut assertions = Vec::with_capacity(scanned.records.len());
+    let mut distinct_facts: BTreeSet<String> = BTreeSet::new();
     for record in &scanned.records {
         cancel.check()?;
         let assertion = parse_assertion(record).map_err(|e| {
@@ -1929,15 +2138,39 @@ pub(crate) fn resolve_investigation_cut_cancellable(
                 format!("invalid assertion in embedded cut: {e}"),
             )
         })?;
+        if !distinct_facts.contains(&assertion.fact_id) {
+            let next_count = distinct_facts.len().saturating_add(1);
+            if next_count > limits.scenario_budget.max_facts {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::BudgetExhausted,
+                    format!(
+                        "distinct fact count exceeds max_facts limit ({})",
+                        limits.scenario_budget.max_facts
+                    ),
+                ));
+            }
+            distinct_facts.insert(assertion.fact_id.clone());
+        }
         assertions.push(assertion);
     }
     cancel.check()?;
-    resolve_assertions(&scanned.cut_id, &assertions).map_err(|e| {
+    let resolved = resolve_assertions(&scanned.cut_id, &assertions).map_err(|e| {
         WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
             format!("in-memory history resolution failed: {e}"),
         )
-    })
+    })?;
+    if resolved.rows.len() > limits.max_rows {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::BudgetExhausted,
+            format!(
+                "resolved row count {} exceeds max_rows limit ({})",
+                resolved.rows.len(),
+                limits.max_rows
+            ),
+        ));
+    }
+    Ok(resolved)
 }
 
 pub(crate) struct ExecutedInvestigation {
@@ -2097,13 +2330,7 @@ pub(crate) fn replay_investigation_from_carrier_with_signal(
     let executed = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
 
     // Independent post-execution comparison: expected outputs were withheld during evaluation.
-    let replay_match = compare_withheld_expected_commitments(
-        &bundle,
-        &files_by_path,
-        &executed.receipt,
-        &executed.result_digest,
-        &executed.lineage_refs,
-    );
+    let replay_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &executed)?;
     let scenario_status = match bundle.manifest.kind {
         BundleKindV2::Baseline => "observed-baseline".to_owned(),
         BundleKindV2::Branch => "observed-baseline-from-branch".to_owned(),
@@ -2130,69 +2357,297 @@ pub(crate) fn replay_investigation_from_carrier_with_signal(
     })
 }
 
+fn find_singleton_role_bytes<'a>(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&'a str, &'a [u8]>,
+    role: BundleRoleV2,
+) -> Result<Option<&'a [u8]>, WasmAdapterError> {
+    let Some(entry) = bundle.manifest.entries.iter().find(|e| e.role == role) else {
+        return Ok(None);
+    };
+    let bytes = files_by_path
+        .get(entry.path.as_str())
+        .copied()
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::CarrierNotOfflineComplete,
+                format!("carrier entry {:?} is not embedded locally", entry.path),
+            )
+        })?;
+    Ok(Some(bytes))
+}
+
+fn decode_strict_role_json_value(
+    bytes: &[u8],
+    role: BundleRoleV2,
+) -> Result<JsonValue, WasmAdapterError> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("carrier entry for role {:?} is not UTF-8", role.as_str()),
+        )
+    })?;
+    decode_strict_json(raw.as_bytes()).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("strict JSON error in role {:?}: {e}", role.as_str()),
+        )
+    })
+}
+
+fn compare_baseline_receipt_bytes(
+    bytes: &[u8],
+    executed: &ExecutedInvestigation,
+) -> Result<bool, WasmAdapterError> {
+    let strict_val = decode_strict_role_json_value(bytes, BundleRoleV2::BaselineReceipt)?;
+    let expected: DerivationReceipt = serde_json::from_value(strict_val).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "schema decode error in role {:?}: {e}",
+                BundleRoleV2::BaselineReceipt.as_str()
+            ),
+        )
+    })?;
+    if verify_derivation_receipt(&expected, &executed.rows).is_err() {
+        return Ok(false);
+    }
+    let recomputed = &executed.receipt;
+    Ok(expected.version == recomputed.version
+        && expected.derivation_digest == recomputed.derivation_digest
+        && expected.result_digest == recomputed.result_digest
+        && expected.query_ir_digest == recomputed.query_ir_digest
+        && expected.cut_digest == recomputed.cut_digest
+        && expected.catalog_digest == recomputed.catalog_digest
+        && expected.numeric_profile_id == recomputed.numeric_profile_id
+        && expected.numeric_profile_digest == recomputed.numeric_profile_digest
+        && expected.execution_profile == recomputed.execution_profile
+        && expected.authorized_scope == recomputed.authorized_scope
+        && expected.lineage_refs == recomputed.lineage_refs
+        && expected.row_count == recomputed.row_count)
+}
+
+fn canonical_expected_rows_digest_hex(
+    rows: &[CanonicalExpectedRowDoc],
+) -> Result<String, WasmAdapterError> {
+    let mut encoded_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut fields = Map::new();
+        for (k, v) in &row.fields {
+            fields.insert(k.clone(), v.clone());
+        }
+        let evidence: BTreeSet<&str> = row.evidence_refs.iter().map(String::as_str).collect();
+        let evidence_vec: Vec<&str> = evidence.into_iter().collect();
+        encoded_rows.push(json!({
+            "evidenceRefs": evidence_vec,
+            "fields": JsonValue::Object(fields),
+        }));
+    }
+    let payload = json!({
+        "rowCount": rows.len(),
+        "rows": encoded_rows,
+    });
+    domain_digest_hex(DERIVATION_RESULT_DOMAIN, &payload).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("canonical expectedResult digest failed: {e}"),
+        )
+    })
+}
+
+fn compare_expected_result_bytes(
+    bytes: &[u8],
+    executed: &ExecutedInvestigation,
+) -> Result<CommitmentComparison, WasmAdapterError> {
+    let strict_val = decode_strict_role_json_value(bytes, BundleRoleV2::ExpectedResult)?;
+    let Some(obj) = strict_val.as_object() else {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "expectedResult entry must be a JSON object",
+        ));
+    };
+    if obj.is_empty() {
+        return Ok(CommitmentComparison::NotProvided);
+    }
+    if obj.contains_key("version") {
+        let doc: CanonicalExpectedResultDoc = serde_json::from_value(strict_val).map_err(|e| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("schema decode error in role \"expectedResult\": {e}"),
+            )
+        })?;
+        if doc.version != EXPECTED_RESULT_VERSION {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!(
+                    "unsupported expectedResult version {:?}; expected {EXPECTED_RESULT_VERSION:?}",
+                    doc.version
+                ),
+            ));
+        }
+        if doc.row_count != doc.rows.len() {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!(
+                    "expectedResult rowCount {} disagreed with rows.len() {}",
+                    doc.row_count,
+                    doc.rows.len()
+                ),
+            ));
+        }
+        let recomputed_doc_digest = canonical_expected_rows_digest_hex(&doc.rows)?;
+        let matches = doc.result_digest == recomputed_doc_digest
+            && doc.result_digest == executed.result_digest
+            && doc.row_count == executed.rows.len();
+        return Ok(if matches {
+            CommitmentComparison::Matched
+        } else {
+            CommitmentComparison::Mismatch
+        });
+    }
+
+    let doc: ExpectedResultDigestDoc = serde_json::from_value(strict_val).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("schema decode error in role \"expectedResult\": {e}"),
+        )
+    })?;
+    if doc.result_digest.is_none() && doc.derivation_digest.is_none() {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "non-empty expectedResult must declare resultDigest or derivationDigest",
+        ));
+    }
+    let result_ok = doc
+        .result_digest
+        .as_deref()
+        .is_none_or(|d| d == executed.result_digest);
+    let deriv_ok = doc
+        .derivation_digest
+        .as_deref()
+        .is_none_or(|d| d == executed.receipt.derivation_digest);
+    Ok(if result_ok && deriv_ok {
+        CommitmentComparison::Matched
+    } else {
+        CommitmentComparison::Mismatch
+    })
+}
+
+fn compare_expected_lineage_bytes(
+    bytes: &[u8],
+    executed: &ExecutedInvestigation,
+) -> Result<CommitmentComparison, WasmAdapterError> {
+    let strict_val = decode_strict_role_json_value(bytes, BundleRoleV2::ExpectedLineage)?;
+    let Some(obj) = strict_val.as_object() else {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "expectedLineage entry must be a JSON object",
+        ));
+    };
+    if obj.is_empty() {
+        return Ok(CommitmentComparison::NotProvided);
+    }
+    if obj.contains_key("version") {
+        let record: BranchLineageRecord = serde_json::from_value(strict_val).map_err(|e| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("schema decode error in role \"expectedLineage\": {e}"),
+            )
+        })?;
+        let _digest = verify_branch_lineage(&record).map_err(|e| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("invalid expectedLineage ken.branch-lineage/v1 record: {e}"),
+            )
+        })?;
+        let recomputed_lineage = BranchLineageRecord::from_rows(&executed.rows).map_err(|e| {
+            WasmAdapterError::new(
+                WasmErrorCode::ExecutionError,
+                format!("failed to build recomputed branch lineage: {e}"),
+            )
+        })?;
+        return Ok(if record == recomputed_lineage {
+            CommitmentComparison::Matched
+        } else {
+            CommitmentComparison::Mismatch
+        });
+    }
+
+    let doc: ExpectedLineageRefsDoc = serde_json::from_value(strict_val).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("schema decode error in role \"expectedLineage\": {e}"),
+        )
+    })?;
+    let Some(mut expected_refs) = doc.lineage_refs else {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "non-empty expectedLineage must declare lineageRefs or ken.branch-lineage/v1",
+        ));
+    };
+    expected_refs.sort();
+    expected_refs.dedup();
+    Ok(if expected_refs == executed.lineage_refs {
+        CommitmentComparison::Matched
+    } else {
+        CommitmentComparison::Mismatch
+    })
+}
+
 pub(crate) fn compare_withheld_expected_commitments(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
-    recomputed_receipt: &DerivationReceipt,
-    recomputed_result_digest: &str,
-    recomputed_lineage_refs: &[String],
-) -> ReplayMatchStatus {
+    executed: &ExecutedInvestigation,
+) -> Result<ReplayMatchStatus, WasmAdapterError> {
     let mut compared_any = false;
+    let mut mismatched = false;
 
-    if let Ok(expected_receipt) = parse_singleton_role_json::<DerivationReceipt>(
-        bundle,
-        files_by_path,
-        BundleRoleV2::BaselineReceipt,
-    ) {
-        compared_any = true;
-        let matches_receipt = expected_receipt.result_digest == recomputed_receipt.result_digest
-            && expected_receipt.derivation_digest == recomputed_receipt.derivation_digest
-            && expected_receipt.cut_digest == recomputed_receipt.cut_digest
-            && expected_receipt.query_ir_digest == recomputed_receipt.query_ir_digest
-            && expected_receipt.numeric_profile_id == recomputed_receipt.numeric_profile_id
-            && expected_receipt.execution_profile == recomputed_receipt.execution_profile;
-        if !matches_receipt {
-            return ReplayMatchStatus::Mismatch;
-        }
-    }
-
-    if let Ok(expected_res) = parse_singleton_role_json::<ExpectedResultDigestDoc>(
-        bundle,
-        files_by_path,
-        BundleRoleV2::ExpectedResult,
-    ) {
-        if let Some(expected_digest) = expected_res.result_digest {
-            compared_any = true;
-            if expected_digest != recomputed_result_digest {
-                return ReplayMatchStatus::Mismatch;
-            }
-        }
-        if let Some(expected_deriv) = expected_res.derivation_digest {
-            compared_any = true;
-            if expected_deriv != recomputed_receipt.derivation_digest {
-                return ReplayMatchStatus::Mismatch;
-            }
-        }
-    }
-
-    if let Ok(expected_lin) = parse_singleton_role_json::<ExpectedLineageRefsDoc>(
-        bundle,
-        files_by_path,
-        BundleRoleV2::ExpectedLineage,
-    ) && let Some(mut expected_refs) = expected_lin.lineage_refs
+    if let Some(receipt_bytes) =
+        find_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::BaselineReceipt)?
     {
         compared_any = true;
-        expected_refs.sort();
-        expected_refs.dedup();
-        if expected_refs != recomputed_lineage_refs {
-            return ReplayMatchStatus::Mismatch;
+        if !compare_baseline_receipt_bytes(receipt_bytes, executed)? {
+            mismatched = true;
         }
     }
 
-    if compared_any {
-        ReplayMatchStatus::Matched
+    // For `BundleKindV2::Branch`, `ReplayInvestigation` evaluates ONLY the observed baseline
+    // (`observed-baseline-from-branch`), whereas `ExpectedResult` and `ExpectedLineage` are
+    // scoped to the counterfactual branch outcome; compare only `BaselineReceipt` for branches.
+    if bundle.manifest.kind == BundleKindV2::Baseline {
+        if let Some(result_bytes) =
+            find_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::ExpectedResult)?
+        {
+            match compare_expected_result_bytes(result_bytes, executed)? {
+                CommitmentComparison::NotProvided => {}
+                CommitmentComparison::Matched => compared_any = true,
+                CommitmentComparison::Mismatch => {
+                    compared_any = true;
+                    mismatched = true;
+                }
+            }
+        }
+
+        if let Some(lineage_bytes) =
+            find_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::ExpectedLineage)?
+        {
+            match compare_expected_lineage_bytes(lineage_bytes, executed)? {
+                CommitmentComparison::NotProvided => {}
+                CommitmentComparison::Matched => compared_any = true,
+                CommitmentComparison::Mismatch => {
+                    compared_any = true;
+                    mismatched = true;
+                }
+            }
+        }
+    }
+
+    if mismatched {
+        Ok(ReplayMatchStatus::Mismatch)
+    } else if compared_any {
+        Ok(ReplayMatchStatus::Matched)
     } else {
-        ReplayMatchStatus::NotProvided
+        Ok(ReplayMatchStatus::NotProvided)
     }
 }
 
