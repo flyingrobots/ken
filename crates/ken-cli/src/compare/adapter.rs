@@ -38,6 +38,7 @@ pub(crate) struct VerifiedSideState {
     pub(crate) policy_identity: SidePolicyIdentity,
     pub(crate) active_silver_rows: Vec<Row>,
     pub(crate) active_output_rows: Vec<Row>,
+    pub(crate) active_result_digest: String,
     pub(crate) baseline_receipt: DerivationReceipt,
     pub(crate) is_counterfactual: bool,
     pub(crate) scenario_digest: Option<String>,
@@ -189,14 +190,20 @@ pub(crate) fn evaluate_dropped_side(
         };
     };
 
-    let (active_silver_rows, active_output_rows) = if let Some(branch) = eval.branch {
-        (
-            branch.executed.branch_silver_rows,
-            branch.executed.branch_rows,
-        )
-    } else {
-        (eval.baseline_silver_rows, eval.replayed_baseline_rows)
-    };
+    let (active_silver_rows, active_output_rows, active_result_digest) =
+        if let Some(branch) = eval.branch {
+            (
+                branch.executed.branch_silver_rows,
+                branch.executed.branch_rows,
+                branch.result_digest,
+            )
+        } else {
+            (
+                eval.baseline_silver_rows,
+                eval.replayed_baseline_rows,
+                baseline_receipt.result_digest.clone(),
+            )
+        };
 
     let (has_verified_resolution_history, used_local_reconstruction_for_history) =
         verify_side_resolution_history(&inputs, policy);
@@ -228,6 +235,7 @@ pub(crate) fn evaluate_dropped_side(
             policy_identity,
             active_silver_rows,
             active_output_rows,
+            active_result_digest,
             baseline_receipt,
             is_counterfactual,
             scenario_digest,
