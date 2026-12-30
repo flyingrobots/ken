@@ -20,8 +20,8 @@ use crate::containment::{
 };
 use crate::domain::{DomainBudget, DomainError};
 use crate::evidence::{
-    CompletenessKind, CoverageDecision, CoverageDecisionStatus, CoverageManifest, EvidenceSubject,
-    ObservationKind, OperationKind,
+    CompletenessKind, ContentRef, CoverageDecision, CoverageDecisionStatus, CoverageManifest,
+    EvidenceSubject, ObservationKind, OperationKind,
 };
 use crate::footprint::{FootprintError, FootprintLimits};
 use crate::ir::{Layer, QueryIr, SemanticType, query_ir_digest_hex};
@@ -921,20 +921,19 @@ fn admit_history_operation(
         );
     };
 
-    let (scope_binding, validated_snapshot) =
-        match check_common_auth_and_trust(request, analysis, subject) {
-            Ok(v) => v,
-            Err(outcome) => return *outcome,
-        };
+    let pre = match check_common_auth_and_trust(request, analysis, subject) {
+        Ok(v) => v,
+        Err(outcome) => return *outcome,
+    };
 
     let solve_req = VerifyAndSolveRequest {
         footprint: &analysis.footprint,
         manifest,
         claim_inputs,
-        trust_snapshot: &validated_snapshot,
+        trust_snapshot: &pre.validated_snapshot,
         catalog_pair: request.catalog_pair,
         audience: &request.authorization.audience,
-        scope_binding: Some(&scope_binding),
+        scope_binding: Some(&pre.scope_binding),
         evaluation_time: request.evaluation_time,
         live_revocation_verified: request.live_revocation_verified,
         catalog: request.catalog,
@@ -961,18 +960,26 @@ fn admit_history_operation(
         analysis,
         subject,
         rehearsal_spec,
+        manifest,
         source_history,
         solve_outcome,
+        pre.deferred_requires_evidence,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private finalizer preserving Rejected-over-RequiresEvidence precedence across coverage, inventory, and deferred prechecks"
+)]
 fn finalize_history_solve_outcome(
     request: &OperationAdmissionRequest<'_>,
     analysis: &OperationFootprintAnalysis,
     subject: &EvidenceSubject,
     rehearsal_spec: Option<&SourceRehearsalSpec>,
+    manifest: &CoverageManifest,
     source_history: Option<&SourceHistoryInventory>,
     solve_outcome: CoverageSolveOutcome,
+    deferred_requires_evidence: Vec<OperationRefusalReason>,
 ) -> OperationAdmissionOutcome {
     let op = analysis.operation;
     let policy = request.authorization.disclosure_policy;
@@ -983,6 +990,15 @@ fn finalize_history_solve_outcome(
             gaps,
             ..
         } => {
+            if let Some(inventory) = source_history
+                && let Err(reason) =
+                    check_source_history_hard_rejections(analysis, subject, manifest, inventory)
+            {
+                return rejected_op(op, reason, Some(decision), Some(decision_digest), policy);
+            }
+            if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+                return requires_evidence_op(op, deferred_reason, None, None, policy);
+            }
             let reason = if gaps
                 .iter()
                 .any(|g| matches!(g.kind, CoverageGapKind::MissingResolutionHistory))
@@ -1037,13 +1053,14 @@ fn finalize_history_solve_outcome(
             decision,
             decision_digest,
             &proposal,
+            deferred_requires_evidence,
         ),
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "private finalizer binding verified Bronze decision, inventory, and witnesses"
+    reason = "private finalizer binding verified Bronze decision, inventory, witnesses, and deferred prechecks"
 )]
 fn admit_established_history_with_inventory(
     request: &OperationAdmissionRequest<'_>,
@@ -1054,10 +1071,14 @@ fn admit_established_history_with_inventory(
     decision: CoverageDecision,
     decision_digest: String,
     proposal: &CoveragePlanProposal,
+    deferred_requires_evidence: Vec<OperationRefusalReason>,
 ) -> OperationAdmissionOutcome {
     let op = analysis.operation;
     let policy = request.authorization.disclosure_policy;
     let Some(inventory) = source_history else {
+        if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+            return requires_evidence_op(op, deferred_reason, None, None, policy);
+        }
         let rel = analysis
             .footprint
             .requirements
@@ -1088,11 +1109,13 @@ fn admit_established_history_with_inventory(
     ) {
         Ok(digest) => digest,
         Err((is_rejected, reason)) => {
-            return if is_rejected {
-                rejected_op(op, reason, Some(decision), Some(decision_digest), policy)
-            } else {
-                requires_evidence_op(op, reason, Some(decision), Some(decision_digest), policy)
-            };
+            if is_rejected {
+                return rejected_op(op, reason, Some(decision), Some(decision_digest), policy);
+            }
+            if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+                return requires_evidence_op(op, deferred_reason, None, None, policy);
+            }
+            return requires_evidence_op(op, reason, Some(decision), Some(decision_digest), policy);
         }
     };
 
@@ -1110,6 +1133,10 @@ fn admit_established_history_with_inventory(
             );
         }
     };
+
+    if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+        return requires_evidence_op(op, deferred_reason, None, None, policy);
+    }
 
     mint_token(
         analysis,
@@ -1173,13 +1200,17 @@ fn admit_explain_delta_operation(
         );
     };
 
-    let ((scope_binding, validated_snapshot), _) = match combine_delta_outcomes(
+    let (before_pre, after_pre) = match combine_delta_outcomes(
         check_common_auth_and_trust(request, analysis, &spec.before_subject),
         check_common_auth_and_trust(request, analysis, &spec.after_subject),
     ) {
         Ok(pair) => pair,
         Err(outcome) => return *outcome,
     };
+    let scope_binding = before_pre.scope_binding;
+    let validated_snapshot = before_pre.validated_snapshot;
+    let mut deferred_requires_evidence = before_pre.deferred_requires_evidence;
+    deferred_requires_evidence.extend(after_pre.deferred_requires_evidence);
 
     let (Some(before_fp), Some(after_fp)) = (&analysis.before_footprint, &analysis.after_footprint)
     else {
@@ -1216,10 +1247,38 @@ fn admit_explain_delta_operation(
         verifier,
     );
 
+    finalize_explain_delta_admission(
+        request,
+        analysis,
+        spec,
+        before_result,
+        after_result,
+        deferred_requires_evidence,
+    )
+}
+
+fn finalize_explain_delta_admission(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    spec: &DeltaComparisonSpec,
+    before_result: Result<(String, Vec<String>), Box<OperationAdmissionOutcome>>,
+    after_result: Result<(String, Vec<String>), Box<OperationAdmissionOutcome>>,
+    deferred_requires_evidence: Vec<OperationRefusalReason>,
+) -> OperationAdmissionOutcome {
+    let op = OperationKind::ExplainDelta;
+    let policy = request.authorization.disclosure_policy;
     let ((before_decision_digest, before_witnesses), (after_decision_digest, after_witnesses)) =
         match combine_delta_outcomes(before_result, after_result) {
             Ok(pair) => pair,
-            Err(outcome) => return *outcome,
+            Err(outcome) => {
+                if outcome.status() == CoverageDecisionStatus::Rejected {
+                    return *outcome;
+                }
+                if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+                    return requires_evidence_op(op, deferred_reason, None, None, policy);
+                }
+                return *outcome;
+            }
         };
 
     let query_ir_digest = match query_ir_digest_hex(request.ir) {
@@ -1236,6 +1295,10 @@ fn admit_explain_delta_operation(
             );
         }
     };
+
+    if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+        return requires_evidence_op(op, deferred_reason, None, None, policy);
+    }
 
     let mut all_witnesses: BTreeSet<String> = before_witnesses.into_iter().collect();
     all_witnesses.extend(after_witnesses);
@@ -1411,21 +1474,17 @@ fn solve_delta_side(
     }
 }
 
-fn verify_source_history_inventory(
+fn validate_source_history_binding(
     analysis: &OperationFootprintAnalysis,
     subject: &EvidenceSubject,
     inventory: &SourceHistoryInventory,
-    rehearsal_spec: Option<&SourceRehearsalSpec>,
-    verified_history_digests: &BTreeSet<&str>,
-) -> Result<String, (bool, OperationRefusalReason)> {
-    let canonical = inventory.canonicalize().map_err(|err| {
-        (
-            true,
-            OperationRefusalReason::InvalidOperationSpec {
+) -> Result<(SourceHistoryInventory, String), OperationRefusalReason> {
+    let canonical =
+        inventory
+            .canonicalize()
+            .map_err(|err| OperationRefusalReason::InvalidOperationSpec {
                 detail: err.to_string(),
-            },
-        )
-    })?;
+            })?;
 
     let expected_rel = analysis
         .footprint
@@ -1433,28 +1492,75 @@ fn verify_source_history_inventory(
         .first()
         .map_or("", |r| r.relation.as_str());
     if canonical.relation != expected_rel || canonical.cut_digest != subject.native_cut_digest {
-        return Err((
-            true,
-            OperationRefusalReason::InvalidOperationSpec {
-                detail: format!(
-                    "source history inventory ({}, {}) disagreed with bound subject ({}, {})",
-                    canonical.relation,
-                    canonical.cut_digest,
-                    expected_rel,
-                    subject.native_cut_digest
-                ),
-            },
-        ));
+        return Err(OperationRefusalReason::InvalidOperationSpec {
+            detail: format!(
+                "source history inventory ({}, {}) disagreed with bound subject ({}, {})",
+                canonical.relation, canonical.cut_digest, expected_rel, subject.native_cut_digest
+            ),
+        });
     }
 
     let history_digest = canonical.canonical_digest_hex().map_err(|err| {
-        (
-            true,
-            OperationRefusalReason::InvalidOperationSpec {
-                detail: err.to_string(),
-            },
-        )
+        OperationRefusalReason::InvalidOperationSpec {
+            detail: err.to_string(),
+        }
     })?;
+    Ok((canonical, history_digest))
+}
+
+fn check_source_history_hard_rejections(
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    manifest: &CoverageManifest,
+    inventory: &SourceHistoryInventory,
+) -> Result<(), OperationRefusalReason> {
+    let (canonical, history_digest) =
+        validate_source_history_binding(analysis, subject, inventory)?;
+
+    let mut saw_local_bronze_history = false;
+    let mut saw_unresolved_bronze_history = false;
+    let mut matched_local_bronze_history = false;
+    for seg in &manifest.segments {
+        if seg.layer == Layer::Bronze
+            && seg.completeness_kind == CompletenessKind::ResolutionHistory
+            && seg.relation == canonical.relation
+        {
+            match &seg.content_ref {
+                ContentRef::Local { content_digest, .. } => {
+                    saw_local_bronze_history = true;
+                    if content_digest == &history_digest {
+                        matched_local_bronze_history = true;
+                    }
+                }
+                ContentRef::ExternalUnresolved { .. } => {
+                    saw_unresolved_bronze_history = true;
+                }
+            }
+        }
+    }
+    if saw_local_bronze_history && !saw_unresolved_bronze_history && !matched_local_bronze_history {
+        return Err(OperationRefusalReason::CheckedAdmissionRefused {
+            reason: CheckedRefusalReason::ContractBindingMismatch {
+                field: "sourceHistoryDigest",
+                detail: format!(
+                    "source history inventory digest {history_digest} is not covered by any Bronze ResolutionHistory segment in manifest"
+                ),
+            },
+        });
+    }
+    Ok(())
+}
+
+fn verify_source_history_inventory(
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    inventory: &SourceHistoryInventory,
+    rehearsal_spec: Option<&SourceRehearsalSpec>,
+    verified_history_digests: &BTreeSet<&str>,
+) -> Result<String, (bool, OperationRefusalReason)> {
+    let (canonical, history_digest) = validate_source_history_binding(analysis, subject, inventory)
+        .map_err(|reason| (true, reason))?;
+
     if !verified_history_digests.contains(history_digest.as_str()) {
         return Err((
             true,
@@ -1469,7 +1575,7 @@ fn verify_source_history_inventory(
         ));
     }
 
-    let fact_ids = collect_required_history_facts(analysis, &canonical, expected_rel)?;
+    let fact_ids = collect_required_history_facts(analysis, &canonical, &canonical.relation)?;
     verify_fact_roles(&canonical, &fact_ids, &analysis.required_source_roles)?;
 
     if let Some(spec) = rehearsal_spec {
@@ -1576,11 +1682,18 @@ fn verify_fact_roles(
     Ok(())
 }
 
+#[derive(Debug)]
+struct CommonPrecheckArtifacts {
+    scope_binding: ScopeBinding,
+    validated_snapshot: TrustSnapshot,
+    deferred_requires_evidence: Vec<OperationRefusalReason>,
+}
+
 fn check_common_auth_and_trust(
     request: &OperationAdmissionRequest<'_>,
     analysis: &OperationFootprintAnalysis,
     subject: &EvidenceSubject,
-) -> Result<(ScopeBinding, TrustSnapshot), Box<OperationAdmissionOutcome>> {
+) -> Result<CommonPrecheckArtifacts, Box<OperationAdmissionOutcome>> {
     let op = analysis.operation;
     let policy = request.authorization.disclosure_policy;
     let scope_binding = check_operation_authorization(request, analysis, subject, op, policy)?;
@@ -1598,9 +1711,21 @@ fn check_common_auth_and_trust(
         ))
     })?;
     check_subject_contract_bindings(request, op, subject, policy)?;
-    let validated_snapshot = check_operation_trust_snapshot(request, op, policy)?;
-    check_operation_disjointness_obligations(request, op, subject, policy)?;
-    Ok((scope_binding, validated_snapshot))
+    let mut deferred_requires_evidence = Vec::new();
+    let validated_snapshot =
+        check_operation_trust_snapshot(request, op, policy, &mut deferred_requires_evidence)?;
+    check_operation_disjointness_obligations(
+        request,
+        op,
+        subject,
+        policy,
+        &mut deferred_requires_evidence,
+    )?;
+    Ok(CommonPrecheckArtifacts {
+        scope_binding,
+        validated_snapshot,
+        deferred_requires_evidence,
+    })
 }
 
 fn check_operation_authorization(
@@ -1697,6 +1822,7 @@ fn check_operation_trust_snapshot(
     request: &OperationAdmissionRequest<'_>,
     op: OperationKind,
     policy: DiagnosticDisclosurePolicy,
+    deferred_requires_evidence: &mut Vec<OperationRefusalReason>,
 ) -> Result<TrustSnapshot, Box<OperationAdmissionOutcome>> {
     let validated_snapshot = validate_trust_snapshot(
         request.trust_snapshot,
@@ -1748,38 +1874,25 @@ fn check_operation_trust_snapshot(
         ))
     })?;
     if snapshot_window.status_at(request.evaluation_time) != WindowStatus::Active {
-        return Err(Box::new(requires_evidence_op(
-            op,
-            OperationRefusalReason::CheckedAdmissionRefused {
-                reason: CheckedRefusalReason::ValidityWindowExpired {
-                    detail: format!(
-                        "trust snapshot validity window [{}, {}) is not active at {}",
-                        snapshot_window.valid_from(),
-                        snapshot_window.valid_until(),
-                        request.evaluation_time
-                    ),
-                },
+        deferred_requires_evidence.push(OperationRefusalReason::CheckedAdmissionRefused {
+            reason: CheckedRefusalReason::ValidityWindowExpired {
+                detail: format!(
+                    "trust snapshot validity window [{}, {}) is not active at {}",
+                    snapshot_window.valid_from(),
+                    snapshot_window.valid_until(),
+                    request.evaluation_time
+                ),
             },
-            None,
-            None,
-            policy,
-        )));
+        });
     }
     if validated_snapshot.freshness_policy == FreshnessPolicy::RequireLiveRevocation
         && !request.live_revocation_verified
     {
-        return Err(Box::new(requires_evidence_op(
-            op,
-            OperationRefusalReason::CheckedAdmissionRefused {
-                reason: CheckedRefusalReason::ValidityWindowExpired {
-                    detail: "live revocation freshness is required by trust snapshot policy"
-                        .to_owned(),
-                },
+        deferred_requires_evidence.push(OperationRefusalReason::CheckedAdmissionRefused {
+            reason: CheckedRefusalReason::ValidityWindowExpired {
+                detail: "live revocation freshness is required by trust snapshot policy".to_owned(),
             },
-            None,
-            None,
-            policy,
-        )));
+        });
     }
     Ok(validated_snapshot)
 }
@@ -1875,6 +1988,7 @@ fn check_operation_disjointness_obligations(
     op: OperationKind,
     subject: &EvidenceSubject,
     policy: DiagnosticDisclosurePolicy,
+    deferred_requires_evidence: &mut Vec<OperationRefusalReason>,
 ) -> Result<(), Box<OperationAdmissionOutcome>> {
     if request.required_disjointness_fields.is_empty() {
         return Ok(());
@@ -1888,15 +2002,12 @@ fn check_operation_disjointness_obligations(
         request.required_disjointness_fields,
     ) {
         Ok(AdmissionOutcome::Admitted(_)) => Ok(()),
-        Ok(AdmissionOutcome::Refused { obligations, .. }) => Err(Box::new(requires_evidence_op(
-            op,
-            OperationRefusalReason::CheckedAdmissionRefused {
+        Ok(AdmissionOutcome::Refused { obligations, .. }) => {
+            deferred_requires_evidence.push(OperationRefusalReason::CheckedAdmissionRefused {
                 reason: CheckedRefusalReason::OpenDisjointnessObligations { obligations },
-            },
-            None,
-            None,
-            policy,
-        ))),
+            });
+            Ok(())
+        }
         Err(err) => Err(Box::new(rejected_op(
             op,
             OperationRefusalReason::InvalidOperationSpec {
@@ -2431,6 +2542,81 @@ mod tests {
                 },
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn check_common_auth_and_trust_defers_soft_reasons_and_still_checks_disjointness() {
+        let ir = parse_sql_to_ir("SELECT SUM(views) FROM metrics").unwrap();
+        let catalog = sample_catalog_with_ratio();
+        let catalog_pair = PinnedCatalogPair::new(BASE_CAT, COMP_CAT).unwrap();
+        let subject = sample_subject();
+        let analysis = sample_analysis(&subject);
+        let (mut snap, _) = sample_snapshot();
+        snap.freshness_policy = FreshnessPolicy::RequireLiveRevocation;
+        snap.snapshot_digest = None;
+        let trust_digest = trust_snapshot_digest_hex(&snap).unwrap();
+        snap.snapshot_digest = Some(trust_digest.clone());
+        let auth = sample_auth();
+        let config = CoverageSolverConfig {
+            admission_policy_digest: POLICY_DIGEST.to_owned(),
+            trust_profile_digest: trust_digest,
+            proof_budget: ProofBudget::DEFAULT,
+            evidence_limits: EvidenceLimits::DEFAULT,
+        };
+        let manifest = dummy_manifest(&subject);
+        let inputs = BTreeMap::new();
+        let store =
+            CutBoundSegmentStore::new("parley-vous", "flyingrobots/ken", CUT_DIGEST).unwrap();
+        let field_types = BTreeMap::new();
+        let disjoint = BTreeSet::from(["views".to_owned()]);
+        let variant = OperationFootprintVariant::ValueQuery {
+            subject: subject.clone(),
+            requested_observations: vec![ObservationKind::Values],
+        };
+        let req = OperationAdmissionRequest {
+            ir: &ir,
+            variant: &variant,
+            catalog: &catalog,
+            catalog_pair: &catalog_pair,
+            field_types: &field_types,
+            evidence: OperationEvidenceBundle::SingleSubject {
+                manifest: &manifest,
+                claim_inputs: &inputs,
+                content_adapter: &store,
+                source_history: None,
+            },
+            trust_snapshot: &snap,
+            authorization: &auth,
+            evaluation_time: UtcTimestamp::parse("2027-01-01T00:00:00Z").unwrap(),
+            live_revocation_verified: false,
+            disjointness_evidence: &[],
+            required_disjointness_fields: &disjoint,
+            footprint_limits: FootprintLimits::DEFAULT,
+            domain_budget: DomainBudget::DEFAULT,
+            solver_config: &config,
+        };
+
+        let artifacts = check_common_auth_and_trust(&req, &analysis, &subject)
+            .expect("soft RequiresEvidence prechecks must be deferred, not returned as Err");
+        assert_eq!(artifacts.deferred_requires_evidence.len(), 3);
+        assert!(matches!(
+            &artifacts.deferred_requires_evidence[0],
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ValidityWindowExpired { .. }
+            }
+        ));
+        assert!(matches!(
+            &artifacts.deferred_requires_evidence[1],
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ValidityWindowExpired { .. }
+            }
+        ));
+        assert!(matches!(
+            &artifacts.deferred_requires_evidence[2],
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::OpenDisjointnessObligations { obligations }
+            } if !obligations.is_empty()
         ));
     }
 }
