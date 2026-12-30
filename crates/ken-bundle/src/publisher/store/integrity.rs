@@ -160,6 +160,110 @@ pub(crate) fn validate_delivery_attempt_record(
         .map_err(|detail| format!("invalid state_before: {detail}"))?;
     validate_delivery_intent_state(intent, &record.state_after)
         .map_err(|detail| format!("invalid state_after: {detail}"))?;
+    validate_delivery_attempt_state_transition(record, expected_bytes)?;
+    Ok(())
+}
+
+const fn is_active_non_terminal_state(state: &DeliveryIntentState) -> bool {
+    matches!(
+        state,
+        DeliveryIntentState::Pending
+            | DeliveryIntentState::InProgress { .. }
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+    )
+}
+
+fn validate_delivery_attempt_state_transition(
+    record: &DeliveryAttemptRecord,
+    expected_bytes: u64,
+) -> Result<(), String> {
+    let valid = match record.kind {
+        DeliveryAttemptKind::Started => {
+            is_active_non_terminal_state(&record.state_before)
+                && matches!(
+                    record.state_after,
+                    DeliveryIntentState::InProgress {
+                        attempt_count,
+                        bytes_written: 0,
+                    } if attempt_count == record.attempt_number
+                )
+        }
+        DeliveryAttemptKind::PartialTransfer | DeliveryAttemptKind::AmbiguousSinkOutcome => {
+            matches!(
+                (&record.state_before, &record.state_after),
+                (
+                    DeliveryIntentState::InProgress {
+                        attempt_count: prior_attempt,
+                        bytes_written: prior_bytes,
+                    },
+                    DeliveryIntentState::InProgress {
+                        attempt_count: next_attempt,
+                        bytes_written,
+                    },
+                ) if *prior_attempt == record.attempt_number
+                    && *next_attempt == record.attempt_number
+                    && *bytes_written == record.bytes_written_this_attempt
+                    && *bytes_written >= *prior_bytes
+            )
+        }
+        DeliveryAttemptKind::Delivered => {
+            let before_ok = matches!(record.state_before, DeliveryIntentState::Pending)
+                || matches!(
+                    record.state_before,
+                    DeliveryIntentState::InProgress { attempt_count, .. }
+                        if attempt_count == record.attempt_number
+                );
+            before_ok
+                && matches!(
+                    record.state_after,
+                    DeliveryIntentState::Delivered {
+                        attempt_count,
+                        bytes_delivered,
+                    } if attempt_count == record.attempt_number && bytes_delivered == expected_bytes
+                )
+        }
+        DeliveryAttemptKind::BlockedOnReauthorization => {
+            is_active_non_terminal_state(&record.state_before)
+                && matches!(
+                    record.state_after,
+                    DeliveryIntentState::BlockedOnReauthorization { .. }
+                )
+        }
+        DeliveryAttemptKind::BlockedAmbiguousCommit => {
+            matches!(
+                record.state_before,
+                DeliveryIntentState::AmbiguousCommit { .. }
+            ) && record.state_before == record.state_after
+        }
+        DeliveryAttemptKind::FlaggedAmbiguousCommit => {
+            is_active_non_terminal_state(&record.state_before)
+                && matches!(
+                    record.state_after,
+                    DeliveryIntentState::AmbiguousCommit { .. }
+                )
+        }
+        DeliveryAttemptKind::ReconciledAmbiguousCommit => {
+            matches!(
+                record.state_before,
+                DeliveryIntentState::AmbiguousCommit { .. }
+            ) && matches!(
+                record.state_after,
+                DeliveryIntentState::Pending
+                    | DeliveryIntentState::BlockedOnReauthorization { .. }
+                    | DeliveryIntentState::Delivered { .. }
+            )
+        }
+    };
+    if !valid {
+        return Err(format!(
+            "{:?} record (attempt={}, bytes={}) inconsistent with state transition {:?} -> {:?}",
+            record.kind,
+            record.attempt_number,
+            record.bytes_written_this_attempt,
+            record.state_before,
+            record.state_after
+        ));
+    }
     Ok(())
 }
 

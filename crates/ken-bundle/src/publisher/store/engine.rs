@@ -645,10 +645,16 @@ impl PublisherStore {
     /// Transitions a committed delivery intent's lifecycle state atomically without ever
     /// modifying or deleting committed exposure history (`U10`, `U12`).
     ///
+    /// Exiting [`DeliveryIntentState::AmbiguousCommit`] is disallowed here and requires
+    /// explicit audited reconciliation via [`Self::record_delivery_transition`]
+    /// ([`DeliveryAttemptKind::ReconciledAmbiguousCommit`]) or
+    /// `PublisherDeliveryWorker::reconcile_ambiguous_commit`.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::UnknownDeliveryIntent`] or [`StoreError::InvalidIntentTransition`]
-    /// if the transition or target state's numeric invariants are disallowed.
+    /// if the transition, [`DeliveryIntentState::AmbiguousCommit`] exit guard, or target
+    /// state's numeric invariants are disallowed.
     pub fn transition_delivery_intent(
         &self,
         intent_id: &str,
@@ -677,7 +683,10 @@ impl PublisherStore {
                 | DeliveryIntentState::BlockedOnReauthorization { .. }
                 | DeliveryIntentState::AmbiguousCommit { .. } => true,
             };
-            if !is_valid_intent_transition(intent, &next_state) || !state_attempt_floor_ok {
+            if matches!(intent.state, DeliveryIntentState::AmbiguousCommit { .. })
+                || !is_valid_intent_transition(intent, &next_state)
+                || !state_attempt_floor_ok
+            {
                 return Err(StoreError::InvalidIntentTransition {
                     intent_id: intent_id_owned,
                     from: intent.state.clone(),
@@ -2885,7 +2894,8 @@ fn is_valid_intent_transition(intent: &DeliveryIntentRecord, to: &DeliveryIntent
             DeliveryIntentState::BlockedOnReauthorization { .. },
             DeliveryIntentState::Pending
             | DeliveryIntentState::InProgress { .. }
-            | DeliveryIntentState::BlockedOnReauthorization { .. },
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. },
         )
         | (
             DeliveryIntentState::AmbiguousCommit { .. },

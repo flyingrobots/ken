@@ -2353,17 +2353,44 @@ mod ken_u10_contract {
                     DeliveryIntentState::AmbiguousCommit { .. }
                 ));
 
-                // Attempting direct store transition AmbiguousCommit -> InProgress is forbidden.
-                assert!(matches!(
-                    restarted.store().transition_delivery_intent(
-                        flagged.intent_id(),
-                        DeliveryIntentState::InProgress {
-                            attempt_count: 1,
-                            bytes_written: 0
-                        }
-                    ),
-                    Err(StoreError::InvalidIntentTransition { .. })
-                ));
+                // Attempting direct store transition out of AmbiguousCommit is forbidden for ALL
+                // target states (requires explicit audited reconciliation via record_delivery_transition
+                // with ReconciledAmbiguousCommit or PublisherDeliveryWorker::reconcile_ambiguous_commit).
+                let flagged_byte_len = u64::try_from(flagged.final_byte_len()).unwrap();
+                for disallowed_target in [
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 1,
+                        bytes_written: 0,
+                    },
+                    DeliveryIntentState::Pending,
+                    DeliveryIntentState::BlockedOnReauthorization {
+                        reason: "direct bypass of ambiguous reconciliation".to_owned(),
+                    },
+                    DeliveryIntentState::Delivered {
+                        attempt_count: 1,
+                        bytes_delivered: flagged_byte_len,
+                    },
+                ] {
+                    assert!(
+                        matches!(
+                            restarted.store().transition_delivery_intent(
+                                flagged.intent_id(),
+                                disallowed_target.clone(),
+                            ),
+                            Err(StoreError::InvalidIntentTransition { .. })
+                        ),
+                        "transition_delivery_intent must reject AmbiguousCommit -> {disallowed_target:?}"
+                    );
+                    let live_snap = restarted.store().read_snapshot().expect("snap");
+                    assert_eq!(
+                        live_snap
+                            .delivery_intent(flagged.intent_id())
+                            .expect("flagged intent must remain present")
+                            .state(),
+                        flagged.state(),
+                        "intent state must remain AmbiguousCommit after rejected transition to {disallowed_target:?}"
+                    );
+                }
 
                 // Attempting delivery or retry while AmbiguousCommit blocks with 0 bytes!
                 let blocked_retry = restarted
@@ -4613,6 +4640,348 @@ mod ken_u10_contract {
             let _ = store
                 .verify_integrity()
                 .expect("store integrity must remain clean after rejected Delivered audit events");
+        }
+
+        #[test]
+        fn mark_ambiguous_commit_succeeds_from_blocked_on_reauthorization() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f2-blocked-to-ambig");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.b1.f2",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.b1.f2", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store.clone());
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.b1.f2")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "b1-f2-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.b1.f2.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                delivery_intent, ..
+            } = store.evaluate_and_commit(&input_a).expect("commit A")
+            else {
+                panic!("expected CommittedAllow");
+            };
+            let intent_id = delivery_intent.intent_id().to_owned();
+
+            // Disable publication so live reauthorization moves the intent into BlockedOnReauthorization.
+            store.disable_publication().expect("disable publication");
+            let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+            let blocked = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.b1.f2.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 5,
+                    },
+                    &mut sink,
+                )
+                .expect("deliver_request blocks on reauthorization");
+            assert!(matches!(
+                blocked,
+                DeliveryHandoffOutcome::BlockedReauthorization { .. }
+            ));
+            assert!(matches!(
+                blocked.intent().state(),
+                DeliveryIntentState::BlockedOnReauthorization { .. }
+            ));
+            assert_eq!(sink.total_bytes_written(), 0);
+
+            // Quarantining a BlockedOnReauthorization intent as AmbiguousCommit must succeed.
+            let flagged = worker
+                .mark_ambiguous_commit(
+                    "req.u10.b1.f2.A",
+                    "uncertain prior transfer detected while blocked on reauthorization",
+                    EVAL_EPOCH_SECS + 10,
+                )
+                .expect("mark_ambiguous_commit must succeed from BlockedOnReauthorization");
+            assert_eq!(
+                flagged.state(),
+                &DeliveryIntentState::AmbiguousCommit {
+                    detail: "uncertain prior transfer detected while blocked on reauthorization"
+                        .to_owned(),
+                }
+            );
+
+            let snap = store.read_snapshot().expect("snap");
+            let attempts = snap.delivery_attempts_for(&intent_id);
+            let last = attempts
+                .last()
+                .expect("FlaggedAmbiguousCommit record must be logged");
+            assert_eq!(last.kind, DeliveryAttemptKind::FlaggedAmbiguousCommit);
+            assert!(matches!(
+                last.state_before,
+                DeliveryIntentState::BlockedOnReauthorization { .. }
+            ));
+            assert_eq!(&last.state_after, flagged.state());
+
+            let _ = store.verify_integrity().expect(
+                "store integrity must pass after BlockedOnReauthorization -> AmbiguousCommit",
+            );
+        }
+
+        #[test]
+        fn verify_integrity_rejects_mismatched_delivery_attempt_kind_and_states() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u10.b1.f3",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.b1.f3")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+
+            // Each case tampers deliveryAttempts[intent_id][attempt_index] so that all identity
+            // and numeric fields remain individually valid, while (kind, stateBefore, stateAfter)
+            // disagree.
+            let cases: &[(&str, usize, &str)] = &[
+                (
+                    "started-wrong-state-after",
+                    0,
+                    "Started with Pending state_after",
+                ),
+                (
+                    "delivered-wrong-state-after",
+                    1,
+                    "Delivered with InProgress state_after",
+                ),
+                (
+                    "blocked-ambiguous-non-ambiguous-states",
+                    0,
+                    "BlockedAmbiguousCommit with Pending states",
+                ),
+                (
+                    "reconciled-ambiguous-non-ambiguous-before",
+                    0,
+                    "ReconciledAmbiguousCommit with Pending state_before",
+                ),
+                (
+                    "flagged-ambiguous-wrong-after",
+                    0,
+                    "FlaggedAmbiguousCommit with Pending state_after",
+                ),
+                (
+                    "blocked-reauth-wrong-after",
+                    0,
+                    "BlockedOnReauthorization with Pending state_after",
+                ),
+                (
+                    "partial-transfer-wrong-before",
+                    0,
+                    "PartialTransfer with Pending state_before",
+                ),
+                (
+                    "ambiguous-sink-wrong-bytes",
+                    0,
+                    "AmbiguousSinkOutcome with mismatched bytes_written",
+                ),
+            ];
+
+            for &(case_slug, target_index, label) in cases {
+                let tmp = TempStoreDir::new(&format!("f3-tamper-{case_slug}"));
+                let store = init_enabled_store(
+                    tmp.path(),
+                    &format!("store.u10.b1.f3.{case_slug}"),
+                    &policy,
+                    &fx.domains,
+                );
+                let worker = PublisherDeliveryWorker::new(store.clone());
+                let staged_a = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    &format!("b1-f3-{case_slug}"),
+                );
+                let input_a = build_commit_input(
+                    &format!("req.u10.b1.f3.{case_slug}"),
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+                let out = worker
+                    .commit_and_deliver(&input_a, &mut sink)
+                    .expect("deliver baseline");
+                let intent = out.handoff().unwrap().intent();
+                let intent_id = intent.intent_id().to_owned();
+                let byte_len = u64::try_from(intent.final_byte_len()).unwrap();
+                let generation = store.read_snapshot().expect("snap").generation();
+
+                let pending_json = serde_json::to_value(DeliveryIntentState::Pending).unwrap();
+                let in_prog_1_0_json = serde_json::to_value(DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: 0,
+                })
+                .unwrap();
+                let in_prog_1_full_json = serde_json::to_value(DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: byte_len,
+                })
+                .unwrap();
+
+                resign_state_and_head(tmp.path(), generation, &|payload| {
+                    let rec = &mut payload["deliveryAttempts"][&intent_id][target_index];
+                    match case_slug {
+                        "started-wrong-state-after" => {
+                            rec["stateAfter"] = pending_json.clone();
+                        }
+                        "delivered-wrong-state-after" => {
+                            rec["stateAfter"] = in_prog_1_full_json.clone();
+                        }
+                        "blocked-ambiguous-non-ambiguous-states" => {
+                            rec["kind"] = JsonValue::String("blocked_ambiguous_commit".to_owned());
+                            rec["attemptNumber"] = json!(0);
+                            rec["bytesWrittenThisAttempt"] = json!(0);
+                            rec["stateBefore"] = pending_json.clone();
+                            rec["stateAfter"] = pending_json.clone();
+                        }
+                        "reconciled-ambiguous-non-ambiguous-before" => {
+                            rec["kind"] =
+                                JsonValue::String("reconciled_ambiguous_commit".to_owned());
+                            rec["attemptNumber"] = json!(0);
+                            rec["bytesWrittenThisAttempt"] = json!(0);
+                            rec["stateBefore"] = pending_json.clone();
+                            rec["stateAfter"] = pending_json.clone();
+                        }
+                        "flagged-ambiguous-wrong-after" => {
+                            rec["kind"] = JsonValue::String("flagged_ambiguous_commit".to_owned());
+                            rec["attemptNumber"] = json!(0);
+                            rec["bytesWrittenThisAttempt"] = json!(0);
+                            rec["stateBefore"] = pending_json.clone();
+                            rec["stateAfter"] = pending_json.clone();
+                        }
+                        "blocked-reauth-wrong-after" => {
+                            rec["kind"] =
+                                JsonValue::String("blocked_on_reauthorization".to_owned());
+                            rec["attemptNumber"] = json!(0);
+                            rec["bytesWrittenThisAttempt"] = json!(0);
+                            rec["stateBefore"] = pending_json.clone();
+                            rec["stateAfter"] = pending_json.clone();
+                        }
+                        "partial-transfer-wrong-before" => {
+                            rec["kind"] = JsonValue::String("partial_transfer".to_owned());
+                            rec["attemptNumber"] = json!(1);
+                            rec["bytesWrittenThisAttempt"] = json!(0);
+                            rec["stateBefore"] = pending_json.clone();
+                            rec["stateAfter"] = in_prog_1_0_json.clone();
+                        }
+                        "ambiguous-sink-wrong-bytes" => {
+                            rec["kind"] = JsonValue::String("ambiguous_sink_outcome".to_owned());
+                            rec["attemptNumber"] = json!(1);
+                            rec["bytesWrittenThisAttempt"] = json!(1);
+                            rec["stateBefore"] = in_prog_1_0_json.clone();
+                            rec["stateAfter"] = in_prog_1_0_json.clone();
+                        }
+                        other => panic!("unexpected tamper case {other}"),
+                    }
+                });
+
+                let err = store
+                    .verify_integrity()
+                    .expect_err(&format!("{label} must fail verify_integrity()"));
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::InvalidDeliveryAttemptRecord {
+                                    intent_id: id,
+                                    attempt_index,
+                                    ..
+                                } if id == &intent_id && *attempt_index == target_index
+                            ))
+                    ),
+                    "case {label}: expected InvalidDeliveryAttemptRecord at index {target_index}, got {err:?}"
+                );
+            }
         }
     }
 }
