@@ -3045,5 +3045,175 @@ mod ken_f09_contract {
                 "mutated observed_values.observed_values_digest MUST be rejected, got {res:?}"
             );
         }
+
+        #[test]
+        fn ef05_compare_receipts_rejects_mismatched_receipt_for_distinct_evidence_rows() {
+            // Oracle: CR-20 / EF05 — compare_receipts_values_and_derivation must verify each
+            // (receipt, rows) pair before comparing digests; passing the left receipt for right
+            // rows with unchanged values and distinct evidence_refs must fail rather than falsely
+            // claiming ValuesAndEvidenceEqual.
+            let fixture = load_f09_fixture();
+            let ir = parse_sql_to_ir(fixture["golden"]["sql"].as_str().unwrap()).unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir_digest = ken_compiler::query_ir_digest_hex(&ir).unwrap();
+
+            let direct_rows = run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, None));
+            let alt_rows =
+                run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, Some("repub")));
+            let plan = ken_compiler::AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: CUT_DIGEST.to_owned(),
+                catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                obligations: vec![],
+            };
+            let exec_ctx = ExecContext::with_scopes(["ab_trials"]);
+            let r1 = ken_exec::emit_derivation_receipt(
+                &plan,
+                &ir,
+                &exec_ctx,
+                &direct_rows,
+                default_metadata(),
+            )
+            .unwrap();
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+
+            let right_mismatch = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &r1,
+                &alt_rows,
+                &r1,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(right_mismatch, Err(ExecError::ReceiptMismatch { .. })),
+                "right rows with distinct evidence_refs paired with left receipt MUST be rejected, got {right_mismatch:?}"
+            );
+
+            let left_mismatch = compare_receipts_values_and_derivation(
+                &alt_rows,
+                &r1,
+                &direct_rows,
+                &r1,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(left_mismatch, Err(ExecError::ReceiptMismatch { .. })),
+                "left rows with distinct evidence_refs paired with right receipt MUST be rejected, got {left_mismatch:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_compare_receipts_rejects_invalid_receipt_version() {
+            // Oracle: CR-20 / EF05 — compare_receipts_values_and_derivation must reject a receipt
+            // carrying an unsupported version on either side via verify_derivation_receipt.
+            let fixture = load_f09_fixture();
+            let ir = parse_sql_to_ir(fixture["golden"]["sql"].as_str().unwrap()).unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir_digest = ken_compiler::query_ir_digest_hex(&ir).unwrap();
+
+            let direct_rows = run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, None));
+            let plan = ken_compiler::AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: CUT_DIGEST.to_owned(),
+                catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                obligations: vec![],
+            };
+            let exec_ctx = ExecContext::with_scopes(["ab_trials"]);
+            let valid_receipt = ken_exec::emit_derivation_receipt(
+                &plan,
+                &ir,
+                &exec_ctx,
+                &direct_rows,
+                default_metadata(),
+            )
+            .unwrap();
+            let mut bad_version = valid_receipt.clone();
+            bad_version.version = "ken.derivation-receipt/v999".to_owned();
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+
+            let left_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &bad_version,
+                &direct_rows,
+                &valid_receipt,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(left_res, Err(ExecError::ReceiptMismatch { .. })),
+                "invalid left receipt version MUST be rejected, got {left_res:?}"
+            );
+
+            let right_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &valid_receipt,
+                &direct_rows,
+                &bad_version,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(right_res, Err(ExecError::ReceiptMismatch { .. })),
+                "invalid right receipt version MUST be rejected, got {right_res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_compare_receipts_rejects_tampered_derivation_digest() {
+            // Oracle: CR-20 / EF05 — compare_receipts_values_and_derivation must reject a receipt
+            // whose derivation_digest does not match its semantic inputs on either side.
+            let fixture = load_f09_fixture();
+            let ir = parse_sql_to_ir(fixture["golden"]["sql"].as_str().unwrap()).unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let ir_digest = ken_compiler::query_ir_digest_hex(&ir).unwrap();
+
+            let direct_rows = run_direct_rows(&ir, &ir_digest, fixture_raw_rows(&fixture, None));
+            let plan = ken_compiler::AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: CUT_DIGEST.to_owned(),
+                catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                obligations: vec![],
+            };
+            let exec_ctx = ExecContext::with_scopes(["ab_trials"]);
+            let valid_receipt = ken_exec::emit_derivation_receipt(
+                &plan,
+                &ir,
+                &exec_ctx,
+                &direct_rows,
+                default_metadata(),
+            )
+            .unwrap();
+            let mut tampered = valid_receipt.clone();
+            tampered.derivation_digest = "0".repeat(64);
+            let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
+
+            let left_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &tampered,
+                &direct_rows,
+                &valid_receipt,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(left_res, Err(ExecError::ReceiptMismatch { .. })),
+                "tampered left derivation_digest MUST be rejected, got {left_res:?}"
+            );
+
+            let right_res = compare_receipts_values_and_derivation(
+                &direct_rows,
+                &valid_receipt,
+                &direct_rows,
+                &tampered,
+                &schema,
+                OrderSemantics::UnorderedBag,
+            );
+            assert!(
+                matches!(right_res, Err(ExecError::ReceiptMismatch { .. })),
+                "tampered right derivation_digest MUST be rejected, got {right_res:?}"
+            );
+        }
     }
 }
