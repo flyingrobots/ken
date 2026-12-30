@@ -21,13 +21,17 @@ use ken_compiler::evidence::{
 };
 use ken_compiler::sufficient_stats::{
     CohortDisjointness, CohortGroupStats, CohortMeasureStat, DEFAULT_MAX_COHORT_GROUPS,
-    DEFAULT_MAX_COHORTS, ExactPartialSum, SUFFICIENT_STATS_COHORT_DOMAIN, SufficientStatsCohort,
-    SufficientStatsError, SufficientStatsMeasureKind, SufficientStatsRewritePlan,
+    DEFAULT_MAX_COHORTS, ExactPartialSum, SUFFICIENT_STATS_COHORT_DOMAIN,
+    SUFFICIENT_STATS_REWRITE_RULE_ID, SufficientStatsCohort, SufficientStatsError,
+    SufficientStatsMeasureKind, SufficientStatsRewritePlan,
     canonical_sufficient_stats_cohort_digest_hex, is_values_only_observation,
 };
 use ken_compiler::trust::UtcTimestamp;
 use ken_compiler::{CheckedExecutionContext, QueryIr, SemanticType, VerifiedSegmentBinding};
-use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBigRational, ExactBudget, ExactTracker};
+use ken_numeric::{
+    EXACT_PROFILE_ID, ExactBigInt, ExactBigRational, ExactBudget, ExactTracker, NumericProfile,
+    profile_digest_hex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -379,7 +383,7 @@ pub fn execute_checked_sufficient_stats(
     }
 
     let mut tracker = ExactTracker::new(request.budget.exact);
-    let mut accumulators: BTreeMap<String, GroupAccumulator> = BTreeMap::new();
+    let mut accumulators: BTreeMap<Vec<String>, GroupAccumulator> = BTreeMap::new();
     let mut cohorts_read: usize = 0;
 
     for segment_id in selected_ids {
@@ -435,12 +439,16 @@ pub fn execute_checked_sufficient_stats(
 }
 
 /// Independently verifies a [`CheckedSufficientStatsReceipt`] against `rows` and
-/// `observed_values`, checking version, `values_only_claim`, `ken.observed-values/v1` digest,
-/// `ken.derivation-result/v1` digest, and canonical receipt digest (`F09`).
+/// `observed_values`, checking version, `values_only_claim`, rewrite rule ID, structural
+/// non-empty/NUL-free/strictly-sorted-unique invariants, values-only observations, exact
+/// numeric profile on `observed_values`, lowercase 64-hex SHA-256 on all digest fields,
+/// `ken.observed-values/v1` digest, `ken.derivation-result/v1` digest, and canonical receipt
+/// digest (`F09`).
 ///
 /// # Errors
 ///
-/// Returns [`CheckedExecError::Exec`] with [`ExecError::ReceiptMismatch`] on any mismatch.
+/// Returns [`CheckedExecError::Exec`] with [`ExecError::ReceiptMismatch`] on any mismatch or
+/// structural invariant violation.
 pub fn verify_checked_sufficient_stats_receipt(
     receipt: &CheckedSufficientStatsReceipt,
     rows: &[Row],
@@ -459,6 +467,9 @@ pub fn verify_checked_sufficient_stats_receipt(
             reason: "sufficient-stats receipt must declare valuesOnlyClaim=true".to_owned(),
         }));
     }
+    validate_sufficient_stats_receipt_structure(receipt)?;
+    validate_exact_observed_values_profile(observed_values)?;
+
     let expected_obs = ken_compiler::evidence::observed_values_digest_hex(observed_values)
         .map_err(|err| {
             CheckedExecError::Exec(ExecError::ReceiptMismatch {
@@ -480,6 +491,154 @@ pub fn verify_checked_sufficient_stats_receipt(
     if receipt.receipt_digest != expected_digest {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
             reason: "sufficient-stats receipt digest does not match semantic bindings".to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+fn validate_sufficient_stats_receipt_structure(
+    receipt: &CheckedSufficientStatsReceipt,
+) -> Result<(), CheckedExecError> {
+    if receipt.rewrite_rule_id != SUFFICIENT_STATS_REWRITE_RULE_ID {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "unsupported sufficient-stats rewriteRuleId {:?}; expected {:?}",
+                receipt.rewrite_rule_id, SUFFICIENT_STATS_REWRITE_RULE_ID
+            ),
+        }));
+    }
+    validate_non_empty_no_nul(&receipt.selected_alternative_id, "selectedAlternativeId")?;
+    validate_non_empty_no_nul(&receipt.audience, "audience")?;
+
+    validate_strictly_sorted_unique(&receipt.accepted_witness_digests, "acceptedWitnessDigests")?;
+    for (idx, digest) in receipt.accepted_witness_digests.iter().enumerate() {
+        validate_sha256_hex(digest, &format!("acceptedWitnessDigests[{idx}]"))?;
+    }
+
+    validate_strictly_sorted_unique(&receipt.selected_segment_ids, "selectedSegmentIds")?;
+    for (idx, seg_id) in receipt.selected_segment_ids.iter().enumerate() {
+        validate_non_empty_no_nul(seg_id, &format!("selectedSegmentIds[{idx}]"))?;
+    }
+
+    validate_values_only_observations(&receipt.requested_observations)?;
+
+    if receipt.cohorts_read > receipt.selected_segment_ids.len() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "sufficient-stats receipt cohortsRead {} exceeds selectedSegmentIds length {}",
+                receipt.cohorts_read,
+                receipt.selected_segment_ids.len()
+            ),
+        }));
+    }
+
+    validate_sha256_hex(&receipt.receipt_digest, "receiptDigest")?;
+    validate_sha256_hex(&receipt.rewrite_digest, "rewriteDigest")?;
+    validate_sha256_hex(&receipt.observed_values_digest, "observedValuesDigest")?;
+    validate_sha256_hex(&receipt.cohort_result_digest, "cohortResultDigest")?;
+    validate_sha256_hex(&receipt.context_binding_digest, "contextBindingDigest")?;
+    validate_sha256_hex(&receipt.footprint_digest, "footprintDigest")?;
+    validate_sha256_hex(&receipt.manifest_digest, "manifestDigest")?;
+    validate_sha256_hex(&receipt.decision_digest, "decisionDigest")?;
+    validate_sha256_hex(&receipt.trust_snapshot_digest, "trustSnapshotDigest")?;
+    validate_sha256_hex(&receipt.admission_policy_digest, "admissionPolicyDigest")?;
+    validate_sha256_hex(&receipt.scope_digest, "scopeDigest")?;
+    Ok(())
+}
+
+fn validate_exact_observed_values_profile(
+    observed_values: &ObservedValues,
+) -> Result<(), CheckedExecError> {
+    if observed_values.numeric_profile_id != EXACT_PROFILE_ID {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "sufficient-stats observedValues numericProfileId {:?} must equal {EXACT_PROFILE_ID:?}",
+                observed_values.numeric_profile_id
+            ),
+        }));
+    }
+    let expected_exact_digest =
+        profile_digest_hex(NumericProfile::ExactV1).map_err(ExecError::from)?;
+    if observed_values.numeric_profile_digest != expected_exact_digest {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "sufficient-stats observedValues numericProfileDigest does not match ExactV1"
+                .to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+fn validate_non_empty_no_nul(value: &str, field: &str) -> Result<(), CheckedExecError> {
+    if value.trim().is_empty() || value.contains('\0') {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "sufficient-stats receipt field {field} must be non-empty and NUL-free"
+            ),
+        }));
+    }
+    Ok(())
+}
+
+fn validate_strictly_sorted_unique(values: &[String], field: &str) -> Result<(), CheckedExecError> {
+    if values.is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("sufficient-stats receipt {field} must not be empty"),
+        }));
+    }
+    for pair in values.windows(2) {
+        if let [prev, next] = pair
+            && prev >= next
+        {
+            return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+                reason: format!(
+                    "sufficient-stats receipt {field} must be strictly sorted and unique"
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn validate_values_only_observations(
+    observations: &[ObservationKind],
+) -> Result<(), CheckedExecError> {
+    if observations.is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "sufficient-stats receipt requestedObservations must not be empty".to_owned(),
+        }));
+    }
+    for &obs in observations {
+        if !is_values_only_observation(obs) {
+            return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+                reason: format!(
+                    "sufficient-stats receipt requestedObservations contains non-values-only observation {obs:?}"
+                ),
+            }));
+        }
+    }
+    for pair in observations.windows(2) {
+        if let [prev, next] = pair
+            && prev.as_wire_str() >= next.as_wire_str()
+        {
+            return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+                reason: "sufficient-stats receipt requestedObservations must be strictly sorted and unique"
+                    .to_owned(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sha256_hex(value: &str, field: &str) -> Result<(), CheckedExecError> {
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "sufficient-stats receipt field {field} must be a lowercase 64-hex SHA-256 digest"
+            ),
         }));
     }
     Ok(())
@@ -675,16 +834,24 @@ struct GroupAccumulator {
     evidence_refs: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupKeyConvention {
+    BaseFieldId,
+    Alias,
+}
+
 fn merge_cohort_into_accumulators(
     cohort: &SufficientStatsCohort,
     plan: &SufficientStatsRewritePlan,
     max_groups: usize,
-    accumulators: &mut BTreeMap<String, GroupAccumulator>,
+    accumulators: &mut BTreeMap<Vec<String>, GroupAccumulator>,
     tracker: &mut ExactTracker,
     ctx: &ExecContext,
 ) -> Result<(), CheckedExecError> {
     let expected_meta = collect_expected_field_units(plan);
     let zero = ExactBigInt::zero();
+    let mut seen_group_keys: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut cohort_convention: Option<GroupKeyConvention> = None;
 
     for (g_idx, group) in cohort.groups.iter().enumerate() {
         ctx.check_cancelled().map_err(map_cancel)?;
@@ -698,8 +865,22 @@ fn merge_cohort_into_accumulators(
             });
         }
 
-        let (bucket_key, key_values) =
-            extract_group_key_tuple(group, plan, &cohort.segment_id, g_idx, tracker)?;
+        let (bucket_key, key_values) = extract_group_key_tuple(
+            group,
+            plan,
+            &cohort.segment_id,
+            g_idx,
+            &mut cohort_convention,
+            tracker,
+        )?;
+        if !seen_group_keys.insert(bucket_key.clone()) {
+            return Err(CheckedExecError::RuntimeDivergence {
+                detail: format!(
+                    "cohort {:?} group[{g_idx}] duplicates a group-key tuple within the same cohort",
+                    cohort.segment_id
+                ),
+            });
+        }
 
         // Validate field stats even on zero-row groups (catch finalized means / missing denominators
         // / contradictory non-zero stats on empty groups!).
@@ -789,35 +970,99 @@ fn collect_expected_field_units(plan: &SufficientStatsRewritePlan) -> ExpectedFi
     out
 }
 
+fn resolve_group_key_convention(
+    group: &CohortGroupStats,
+    plan: &SufficientStatsRewritePlan,
+    segment_id: &str,
+    g_idx: usize,
+) -> Result<GroupKeyConvention, CheckedExecError> {
+    let base_set: BTreeSet<&str> = plan
+        .group_keys
+        .iter()
+        .map(|k| k.base_field_id.as_str())
+        .collect();
+    let alias_set: BTreeSet<&str> = plan.group_keys.iter().map(|k| k.alias.as_str()).collect();
+    if alias_set.len() != plan.group_keys.len() {
+        return Err(CheckedExecError::RuntimeDivergence {
+            detail: format!("cohort {segment_id:?} group[{g_idx}] plan contains duplicate aliases"),
+        });
+    }
+    let actual_set: BTreeSet<&str> = group.group_keys.keys().map(String::as_str).collect();
+
+    if actual_set == base_set {
+        return Ok(GroupKeyConvention::BaseFieldId);
+    }
+    if actual_set == alias_set {
+        let has_alias_base_collision = plan
+            .group_keys
+            .iter()
+            .any(|k| k.alias != k.base_field_id && base_set.contains(k.alias.as_str()));
+        if has_alias_base_collision {
+            return Err(CheckedExecError::RuntimeDivergence {
+                detail: format!(
+                    "cohort {segment_id:?} group[{g_idx}] alias-keyed group_keys collides with base field IDs"
+                ),
+            });
+        }
+        return Ok(GroupKeyConvention::Alias);
+    }
+
+    Err(CheckedExecError::RuntimeDivergence {
+        detail: format!(
+            "cohort {segment_id:?} group[{g_idx}] group_keys do not match required base field IDs or aliases"
+        ),
+    })
+}
+
 fn extract_group_key_tuple(
     group: &CohortGroupStats,
     plan: &SufficientStatsRewritePlan,
     segment_id: &str,
     g_idx: usize,
+    cohort_convention: &mut Option<GroupKeyConvention>,
     tracker: &mut ExactTracker,
-) -> Result<(String, Vec<Value>), CheckedExecError> {
-    if group.group_keys.len() != plan.group_keys.len() {
-        return Err(CheckedExecError::RuntimeDivergence {
-            detail: format!(
-                "cohort {segment_id:?} group[{g_idx}] key arity {} != expected {}",
-                group.group_keys.len(),
-                plan.group_keys.len()
-            ),
-        });
-    }
-    let mut key_vals = Vec::with_capacity(plan.group_keys.len());
-    let mut parts = Vec::with_capacity(plan.group_keys.len());
-    for key_spec in &plan.group_keys {
-        let canon = group
-            .group_keys
-            .get(&key_spec.alias)
-            .or_else(|| group.group_keys.get(&key_spec.base_field_id))
-            .ok_or_else(|| CheckedExecError::RuntimeDivergence {
+) -> Result<(Vec<String>, Vec<Value>), CheckedExecError> {
+    if plan.group_keys.is_empty() {
+        if !group.group_keys.is_empty() {
+            return Err(CheckedExecError::RuntimeDivergence {
                 detail: format!(
-                    "cohort {segment_id:?} group[{g_idx}] missing group key {:?}",
-                    key_spec.alias
+                    "cohort {segment_id:?} group[{g_idx}] key arity {} != expected 0",
+                    group.group_keys.len()
                 ),
-            })?;
+            });
+        }
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let convention = resolve_group_key_convention(group, plan, segment_id, g_idx)?;
+    if let Some(prev) = *cohort_convention {
+        if prev != convention {
+            return Err(CheckedExecError::RuntimeDivergence {
+                detail: format!(
+                    "cohort {segment_id:?} group[{g_idx}] mixed group-key naming conventions within one cohort"
+                ),
+            });
+        }
+    } else {
+        *cohort_convention = Some(convention);
+    }
+
+    let mut key_vals = Vec::with_capacity(plan.group_keys.len());
+    let mut bucket_key = Vec::with_capacity(plan.group_keys.len());
+    let mut seen_base_values: BTreeMap<&str, String> = BTreeMap::new();
+
+    for key_spec in &plan.group_keys {
+        let lookup_key = match convention {
+            GroupKeyConvention::BaseFieldId => &key_spec.base_field_id,
+            GroupKeyConvention::Alias => &key_spec.alias,
+        };
+        let canon = group.group_keys.get(lookup_key).ok_or_else(|| {
+            CheckedExecError::RuntimeDivergence {
+                detail: format!(
+                    "cohort {segment_id:?} group[{g_idx}] missing group key {lookup_key:?}"
+                ),
+            }
+        })?;
         canon
             .validate_against_schema(key_spec.semantic_type, true, &key_spec.alias)
             .map_err(|err| CheckedExecError::RuntimeDivergence {
@@ -827,10 +1072,25 @@ fn extract_group_key_tuple(
                 ),
             })?;
         let val = canonical_to_exec_value(canon, tracker)?;
-        parts.push(format!("{}={}", key_spec.alias, value_debug_key(&val)));
+        let val_key = value_debug_key(&val);
+        if convention == GroupKeyConvention::Alias {
+            if let Some(prev_val) = seen_base_values.get(key_spec.base_field_id.as_str()) {
+                if *prev_val != val_key {
+                    return Err(CheckedExecError::RuntimeDivergence {
+                        detail: format!(
+                            "cohort {segment_id:?} group[{g_idx}] conflicting alias values for base field {:?}",
+                            key_spec.base_field_id
+                        ),
+                    });
+                }
+            } else {
+                seen_base_values.insert(key_spec.base_field_id.as_str(), val_key.clone());
+            }
+        }
+        bucket_key.push(val_key);
         key_vals.push(val);
     }
-    Ok((parts.join("\0"), key_vals))
+    Ok((bucket_key, key_vals))
 }
 
 fn validate_and_parse_group_stats(
@@ -951,7 +1211,7 @@ fn validate_partial_sum_type(
 
 fn finalize_group_rows(
     plan: &SufficientStatsRewritePlan,
-    accumulators: BTreeMap<String, GroupAccumulator>,
+    accumulators: BTreeMap<Vec<String>, GroupAccumulator>,
     tracker: &mut ExactTracker,
     ctx: &ExecContext,
 ) -> Result<Vec<Row>, CheckedExecError> {
@@ -1140,6 +1400,25 @@ fn build_sufficient_stats_receipt(
         })?;
     let cohort_result_digest = canonical_result_digest_hex(rows)?;
 
+    let accepted_witness_digests: Vec<String> = checked
+        .accepted_witness_digests()
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let selected_segment_ids: Vec<String> = checked
+        .selected_segment_ids()
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut requested_observations: Vec<ObservationKind> =
+        checked.requested_observations().to_vec();
+    requested_observations.sort_by(|a, b| a.as_wire_str().cmp(b.as_wire_str()));
+    requested_observations.dedup();
+
     let mut receipt = CheckedSufficientStatsReceipt {
         version: CHECKED_SUFFICIENT_STATS_RECEIPT_VERSION.to_owned(),
         receipt_digest: String::new(),
@@ -1153,13 +1432,13 @@ fn build_sufficient_stats_receipt(
         manifest_digest: checked.manifest_digest().to_owned(),
         decision_digest: checked.decision_digest().to_owned(),
         selected_alternative_id: checked.selected_alternative_id().to_owned(),
-        accepted_witness_digests: checked.accepted_witness_digests().to_vec(),
-        selected_segment_ids: checked.selected_segment_ids().to_vec(),
+        accepted_witness_digests,
+        selected_segment_ids,
         trust_snapshot_digest: checked.trust_snapshot_digest().to_owned(),
         admission_policy_digest: checked.admission_policy_digest().to_owned(),
         audience: checked.audience().to_owned(),
         scope_digest: checked.subject().scope_digest.clone(),
-        requested_observations: checked.requested_observations().to_vec(),
+        requested_observations,
         admitted_at: checked.admitted_at(),
         dispatched_at: request.contracts.dispatch_time,
         cohorts_read,
