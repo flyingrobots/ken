@@ -1136,6 +1136,7 @@ struct PrecheckArtifacts {
     trust_snapshot_digest: String,
     snapshot_window: ValidityWindow,
     obligations: Vec<Obligation>,
+    has_open_disjointness: bool,
     footprint: crate::evidence::EvidenceFootprint,
     footprint_digest: String,
 }
@@ -1209,7 +1210,7 @@ fn run_checked_prechecks(
         )));
     }
 
-    let obligations = check_disjointness_obligations(inputs, policy)?;
+    let (obligations, has_open_disjointness) = check_disjointness_obligations(inputs);
 
     Ok(PrecheckArtifacts {
         query_ir_digest,
@@ -1219,6 +1220,7 @@ fn run_checked_prechecks(
         trust_snapshot_digest,
         snapshot_window,
         obligations,
+        has_open_disjointness,
         footprint: norm.footprint,
         footprint_digest: norm.footprint_digest,
     })
@@ -1463,10 +1465,7 @@ fn check_profile_bindings(
     Ok(())
 }
 
-fn check_disjointness_obligations(
-    inputs: &PrecheckInputs<'_>,
-    policy: DiagnosticDisclosurePolicy,
-) -> Result<Vec<Obligation>, Box<CheckedAdmissionOutcome>> {
+fn check_disjointness_obligations(inputs: &PrecheckInputs<'_>) -> (Vec<Obligation>, bool) {
     let mut obligations = Vec::new();
     collect_disjointness_obligations(
         &inputs.ir.root,
@@ -1474,7 +1473,7 @@ fn check_disjointness_obligations(
         inputs.required_disjointness_fields,
         &mut obligations,
     );
-    let mut blocked = false;
+    let mut has_open_disjointness = false;
     for obligation in &mut obligations {
         if evidence_matches(
             obligation,
@@ -1489,16 +1488,10 @@ fn check_disjointness_obligations(
             obligation.status = ObligationStatus::RequiresEvidence;
             "missing or mismatched cut/catalog-bound disjointness evidence"
                 .clone_into(&mut obligation.reason);
-            blocked = true;
+            has_open_disjointness = true;
         }
     }
-    if blocked {
-        return Err(Box::new(requires_evidence_outcome(
-            CheckedRefusalReason::OpenDisjointnessObligations { obligations },
-            policy,
-        )));
-    }
-    Ok(obligations)
+    (obligations, has_open_disjointness)
 }
 
 fn verify_prechecked_claims_bindings(
@@ -1779,20 +1772,6 @@ fn finalize_checked_admission(
 ) -> CheckedAdmissionOutcome {
     let policy = authorization.disclosure_policy;
     match solve_outcome {
-        CoverageSolveOutcome::RequiresEvidence {
-            decision,
-            decision_digest,
-            gaps,
-            ..
-        } => CheckedAdmissionOutcome::RequiresEvidence {
-            reason: CheckedRefusalReason::CoverageRequiresEvidence {
-                decision_digest: decision_digest.clone(),
-                gaps,
-            },
-            decision: Some(decision),
-            decision_digest: Some(decision_digest),
-            disclosure_policy: policy,
-        },
         CoverageSolveOutcome::Rejected {
             decision,
             decision_digest,
@@ -1807,24 +1786,72 @@ fn finalize_checked_admission(
             decision_digest: Some(decision_digest),
             disclosure_policy: policy,
         },
+        CoverageSolveOutcome::RequiresEvidence {
+            decision,
+            decision_digest,
+            gaps,
+            ..
+        } => {
+            if pre.has_open_disjointness {
+                return requires_evidence_outcome(
+                    CheckedRefusalReason::OpenDisjointnessObligations {
+                        obligations: pre.obligations,
+                    },
+                    policy,
+                );
+            }
+            CheckedAdmissionOutcome::RequiresEvidence {
+                reason: CheckedRefusalReason::CoverageRequiresEvidence {
+                    decision_digest: decision_digest.clone(),
+                    gaps,
+                },
+                decision: Some(decision),
+                decision_digest: Some(decision_digest),
+                disclosure_policy: policy,
+            }
+        }
         CoverageSolveOutcome::Established {
             decision,
             decision_digest,
             proposal,
             budget_usage,
-        } => build_admitted_context(
-            pre,
-            decision,
-            decision_digest,
-            *proposal,
-            budget_usage,
-            witness_index,
-            catalog_pair,
-            authorization,
-            evaluation_time,
-            live_revocation_verified,
-            solver_config,
-        ),
+        } => {
+            if decision.status != CoverageDecisionStatus::Established
+                || decision.footprint_digest != pre.footprint_digest
+                || proposal.decision_digest() != decision_digest
+                || proposal.accepted_witness_digests().is_empty()
+            {
+                return rejected_outcome(
+                    CheckedRefusalReason::ContractBindingMismatch {
+                        field: "coverageDecision",
+                        detail: "established coverage proposal failed internal consistency check"
+                            .to_owned(),
+                    },
+                    policy,
+                );
+            }
+            if pre.has_open_disjointness {
+                return requires_evidence_outcome(
+                    CheckedRefusalReason::OpenDisjointnessObligations {
+                        obligations: pre.obligations,
+                    },
+                    policy,
+                );
+            }
+            build_admitted_context(
+                pre,
+                decision,
+                decision_digest,
+                *proposal,
+                budget_usage,
+                witness_index,
+                catalog_pair,
+                authorization,
+                evaluation_time,
+                live_revocation_verified,
+                solver_config,
+            )
+        }
     }
 }
 
@@ -1846,20 +1873,6 @@ fn build_admitted_context(
     solver_config: &CoverageSolverConfig,
 ) -> CheckedAdmissionOutcome {
     let policy = authorization.disclosure_policy;
-    if decision.status != CoverageDecisionStatus::Established
-        || decision.footprint_digest != pre.footprint_digest
-        || proposal.decision_digest() != decision_digest
-        || proposal.accepted_witness_digests().is_empty()
-    {
-        return rejected_outcome(
-            CheckedRefusalReason::ContractBindingMismatch {
-                field: "coverageDecision",
-                detail: "established coverage proposal failed internal consistency check"
-                    .to_owned(),
-            },
-            policy,
-        );
-    }
 
     if pre.validated_snapshot.freshness_policy == FreshnessPolicy::RequireLiveRevocation
         && !live_revocation_verified
