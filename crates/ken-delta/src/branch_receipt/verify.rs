@@ -562,6 +562,18 @@ fn verify_canonical_additive(
             Some(v) => parse_tagged_int(v, &format!("{g_prefix}.afterTotal"), &mut tracker)?,
             None => ExactBigInt::zero(),
         };
+        if is_count && before < zero {
+            return Err(BranchReceiptError::StructuralViolation {
+                field: format!("{g_prefix}.beforeTotal"),
+                reason: "additive count beforeTotal must be non-negative".to_owned(),
+            });
+        }
+        if is_count && after < zero {
+            return Err(BranchReceiptError::StructuralViolation {
+                field: format!("{g_prefix}.afterTotal"),
+                reason: "additive count afterTotal must be non-negative".to_owned(),
+            });
+        }
         let expected_delta = parse_tagged_int(
             &g.expected_delta,
             &format!("{g_prefix}.expectedDelta"),
@@ -1364,6 +1376,11 @@ fn verify_parent_and_semantic_bindings(
         "executionProfile",
         inputs.expected_execution_profile,
         &receipt.execution_profile,
+    )?;
+    check_binding(
+        "baselineReceipt.executionProfile",
+        inputs.expected_execution_profile,
+        &inputs.baseline_receipt.execution_profile,
     )?;
     check_binding(
         "resolutionProfileDigest",

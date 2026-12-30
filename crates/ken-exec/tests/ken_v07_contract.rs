@@ -12,13 +12,16 @@
 )]
 
 mod ken_v07_contract {
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     use ken_canon::domain_digest_hex;
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::containment::{
-        ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
+        ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget,
+        SegmentRow, canonical_segment_rows_digest_hex,
     };
     use ken_compiler::domain::DomainBudget;
     use ken_compiler::evidence::{
@@ -30,12 +33,13 @@ mod ken_v07_contract {
     };
     use ken_compiler::footprint::FootprintLimits;
     use ken_compiler::join_coverage::{
-        JOIN_MATCH_WITNESS_DOMAIN, JoinEvidenceProducerAuth, JoinEvidenceProvider,
-        JoinKeyDomainBinding, JoinKeyMultiplicity, JoinKeyScalar, JoinKeyTuple,
-        JoinMatchCoverageMode, JoinMatchWitness, JoinMatchWitnessProof, JoinProducerSigningMode,
-        JoinProviderError, JoinProviderScanMode, JoinProviderScanRequest, JoinSubjectBinding,
-        OfflineJoinWitnessVerifier, RightMatchEvidence, compute_demanded_keys_digest,
-        compute_local_predicates_digest, join_match_witness_digest_hex,
+        JOIN_DECISION_DOMAIN, JOIN_MATCH_WITNESS_DOMAIN, JoinEvidenceProducerAuth,
+        JoinEvidenceProvider, JoinKeyDomainBinding, JoinKeyMultiplicity, JoinKeyScalar,
+        JoinKeyTuple, JoinMatchCoverageMode, JoinMatchWitness, JoinMatchWitnessProof,
+        JoinProducerSigningMode, JoinProviderError, JoinProviderScanMode, JoinProviderScanRequest,
+        JoinSubjectBinding, OfflineJoinWitnessVerifier, RightMatchEvidence,
+        compute_demanded_keys_digest, compute_local_predicates_digest,
+        join_match_witness_digest_hex,
     };
     use ken_compiler::operations::{
         DEFAULT_SOURCE_REHEARSAL_VERSION, NativeAssertionRef, OperationAdmissionOutcome,
@@ -66,6 +70,7 @@ mod ken_v07_contract {
         JoinBranchWitnessStore, JoinReceiptComparisonKind, JoinReceiptEvidenceState,
         JoinReceiptSubjectKind, OBSERVED_JOIN_BRANCH_ID, ParleyJoinBaselineRequest,
         ParleyJoinBranchRequest, Row, SuppliedJoinBranchWitnesses, branch_id_for_scenario,
+        canonical_join_lineage_digest_hex, compute_join_receipt_digest_hex,
         compute_join_scenario_digest, decode_join_receipt_json, encode_join_receipt_json,
         execute_parley_join_baseline, orchestrate_parley_join_branch,
         orchestrate_parley_join_branch_with_store, verify_join_receipt, verify_join_receipt_json,
@@ -82,7 +87,9 @@ mod ken_v07_contract {
     };
     use parley_vous_core::digest::sha256_hex;
     use parley_vous_core::memory::MemoryFilesystem;
-    use parley_vous_core::port::{Access, ByteWindow, Filesystem, UnixNanos};
+    use parley_vous_core::port::{
+        Access, ByteWindow, Filesystem, FsError, IfAbsent, Metadata, UnixNanos,
+    };
     use serde::Deserialize;
     use serde_json::json;
 
@@ -3573,7 +3580,7 @@ mod ken_v07_contract {
             assert_eq!(out_b.counts().branch_join_executions, 0);
 
             // Case (c): sibling Customer has BOTH a Redacted role AND an unexpected extra fact.
-            let mut extra_fact_and_redacted_cust = cust_hist;
+            let mut extra_fact_and_redacted_cust = cust_hist.clone();
             for entry in &mut extra_fact_and_redacted_cust.entries {
                 if entry.fact_id == "cust-B" && entry.role == SourceHistoryRole::Considered {
                     entry.state = SourceRoleCoverageState::Redacted;
@@ -3629,6 +3636,161 @@ mod ken_v07_contract {
                 "Case (c): unexpected extra sibling fact + Redacted role must return Rejected, got {out_c:?}"
             );
             assert_eq!(out_c.counts().branch_join_executions, 0);
+
+            // Case (d): IB-5 cross-operand Rejected-over-RequiresEvidence precedence:
+            // targeted Order is Redacted or Missing (would yield RequiresEvidence) while
+            // sibling Customer has a valid header but a tampered Complete entry or extra fact.
+            let mut tampered_complete_cust = cust_hist.clone();
+            for entry in &mut tampered_complete_cust.entries {
+                if entry.fact_id == "cust-A" && entry.role == SourceHistoryRole::Winning {
+                    entry.assertion_ids.push(NativeAssertionRef {
+                        run: "run-forged".to_owned(),
+                        seq: 999,
+                    });
+                }
+            }
+            let out_d1 = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: Some(&redacted_order),
+                        sibling_source_history: Some(&tampered_complete_cust),
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib5-d1"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    out_d1,
+                    JoinBranchOutcome::Rejected {
+                        reason: JoinBranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::InvalidSourceHistoryInventory { .. }
+                        ),
+                        ..
+                    }
+                ),
+                "Case (d1): targeted Redacted + sibling tampered Complete must return Rejected over RequiresEvidence, got {out_d1:?}"
+            );
+            assert_eq!(out_d1.counts().branch_join_executions, 0);
+
+            let mut missing_order = order_hist.clone();
+            for entry in &mut missing_order.entries {
+                if entry.fact_id == "ord-2" && entry.role == SourceHistoryRole::Considered {
+                    entry.state = SourceRoleCoverageState::Missing;
+                }
+            }
+            let mut extra_fact_cust = cust_hist.clone();
+            extra_fact_cust.entries.push(SourceRoleEntry {
+                fact_id: "cust-FORGED".to_owned(),
+                role: SourceHistoryRole::Winning,
+                state: SourceRoleCoverageState::Complete,
+                assertion_ids: vec![NativeAssertionRef {
+                    run: "run-forged".to_owned(),
+                    seq: 1,
+                }],
+            });
+            let out_d2 = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: Some(&missing_order),
+                        sibling_source_history: Some(&extra_fact_cust),
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib5-d2"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    out_d2,
+                    JoinBranchOutcome::Rejected {
+                        reason: JoinBranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::InvalidSourceHistoryInventory { .. }
+                        ),
+                        ..
+                    }
+                ),
+                "Case (d2): targeted Missing + sibling unexpected extra fact must return Rejected over RequiresEvidence, got {out_d2:?}"
+            );
+            assert_eq!(out_d2.counts().branch_join_executions, 0);
+
+            // Control check: targeted Redacted + valid complete sibling still returns RequiresEvidence.
+            let out_d_ctrl = orchestrate_parley_join_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: Some(&redacted_order),
+                        sibling_source_history: Some(&cust_hist),
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib5-d-ctrl"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    out_d_ctrl,
+                    JoinBranchOutcome::RequiresEvidence {
+                        reason: JoinBranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::RedactedSourceHistory { .. }
+                        ),
+                        ..
+                    }
+                ),
+                "Control: targeted Redacted + valid sibling must still return RequiresEvidence, got {out_d_ctrl:?}"
+            );
+            assert_eq!(out_d_ctrl.counts().branch_join_executions, 0);
         }
 
         #[test]
@@ -4621,6 +4783,800 @@ mod ken_v07_contract {
                 assert_eq!(out.counts().evidence_right_scans, 0);
                 assert_eq!(out.counts().branch_join_executions, 0);
             }
+        }
+
+        struct CancellingFilesystem<'a> {
+            inner: &'a MemoryFilesystem,
+            read_calls: Cell<u64>,
+            metadata_calls: Cell<u64>,
+            paths_read: RefCell<BTreeSet<String>>,
+            cancel_on_read_call: Option<(u64, Arc<AtomicBool>)>,
+        }
+
+        impl<'a> CancellingFilesystem<'a> {
+            fn new(inner: &'a MemoryFilesystem) -> Self {
+                Self {
+                    inner,
+                    read_calls: Cell::new(0),
+                    metadata_calls: Cell::new(0),
+                    paths_read: RefCell::new(BTreeSet::new()),
+                    cancel_on_read_call: None,
+                }
+            }
+
+            fn with_cancel_on_read_call(
+                inner: &'a MemoryFilesystem,
+                trigger_call: u64,
+                flag: Arc<AtomicBool>,
+            ) -> Self {
+                Self {
+                    inner,
+                    read_calls: Cell::new(0),
+                    metadata_calls: Cell::new(0),
+                    paths_read: RefCell::new(BTreeSet::new()),
+                    cancel_on_read_call: Some((trigger_call, flag)),
+                }
+            }
+
+            fn read_calls(&self) -> u64 {
+                self.read_calls.get()
+            }
+
+            fn metadata_calls(&self) -> u64 {
+                self.metadata_calls.get()
+            }
+
+            fn paths_read(&self) -> BTreeSet<String> {
+                self.paths_read.borrow().clone()
+            }
+        }
+
+        impl Filesystem for CancellingFilesystem<'_> {
+            fn read(&self, path: &str) -> Result<Vec<u8>, FsError> {
+                let next_call = self.read_calls.get() + 1;
+                self.read_calls.set(next_call);
+                self.paths_read.borrow_mut().insert(path.to_owned());
+                if let Some((trigger, ref flag)) = self.cancel_on_read_call
+                    && next_call == trigger
+                {
+                    flag.store(true, AtomicOrdering::SeqCst);
+                }
+                self.inner.read(path)
+            }
+
+            fn read_at(&self, path: &str, window: ByteWindow) -> Result<Vec<u8>, FsError> {
+                let next_call = self.read_calls.get() + 1;
+                self.read_calls.set(next_call);
+                self.paths_read.borrow_mut().insert(path.to_owned());
+                if let Some((trigger, ref flag)) = self.cancel_on_read_call
+                    && next_call == trigger
+                {
+                    flag.store(true, AtomicOrdering::SeqCst);
+                }
+                self.inner.read_at(path, window)
+            }
+
+            fn metadata(&self, path: &str) -> Result<Metadata, FsError> {
+                self.metadata_calls.set(self.metadata_calls.get() + 1);
+                self.inner.metadata(path)
+            }
+
+            fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {
+                self.inner.list_dir(path)
+            }
+
+            fn canonicalize(&self, path: &str) -> Result<String, FsError> {
+                self.inner.canonicalize(path)
+            }
+
+            fn create_dir_all(&mut self, _path: &str, _access: Access) -> Result<(), FsError> {
+                unreachable!("read-only spy filesystem")
+            }
+
+            fn create_new(
+                &mut self,
+                _path: &str,
+                _bytes: &[u8],
+                _access: Access,
+            ) -> Result<(), FsError> {
+                unreachable!("read-only spy filesystem")
+            }
+
+            fn append(
+                &mut self,
+                _path: &str,
+                _bytes: &[u8],
+                _if_absent: IfAbsent,
+            ) -> Result<(), FsError> {
+                unreachable!("read-only spy filesystem")
+            }
+
+            fn hard_link(&mut self, _existing: &str, _new: &str) -> Result<(), FsError> {
+                unreachable!("read-only spy filesystem")
+            }
+
+            fn remove_file(&mut self, _path: &str) -> Result<(), FsError> {
+                unreachable!("read-only spy filesystem")
+            }
+
+            fn remove_dir_all(&mut self, _path: &str) -> Result<(), FsError> {
+                unreachable!("read-only spy filesystem")
+            }
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn parley_authorization_scope_mismatch_rejected_before_scanning_for_none_and_some_token() {
+            // Oracle: IB-3 — request.parley.authorization_scope MUST equal
+            // request.policy.checked_authorization.population_scope before any history scan,
+            // both when admission_token is None AND when admission_token is Some(...).
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-ib3-auth-scope",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+
+            let mut ev_verifier = OfflineTrustVerifier::new();
+            let key_digest = ev_verifier
+                .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+                .expect("register trust key");
+            let mut match_verifier = OfflineJoinWitnessVerifier::new();
+            match_verifier
+                .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+                .expect("register match key");
+            let mut trust_snapshot = TrustSnapshot {
+                format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+                snapshot_id: "trust-v07-ib3".to_owned(),
+                valid_from: VALID_FROM.to_owned(),
+                valid_until: VALID_UNTIL.to_owned(),
+                freshness_policy: FreshnessPolicy::OfflinePinned,
+                require_pinned_snapshot_digest: true,
+                require_witness_expiry: true,
+                authorities: vec![TrustedAuthority {
+                    issuer_id: ISSUER_ID.to_owned(),
+                    scope: AuthorityScope {
+                        allowed_authority_kinds: vec![
+                            AuthorityKind::Attested,
+                            AuthorityKind::Reconstructed,
+                        ],
+                        allowed_verifier_profiles: vec![VERIFIER_PROFILE_ID.to_owned()],
+                        allowed_providers: vec![PARLEY_PROVIDER_KIND.to_owned()],
+                        allowed_namespaces: vec![ds.namespace.clone()],
+                        allowed_audiences: vec![AUDIENCE.to_owned()],
+                        allowed_layers: vec![Layer::Silver, Layer::Bronze],
+                        allowed_relations: vec!["Customer".to_owned(), "Order".to_owned()],
+                        allowed_claim_kinds: vec![
+                            CompletenessKind::CompleteRelation,
+                            CompletenessKind::CompleteKeySet,
+                            CompletenessKind::EmptyCompleteRange,
+                            CompletenessKind::ResolutionHistory,
+                        ],
+                        allowed_scope_digests: Vec::new(),
+                    },
+                    pinned_keys: vec![TrustedKey {
+                        key_id: KEY_ID.to_owned(),
+                        algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                        key_digest,
+                        status: KeyStatus::Active,
+                    }],
+                    valid_from: Some(VALID_FROM.to_owned()),
+                    valid_until: Some(VALID_UNTIL.to_owned()),
+                    revoked: false,
+                }],
+                revoked_issuers: Vec::new(),
+                revoked_key_ids: Vec::new(),
+                snapshot_digest: None,
+            };
+            let trust_digest =
+                trust_snapshot_digest_hex(&trust_snapshot).expect("trust snapshot digest");
+            trust_snapshot.snapshot_digest = Some(trust_digest.clone());
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+            let base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib3-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline");
+
+            let foreign_scope = "storeB;relations=Customer,Order;layer=silver";
+            assert_ne!(foreign_scope, mounted.authorization_scope);
+
+            // Case (a): admission_token == None with foreign-tenant overlay + foreign authorization_scope.
+            let foreign_scope_digest =
+                compute_inventory_scope_digest(&mounted.inventory.digest, foreign_scope)
+                    .expect("foreign scope digest");
+            let foreign_overlay = AssertionOverlay::new(
+                &ds.scenario_id,
+                OverlayBinding {
+                    provider: fixture.provider.clone(),
+                    namespace: mounted.namespace.clone(),
+                    relation: ds.target_relation.clone(),
+                    base_cut_digest: mounted.cut_id.clone(),
+                    scope_digest: foreign_scope_digest,
+                },
+                ds.targets
+                    .iter()
+                    .map(|t| {
+                        AssertionOverlayTarget::new(&t.fact_id, &t.run, t.seq).expect("target")
+                    })
+                    .collect(),
+            )
+            .expect("foreign overlay");
+
+            let spy_none = CancellingFilesystem::new(&mounted.fs);
+            let out_none = orchestrate_parley_join_branch(
+                &spy_none,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &foreign_overlay,
+                        authorization_scope: foreign_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib3-none"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    &out_none,
+                    JoinBranchOutcome::Rejected {
+                        reason: JoinBranchRefusalReason::ScopeBindingMismatch {
+                            field: "authorizationScope",
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "IB-3 (admission_token: None): foreign authorization_scope must fail closed with ScopeBindingMismatch(\"authorizationScope\"), got {out_none:?}"
+            );
+            assert_eq!(spy_none.read_calls(), 0, "must perform zero history reads");
+            assert_eq!(
+                spy_none.metadata_calls(),
+                0,
+                "must perform zero history metadata checks"
+            );
+            assert_eq!(out_none.counts().evidence_left_scans, 0);
+            assert_eq!(out_none.counts().evidence_right_scans, 0);
+            assert_eq!(out_none.counts().branch_join_executions, 0);
+
+            // Case (b): admission_token == Some(&valid_token) with mismatched parley.authorization_scope.
+            let scope_binding =
+                ScopeBinding::new(AUDIENCE, &mounted.authorization_scope).expect("scope binding");
+            let token_overlay = AssertionOverlay::new(
+                &ds.scenario_id,
+                OverlayBinding {
+                    provider: fixture.provider.clone(),
+                    namespace: mounted.namespace.clone(),
+                    relation: ds.target_relation.clone(),
+                    base_cut_digest: mounted.cut_id.clone(),
+                    scope_digest: scope_binding.scope_digest().to_owned(),
+                },
+                ds.targets
+                    .iter()
+                    .map(|t| {
+                        AssertionOverlayTarget::new(&t.fact_id, &t.run, t.seq).expect("target")
+                    })
+                    .collect(),
+            )
+            .expect("token overlay");
+            let order_hist = build_source_history_inventory_from_cut(
+                &mounted.fs,
+                &mounted.root,
+                &mounted.inventory,
+                &mounted.manifest,
+                "Order",
+            )
+            .expect("Order history");
+            let valid_token = mint_v07_source_rehearsal_token(
+                &mounted,
+                &token_overlay,
+                &order_hist,
+                catalog_pair.base_digest(),
+                catalog_pair.companion_digest(),
+                EXACT_PROFILE_ID,
+                RESOLVER_VERSION,
+                &trust_snapshot,
+                &trust_digest,
+                &ev_verifier,
+            );
+
+            let spy_some = CancellingFilesystem::new(&mounted.fs);
+            let out_some = orchestrate_parley_join_branch(
+                &spy_some,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &token_overlay,
+                        authorization_scope: foreign_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: Some(&order_hist),
+                        sibling_source_history: None,
+                        admission_token: Some(&valid_token),
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &exec_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib3-some"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    &out_some,
+                    JoinBranchOutcome::Rejected {
+                        reason: JoinBranchRefusalReason::ScopeBindingMismatch {
+                            field: "authorizationScope",
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "IB-3 (admission_token: Some): mismatched authorization_scope must fail closed with ScopeBindingMismatch(\"authorizationScope\"), got {out_some:?}"
+            );
+            assert_eq!(spy_some.read_calls(), 0, "must perform zero history reads");
+            assert_eq!(
+                spy_some.metadata_calls(),
+                0,
+                "must perform zero history metadata checks"
+            );
+            assert_eq!(out_some.counts().evidence_left_scans, 0);
+            assert_eq!(out_some.counts().evidence_right_scans, 0);
+            assert_eq!(out_some.counts().branch_join_executions, 0);
+        }
+
+        fn reseal_forged_baseline(receipt: &mut ken_exec::JoinReceipt) {
+            receipt.coverage.decision_digest = domain_digest_hex(
+                JOIN_DECISION_DOMAIN,
+                &json!({
+                    "queryIrDigest": receipt.query_ir_digest,
+                    "status": "established",
+                    "leftWitnessDigest": receipt.coverage.left_witness_digest,
+                    "matchWitnessDigest": receipt.coverage.match_witness_digest,
+                    "demandedKeysDigest": receipt.coverage.demanded_keys_digest,
+                    "coverageMode": receipt.coverage.coverage_mode,
+                    "trustSnapshotDigest": receipt.coverage.trust_snapshot_digest,
+                    "admissionPolicyDigest": receipt.coverage.admission_policy_digest,
+                }),
+            )
+            .expect("recompute decision digest");
+            receipt.lineage_digest = canonical_join_lineage_digest_hex(
+                &receipt.row_lineages,
+                &receipt.lineage_refs,
+                &receipt.match_evidence,
+            )
+            .expect("recompute lineage digest");
+            receipt.receipt_digest =
+                compute_join_receipt_digest_hex(receipt).expect("recompute receipt digest");
+            verify_join_receipt(receipt)
+                .expect("forged baseline receipt must remain self-consistent");
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn forged_baseline_receipt_demand_and_multiplicities_rejected_before_branch_execution() {
+            // Oracle: IB-4 — verified baseline Silver rows MUST be cross-checked against
+            // baseline_receipt coverage (demandedKeysDigest, leftFilteredRowCount) and
+            // match_evidence (keyMultiplicities, rightTotalRowCount for FullRightRelation)
+            // before branch evidence/execution, in BOTH KeyScopedMultiplicities and
+            // FullRightRelation modes.
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            let mounted = mount_cut(
+                "/j07-ib4-forged-baseline",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+
+            let (empty_bag_digest, _) =
+                canonical_segment_rows_digest_hex(&[]).expect("empty bag digest");
+            let key_a =
+                JoinKeyTuple::new(vec![JoinKeyScalar::String("A".to_owned())]).expect("key A");
+            let key_b =
+                JoinKeyTuple::new(vec![JoinKeyScalar::String("B".to_owned())]).expect("key B");
+
+            for (mode_label, desired_mode) in [
+                (
+                    "KeyScopedMultiplicities",
+                    JoinMatchCoverageMode::KeyScopedMultiplicities,
+                ),
+                (
+                    "FullRightRelation",
+                    JoinMatchCoverageMode::FullRightRelation,
+                ),
+            ] {
+                let base = execute_parley_join_baseline(
+                    &mounted.fs,
+                    &mounted.root,
+                    &ParleyJoinBaselineRequest {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        policy: left_policy,
+                        desired_mode,
+                        producer_auth: &producer_auth,
+                        exec_ctx: &exec_ctx,
+                        budgets: JoinBranchBudgets::DEFAULT,
+                        metadata: default_metadata(mode_label),
+                    },
+                    &ev_verifier,
+                    &match_verifier,
+                )
+                .expect("baseline");
+
+                // 1. Tampered left_filtered_row_count (keep left_input_content_digest intact).
+                let mut forged_left_count = base.receipt.clone();
+                forged_left_count.coverage.left_filtered_row_count += 1;
+                reseal_forged_baseline(&mut forged_left_count);
+
+                // 2. Tampered demanded_keys_digest + extra key in key_multiplicities.
+                let mut forged_demanded_keys = base.receipt.clone();
+                forged_demanded_keys
+                    .match_evidence
+                    .key_multiplicities
+                    .push(JoinKeyMultiplicity {
+                        key: key_b.clone(),
+                        right_match_count: 0,
+                        right_bag_digest: empty_bag_digest.clone(),
+                    });
+                forged_demanded_keys.coverage.demanded_keys_digest = compute_demanded_keys_digest(
+                    "Order",
+                    "Customer",
+                    &forged_demanded_keys.coverage.key_domains,
+                    &forged_demanded_keys.coverage.left_predicates_digest,
+                    &[key_a.clone(), key_b.clone()],
+                )
+                .expect("forged demanded keys digest");
+                reseal_forged_baseline(&mut forged_demanded_keys);
+
+                // 3. Tampered key_multiplicities right_bag_digest while keeping demanded_keys_digest
+                //    and left_filtered_row_count and left_input_content_digest identical.
+                let mut forged_mult_digest = base.receipt.clone();
+                forged_mult_digest.match_evidence.key_multiplicities[0].right_bag_digest =
+                    "d".repeat(64);
+                reseal_forged_baseline(&mut forged_mult_digest);
+
+                let mut forged_cases: Vec<(&str, ken_exec::JoinReceipt)> = vec![
+                    ("tampered left_filtered_row_count", forged_left_count),
+                    ("tampered demanded_keys_digest", forged_demanded_keys),
+                    ("tampered key_multiplicities", forged_mult_digest),
+                ];
+
+                // 4. In FullRightRelation mode, also test tampered right_total_row_count
+                //    while keeping right_full_content_digest and key_multiplicities intact.
+                if desired_mode == JoinMatchCoverageMode::FullRightRelation {
+                    let mut forged_right_total = base.receipt.clone();
+                    forged_right_total.match_evidence.right_total_row_count = Some(99);
+                    reseal_forged_baseline(&mut forged_right_total);
+                    forged_cases.push(("tampered right_total_row_count", forged_right_total));
+                }
+
+                for (case_label, forged_receipt) in &forged_cases {
+                    let out = orchestrate_parley_join_branch(
+                        &mounted.fs,
+                        &mounted.root,
+                        &ParleyJoinBranchRequest {
+                            parley: JoinBranchParleyInputs {
+                                inventory: &mounted.inventory,
+                                manifest: &mounted.manifest,
+                                overlay: &overlay,
+                                authorization_scope: &mounted.authorization_scope,
+                                left_schema: &ord_schema,
+                                right_schema: &cust_schema,
+                                targeted_source_history: None,
+                                sibling_source_history: None,
+                                admission_token: None,
+                            },
+                            policy: left_policy,
+                            baseline_receipt: forged_receipt,
+                            coverage_source: JoinBranchCoverageSource::Regenerate {
+                                desired_mode,
+                                producer_auth: &producer_auth,
+                            },
+                            exec_ctx: &exec_ctx,
+                            budgets: JoinBranchBudgets::DEFAULT,
+                            metadata: default_metadata(case_label),
+                        },
+                        &ev_verifier,
+                        &match_verifier,
+                    );
+                    assert!(
+                        matches!(
+                            &out,
+                            JoinBranchOutcome::Rejected {
+                                reason: JoinBranchRefusalReason::InvalidBaselineReceipt { .. },
+                                ..
+                            }
+                        ),
+                        "IB-4 ({mode_label} / {case_label}): forged baseline receipt must fail closed with InvalidBaselineReceipt, got {out:?}"
+                    );
+                    assert_eq!(out.counts().evidence_left_scans, 0);
+                    assert_eq!(out.counts().evidence_right_scans, 0);
+                    assert_eq!(out.counts().branch_join_executions, 0);
+                }
+            }
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn targeted_and_sibling_history_scans_honor_mid_scan_cancellation() {
+            // Oracle: IB-6 (RFC 11 §J08, RFC 13 §3) — cancelling exec_ctx on the first
+            // targeted history file read MUST abort immediately with Failed(Cancelled)
+            // without reading remaining files; cancelling on the first sibling history
+            // file read MUST likewise abort immediately without reading remaining files.
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.earlier_buyer;
+            assert!(
+                ds.files.len() >= 3,
+                "fixture must span multiple history files"
+            );
+            let mounted = mount_cut(
+                "/j07-ib6-cancel",
+                &fixture.authority_id,
+                &ds.namespace,
+                &ds.authorization_scope,
+                &ds.files,
+            );
+            let catalog_pair = load_catalog_pair();
+            let (trust_snapshot, trust_digest, ev_verifier, match_verifier) =
+                build_trust_and_verifiers(&ds.namespace);
+            let producer_auth = build_producer_auth(&trust_digest);
+            let join_auth = build_join_auth();
+            let checked_auth = build_checked_auth(
+                &ds.authorization_scope,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let base_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let cust_schema = customer_schema();
+            let ord_schema = order_schema();
+            let overlay = build_overlay(
+                &mounted,
+                &fixture.provider,
+                &ds.scenario_id,
+                &ds.target_relation,
+                &ds.targets,
+            );
+            let left_ir = forward_left_sum_cents_ir(&catalog_pair);
+            let left_policy = JoinBranchPolicyInputs {
+                ir: &left_ir,
+                catalog_pair: &catalog_pair,
+                join_authorization: &join_auth,
+                checked_authorization: &checked_auth,
+                trust_snapshot: &trust_snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                cut_timestamp: ts(CUT_TIME),
+                resolver_version: RESOLVER_VERSION,
+                evaluation_time: ts(EVAL_TIME),
+                dispatch_time: ts(DISPATCH_TIME),
+                live_revocation_verified: false,
+            };
+            let base = execute_parley_join_baseline(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyJoinBaselineRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    left_schema: &ord_schema,
+                    right_schema: &cust_schema,
+                    policy: left_policy,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    producer_auth: &producer_auth,
+                    exec_ctx: &base_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib6-base"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            )
+            .expect("baseline");
+
+            // Case (a): Cancel on read call #1 (during targeted history scan).
+            let targeted_cancel_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let targeted_spy = CancellingFilesystem::with_cancel_on_read_call(
+                &mounted.fs,
+                1,
+                Arc::clone(&targeted_cancel_ctx.cancelled),
+            );
+            let out_targeted = orchestrate_parley_join_branch(
+                &targeted_spy,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &targeted_cancel_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib6-targeted"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    out_targeted,
+                    JoinBranchOutcome::Failed {
+                        error: JoinBranchExecError::Cancelled,
+                        ..
+                    }
+                ),
+                "IB-6 (targeted): mid-scan cancellation must return Failed(Cancelled), got {out_targeted:?}"
+            );
+            assert_eq!(
+                targeted_spy.paths_read().len(),
+                1,
+                "IB-6 (targeted): remaining history files must NEVER be read after cancellation; read {:?}",
+                targeted_spy.paths_read()
+            );
+            assert_eq!(targeted_spy.read_calls(), 1);
+            assert_eq!(out_targeted.counts().branch_join_executions, 0);
+
+            // Case (b): Cancel on the first sibling history file read (read call #4, right after
+            // targeted resolution finishes its 3 files).
+            let sibling_cancel_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let sibling_trigger = u64::try_from(ds.files.len()).expect("len") + 1;
+            let sibling_spy = CancellingFilesystem::with_cancel_on_read_call(
+                &mounted.fs,
+                sibling_trigger,
+                Arc::clone(&sibling_cancel_ctx.cancelled),
+            );
+            let out_sibling = orchestrate_parley_join_branch(
+                &sibling_spy,
+                &mounted.root,
+                &ParleyJoinBranchRequest {
+                    parley: JoinBranchParleyInputs {
+                        inventory: &mounted.inventory,
+                        manifest: &mounted.manifest,
+                        overlay: &overlay,
+                        authorization_scope: &mounted.authorization_scope,
+                        left_schema: &ord_schema,
+                        right_schema: &cust_schema,
+                        targeted_source_history: None,
+                        sibling_source_history: None,
+                        admission_token: None,
+                    },
+                    policy: left_policy,
+                    baseline_receipt: &base.receipt,
+                    coverage_source: JoinBranchCoverageSource::Regenerate {
+                        desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                        producer_auth: &producer_auth,
+                    },
+                    exec_ctx: &sibling_cancel_ctx,
+                    budgets: JoinBranchBudgets::DEFAULT,
+                    metadata: default_metadata("ib6-sibling"),
+                },
+                &ev_verifier,
+                &match_verifier,
+            );
+            assert!(
+                matches!(
+                    out_sibling,
+                    JoinBranchOutcome::Failed {
+                        error: JoinBranchExecError::Cancelled,
+                        ..
+                    }
+                ),
+                "IB-6 (sibling): mid-scan cancellation must return Failed(Cancelled), got {out_sibling:?}"
+            );
+            assert_eq!(
+                sibling_spy.read_calls(),
+                sibling_trigger,
+                "IB-6 (sibling): remaining sibling history files must NEVER be read after cancellation"
+            );
+            assert_eq!(out_sibling.counts().branch_join_executions, 0);
         }
     }
 }

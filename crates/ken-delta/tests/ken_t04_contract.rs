@@ -2995,6 +2995,261 @@ mod ken_t04_contract {
             ))
             .unwrap();
         }
+
+        #[test]
+        fn ib1_baseline_receipt_execution_profile_mismatch_fails_closed() {
+            // Oracle: Baker Street IB-1 & RFC 13 §3 — `verify_branch_receipt_against_artifacts`
+            // must bind `baselineReceipt.executionProfile` to `expected_execution_profile`,
+            // rejecting a self-consistent `ken.exec/v2` baseline receipt bound to a `ken.exec/v1`
+            // branch receipt.
+            let (h, attr) = build_ranked_attribution();
+            assert_eq!(
+                h.executed.baseline_receipt.execution_profile,
+                DEFAULT_EXECUTION_PROFILE
+            );
+            assert_eq!(attr.receipt.execution_profile, DEFAULT_EXECUTION_PROFILE);
+
+            let mut rogue_ir = ranked_top_k_query_ir("items", None, 1);
+            rogue_ir.execution_profile = "ken.exec/v2".to_owned();
+            let rogue_plan = AdmittedPlan {
+                query_ir_digest: h.executed.baseline_receipt.query_ir_digest.clone(),
+                cut_digest: h.executed.baseline_receipt.cut_digest.clone(),
+                catalog_digest: h.executed.baseline_receipt.catalog_digest.clone(),
+                obligations: Vec::new(),
+            };
+            let rogue_ctx =
+                ExecContext::with_scopes(h.executed.baseline_receipt.authorized_scope.clone());
+            let rogue_baseline = emit_derivation_receipt(
+                &rogue_plan,
+                &rogue_ir,
+                &rogue_ctx,
+                &h.executed.baseline_rows,
+                h.executed.baseline_receipt.metadata.clone(),
+            )
+            .expect("emit self-consistent rogue baseline receipt");
+            verify_derivation_receipt(&rogue_baseline, &h.executed.baseline_rows)
+                .expect("rogue baseline receipt must itself pass verify_derivation_receipt");
+            assert_eq!(rogue_baseline.execution_profile, "ken.exec/v2");
+
+            // Rebind the branch receipt and its explanation to the rogue baseline digest while
+            // keeping the branch receipt's own executionProfile on `ken.exec/v1`.
+            let mut rebound_receipt = attr.receipt.clone();
+            rebound_receipt.baseline_derivation_digest = rogue_baseline.derivation_digest.clone();
+            let mut rebound_explanation = attr.explanation.clone();
+            if let Some(exp) = rebound_explanation.as_mut() {
+                exp.baseline_derivation_digest = rogue_baseline.derivation_digest.clone();
+                rebound_receipt.delta_digest = Some(
+                    compute_branch_delta_digest_hex(exp)
+                        .expect("recompute delta digest for rebound explanation"),
+                );
+            }
+
+            let inputs = BranchVerificationInputs {
+                expected_parent_artifact_digest: &h.parent_artifact_digest,
+                baseline_receipt: &rogue_baseline,
+                baseline_rows: &h.executed.baseline_rows,
+                branch_rows: &h.executed.branch_rows,
+                overlay: &h.overlay,
+                trace: &attr.trace,
+                lineage: &attr.lineage,
+                expected_query_ir_digest: &h.executed.baseline_receipt.query_ir_digest,
+                expected_catalog_digest: &h.executed.baseline_receipt.catalog_digest,
+                expected_evidence_catalog_digest: &h.evidence_catalog_digest,
+                expected_numeric_profile_digest: &h
+                    .executed
+                    .baseline_receipt
+                    .numeric_profile_digest,
+                expected_execution_profile: DEFAULT_EXECUTION_PROFILE,
+                expected_resolution_profile_digest: &h.resolution_profile_digest,
+                expected_scope_digest: h.overlay.scope_digest(),
+                expected_footprint_digest: h.source_token.footprint_digest(),
+                expected_coverage_decision_digest: &h.source_token.decision_digests()[0],
+                explanation: rebound_explanation.as_ref(),
+            };
+
+            let err = verify_branch_receipt_against_artifacts(&rebound_receipt, &inputs)
+                .expect_err("ken.exec/v2 baseline receipt bound to ken.exec/v1 branch receipt must fail closed");
+            assert!(
+                matches!(
+                    &err,
+                    BranchReceiptError::BindingMismatch {
+                        field: "baselineReceipt.executionProfile",
+                        expected,
+                        observed,
+                    } if expected == DEFAULT_EXECUTION_PROFILE && observed == "ken.exec/v2"
+                ),
+                "expected BindingMismatch on baselineReceipt.executionProfile, got {err:?}"
+            );
+        }
+
+        fn make_single_group_additive_report(
+            kind: CanonicalContributionKind,
+            reason: CanonicalContributionReason,
+            delta: &str,
+            before: Option<&str>,
+            after: Option<&str>,
+        ) -> CanonicalAdditiveDelta {
+            CanonicalAdditiveDelta {
+                contributions: vec![CanonicalContribution {
+                    grain_key: "group=g1".to_owned(),
+                    group_key: "g1".to_owned(),
+                    kind,
+                    reason,
+                    delta: tagged_int(delta),
+                    evidence_refs: vec!["ev-1".to_owned()],
+                }],
+                group_reconciliations: vec![CanonicalGroupReconciliation {
+                    group_key: "g1".to_owned(),
+                    before_total: before.map(tagged_int),
+                    after_total: after.map(tagged_int),
+                    expected_delta: tagged_int(delta),
+                    sum_of_contributions: tagged_int(delta),
+                    reconciled: true,
+                }],
+                all_reconciled: true,
+            }
+        }
+
+        #[test]
+        fn ib2_additive_count_negative_group_totals_fail_closed() {
+            // Oracle: Baker Street IB-2 — `AdditiveCount` group totals are cardinalities and
+            // must be non-negative (`beforeTotal >= 0` and `afterTotal >= 0`).
+            use CanonicalContributionKind as K;
+            use CanonicalContributionReason as R;
+
+            let d1 = "11".repeat(32);
+            let d2 = "22".repeat(32);
+
+            let negative_count_cases = [
+                (
+                    K::Credit,
+                    R::NewArrival,
+                    "1",
+                    Some("-5"),
+                    Some("-4"),
+                    "beforeTotal",
+                ),
+                (
+                    K::Credit,
+                    R::NewArrival,
+                    "1",
+                    Some("-1"),
+                    None,
+                    "beforeTotal",
+                ),
+                (
+                    K::Debit,
+                    R::Removed,
+                    "-1",
+                    Some("0"),
+                    Some("-1"),
+                    "afterTotal",
+                ),
+                (K::Debit, R::Removed, "-1", None, Some("-1"), "afterTotal"),
+                (
+                    K::EvidenceOnly,
+                    R::EvidenceChanged,
+                    "0",
+                    Some("-2"),
+                    Some("-2"),
+                    "beforeTotal",
+                ),
+            ];
+            for (kind, reason, delta, before, after, expected_field_suffix) in negative_count_cases
+            {
+                let report = make_single_group_additive_report(kind, reason, delta, before, after);
+                let exp = synthetic_explanation(
+                    &d1,
+                    &d2,
+                    BranchMeasureAttribution::AdditiveCount {
+                        group_field: "group".to_owned(),
+                        report,
+                    },
+                );
+                let err = verify_branch_delta_explanation(&exp).expect_err(&format!(
+                    "AdditiveCount with before={before:?}, after={after:?} must fail closed"
+                ));
+                assert!(
+                    matches!(
+                        &err,
+                        BranchReceiptError::StructuralViolation { field, .. }
+                            if field.ends_with(expected_field_suffix)
+                    ),
+                    "expected StructuralViolation ending with {expected_field_suffix}, got {err:?}"
+                );
+            }
+
+            // Zero/positive boundary counts remain valid.
+            for (kind, reason, delta, before, after) in [
+                (K::Credit, R::NewArrival, "1", Some("0"), Some("1")),
+                (K::Credit, R::NewArrival, "1", None, Some("1")),
+                (K::Debit, R::Removed, "-1", Some("1"), Some("0")),
+                (K::Debit, R::Removed, "-1", Some("1"), None),
+            ] {
+                let report = make_single_group_additive_report(kind, reason, delta, before, after);
+                let exp = synthetic_explanation(
+                    &d1,
+                    &d2,
+                    BranchMeasureAttribution::AdditiveCount {
+                        group_field: "group".to_owned(),
+                        report,
+                    },
+                );
+                verify_branch_delta_explanation(&exp).unwrap_or_else(|e| {
+                    panic!(
+                        "valid AdditiveCount boundary before={before:?}, after={after:?} should pass: {e}"
+                    )
+                });
+            }
+        }
+
+        #[test]
+        fn ib2_additive_sum_negative_group_totals_remain_accepted() {
+            // Oracle: Baker Street IB-2 — unlike `AdditiveCount`, `AdditiveSum` permits signed
+            // (negative) group totals so refunds/credits continue to verify.
+            let d1 = "11".repeat(32);
+            let d2 = "22".repeat(32);
+
+            for (kind, reason, delta, before, after) in [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "1",
+                    Some("-5"),
+                    Some("-4"),
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "-5",
+                    Some("0"),
+                    Some("-5"),
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "5",
+                    Some("-5"),
+                    None,
+                ),
+            ] {
+                let report = make_single_group_additive_report(kind, reason, delta, before, after);
+                let exp = synthetic_explanation(
+                    &d1,
+                    &d2,
+                    BranchMeasureAttribution::AdditiveSum {
+                        group_field: "group".to_owned(),
+                        measure_field: "value".to_owned(),
+                        report,
+                    },
+                );
+                verify_branch_delta_explanation(&exp).unwrap_or_else(|e| {
+                    panic!(
+                        "AdditiveSum with negative totals before={before:?}, after={after:?} should pass: {e}"
+                    )
+                });
+            }
+        }
     }
 
     // =======================================================================

@@ -13,10 +13,12 @@ use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
 use ken_compiler::evidence::{AuthorityRef, EvidenceLimits};
 use ken_compiler::join_coverage::{
     CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
-    CheckedJoinExecutionContext, JoinCoverageGapReason, JoinKeyTuple, JoinMatchCoverageMode,
-    JoinMatchWitness, JoinProducerRequest, JoinSubjectBinding, JoinWitnessVerifier,
-    LeftInputEvidence, ProducedJoinEvidence, ReconstructedLeftDemand, RightMatchEvidence,
-    admit_join_checked, produce_join_evidence, reconstruct_left_key_demand,
+    CheckedJoinExecutionContext, JoinCoverageError, JoinCoverageGapReason, JoinKeyDomainBinding,
+    JoinKeyMultiplicity, JoinKeyTuple, JoinMatchCoverageMode, JoinMatchWitness,
+    JoinProducerRequest, JoinSubjectBinding, JoinWitnessVerifier, LeftInputEvidence,
+    ProducedJoinEvidence, ReconstructedLeftDemand, RightMatchEvidence, admit_join_checked,
+    compute_local_predicates_digest, eval_local_operand_filters, extract_key_tuple,
+    produce_join_evidence, reconstruct_left_key_demand,
 };
 use ken_compiler::operations::{
     OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
@@ -26,16 +28,18 @@ use ken_compiler::trust::{
     validate_trust_snapshot,
 };
 use ken_compiler::{
-    DiagnosticDisclosurePolicy, JOIN_EXECUTION_PROFILE_V2, JoinKind, JoinTypeCheckContext, Layer,
-    QueryIrV2, TypedJoinPlan, query_ir_v2_digest_hex, typecheck_query_ir_v2,
+    DiagnosticDisclosurePolicy, Expr, JOIN_EXECUTION_PROFILE_V2, JoinKind, JoinSide,
+    JoinTypeCheckContext, Layer, QueryIrV2, SemanticType, TypedJoinPlan, query_ir_v2_digest_hex,
+    typecheck_query_ir_v2,
 };
 use ken_history::{
     Assertion, AssertionKind, AuthoritativeInventory, BranchResolutionTrace, CoverageError,
-    CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, ScenarioRefusalReason,
+    CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, ScanError, ScenarioRefusalReason,
     ScenarioResolutionBudget, ScenarioResolutionOutcome, ScenarioResolutionRequest, SilverRow,
     build_source_history_inventory_from_assertions, compute_assertion_overlay_digest,
-    parse_assertion, resolve_assertions, resolve_parley_scenario, scan_verified_cut,
-    validate_authoritative_inventory, verify_cut_against_inventory, verify_manifest,
+    parse_assertion, resolve_assertions, resolve_parley_scenario_cancellable,
+    validate_authoritative_inventory, verify_and_scan_cut_with_limit_cancellable,
+    verify_cut_against_inventory,
 };
 use ken_numeric::{
     EXACT_PROFILE_ID, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex,
@@ -269,7 +273,7 @@ pub fn orchestrate_parley_join_branch(
 ///    overlay/schema/catalog bindings, scenario identity derivation (`ken.scenario/v1`),
 ///    and static V02 relationship typecheck (zero history or execution scans on failure).
 /// 2. Dual-operand resolution from the single verified Parley-vous cut under the pinned
-///    scenario (`ken_history::resolve_parley_scenario` for the targeted operand plus
+///    scenario (`ken_history::resolve_parley_scenario_cancellable` for the targeted operand plus
 ///    aligned resolution of the sibling operand from the exact same verified cut).
 /// 3. Baseline content cross-check against `baseline_receipt` and independent
 ///    reconstruction of baseline and branch demanded key sets `K`.
@@ -312,10 +316,11 @@ pub fn orchestrate_parley_join_branch_with_store(
         Err(outcome) => return *outcome,
     };
 
-    let (baseline_demand, branch_demand) = match reconstruct_before_and_after_demands(
+    let (baseline_demand, branch_demand) = match reconstruct_and_verify_demands(
         request,
         &prep.typed_plan,
         &decoded.baseline_left_segments,
+        &decoded.baseline_right_segments,
         &decoded.branch_left_segments,
         policy,
         counts,
@@ -324,19 +329,7 @@ pub fn orchestrate_parley_join_branch_with_store(
         Err(outcome) => return *outcome,
     };
 
-    let requested_coverage_mode = match request.coverage_source {
-        JoinBranchCoverageSource::Regenerate { desired_mode, .. } => {
-            if branch_demand.left_filtered_row_count == 0 {
-                Some(JoinMatchCoverageMode::EmptyLeftNoScan)
-            } else {
-                Some(desired_mode)
-            }
-        }
-        JoinBranchCoverageSource::Supplied(supplied) => match supplied.right_evidence {
-            RightMatchEvidence::Witnessed { witness, .. } => Some(witness.coverage_mode),
-            RightMatchEvidence::Missing => None,
-        },
-    };
+    let requested_coverage_mode = requested_branch_coverage_mode(request, &branch_demand);
     let lookup_key = build_witness_lookup_key(
         &prep.base_cut_id,
         &prep.branch_id,
@@ -433,6 +426,7 @@ struct DecodedBranchBags {
     baseline_left_rows: Vec<Row>,
     baseline_right_rows: Vec<Row>,
     baseline_left_segments: Vec<SegmentRow>,
+    baseline_right_segments: Vec<SegmentRow>,
     branch_left_rows: Vec<Row>,
     branch_right_rows: Vec<Row>,
     branch_left_segments: Vec<SegmentRow>,
@@ -861,6 +855,14 @@ fn verify_baseline_receipt_contracts(
             counts,
         )));
     }
+    if request.parley.authorization_scope != request.policy.checked_authorization.population_scope {
+        return Err(reject_scope_mismatch(
+            "authorizationScope",
+            "parley authorization_scope disagreed with CheckedAuthorization population_scope",
+            policy,
+            counts,
+        ));
+    }
 
     if base.query_ir_digest != ir_digest
         || base.base_catalog_digest != request.policy.catalog_pair.base_digest()
@@ -1072,24 +1074,34 @@ fn resolve_verified_dual_cut(
     })?;
     verify_cut_against_inventory(inventory, manifest)
         .map_err(|err| JoinBranchExecError::BaselineRefused(classify_coverage_reason(err)))?;
-    verify_manifest(fs, root, manifest)
-        .map_err(|err| JoinBranchExecError::BaselineRefused(classify_manifest_reason(err)))?;
 
-    let scanned = scan_verified_cut(fs, root, manifest).map_err(|err| {
-        JoinBranchExecError::BaselineRefused(JoinBranchRefusalReason::ScenarioResolution(
-            ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                detail: err.to_string(),
-            },
-        ))
-    })?;
-    if scanned.records.len() > budget.max_assertions {
-        return Err(JoinBranchExecError::BaselineRefused(
+    let (_verified_cut, scanned) = verify_and_scan_cut_with_limit_cancellable(
+        fs,
+        root,
+        manifest,
+        budget.max_assertions,
+        || ctx.is_cancelled(),
+    )
+    .map_err(|err| match err {
+        ScanError::Cancelled => JoinBranchExecError::Cancelled,
+        ScanError::RecordLimitExceeded { observed, max } => JoinBranchExecError::BaselineRefused(
             JoinBranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
                 limit: "maxAssertions",
-                observed: scanned.records.len(),
-                max: budget.max_assertions,
+                observed,
+                max,
             }),
-        ));
+        ),
+        ScanError::Manifest(manifest_err) => {
+            JoinBranchExecError::BaselineRefused(classify_manifest_reason(manifest_err))
+        }
+        other => JoinBranchExecError::BaselineRefused(JoinBranchRefusalReason::ScenarioResolution(
+            ScenarioRefusalReason::InvalidAuthorityOrManifest {
+                detail: other.to_string(),
+            },
+        )),
+    })?;
+    if ctx.is_cancelled() {
+        return Err(JoinBranchExecError::Cancelled);
     }
 
     let mut assertions = Vec::with_capacity(scanned.records.len());
@@ -1167,7 +1179,12 @@ fn resolve_targeted_operand_for_branch(
         budget: request.budgets.scenario,
     };
 
-    let resolved = match resolve_parley_scenario(fs, root, &scenario_req) {
+    let scenario_outcome = resolve_parley_scenario_cancellable(fs, root, &scenario_req, || {
+        request.exec_ctx.is_cancelled()
+    })
+    .map_err(|_| Box::new(failed(JoinBranchExecError::Cancelled, policy, counts)))?;
+
+    let resolved = match scenario_outcome {
         ScenarioResolutionOutcome::Resolved(r) => *r,
         ScenarioResolutionOutcome::RequiresEvidence {
             reason,
@@ -1229,7 +1246,7 @@ fn resolve_both_operands_for_branch(
     };
 
     // I-10: Validate sibling_source_history structural canonicalization and (relation, cut_digest)
-    // binding BEFORE resolve_parley_scenario can return RequiresEvidence on an incomplete target.
+    // binding BEFORE resolve_parley_scenario_cancellable can return RequiresEvidence on an incomplete target.
     if let Some(sibling_hist) = request.parley.sibling_source_history {
         let _ = validate_sibling_source_history_header(
             sibling_hist,
@@ -1240,8 +1257,47 @@ fn resolve_both_operands_for_branch(
         )?;
     }
 
-    let resolved_targeted =
-        resolve_targeted_operand_for_branch(fs, root, request, prep, targeted_rel, policy, counts)?;
+    let resolved_targeted = match resolve_targeted_operand_for_branch(
+        fs,
+        root,
+        request,
+        prep,
+        targeted_rel,
+        policy,
+        counts,
+    ) {
+        Ok(resolved) => resolved,
+        Err(targeted_outcome)
+            if matches!(
+                *targeted_outcome,
+                JoinBranchOutcome::RequiresEvidence { .. }
+            ) =>
+        {
+            // IB-5: Preserve Rejected-over-RequiresEvidence (and cancellation Failed) precedence
+            // across operands by still verifying the sibling operand and sibling_source_history
+            // whenever targeted resolution stops with RequiresEvidence.
+            match resolve_aligned_sibling_operand(
+                fs,
+                root,
+                request,
+                sibling_rel,
+                &prep.base_cut_id,
+                policy,
+                counts,
+            ) {
+                Err(sibling_outcome)
+                    if matches!(
+                        *sibling_outcome,
+                        JoinBranchOutcome::Rejected { .. } | JoinBranchOutcome::Failed { .. }
+                    ) =>
+                {
+                    return Err(sibling_outcome);
+                }
+                Ok(_) | Err(_) => return Err(targeted_outcome),
+            }
+        }
+        Err(targeted_outcome) => return Err(targeted_outcome),
+    };
 
     let sibling_rows = resolve_aligned_sibling_operand(
         fs,
@@ -1280,26 +1336,77 @@ fn resolve_both_operands_for_branch(
     })
 }
 
-fn resolve_aligned_sibling_operand(
+fn scan_aligned_sibling_cut_cancellable(
     fs: &impl Filesystem,
     root: &str,
     request: &ParleyJoinBranchRequest<'_>,
-    sibling_rel: &str,
     expected_cut_id: &str,
     policy: DiagnosticDisclosurePolicy,
     counts: JoinBranchExecutionCounts,
-) -> Result<Vec<SilverRow>, Box<JoinBranchOutcome>> {
-    let scanned = scan_verified_cut(fs, root, request.parley.manifest).map_err(|err| {
-        Box::new(rejected_empty(
-            JoinBranchRefusalReason::ScenarioResolution(
-                ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                    detail: err.to_string(),
-                },
-            ),
+) -> Result<ken_history::ScannedCut, Box<JoinBranchOutcome>> {
+    if request.exec_ctx.is_cancelled() {
+        return Err(Box::new(failed(
+            JoinBranchExecError::Cancelled,
             policy,
             counts,
-        ))
-    })?;
+        )));
+    }
+    if let Err(err) =
+        verify_cut_against_inventory(request.parley.inventory, request.parley.manifest)
+    {
+        return Err(Box::new(classify_coverage_outcome(err, policy, counts)));
+    }
+
+    let (_verified_cut, scanned) = match verify_and_scan_cut_with_limit_cancellable(
+        fs,
+        root,
+        request.parley.manifest,
+        request.budgets.scenario.max_assertions,
+        || request.exec_ctx.is_cancelled(),
+    ) {
+        Ok(pair) => pair,
+        Err(ScanError::Cancelled) => {
+            return Err(Box::new(failed(
+                JoinBranchExecError::Cancelled,
+                policy,
+                counts,
+            )));
+        }
+        Err(ScanError::RecordLimitExceeded { observed, max }) => {
+            return Err(Box::new(rejected_empty(
+                JoinBranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::BudgetExceeded {
+                        limit: "maxAssertions",
+                        observed,
+                        max,
+                    },
+                ),
+                policy,
+                counts,
+            )));
+        }
+        Err(ScanError::Manifest(err)) => {
+            return Err(Box::new(classify_manifest_outcome(err, policy, counts)));
+        }
+        Err(err) => {
+            return Err(Box::new(rejected_empty(
+                JoinBranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::InvalidAuthorityOrManifest {
+                        detail: err.to_string(),
+                    },
+                ),
+                policy,
+                counts,
+            )));
+        }
+    };
+    if request.exec_ctx.is_cancelled() {
+        return Err(Box::new(failed(
+            JoinBranchExecError::Cancelled,
+            policy,
+            counts,
+        )));
+    }
     if scanned.cut_id != expected_cut_id {
         return Err(Box::new(rejected_empty(
             JoinBranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::CutDigestMismatch {
@@ -1310,18 +1417,20 @@ fn resolve_aligned_sibling_operand(
             counts,
         )));
     }
+    Ok(scanned)
+}
 
-    if scanned.records.len() > request.budgets.scenario.max_assertions {
-        return Err(Box::new(rejected_empty(
-            JoinBranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
-                limit: "maxAssertions",
-                observed: scanned.records.len(),
-                max: request.budgets.scenario.max_assertions,
-            }),
-            policy,
-            counts,
-        )));
-    }
+fn resolve_aligned_sibling_operand(
+    fs: &impl Filesystem,
+    root: &str,
+    request: &ParleyJoinBranchRequest<'_>,
+    sibling_rel: &str,
+    expected_cut_id: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<Vec<SilverRow>, Box<JoinBranchOutcome>> {
+    let scanned =
+        scan_aligned_sibling_cut_cancellable(fs, root, request, expected_cut_id, policy, counts)?;
 
     let mut assertions = Vec::with_capacity(scanned.records.len());
     for rec in &scanned.records {
@@ -1675,11 +1784,224 @@ fn decode_and_verify_operand_bags(
         baseline_left_rows,
         baseline_right_rows,
         baseline_left_segments,
+        baseline_right_segments,
         branch_left_rows,
         branch_right_rows,
         branch_left_segments,
         branch_right_segments,
     })
+}
+
+fn verify_baseline_receipt_against_rows(
+    request: &ParleyJoinBranchRequest<'_>,
+    typed_plan: &TypedJoinPlan,
+    baseline_demand: &ReconstructedLeftDemand,
+    baseline_right_segments: &[SegmentRow],
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<(), Box<JoinBranchOutcome>> {
+    let base = request.baseline_receipt;
+    let reject_baseline = |detail: String| {
+        Box::new(rejected_empty(
+            JoinBranchRefusalReason::InvalidBaselineReceipt { detail },
+            policy,
+            counts,
+        ))
+    };
+
+    if baseline_demand.left_predicates_digest != base.coverage.left_predicates_digest {
+        return Err(reject_baseline(
+            "verified baseline left predicates disagreed with baseline JoinReceipt leftPredicatesDigest"
+                .to_owned(),
+        ));
+    }
+    if baseline_demand.demanded_keys_digest != base.coverage.demanded_keys_digest {
+        return Err(reject_baseline(
+            "verified baseline demanded keys disagreed with baseline JoinReceipt demandedKeysDigest"
+                .to_owned(),
+        ));
+    }
+    if baseline_demand.left_filtered_row_count != base.coverage.left_filtered_row_count {
+        return Err(reject_baseline(format!(
+            "verified baseline left filtered row count ({}) disagreed with baseline JoinReceipt leftFilteredRowCount ({})",
+            baseline_demand.left_filtered_row_count, base.coverage.left_filtered_row_count
+        )));
+    }
+
+    let right_filters = request.policy.ir.join_node().right.local_filters();
+    let expected_right_predicates_digest = compute_local_predicates_digest(
+        typed_plan.right_relation(),
+        &right_filters,
+        &request.policy.ir.parameters,
+    )
+    .map_err(|err| {
+        Box::new(failed(
+            JoinBranchExecError::EvidenceProduction(err),
+            policy,
+            counts,
+        ))
+    })?;
+    if expected_right_predicates_digest != base.coverage.right_predicates_digest {
+        return Err(reject_baseline(
+            "verified baseline right predicates disagreed with baseline JoinReceipt rightPredicatesDigest"
+                .to_owned(),
+        ));
+    }
+
+    let expected_key_domains: Vec<JoinKeyDomainBinding> = typed_plan
+        .resolved_key_pairs()
+        .iter()
+        .map(JoinKeyDomainBinding::from)
+        .collect();
+    if expected_key_domains != base.coverage.key_domains {
+        return Err(reject_baseline(
+            "verified baseline key domains disagreed with baseline JoinReceipt keyDomains"
+                .to_owned(),
+        ));
+    }
+
+    if base.coverage.coverage_mode == JoinMatchCoverageMode::FullRightRelation {
+        let expected_right_total = u64::try_from(baseline_right_segments.len()).map_err(|_| {
+            Box::new(failed(
+                JoinBranchExecError::EvidenceProduction(JoinCoverageError::InvalidShape(
+                    "baseline right row count exceeded u64".to_owned(),
+                )),
+                policy,
+                counts,
+            ))
+        })?;
+        if base.match_evidence.right_total_row_count != Some(expected_right_total) {
+            return Err(reject_baseline(format!(
+                "verified baseline right total row count ({expected_right_total}) disagreed with baseline JoinReceipt rightTotalRowCount ({:?})",
+                base.match_evidence.right_total_row_count
+            )));
+        }
+    }
+
+    let right_key_specs: Vec<(String, SemanticType)> = typed_plan
+        .resolved_key_pairs()
+        .iter()
+        .map(|p| (p.right_field.clone(), p.semantic_type))
+        .collect();
+    let recomputed_multiplicities = recompute_baseline_right_multiplicities(
+        baseline_right_segments,
+        &right_filters,
+        &right_key_specs,
+        typed_plan.right_relation(),
+        &baseline_demand.demanded_keys,
+    )
+    .map_err(|err| {
+        Box::new(failed(
+            JoinBranchExecError::EvidenceProduction(err),
+            policy,
+            counts,
+        ))
+    })?;
+    if recomputed_multiplicities != base.match_evidence.key_multiplicities {
+        return Err(reject_baseline(
+            "verified baseline right multiplicities disagreed with baseline JoinReceipt keyMultiplicities"
+                .to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn recompute_baseline_right_multiplicities(
+    right_rows: &[SegmentRow],
+    right_filters: &[&Expr],
+    right_key_specs: &[(String, SemanticType)],
+    right_relation: &str,
+    demanded_keys: &[JoinKeyTuple],
+) -> Result<Vec<JoinKeyMultiplicity>, JoinCoverageError> {
+    if demanded_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut grouped: BTreeMap<JoinKeyTuple, Vec<SegmentRow>> = demanded_keys
+        .iter()
+        .map(|k| (k.clone(), Vec::new()))
+        .collect();
+
+    for (row_index, row) in right_rows.iter().enumerate() {
+        if !eval_local_operand_filters(row, right_filters, right_relation, row_index)? {
+            continue;
+        }
+        let Some(key_tuple) = extract_key_tuple(
+            row,
+            right_key_specs,
+            JoinSide::Right,
+            right_relation,
+            row_index,
+        )?
+        else {
+            continue;
+        };
+        if let Some(bucket) = grouped.get_mut(&key_tuple) {
+            bucket.push(row.clone());
+        }
+    }
+
+    let mut key_multiplicities = Vec::with_capacity(grouped.len());
+    for (key, bag) in grouped {
+        let (bag_digest, _) = canonical_segment_rows_digest_hex(&bag)?;
+        let count = u64::try_from(bag.len()).map_err(|_| {
+            JoinCoverageError::InvalidShape("baseline right bag count exceeded u64".to_owned())
+        })?;
+        key_multiplicities.push(JoinKeyMultiplicity {
+            key,
+            right_match_count: count,
+            right_bag_digest: bag_digest,
+        });
+    }
+    Ok(key_multiplicities)
+}
+
+fn requested_branch_coverage_mode(
+    request: &ParleyJoinBranchRequest<'_>,
+    branch_demand: &ReconstructedLeftDemand,
+) -> Option<JoinMatchCoverageMode> {
+    match request.coverage_source {
+        JoinBranchCoverageSource::Regenerate { desired_mode, .. } => {
+            if branch_demand.left_filtered_row_count == 0 {
+                Some(JoinMatchCoverageMode::EmptyLeftNoScan)
+            } else {
+                Some(desired_mode)
+            }
+        }
+        JoinBranchCoverageSource::Supplied(supplied) => match supplied.right_evidence {
+            RightMatchEvidence::Witnessed { witness, .. } => Some(witness.coverage_mode),
+            RightMatchEvidence::Missing => None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_and_verify_demands(
+    request: &ParleyJoinBranchRequest<'_>,
+    typed_plan: &TypedJoinPlan,
+    baseline_left_segments: &[SegmentRow],
+    baseline_right_segments: &[SegmentRow],
+    branch_left_segments: &[SegmentRow],
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<(ReconstructedLeftDemand, ReconstructedLeftDemand), Box<JoinBranchOutcome>> {
+    let (baseline_demand, branch_demand) = reconstruct_before_and_after_demands(
+        request,
+        typed_plan,
+        baseline_left_segments,
+        branch_left_segments,
+        policy,
+        counts,
+    )?;
+    verify_baseline_receipt_against_rows(
+        request,
+        typed_plan,
+        &baseline_demand,
+        baseline_right_segments,
+        policy,
+        counts,
+    )?;
+    Ok((baseline_demand, branch_demand))
 }
 
 fn reconstruct_before_and_after_demands(
@@ -2504,6 +2826,32 @@ fn classify_coverage_reason(err: CoverageError) -> JoinBranchRefusalReason {
                 detail: other.to_string(),
             },
         ),
+    }
+}
+
+fn classify_coverage_outcome(
+    err: CoverageError,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> JoinBranchOutcome {
+    match err {
+        CoverageError::OmittedInventoryEntry { .. } | CoverageError::PartialPrefix { .. } => {
+            requires_evidence_empty(classify_coverage_reason(err), policy, counts)
+        }
+        other => rejected_empty(classify_coverage_reason(other), policy, counts),
+    }
+}
+
+fn classify_manifest_outcome(
+    err: CutManifestError,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> JoinBranchOutcome {
+    match err {
+        CutManifestError::MissingPrefix { .. } | CutManifestError::TruncatedPrefix { .. } => {
+            requires_evidence_empty(classify_manifest_reason(err), policy, counts)
+        }
+        other => rejected_empty(classify_manifest_reason(other), policy, counts),
     }
 }
 
