@@ -237,6 +237,7 @@ name = "ken-exec"
 version = "0.1.0"
 dependencies = [
  "ken-canon",
+ "ken-catalog",
  "ken-compiler",
  "ken-numeric",
  "serde",

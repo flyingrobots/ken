@@ -51,6 +51,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod aggregate;
+pub mod anti_join;
 pub mod checked;
 pub mod exec;
 pub mod observed_values;
@@ -60,6 +61,14 @@ pub mod spy;
 pub mod sufficient_stats;
 
 pub use aggregate::{eval_gold_ratio, eval_group, execute_query, execute_with_budget};
+pub use anti_join::{
+    ANTI_JOIN_DIRECTION_MULTIPLICITY_TABLE, ANTI_JOIN_RESULT_DOMAIN, AbsenceBasis, AntiJoinBudget,
+    AntiJoinDispatchRequest, AntiJoinError, AntiJoinExecutionStats, AntiJoinGrainField,
+    AntiJoinMultiplicityAction, AntiJoinMultiplicityBucket, AntiJoinMultiplicityRule,
+    AntiJoinOutcome, AntiJoinOutputRow, AntiJoinRowBasis, DEFAULT_MAX_ANTI_JOIN_COMPARISONS,
+    DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS, NullKeyAbsence, WitnessedAbsence,
+    canonical_anti_join_rows_digest_hex, execute_anti_join,
+};
 pub use checked::{
     CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION, CheckedDispatchContracts,
     CheckedDispatchRequest, CheckedExecError, CheckedExecutionReceipt, CheckedExecutionResult,
