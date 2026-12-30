@@ -8,9 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_canon::{MAX_SAFE_INT, MIN_SAFE_INT, decode_exact_int, decode_exact_rational};
-use ken_compiler::RelationRef;
-use ken_compiler::SemanticType;
 use ken_compiler::evidence::TypedFieldRef;
+use ken_compiler::{Layer, RelationRef, SemanticType};
 use ken_history::SilverRow;
 use ken_numeric::{ExactBigInt, ExactBigRational, ExactTracker};
 use serde_json::{Map, Value as JsonValue};
@@ -178,6 +177,13 @@ fn decode_fact_id_field(
     obj: &Map<String, JsonValue>,
     field_id: &str,
 ) -> Result<Value, BranchExecError> {
+    if silver.fact_id.as_bytes().contains(&0) {
+        return Err(BranchExecError::RowDecode {
+            fact_id: silver.fact_id.clone(),
+            field_id: field_id.to_owned(),
+            detail: "fact_id must not contain NUL".to_owned(),
+        });
+    }
     if let Some(raw) = obj.get(field_id) {
         let Some(s) = raw.as_str() else {
             return Err(BranchExecError::RowDecode {
@@ -291,6 +297,17 @@ fn decode_binary64_value(
     raw: &JsonValue,
     bad: &impl Fn(String) -> BranchExecError,
 ) -> Result<Value, BranchExecError> {
+    if let Some(i) = raw.as_i64() {
+        if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+            return Err(bad(
+                "untagged integer outside IEEE-754 safe range".to_owned()
+            ));
+        }
+    } else if raw.as_u64().is_some() {
+        return Err(bad(
+            "untagged integer outside IEEE-754 safe range".to_owned()
+        ));
+    }
     let f = raw
         .as_f64()
         .ok_or_else(|| bad("expected finite binary64 number".to_owned()))?;
@@ -408,13 +425,25 @@ impl CutProvider for BranchCutProvider {
     ) -> Result<Vec<Row>, ExecError> {
         ctx.check_cancelled()?;
         ctx.require_scope(&relation.name)?;
-        if cut_digest != self.base_cut_id || relation.name != self.relation {
+        if cut_digest != self.base_cut_id
+            || relation.name != self.relation
+            || relation.layer != Layer::Silver
+        {
             return Err(ExecError::HistoryUnavailable {
                 cut_digest: cut_digest.to_owned(),
                 relation: relation.name.clone(),
             });
         }
-        self.scans.fetch_add(1, Ordering::SeqCst);
+        if self
+            .scans
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ExecError::HistoryUnavailable {
+                cut_digest: cut_digest.to_owned(),
+                relation: relation.name.clone(),
+            });
+        }
         Ok(self.rows.clone())
     }
 }
