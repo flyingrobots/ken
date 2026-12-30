@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ken-bundle = { path = "../ken-bundle" }
 ken-canon = { path = "../ken-canon" }
 ken-catalog = { path = "../ken-catalog" }
 ken-compiler = { path = "../ken-compiler" }
@@ -18,6 +19,7 @@ ken-delta = { path = "../ken-delta" }
 ken-exec = { path = "../ken-exec" }
 ken-history = { path = "../ken-history" }
 ken-numeric = { path = "../ken-numeric" }
+parley-vous-core = "0.4.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

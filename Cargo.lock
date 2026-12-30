@@ -263,6 +263,7 @@ dependencies = [
 name = "ken-fuzz"
 version = "0.1.0"
 dependencies = [
+ "ken-bundle",
  "ken-canon",
  "ken-catalog",
  "ken-compiler",
@@ -270,6 +271,7 @@ dependencies = [
  "ken-exec",
  "ken-history",
  "ken-numeric",
+ "parley-vous-core",
  "serde",
  "serde_json",
  "thiserror",
