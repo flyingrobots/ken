@@ -3535,5 +3535,476 @@ mod ken_v02_contract {
 
             assert_db1_positive_controls(&pair, &ctx);
         }
+
+        fn sum_law_typed_catalog_pair(
+            physical_type: &str,
+            numeric_profile: &str,
+        ) -> CheckedCatalogPair {
+            let mut base: Value =
+                serde_json::from_str(SINGLE_KEY_BASE_JSON).expect("single-key base json parses");
+            base["numericProfiles"] = json!([numeric_profile]);
+            let relations = base["relations"].as_array_mut().expect("relations array");
+            let order = relations
+                .iter_mut()
+                .find(|r| r["name"] == "Order")
+                .expect("Order relation");
+            let cents = order["fields"]
+                .as_array_mut()
+                .expect("Order fields")
+                .iter_mut()
+                .find(|f| f["id"] == "cents")
+                .expect("Order.cents field");
+            cents["physicalType"] = Value::String(physical_type.to_owned());
+
+            let base_json = base.to_string();
+            let base_cat = ken_catalog::load_catalog_v2_json(&base_json)
+                .expect("modified base catalog must validate");
+            let base_digest =
+                ken_catalog::catalog_digest_hex(&base_cat).expect("base digest computes");
+
+            let mut companion: Value = serde_json::from_str(SINGLE_KEY_COMPANION_JSON)
+                .expect("single-key companion json parses");
+            companion["baseCatalogDigest"] = Value::String(base_digest);
+
+            load_checked_catalog_pair_json(&base_json, &companion.to_string())
+                .expect("catalog pair with custom SUM physicalType must validate")
+        }
+
+        fn cr5_group1_with_right_region(pair: &CheckedCatalogPair) -> QueryNodeV2 {
+            QueryNodeV2::Group {
+                input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                keys: vec![
+                    GroupKeyV2 {
+                        alias: "order_id".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    },
+                    GroupKeyV2 {
+                        alias: "amt".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    },
+                    GroupKeyV2 {
+                        alias: "region".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Right,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    },
+                ],
+                measures: vec![],
+            }
+        }
+
+        fn cr5_group1_with_derived_expr(pair: &CheckedCatalogPair) -> QueryNodeV2 {
+            QueryNodeV2::Group {
+                input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                keys: vec![
+                    GroupKeyV2 {
+                        alias: "order_id".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    },
+                    GroupKeyV2 {
+                        alias: "amt".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    },
+                    GroupKeyV2 {
+                        alias: "is_pos".to_owned(),
+                        expr: ExprV2::Compare {
+                            cmp: CompareOp::Gt,
+                            left: Box::new(ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            right: Box::new(ExprV2::Literal {
+                                value: LiteralValue::ExactInt("0".to_owned()),
+                            }),
+                        },
+                    },
+                ],
+                measures: vec![],
+            }
+        }
+
+        fn cr5_sum_amt_group(
+            pair: &CheckedCatalogPair,
+            input: QueryNodeV2,
+            amt_alias: &str,
+            extra_key: GroupKeyV2,
+        ) -> QueryIrV2 {
+            wrap_v2(
+                pair,
+                QueryNodeV2::Group {
+                    input: Box::new(input),
+                    keys: vec![
+                        GroupKeyV2 {
+                            alias: amt_alias.to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: amt_alias.to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        },
+                        extra_key,
+                    ],
+                    measures: vec![MeasureV2 {
+                        alias: "sum_amt".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: amt_alias.to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            )
+        }
+
+        fn assert_cr5_retained_keys_admit(
+            pair: &CheckedCatalogPair,
+            ctx: &JoinTypeCheckContext<'_>,
+            group1_right: &QueryNodeV2,
+            group1_expr: &QueryNodeV2,
+        ) {
+            // 1. Direct chained Group retaining right-side key via AliasRef("region").
+            let retained_right = cr5_sum_amt_group(
+                pair,
+                group1_right.clone(),
+                "amt",
+                GroupKeyV2 {
+                    alias: "region".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            );
+            assert!(
+                matches!(
+                    admit_join_static(&retained_right, ctx),
+                    JoinStaticAdmissionOutcome::ReadyForCoverage(_)
+                ),
+                "chained Group retaining right-side key via AliasRef must admit SUM across id"
+            );
+
+            // 2. Chained Group through intermediate Project with renamed aliases.
+            let projected = QueryNodeV2::Project {
+                input: Box::new(group1_right.clone()),
+                fields: vec![
+                    ProjectedFieldV2 {
+                        alias: "oid".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "order_id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "a".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "amt".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "reg".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                ],
+            };
+            let retained_via_project = cr5_sum_amt_group(
+                pair,
+                projected,
+                "a",
+                GroupKeyV2 {
+                    alias: "buyer_region".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "reg".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            );
+            assert!(
+                matches!(
+                    admit_join_static(&retained_via_project, ctx),
+                    JoinStaticAdmissionOutcome::ReadyForCoverage(_)
+                ),
+                "retained right-side key through Project and rename must admit SUM across id"
+            );
+
+            // 3. Retained derived expression key via AliasRef (renamed in Group 2).
+            let retained_expr = cr5_sum_amt_group(
+                pair,
+                group1_expr.clone(),
+                "amt",
+                GroupKeyV2 {
+                    alias: "pos_bucket".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "is_pos".to_owned(),
+                        semantic_type: SemanticType::Bool,
+                    },
+                },
+            );
+            assert!(
+                matches!(
+                    admit_join_static(&retained_expr, ctx),
+                    JoinStaticAdmissionOutcome::ReadyForCoverage(_)
+                ),
+                "retained derived expression key via AliasRef must admit SUM across id"
+            );
+        }
+
+        fn assert_cr5_alias_spoofing_rejected(
+            pair: &CheckedCatalogPair,
+            ctx: &JoinTypeCheckContext<'_>,
+            gate: &CountingJoinGate,
+            group1_right: &QueryNodeV2,
+            group1_expr: &QueryNodeV2,
+        ) {
+            // 1. Reusing output alias text via Literal (NOT AliasRef) must refuse E042.
+            let spoof_right_literal = cr5_sum_amt_group(
+                pair,
+                group1_right.clone(),
+                "amt",
+                GroupKeyV2 {
+                    alias: "region".to_owned(),
+                    expr: ExprV2::Literal {
+                        value: LiteralValue::String("US".to_owned()),
+                    },
+                },
+            );
+            assert_refused_e042_non_additive(
+                &gate.admit_and_probe(&spoof_right_literal, ctx),
+                Some(MeasureLaw::Sum),
+                "reusing output alias \"region\" with Literal must not spoof retained right key",
+            );
+
+            // 2. Reusing derived-expression alias text via Literal must refuse E042.
+            let spoof_expr_literal = cr5_sum_amt_group(
+                pair,
+                group1_expr.clone(),
+                "amt",
+                GroupKeyV2 {
+                    alias: "is_pos".to_owned(),
+                    expr: ExprV2::Literal {
+                        value: LiteralValue::Bool(true),
+                    },
+                },
+            );
+            assert_refused_e042_non_additive(
+                &gate.admit_and_probe(&spoof_expr_literal, ctx),
+                Some(MeasureLaw::Sum),
+                "reusing output alias \"is_pos\" with Literal must not spoof retained derived key",
+            );
+
+            // 3. Aliasing order_id as "region" must not satisfy retained right key.
+            let spoof_wrong_alias = cr5_sum_amt_group(
+                pair,
+                group1_right.clone(),
+                "amt",
+                GroupKeyV2 {
+                    alias: "region".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "order_id".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            );
+            assert_refused_e042_non_additive(
+                &gate.admit_and_probe(&spoof_wrong_alias, ctx),
+                Some(MeasureLaw::Sum),
+                "aliasing order_id as \"region\" must not spoof retained right key",
+            );
+        }
+
+        #[test]
+        fn cr5_chained_group_retains_derived_key_via_alias_provenance_without_alias_spoofing() {
+            // Oracle: PR 140 CR-5 (RFC-01 E042 / RFC-11 §J05) — retaining a right-side or
+            // derived group key via AliasRef preserves its input grain provenance across
+            // chained Group/Project nodes so SUM across permitted left grain dims admits,
+            // while reusing output alias text without AliasRef provenance still refuses E042.
+            let pair = single_key_pair();
+            let subject = same_subject("storeA", CUT_A);
+            let policy =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Inner, JoinDirection::Forward);
+            let ctx = JoinTypeCheckContext::new(&pair, &subject, &subject, &policy);
+            let gate = CountingJoinGate::new();
+
+            let group1_right = cr5_group1_with_right_region(&pair);
+            let group1_expr = cr5_group1_with_derived_expr(&pair);
+
+            assert_cr5_retained_keys_admit(&pair, &ctx, &group1_right, &group1_expr);
+            assert_cr5_alias_spoofing_rejected(&pair, &ctx, &gate, &group1_right, &group1_expr);
+
+            assert_eq!(gate.coverage_entries(), 0);
+            assert_eq!(gate.provider_scans(), 0);
+        }
+
+        fn cr6_sum_field_ir(
+            pair: &CheckedCatalogPair,
+            field_id: &str,
+            sem_type: SemanticType,
+            profile: &str,
+        ) -> QueryIrV2 {
+            let mut ir = wrap_v2(
+                pair,
+                QueryNodeV2::Group {
+                    input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                    keys: vec![],
+                    measures: vec![MeasureV2 {
+                        alias: "sum_field".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: field_id.to_owned(),
+                            semantic_type: sem_type,
+                        }),
+                        semantic_type: sem_type,
+                    }],
+                },
+            );
+            profile.clone_into(&mut ir.numeric_profile);
+            ir
+        }
+
+        fn assert_cr6_non_numeric_sum_rejected(
+            subject: &JoinInputSubject,
+            policy: &JoinAuthorizationPolicy,
+            gate: &CountingJoinGate,
+        ) {
+            for (physical_type, sem_type) in [
+                ("String", SemanticType::String),
+                ("Bool", SemanticType::Bool),
+                ("Timestamp", SemanticType::Timestamp),
+            ] {
+                let pair = sum_law_typed_catalog_pair(physical_type, EXACT_PROFILE_ID);
+                let ctx = JoinTypeCheckContext::new(&pair, subject, subject, policy);
+                let bad_sum = cr6_sum_field_ir(&pair, "cents", sem_type, EXACT_PROFILE_ID);
+                let outcome = gate.admit_and_probe(&bad_sum, &ctx);
+                assert!(
+                    matches!(
+                        outcome,
+                        JoinStaticAdmissionOutcome::Refused {
+                            error: JoinTypeCheckError::ImplicitCastNotAllowed { found, .. },
+                            ..
+                        } if found == sem_type
+                    ),
+                    "SUM over {physical_type} ({sem_type:?}) with law=SUM must refuse before coverage, got {outcome:?}"
+                );
+            }
+
+            // Projected String field with law: SUM must also refuse before coverage.
+            let str_pair = sum_law_typed_catalog_pair("String", EXACT_PROFILE_ID);
+            let str_ctx = JoinTypeCheckContext::new(&str_pair, subject, subject, policy);
+            let projected_str_sum = wrap_v2(
+                &str_pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Project {
+                        input: Box::new(
+                            forward_single_purchase_ir(&str_pair, JoinKind::Inner).root,
+                        ),
+                        fields: vec![ProjectedFieldV2 {
+                            alias: "str_amt".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        }],
+                    }),
+                    keys: vec![],
+                    measures: vec![MeasureV2 {
+                        alias: "bad_proj_sum".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "str_amt".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        semantic_type: SemanticType::String,
+                    }],
+                },
+            );
+            assert!(matches!(
+                gate.admit_and_probe(&projected_str_sum, &str_ctx),
+                JoinStaticAdmissionOutcome::Refused {
+                    error: JoinTypeCheckError::ImplicitCastNotAllowed {
+                        found: SemanticType::String,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn cr6_sum_rejects_non_numeric_operands_even_when_catalog_declares_sum_law() {
+            // Oracle: PR 140 CR-6 — SUM requires a numeric operand
+            // (ExactInt | ExactRational | Binary64Finite); a String, Bool, or Timestamp
+            // catalog field declaring law: SUM must be statically refused before coverage
+            // analysis, while numeric SUM fields and existing NON_ADDITIVE checks remain intact.
+            let subject = same_subject("storeA", CUT_A);
+            let policy =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Inner, JoinDirection::Forward);
+            let gate = CountingJoinGate::new();
+
+            assert_cr6_non_numeric_sum_rejected(&subject, &policy, &gate);
+
+            // Existing measure-law check preserved: NON_ADDITIVE String field still refuses E042.
+            let default_pair = single_key_pair();
+            let default_ctx = JoinTypeCheckContext::new(&default_pair, &subject, &subject, &policy);
+            let non_additive_str =
+                cr6_sum_field_ir(&default_pair, "id", SemanticType::String, EXACT_PROFILE_ID);
+            assert_refused_e042_non_additive(
+                &gate.admit_and_probe(&non_additive_str, &default_ctx),
+                Some(MeasureLaw::NonAdditive),
+                "NON_ADDITIVE String field under SUM must preserve E042 measure-law refusal",
+            );
+
+            assert_eq!(gate.coverage_entries(), 0);
+            assert_eq!(gate.provider_scans(), 0);
+
+            // Positive controls: ExactInt, ExactRational, and Binary64Finite with law=SUM admit.
+            for (physical_type, sem_type, profile) in [
+                ("Int64", SemanticType::ExactInt, EXACT_PROFILE_ID),
+                ("Rational", SemanticType::ExactRational, EXACT_PROFILE_ID),
+                (
+                    "Float64",
+                    SemanticType::Binary64Finite,
+                    KEN_BINARY64_PROFILE_ID,
+                ),
+            ] {
+                let pair = sum_law_typed_catalog_pair(physical_type, profile);
+                let ctx = JoinTypeCheckContext::new(&pair, &subject, &subject, &policy);
+                let ok_sum = cr6_sum_field_ir(&pair, "cents", sem_type, profile);
+                assert!(
+                    matches!(
+                        admit_join_static(&ok_sum, &ctx),
+                        JoinStaticAdmissionOutcome::ReadyForCoverage(_)
+                    ),
+                    "SUM over numeric {physical_type} ({sem_type:?}) with law=SUM must admit"
+                );
+            }
+        }
     }
 }
