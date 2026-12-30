@@ -24,14 +24,15 @@ mod ken_u06_contract {
         ContributionRecord, DisclosureClassifier, DisclosureContext, DisclosureDecision,
         ExactContributionBounds, HistoryAvailability, IndependentSummaryAssessment,
         OverlapResolution, ParentLinkDisposition, PreaggregationMode, PrivateBranchProvenance,
-        ProjectedClaim, ProjectedPublicationKind, ProjectedScalar, ProjectionOutcome,
-        ProjectionReason, ProjectionRequest, ProjectionSpec, ProtectionUnitSpec,
+        ProjectedAggregateCut, ProjectedCell, ProjectedClaim, ProjectedPublicationKind,
+        ProjectedScalar, ProjectionError, ProjectionOutcome, ProjectionReason, ProjectionRequest,
+        ProjectionSpec, ProtectionUnitSpec, PublicColumnRole, PublicColumnSchema,
         PublicReleaseStatus, PublicationTarget, QueryAccessState, RELEASE_BLOCKED_CODE,
         ReleaseAuthRequest, ReleaseAuthorizer, ReleaseMode, ReleaseVerdict, SessionExportState,
         SourceFanout, SourceFieldRef, StableReference, StableReferenceKind, SurfaceAttachment,
         SurfaceKind, TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
-        build_projected_claim, parse_release_policy_json, replay_projected_claim_bytes,
-        resolve_cell_contributions,
+        build_projected_claim, parse_release_policy_json, replay_projected_claim,
+        replay_projected_claim_bytes, resolve_cell_contributions,
     };
     use ken_canon::{ExactInt, canonicalize_value_jcs};
     use ken_catalog::{CheckedCatalogPair, EvidenceRole, load_checked_catalog_pair_json};
@@ -4042,6 +4043,516 @@ mod ken_u06_contract {
                 ),
                 "oversized candidate without private digest leak should preserve Review, got {clean_outcome:?}"
             );
+        }
+
+        /// CR-1 regression: an `Allow` `DisclosureDecision` evaluated for Query A (department
+        /// totals) MUST be denied when paired with a `CheckedExecutionResult` produced by a
+        /// different authorized private Query B (`employee_id AS department`) on the same catalog
+        /// and audience.
+        #[test]
+        fn disclosure_decision_for_query_a_is_denied_for_query_b_alias_swap() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let decision_query_a = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            assert_eq!(decision_query_a.verdict(), ReleaseVerdict::Allow);
+
+            // Query B projects forbidden `employee_id` under the output alias `department`.
+            let query_b = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Group {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "PrivatePayroll".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    keys: vec![
+                        GroupKey {
+                            alias: "department".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "employee_id".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                        GroupKey {
+                            alias: "quarter".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "quarter".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                    ],
+                    measures: vec![Measure {
+                        alias: "payroll_total_cents".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(Expr::Field {
+                            field_id: "payroll_total_cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            };
+
+            let exec_query_b = execute_private_history_checked_custom(
+                &pair,
+                &fixture.paired_histories.history_alpha,
+                AUDIENCE_RESTRICTED,
+                &query_b,
+            );
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(&fixture, public_query, Vec::new());
+
+            let outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_query_b,
+                disclosure_decision: &decision_query_a,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate mismatched private query against Query A disclosure decision");
+
+            match outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(
+                        verdict,
+                        ReleaseVerdict::Deny,
+                        "mismatched query_ir_digest must yield Deny"
+                    );
+                    assert_ne!(
+                        decision_query_a.query_ir_digest(),
+                        exec_query_b.receipt.derivation_receipt.query_ir_digest
+                    );
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::QueryBindingMismatch {
+                            assessed: decision_query_a.query_ir_digest().to_owned(),
+                            observed: exec_query_b
+                                .receipt
+                                .derivation_receipt
+                                .query_ir_digest
+                                .clone(),
+                        }),
+                        "expected QueryBindingMismatch in deny_reasons, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "CR-1 regression: Allow decision for Query A staged CheckedExecutionResult from Query B (employee_id AS department)"
+                    );
+                }
+            }
+
+            // Also verify `IndependentSummary` rejects a `summary_disclosure_decision` bound to a
+            // different query than `private_source`, even when `disclosure_decision` matches.
+            let projected_query_a = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Project {
+                    input: Box::new(private_aggregate_query().root),
+                    fields: vec![
+                        ProjectedField {
+                            alias: "department".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "department".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedField {
+                            alias: "quarter".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "quarter".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedField {
+                            alias: "payroll_total_cents".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "payroll_total_cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                },
+            };
+            let exec_projected_a = execute_private_history_checked_custom(
+                &pair,
+                &fixture.paired_histories.history_alpha,
+                AUDIENCE_RESTRICTED,
+                &projected_query_a,
+            );
+            let decision_projected_a = evaluate_u02_disclosure_with_options(
+                &pair,
+                &authorizer,
+                DisclosureEvalOpts {
+                    query: projected_query_a,
+                    audience: AUDIENCE_RESTRICTED,
+                    mode: ReleaseMode::RestrictedAggregate,
+                    requested_fields: BTreeSet::from([
+                        "department".to_owned(),
+                        "quarter".to_owned(),
+                        "payroll_total_cents".to_owned(),
+                    ]),
+                    extra_surfaces: Vec::new(),
+                    stable_references: Vec::new(),
+                    principal: "analyst.alice",
+                },
+            );
+            assert_eq!(
+                decision_projected_a.verdict(),
+                ReleaseVerdict::Allow,
+                "deny={:?}, review={:?}",
+                decision_projected_a.deny_reasons(),
+                decision_projected_a.review_reasons()
+            );
+            let summary_spec = build_spec(
+                &fixture,
+                public_replay_query(&fixture.public_inputs.public_relation),
+                Vec::new(),
+            );
+            let summary_outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_projected_a,
+                disclosure_decision: &decision_projected_a,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec: summary_spec,
+                target: PublicationTarget::IndependentSummary {
+                    assessment: IndependentSummaryAssessment {
+                        assessment_id: "assess.cr1.wrong-query-summary".to_owned(),
+                        summary_disclosure_decision: &decision_query_a,
+                        residual_partition_digest: None,
+                    },
+                },
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate IndependentSummary with mismatched summary query_ir_digest");
+            match summary_outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    ..
+                } => {
+                    assert_eq!(verdict, ReleaseVerdict::Deny);
+                    assert!(
+                        deny_reasons.contains(&ProjectionReason::QueryBindingMismatch {
+                            assessed: decision_query_a.query_ir_digest().to_owned(),
+                            observed: exec_projected_a
+                                .receipt
+                                .derivation_receipt
+                                .query_ir_digest
+                                .clone(),
+                        }),
+                        "expected QueryBindingMismatch for summary_disclosure_decision, got {deny_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!(
+                        "IndependentSummary with summary_disclosure_decision bound to another query must be Denied"
+                    );
+                }
+            }
+        }
+
+        /// CR-2 regression: exported `replay_projected_claim` MUST verify `projected_bytes_digest`
+        /// against the canonical JCS bytes of `claim` and reject empty or mismatched digests.
+        #[test]
+        fn replay_projected_claim_rejects_empty_or_mismatched_bytes_digest() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+
+            let ProjectionOutcome::Staged(staged) = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("stage valid claim") else {
+                panic!("expected valid claim to stage");
+            };
+
+            // Control: exact digest succeeds and matches staged digest.
+            let report = replay_projected_claim(
+                staged.projected_claim(),
+                staged.projected_bytes_digest().to_owned(),
+                default_limits(),
+                ExactBudget::default(),
+            )
+            .expect("valid exact projected_bytes_digest must succeed");
+            assert_eq!(
+                report.projected_bytes_digest,
+                staged.projected_bytes_digest()
+            );
+
+            // Empty digest MUST fail with VerificationFailed.
+            let empty_err = replay_projected_claim(
+                staged.projected_claim(),
+                String::new(),
+                default_limits(),
+                ExactBudget::default(),
+            )
+            .expect_err("empty projected_bytes_digest must be rejected");
+            assert!(
+                matches!(empty_err, ProjectionError::VerificationFailed { .. }),
+                "expected VerificationFailed for empty digest, got {empty_err:?}"
+            );
+
+            // Wrong digest MUST fail with VerificationFailed.
+            let wrong_err = replay_projected_claim(
+                staged.projected_claim(),
+                "0".repeat(64),
+                default_limits(),
+                ExactBudget::default(),
+            )
+            .expect_err("mismatched projected_bytes_digest must be rejected");
+            assert!(
+                matches!(wrong_err, ProjectionError::VerificationFailed { .. }),
+                "expected VerificationFailed for wrong digest, got {wrong_err:?}"
+            );
+        }
+
+        /// CR-3 regression: `replay_projected_claim_bytes` MUST reject unknown extra keys inside
+        /// `ProjectedScalar` JSON objects for every variant (including `string`, `null`, and
+        /// `exact_rational`).
+        #[test]
+        fn replay_projected_claim_bytes_rejects_unknown_keys_in_projected_scalar() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+
+            let ProjectionOutcome::Staged(staged) = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("stage valid claim") else {
+                panic!("expected valid claim to stage");
+            };
+
+            // Case 1: unknown key injected into a `string` scalar inside `projectedCut.cells`.
+            let mut string_tampered: JsonValue =
+                serde_json::from_slice(staged.projected_bytes()).expect("parse staged claim");
+            string_tampered["projectedCut"]["cells"][0]["publicLabels"]["department"]
+                .as_object_mut()
+                .expect("department scalar object")
+                .insert(
+                    "unaccounted".to_owned(),
+                    JsonValue::String("marker".to_owned()),
+                );
+            let string_tampered_bytes =
+                canonicalize_value_jcs(&string_tampered).expect("canonicalize string tampered");
+            let string_err = replay_projected_claim_bytes(
+                &string_tampered_bytes,
+                default_limits(),
+                ExactBudget::default(),
+            )
+            .expect_err("unknown key inside string ProjectedScalar must fail replay");
+            assert!(
+                matches!(string_err, ProjectionError::VerificationFailed { .. }),
+                "expected VerificationFailed for extra key on string scalar, got {string_err:?}"
+            );
+
+            // Case 1b: unknown key injected into a `string` scalar inside `recomputedRows`.
+            let mut row_string_tampered: JsonValue =
+                serde_json::from_slice(staged.projected_bytes()).expect("parse staged claim");
+            row_string_tampered["recomputedRows"][0]["fields"]["department"]
+                .as_object_mut()
+                .expect("row department scalar object")
+                .insert(
+                    "unaccounted".to_owned(),
+                    JsonValue::String("marker".to_owned()),
+                );
+            let row_string_tampered_bytes =
+                canonicalize_value_jcs(&row_string_tampered).expect("canonicalize row tampered");
+            let row_string_err = replay_projected_claim_bytes(
+                &row_string_tampered_bytes,
+                default_limits(),
+                ExactBudget::default(),
+            )
+            .expect_err(
+                "unknown key inside recomputedRows string ProjectedScalar must fail replay",
+            );
+            assert!(
+                matches!(row_string_err, ProjectionError::VerificationFailed { .. }),
+                "expected VerificationFailed for extra key on row string scalar, got {row_string_err:?}"
+            );
+
+            // Case 2: unknown key injected into a `null` scalar (both `"extra": 1` and `"value": null`).
+            let null_cut = ProjectedAggregateCut::materialize(
+                "PublicNullSummary".to_owned(),
+                ProjectedPublicationKind::RestrictedAggregateReport,
+                vec![
+                    PublicColumnSchema {
+                        public_label: "department".to_owned(),
+                        semantic_type: SemanticType::String,
+                        role: PublicColumnRole::ApprovedLabel,
+                    },
+                    PublicColumnSchema {
+                        public_label: "total_comp_cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                        role: PublicColumnRole::ApprovedMeasure,
+                    },
+                ],
+                vec![
+                    ProjectedCell::new(
+                        BTreeMap::from([("department".to_owned(), ProjectedScalar::Null)]),
+                        BTreeMap::from([(
+                            "total_comp_cents".to_owned(),
+                            ProjectedScalar::ExactInt("42000".to_owned()),
+                        )]),
+                    )
+                    .expect("build null-label cell"),
+                ],
+                None,
+            )
+            .expect("materialize cut with null scalar");
+            let null_query = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Project {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "PublicNullSummary".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    fields: vec![
+                        ProjectedField {
+                            alias: "department".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "department".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedField {
+                            alias: "total_comp_cents".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "total_comp_cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                },
+            };
+            let null_claim =
+                ProjectedClaim::build_from_cut(null_cut, null_query, ExactBudget::default())
+                    .expect("build claim with null scalar");
+            let null_bytes = null_claim.to_canonical_bytes().expect("canonical bytes");
+            // Control: untampered claim with `{"kind":"null"}` replays cleanly.
+            let _ =
+                replay_projected_claim_bytes(&null_bytes, default_limits(), ExactBudget::default())
+                    .expect("untampered null-scalar claim must replay cleanly");
+
+            for (extra_key, extra_val) in [
+                ("extra", json!(1)),
+                ("value", JsonValue::Null),
+                ("unaccounted", json!("marker")),
+            ] {
+                let mut null_tampered: JsonValue =
+                    serde_json::from_slice(&null_bytes).expect("parse null claim");
+                null_tampered["projectedCut"]["cells"][0]["publicLabels"]["department"]
+                    .as_object_mut()
+                    .expect("null scalar object")
+                    .insert(extra_key.to_owned(), extra_val);
+                let tampered_bytes =
+                    canonicalize_value_jcs(&null_tampered).expect("canonicalize null tampered");
+                let null_err = replay_projected_claim_bytes(
+                    &tampered_bytes,
+                    default_limits(),
+                    ExactBudget::default(),
+                )
+                .expect_err("unknown key inside null ProjectedScalar must fail replay");
+                assert!(
+                    matches!(null_err, ProjectionError::VerificationFailed { .. }),
+                    "expected VerificationFailed for extra key {extra_key:?} on null scalar, got {null_err:?}"
+                );
+            }
+
+            // Case 3: direct serde check on all scalar variants with unknown outer/inner keys.
+            for bad_scalar in [
+                json!({"kind": "null", "extra": 1}),
+                json!({"kind": "null", "value": null}),
+                json!({"kind": "bool", "value": true, "extra": 1}),
+                json!({"kind": "string", "value": "engineering", "unaccounted": "marker"}),
+                json!({"kind": "exact_int", "value": "100", "extra": 1}),
+                json!({"kind": "exact_rational", "value": {"num": "1", "den": "2"}, "extra": 1}),
+                json!({"kind": "exact_rational", "value": {"num": "1", "den": "2", "extra": "3"}}),
+                json!({"kind": "binary64_bits", "value": "3ff0000000000000", "extra": 1}),
+            ] {
+                let decoded: Result<ProjectedScalar, _> =
+                    serde_json::from_value(bad_scalar.clone());
+                assert!(
+                    decoded.is_err(),
+                    "ProjectedScalar must reject unknown keys in {bad_scalar}"
+                );
+            }
         }
     }
 }

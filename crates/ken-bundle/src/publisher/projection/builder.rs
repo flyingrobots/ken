@@ -214,6 +214,13 @@ pub enum ProjectionReason {
         /// Audience observed on the verified private execution receipt.
         observed: String,
     },
+    /// Private execution receipt `query_ir_digest` disagreed with the query bound in the `U02` disclosure decision.
+    QueryBindingMismatch {
+        /// Canonical query IR digest assessed by the bound `U02` disclosure decision.
+        assessed: String,
+        /// Canonical query IR digest observed on the verified private execution receipt.
+        observed: String,
+    },
     /// Private `F07` checked execution receipt failed independent cryptographic verification.
     PrivateReceiptVerificationFailed {
         /// Verification failure detail.
@@ -618,6 +625,17 @@ fn check_authority_binding(
         deny_reasons.push(ProjectionReason::AudienceBindingMismatch {
             authorized: auth.audience().to_owned(),
             observed: request.private_source.receipt.audience.clone(),
+        });
+    }
+    let observed_query_digest = &request
+        .private_source
+        .receipt
+        .derivation_receipt
+        .query_ir_digest;
+    if decision.query_ir_digest() != observed_query_digest {
+        deny_reasons.push(ProjectionReason::QueryBindingMismatch {
+            assessed: decision.query_ir_digest().to_owned(),
+            observed: observed_query_digest.clone(),
         });
     }
 }
