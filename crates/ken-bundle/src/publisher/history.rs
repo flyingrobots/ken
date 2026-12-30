@@ -1349,55 +1349,13 @@ impl ProtectedHistorySnapshot {
         current_ledger: &ProtectedHistoryLedger,
     ) -> Result<SnapshotFreshness, HistoryError> {
         let mut reasons = BTreeSet::new();
-        if current_index.generation() != self.descriptor.overlap_index_generation {
-            reasons.insert(StalenessReason::OverlapIndexGenerationChanged {
-                snapshot_generation: self.descriptor.overlap_index_generation,
-                current_generation: current_index.generation(),
-            });
-        }
-        if current_index.index_digest() != self.descriptor.overlap_index_digest {
-            reasons.insert(StalenessReason::OverlapIndexDigestChanged {
-                snapshot_digest: self.descriptor.overlap_index_digest.clone(),
-                current_digest: current_index.index_digest().to_owned(),
-            });
-        }
-        for pub_dom in current_index.public_domains() {
-            if !self
-                .descriptor
-                .applicable_domain_heads
-                .contains_key(pub_dom)
-            {
-                reasons.insert(StalenessReason::ApplicableDomainSetChanged {
-                    added_domain_id: pub_dom.clone(),
-                });
-            }
-        }
-        for (domain_id, bound) in &self.descriptor.applicable_domain_heads {
-            let Some(part) = current_ledger.partition(domain_id) else {
-                reasons.insert(StalenessReason::DomainPartitionMissing {
-                    domain_id: domain_id.clone(),
-                });
-                continue;
-            };
-            if part.restore_state() != &PartitionRestoreState::Complete {
-                reasons.insert(StalenessReason::DomainPartitionUnhealthy {
-                    domain_id: domain_id.clone(),
-                });
-                continue;
-            }
-            let verification = verify_partition_chain(part)?;
-            let head_matches = verification.contiguous
-                && verification.head_matches_claimed
-                && verification.head_sequence == bound.head_sequence
-                && verification.head_digest == bound.head_digest;
-            if !head_matches {
-                reasons.insert(StalenessReason::DomainHeadChanged {
-                    domain_id: domain_id.clone(),
-                    snapshot_sequence: bound.head_sequence,
-                    current_sequence: verification.head_sequence,
-                });
-            }
-        }
+        check_index_and_domain_set_freshness(
+            &self.descriptor,
+            current_index,
+            current_ledger,
+            &mut reasons,
+        );
+        check_bound_domain_heads_freshness(&self.descriptor, current_ledger, &mut reasons)?;
         if reasons.is_empty() {
             Ok(SnapshotFreshness::Fresh)
         } else {
@@ -1485,7 +1443,8 @@ pub fn resolve_history_snapshot(
     let mut ctx = ResolutionContext::new(request.limits);
     ctx.check_overlap_generation(index, ledger, request);
     let resolved_audiences = ctx.resolve_audience_closure(index, &request.target_audience);
-    let excluded_disjoint = ctx.check_separation_and_ambiguity(index, &resolved_audiences);
+    let excluded_disjoint =
+        ctx.check_separation_and_ambiguity(index, &request.target_audience, &resolved_audiences);
     let watermarks = collect_watermarks(ledger, &request.watermark_check);
     let applicable_domains = ctx.collect_applicable_domains(
         index,
@@ -1623,6 +1582,36 @@ impl ResolutionContext {
         }
     }
 
+    fn bfs_closure(
+        &mut self,
+        adj: &BTreeMap<String, BTreeSet<String>>,
+        seeds: impl IntoIterator<Item = String>,
+    ) -> BTreeSet<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for seed in seeds {
+            if visited.insert(seed.clone()) {
+                queue.push_back(seed);
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if !self.charge_work(1) {
+                break;
+            }
+            if let Some(neighbors) = adj.get(&curr) {
+                for next in neighbors {
+                    if !self.charge_work(1) {
+                        return visited;
+                    }
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        visited
+    }
+
     fn resolve_audience_closure(
         &mut self,
         index: &OverlapIndex,
@@ -1636,33 +1625,20 @@ impl ResolutionContext {
             return BTreeSet::from([target_audience.to_owned()]);
         }
 
-        let adj = build_observation_graph(index);
-        let mut closure = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        closure.insert(target_audience.to_owned());
-        queue.push_back(target_audience.to_owned());
-
-        while let Some(curr) = queue.pop_front() {
-            if !self.charge_work(1) {
-                break;
-            }
-            if let Some(neighbors) = adj.get(&curr) {
-                for next in neighbors {
-                    if !self.charge_work(1) {
-                        return closure;
-                    }
-                    if closure.insert(next.clone()) {
-                        queue.push_back(next.clone());
-                    }
-                }
-            }
-        }
-        closure
+        let graphs = build_overlap_graphs(index);
+        // Phase 1: find every audience that can receive the candidate release by
+        // traversing symmetric edges and directed forwarding forward (`from -> to`).
+        let candidate_recipients =
+            self.bfs_closure(&graphs.forward_adj, [target_audience.to_owned()]);
+        // Phase 2: collect every audience whose prior releases any recipient of the
+        // candidate can observe via symmetric edges and backward forwarding (`to -> from`).
+        self.bfs_closure(&graphs.backward_adj, candidate_recipients)
     }
 
     fn check_separation_and_ambiguity(
         &mut self,
         index: &OverlapIndex,
+        target_audience: &str,
         resolved_audiences: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         let mut excluded_disjoint = BTreeSet::new();
@@ -1695,7 +1671,34 @@ impl ResolutionContext {
             }
         }
 
+        // Every edge endpoint (and any known target audience) must be backed via alias
+        // closure by an AudienceRecord whose SeparationEvidence was verified above.
+        let alias_backed = self.collect_alias_backed_audiences(index);
+        if index.knows_identifier(target_audience) && !alias_backed.contains(target_audience) {
+            self.reasons
+                .insert(HistoryResolutionReason::AmbiguousAudienceOverlap {
+                    audience_id: target_audience.to_owned(),
+                    detail:
+                        "target audience lacks an alias-backed profile with verified separation"
+                            .to_owned(),
+                });
+        }
         for edge in index.edges() {
+            if !self.charge_work(1) {
+                break;
+            }
+            let (ep_a, ep_b) = edge_endpoints(edge);
+            for ep in [ep_a, ep_b] {
+                if !alias_backed.contains(ep) {
+                    self.reasons
+                        .insert(HistoryResolutionReason::AmbiguousAudienceOverlap {
+                        audience_id: ep.to_owned(),
+                        detail:
+                            "edge endpoint lacks an alias-backed profile with verified separation"
+                                .to_owned(),
+                    });
+                }
+            }
             if let OverlapEdge::Ambiguous {
                 audience_a,
                 audience_b,
@@ -1714,6 +1717,27 @@ impl ResolutionContext {
         }
 
         excluded_disjoint
+    }
+
+    fn collect_alias_backed_audiences(&mut self, index: &OverlapIndex) -> BTreeSet<String> {
+        let mut alias_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut seeds = Vec::with_capacity(index.audiences().len());
+        for rec in index.audiences().values() {
+            seeds.push(rec.audience_id.clone());
+            for alias in &rec.aliases {
+                add_bidirectional(&mut alias_adj, &rec.audience_id, alias);
+            }
+        }
+        for edge in index.edges() {
+            if let OverlapEdge::Alias {
+                from_audience,
+                to_audience,
+            } = edge
+            {
+                add_bidirectional(&mut alias_adj, from_audience, to_audience);
+            }
+        }
+        self.bfs_closure(&alias_adj, seeds)
     }
 
     fn collect_applicable_domains(
@@ -1796,6 +1820,25 @@ impl ResolutionContext {
                             audience_id: exp.audience_id.clone(),
                         });
                 }
+                if let ExposureKind::ExternalImport {
+                    scope: ExternalImportScope::Audiences { audiences },
+                    ..
+                } = &exp.kind
+                {
+                    for aud in audiences {
+                        if !self.charge_work(1) {
+                            break;
+                        }
+                        if !index.knows_identifier(aud) {
+                            self.reasons.insert(
+                                HistoryResolutionReason::UnindexedExposureAudience {
+                                    domain_id: domain_id.clone(),
+                                    audience_id: aud.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
                 if is_exposure_visible(exp, resolved_audiences) {
                     applicable.insert(domain_id.clone());
                 }
@@ -1855,10 +1898,10 @@ impl ResolutionContext {
                 }
             }
 
-            let verification = verify_partition_chain(partition)?;
             if !self.charge_work(u64::try_from(partition.exposures().len()).unwrap_or(u64::MAX)) {
                 break;
             }
+            let verification = verify_partition_chain(partition)?;
             if let Some((expected_sequence, observed_sequence)) = verification.first_gap {
                 self.reasons
                     .insert(HistoryResolutionReason::ExposureSequenceGap {
@@ -1929,8 +1972,12 @@ fn verify_partition_chain(partition: &LedgerPartition) -> Result<ChainVerificati
     let mut digests_by_sequence = BTreeMap::from([(0u64, head_digest.clone())]);
     let mut expected_seq = 1u64;
     let mut first_gap = None;
+    let mut all_domains_match = true;
 
     for exp in &partition.exposures {
+        if exp.domain_id != partition.domain_id {
+            all_domains_match = false;
+        }
         if exp.sequence != expected_seq && first_gap.is_none() {
             first_gap = Some((expected_seq, exp.sequence));
         }
@@ -1948,6 +1995,7 @@ fn verify_partition_chain(partition: &LedgerPartition) -> Result<ChainVerificati
     let head_sequence = partition.exposures.last().map_or(0, |e| e.sequence);
     let contiguous = first_gap.is_none();
     let head_matches_claimed = contiguous
+        && all_domains_match
         && head_sequence == partition.claimed_head_sequence
         && head_digest == partition.claimed_head_digest;
 
@@ -1993,7 +2041,10 @@ fn check_exposure_integrity(
     exp: &PriorExposureRecord,
     reasons: &mut BTreeSet<HistoryResolutionReason>,
 ) {
-    if matches!(exp.witness, WitnessAvailability::Missing { .. }) {
+    let missing_witness = matches!(exp.witness, WitnessAvailability::Missing { .. })
+        || (matches!(exp.kind, ExposureKind::RestrictedAggregate { .. })
+            && matches!(exp.witness, WitnessAvailability::NotRequired));
+    if missing_witness {
         reasons.insert(HistoryResolutionReason::MissingExposureWitness {
             domain_id: domain_id.to_owned(),
             exposure_id: exp.exposure_id.clone(),
@@ -2008,6 +2059,182 @@ fn check_exposure_integrity(
             domain_id: domain_id.to_owned(),
             exposure_id: exp.exposure_id.clone(),
         });
+    }
+}
+
+fn has_unindexed_exposure_audience(index: &OverlapIndex, exp: &PriorExposureRecord) -> bool {
+    if !matches!(exp.kind, ExposureKind::PublicDisclosure)
+        && !index.knows_identifier(&exp.audience_id)
+    {
+        return true;
+    }
+    if let ExposureKind::ExternalImport {
+        scope: ExternalImportScope::Audiences { audiences },
+        ..
+    } = &exp.kind
+    {
+        return audiences.iter().any(|aud| !index.knows_identifier(aud));
+    }
+    false
+}
+
+fn check_index_and_domain_set_freshness(
+    descriptor: &ProtectedSnapshotDescriptor,
+    current_index: &OverlapIndex,
+    current_ledger: &ProtectedHistoryLedger,
+    reasons: &mut BTreeSet<StalenessReason>,
+) {
+    if current_index.generation() != descriptor.overlap_index_generation {
+        reasons.insert(StalenessReason::OverlapIndexGenerationChanged {
+            snapshot_generation: descriptor.overlap_index_generation,
+            current_generation: current_index.generation(),
+        });
+    }
+    if let Some(min_gen) = current_ledger.min_expected_overlap_generation
+        && descriptor.overlap_index_generation < min_gen
+    {
+        reasons.insert(StalenessReason::OverlapIndexGenerationChanged {
+            snapshot_generation: descriptor.overlap_index_generation,
+            current_generation: min_gen,
+        });
+    }
+    if current_index.index_digest() != descriptor.overlap_index_digest {
+        reasons.insert(StalenessReason::OverlapIndexDigestChanged {
+            snapshot_digest: descriptor.overlap_index_digest.clone(),
+            current_digest: current_index.index_digest().to_owned(),
+        });
+    }
+    for pub_dom in current_index.public_domains() {
+        if !descriptor.applicable_domain_heads.contains_key(pub_dom) {
+            reasons.insert(StalenessReason::ApplicableDomainSetChanged {
+                added_domain_id: pub_dom.clone(),
+            });
+        }
+    }
+    let excluded_only_domains = compute_excluded_only_domains(current_index, descriptor);
+    for dom in current_ledger
+        .expected_domains()
+        .iter()
+        .chain(current_ledger.watermarks().keys())
+    {
+        if !descriptor.applicable_domain_heads.contains_key(dom)
+            && !excluded_only_domains.contains(dom)
+        {
+            reasons.insert(StalenessReason::ApplicableDomainSetChanged {
+                added_domain_id: dom.clone(),
+            });
+        }
+    }
+    for (domain_id, partition) in current_ledger.partitions() {
+        if descriptor.applicable_domain_heads.contains_key(domain_id) {
+            continue;
+        }
+        let becomes_applicable = partition.exposures().iter().any(|exp| {
+            is_exposure_visible(exp, &descriptor.resolved_audiences)
+                || has_unindexed_exposure_audience(current_index, exp)
+        });
+        if becomes_applicable {
+            reasons.insert(StalenessReason::ApplicableDomainSetChanged {
+                added_domain_id: domain_id.clone(),
+            });
+        }
+    }
+}
+
+fn check_bound_domain_heads_freshness(
+    descriptor: &ProtectedSnapshotDescriptor,
+    current_ledger: &ProtectedHistoryLedger,
+    reasons: &mut BTreeSet<StalenessReason>,
+) -> Result<(), HistoryError> {
+    for (domain_id, bound) in &descriptor.applicable_domain_heads {
+        let Some(part) = current_ledger.partition(domain_id) else {
+            reasons.insert(StalenessReason::DomainPartitionMissing {
+                domain_id: domain_id.clone(),
+            });
+            continue;
+        };
+        if part.restore_state() != &PartitionRestoreState::Complete {
+            reasons.insert(StalenessReason::DomainPartitionUnhealthy {
+                domain_id: domain_id.clone(),
+            });
+            continue;
+        }
+        let verification = verify_partition_chain(part)?;
+        let watermark_ok = current_ledger.watermarks().get(domain_id).is_none_or(|wm| {
+            verification.head_sequence >= wm.min_expected_sequence
+                && wm.expected_head_digest.as_ref().is_none_or(|expected| {
+                    verification
+                        .digests_by_sequence
+                        .get(&wm.min_expected_sequence)
+                        .map(String::as_str)
+                        == Some(expected.as_str())
+                })
+        });
+        let head_matches = verification.contiguous
+            && verification.head_matches_claimed
+            && verification.head_sequence == bound.head_sequence
+            && verification.head_digest == bound.head_digest
+            && watermark_ok;
+        if !head_matches {
+            reasons.insert(StalenessReason::DomainHeadChanged {
+                domain_id: domain_id.clone(),
+                snapshot_sequence: bound.head_sequence,
+                current_sequence: verification.head_sequence,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn compute_excluded_only_domains(
+    index: &OverlapIndex,
+    descriptor: &ProtectedSnapshotDescriptor,
+) -> BTreeSet<String> {
+    let mut excluded_only = BTreeSet::new();
+    let mut non_excluded = BTreeSet::new();
+    for rec in index.audiences().values() {
+        let is_excluded = descriptor
+            .excluded_disjoint_audiences
+            .contains(&rec.audience_id);
+        for dom in &rec.composition_domains {
+            if index.public_domains().contains(dom)
+                || descriptor.applicable_domain_heads.contains_key(dom)
+            {
+                continue;
+            }
+            if is_excluded {
+                excluded_only.insert(dom.clone());
+            } else {
+                non_excluded.insert(dom.clone());
+            }
+        }
+    }
+    for dom in &non_excluded {
+        excluded_only.remove(dom);
+    }
+    excluded_only
+}
+
+fn edge_endpoints(edge: &OverlapEdge) -> (&str, &str) {
+    match edge {
+        OverlapEdge::Alias {
+            from_audience,
+            to_audience,
+        }
+        | OverlapEdge::Forwarding {
+            from_audience,
+            to_audience,
+        } => (from_audience.as_str(), to_audience.as_str()),
+        OverlapEdge::Collusion {
+            audience_a,
+            audience_b,
+            ..
+        }
+        | OverlapEdge::Ambiguous {
+            audience_a,
+            audience_b,
+            ..
+        } => (audience_a.as_str(), audience_b.as_str()),
     }
 }
 
@@ -2027,15 +2254,20 @@ fn is_exposure_visible(exp: &PriorExposureRecord, resolved_audiences: &BTreeSet<
     }
 }
 
-fn build_observation_graph(index: &OverlapIndex) -> BTreeMap<String, BTreeSet<String>> {
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+struct OverlapGraphs {
+    forward_adj: BTreeMap<String, BTreeSet<String>>,
+    backward_adj: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn build_overlap_graphs(index: &OverlapIndex) -> OverlapGraphs {
+    let mut symmetric: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut by_collusion_group: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut by_private_domain: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
     for rec in index.audiences().values() {
-        adj.entry(rec.audience_id.clone()).or_default();
+        symmetric.entry(rec.audience_id.clone()).or_default();
         for alias in &rec.aliases {
-            add_bidirectional(&mut adj, &rec.audience_id, alias);
+            add_bidirectional(&mut symmetric, &rec.audience_id, alias);
         }
         for group in &rec.collusion_groups {
             by_collusion_group
@@ -2053,26 +2285,41 @@ fn build_observation_graph(index: &OverlapIndex) -> BTreeMap<String, BTreeSet<St
         }
     }
 
-    connect_cliques(&mut adj, by_collusion_group.values());
-    connect_cliques(&mut adj, by_private_domain.values());
+    connect_cliques(&mut symmetric, by_collusion_group.values());
+    connect_cliques(&mut symmetric, by_private_domain.values());
+
+    let mut forward_adj = symmetric.clone();
+    let mut backward_adj = symmetric;
 
     for edge in index.edges() {
         match edge {
             OverlapEdge::Alias {
                 from_audience,
                 to_audience,
-            } => add_bidirectional(&mut adj, from_audience, to_audience),
+            } => {
+                add_bidirectional(&mut forward_adj, from_audience, to_audience);
+                add_bidirectional(&mut backward_adj, from_audience, to_audience);
+            }
             OverlapEdge::Collusion {
                 audience_a,
                 audience_b,
                 ..
-            } => add_bidirectional(&mut adj, audience_a, audience_b),
+            } => {
+                add_bidirectional(&mut forward_adj, audience_a, audience_b);
+                add_bidirectional(&mut backward_adj, audience_a, audience_b);
+            }
             OverlapEdge::Forwarding {
                 from_audience,
                 to_audience,
             } => {
-                // `to_audience` observes releases originally delivered to `from_audience`.
-                adj.entry(to_audience.clone())
+                // Phase 1 follows forwarding forward (`from -> to`) to find downstream recipients;
+                // Phase 2 follows forwarding backward (`to -> from`) to collect upstream history.
+                forward_adj
+                    .entry(from_audience.clone())
+                    .or_default()
+                    .insert(to_audience.clone());
+                backward_adj
+                    .entry(to_audience.clone())
                     .or_default()
                     .insert(from_audience.clone());
             }
@@ -2080,7 +2327,10 @@ fn build_observation_graph(index: &OverlapIndex) -> BTreeMap<String, BTreeSet<St
         }
     }
 
-    adj
+    OverlapGraphs {
+        forward_adj,
+        backward_adj,
+    }
 }
 
 fn connect_cliques<'a>(
