@@ -282,6 +282,9 @@ pub struct TwoSidedFootprintFacts {
     pub left_history_verified: bool,
     /// Whether complete Bronze `ResolutionHistory` was verified on the right side.
     pub right_history_verified: bool,
+    /// Whether the independently replayed active output digests of both sides are equal.
+    #[serde(default)]
+    pub observed_values_equal: bool,
     /// Ordered Silver grain fields bound by the two-sided footprint.
     pub grain_fields: Vec<String>,
     /// Explanation version bound by admission (`ken.explain-delta/v1`).
@@ -744,15 +747,22 @@ pub(crate) fn validate_policy_mapping_structure(
     Ok(())
 }
 
-/// Redacts refusal diagnostic details when `disclosure_policy == RedactedGeneric`.
-pub(crate) fn redact_refusals_for_policy(
+/// Redacts diagnostic details across comparison facts when `disclosure_policy == RedactedGeneric`.
+pub(crate) fn redact_facts_for_policy(
     disclosure_policy: DiagnosticDisclosurePolicy,
-    refusals: &mut [ComparisonRefusal],
+    facts: &mut ComparisonFacts,
 ) {
-    if disclosure_policy == DiagnosticDisclosurePolicy::RedactedGeneric {
-        for r in refusals {
-            REDACTED_FAILURE_DETAIL.clone_into(&mut r.detail);
-        }
+    if disclosure_policy != DiagnosticDisclosurePolicy::RedactedGeneric {
+        return;
+    }
+    for r in &mut facts.refusals {
+        REDACTED_FAILURE_DETAIL.clone_into(&mut r.detail);
+    }
+    if let Some(delta) = facts.same_policy_delta.as_mut()
+        && let ComparisonMeasureDelta::UnsupportedDecomposition { reason, .. } =
+            &mut delta.measure_delta
+    {
+        REDACTED_FAILURE_DETAIL.clone_into(reason);
     }
 }
 
@@ -796,7 +806,7 @@ pub fn compare_dropped_carriers(
         policy,
         options.policy_mapping.as_ref(),
     );
-    redact_refusals_for_policy(policy.disclosure_policy, &mut facts.refusals);
+    redact_facts_for_policy(policy.disclosure_policy, &mut facts);
 
     Ok(ComparisonReport {
         version: COMPARISON_REPORT_VERSION.to_owned(),

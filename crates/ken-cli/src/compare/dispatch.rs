@@ -12,7 +12,7 @@ use ken_compiler::operations::{
     OperationAdmissionOutcome, OperationAdmissionToken, SubjectEvidenceInput,
 };
 use ken_compiler::trust::trust_snapshot_digest_hex;
-use ken_compiler::{AggregateOp, Expr, QueryNode};
+use ken_compiler::{AggregateOp, DiagnosticDisclosurePolicy, Expr, QueryNode};
 use ken_delta::{
     AdditiveDeltaReport, CODE_DECOMPOSITION_UNSUPPORTED, ContributionKind, ContributionReason,
     CrossPolicyOptions, DeltaCoverageRequest, EXPLAIN_DELTA_VERSION, OrderStatKind, TransitionKind,
@@ -34,7 +34,6 @@ use crate::compare::{
     CrossPolicyTransitionView, PolicyComparisonMapping, SamePolicyDeltaView,
     TwoSidedFootprintFacts,
 };
-use crate::verify::RecipientVerifyPolicy;
 use crate::verify::evaluator::{
     authorized_inventory_records, build_checked_authorization, build_local_reconstructed_coverage,
     build_offline_verifier, field_types_from_catalog,
@@ -42,6 +41,7 @@ use crate::verify::evaluator::{
 use crate::verify::predicate::{
     eval_silver_predicates, extract_silver_where_predicates, validate_and_check_silver_predicates,
 };
+use crate::verify::{REDACTED_FAILURE_DETAIL, RecipientVerifyPolicy};
 
 /// Orchestrates side-status checks, contract/policy compatibility, complete history
 /// checks, fresh two-sided footprint derivation, and `ken-delta` dispatch.
@@ -193,8 +193,9 @@ pub(crate) fn run_comparison_dispatch(
         };
     }
 
-    let token = match admit_two_sided_delta(lv, rv, &grain_fields, policy) {
-        Ok(tok) => tok,
+    let (token, observed_values_equal) = match admit_two_sided_delta(lv, rv, &grain_fields, policy)
+    {
+        Ok(pair) => pair,
         Err((status, refusal)) => {
             return ComparisonFacts {
                 comparison_status: status,
@@ -227,6 +228,7 @@ pub(crate) fn run_comparison_dispatch(
         right_decision_digest,
         left_history_verified: lv.has_verified_resolution_history,
         right_history_verified: rv.has_verified_resolution_history,
+        observed_values_equal,
         grain_fields: grain_fields.clone(),
         explanation_version: EXPLAIN_DELTA_VERSION.to_owned(),
     };
@@ -289,7 +291,7 @@ fn admit_two_sided_delta(
     right: &VerifiedSideState,
     grain_fields: &[String],
     policy: &RecipientVerifyPolicy,
-) -> Result<OperationAdmissionToken, (ComparisonStatus, ComparisonRefusal)> {
+) -> Result<(OperationAdmissionToken, bool), (ComparisonStatus, ComparisonRefusal)> {
     let current_trust_digest =
         trust_snapshot_digest_hex(&policy.current_trust_snapshot).map_err(|e| {
             (
@@ -376,7 +378,7 @@ fn admit_two_sided_delta(
         ),
     };
 
-    let values_equal = left.baseline_receipt.result_digest == right.baseline_receipt.result_digest;
+    let values_equal = left.active_result_digest == right.active_result_digest;
 
     let req = DeltaCoverageRequest {
         ir: &left.inputs.ir,
@@ -410,7 +412,7 @@ fn admit_two_sided_delta(
     };
 
     match admit_explain_delta(&req, &verifier) {
-        OperationAdmissionOutcome::Admitted(tok) => Ok(*tok),
+        OperationAdmissionOutcome::Admitted(tok) => Ok((*tok, values_equal)),
         OperationAdmissionOutcome::RequiresEvidence {
             reason,
             disclosure_policy,
@@ -501,8 +503,13 @@ fn dispatch_same_policy_delta(
         })
         .collect();
 
-    let measure_delta =
+    let mut measure_delta =
         compute_measure_delta(left, right, &grain_refs, &grain_evidence_map, policy);
+    if policy.disclosure_policy == DiagnosticDisclosurePolicy::RedactedGeneric
+        && let ComparisonMeasureDelta::UnsupportedDecomposition { reason, .. } = &mut measure_delta
+    {
+        REDACTED_FAILURE_DETAIL.clone_into(reason);
+    }
 
     let is_unsupported = matches!(
         measure_delta,
@@ -600,6 +607,7 @@ fn compute_measure_delta(
     };
 
     let limit_opt = extract_top_limit(&left.inputs.ir.root);
+    let has_any_limit = tree_contains_any_limit(&left.inputs.ir.root);
     let group_opt = find_group_node(&left.inputs.ir.root);
     let mut tracker = ExactTracker::new(policy.exact_budget);
 
@@ -723,6 +731,20 @@ fn compute_measure_delta(
                     }
                 }
                 AggregateOp::Count => {
+                    if measure.expr.is_some() {
+                        return ComparisonMeasureDelta::UnsupportedDecomposition {
+                            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                            measure: measure.alias.clone(),
+                            reason: "additive COUNT reconciliation only supports COUNT(*) without a field expression".to_owned(),
+                        };
+                    }
+                    if has_any_limit {
+                        return ComparisonMeasureDelta::UnsupportedDecomposition {
+                            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                            measure: measure.alias.clone(),
+                            reason: "additive COUNT reconciliation does not support LIMIT rank boundaries".to_owned(),
+                        };
+                    }
                     let Some(group_field) = single_group_field else {
                         return ComparisonMeasureDelta::UnsupportedDecomposition {
                             code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
@@ -758,6 +780,15 @@ fn compute_measure_delta(
                     }
                 }
                 AggregateOp::Avg => {
+                    if !keys.is_empty() || has_any_limit {
+                        return ComparisonMeasureDelta::UnsupportedDecomposition {
+                            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                            measure: measure.alias.clone(),
+                            reason:
+                                "AVG explanation is only supported for ungrouped, unlimited queries"
+                                    .to_owned(),
+                        };
+                    }
                     let Some(Expr::Field {
                         field_id: measure_field,
                         ..
@@ -798,6 +829,13 @@ fn compute_measure_delta(
                     }
                 }
                 AggregateOp::Min | AggregateOp::Max | AggregateOp::Median => {
+                    if !keys.is_empty() || has_any_limit {
+                        return ComparisonMeasureDelta::UnsupportedDecomposition {
+                            code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                            measure: measure.alias.clone(),
+                            reason: "order-stat explanation is only supported for ungrouped, unlimited queries".to_owned(),
+                        };
+                    }
                     let (kind, stat_label) = match measure.op {
                         AggregateOp::Min => (OrderStatKind::Min, "min"),
                         AggregateOp::Max => (OrderStatKind::Max, "max"),
@@ -1076,6 +1114,17 @@ fn extract_top_limit(node: &QueryNode) -> Option<usize> {
         | QueryNode::Sort { input, .. }
         | QueryNode::Filter { input, .. } => extract_top_limit(input),
         QueryNode::Scan { .. } | QueryNode::Group { .. } => None,
+    }
+}
+
+fn tree_contains_any_limit(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Limit { .. } => true,
+        QueryNode::Project { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Filter { input, .. }
+        | QueryNode::Group { input, .. } => tree_contains_any_limit(input),
+        QueryNode::Scan { .. } => false,
     }
 }
 
