@@ -293,6 +293,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "ken-wasm"
+version = "0.1.0"
+dependencies = [
+ "ken-bundle",
+ "ken-canon",
+ "ken-compiler",
+ "ken-delta",
+ "ken-exec",
+ "ken-history",
+ "ken-numeric",
+ "ken-wasm-core",
+ "parley-vous-core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "ken-wasm-core"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ken-bundle",
+ "ken-canon",
+ "ken-catalog",
+ "ken-compiler",
+ "ken-delta",
+ "ken-exec",
+ "ken-history",
+ "ken-numeric",
+ "parley-vous-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "ken-workbench"
 version = "0.1.0"
 dependencies = [
