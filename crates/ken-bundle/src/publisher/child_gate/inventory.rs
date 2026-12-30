@@ -1,12 +1,15 @@
 //! Child carrier inventory, parent-link policy enforcement, and detached
 //! `ken.release-decision/v1` exact-byte binding verification (`RFC 13` §4–§5, `PR07`, `T14`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ken_canon::{CanonError, domain_digest_hex};
+use ken_canon::{CanonError, decode_strict_json, domain_digest_hex};
+use ken_catalog::CheckedCatalogPair;
+use ken_compiler::{QueryIr, QueryNode, query_ir_digest_hex, validate_ir};
 use ken_delta::{compute_branch_receipt_digest_hex, decode_branch_receipt_json};
+use ken_exec::DerivationReceipt;
 use ken_history::{compute_assertion_overlay_digest, parse_assertion_overlay_json};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 use crate::child::{ChildDependencyDisposition, ChildReleaseStatus, StagedChildInvestigation};
@@ -15,9 +18,14 @@ use crate::v2::{
     sha256_hex,
 };
 
-use super::super::authority::ReleaseVerdict;
+use super::super::authority::{ReleaseAuthRequest, ReleaseVerdict};
+use super::super::classifier::{CandidateQuerySpec, SurfaceAttachment};
 use super::super::decision::ReleaseDecision;
-use super::super::staging::{RendererApproval, StagedCarrierKind, StagedPublicationCandidate};
+use super::super::inventory::{SourceFieldRef, SurfaceKind};
+use super::super::policy::ReleasePolicy;
+use super::super::staging::{
+    RendererApproval, StagedCarrierKind, StagedPublicationCandidate, StagingLimits,
+};
 
 /// Positive allowlist of [`BundleRoleV2`] permitted for a full offline-replayable `T11`
 /// child investigation (`PR07`, `T14`).
@@ -753,4 +761,1313 @@ fn compute_child_inventory_digest(
         "wasmBuildSha256": shell.wasm_build_sha256,
     });
     Ok(domain_digest_hex(CHILD_CARRIER_INVENTORY_DOMAIN, &payload)?)
+}
+
+/// Allowed wrapper metadata keys on structured JSON input documents carrying a `"rows"` array.
+const KNOWN_INPUT_WRAPPER_KEYS: [&str; 9] = [
+    "relation",
+    "table",
+    "cutDigest",
+    "cut_digest",
+    "schemaDigest",
+    "schema_digest",
+    "version",
+    "rowCount",
+    "row_count",
+];
+
+/// Allowed wrapper metadata keys on `ExpectedResult` JSON documents carrying a `"rows"` array.
+const KNOWN_RESULT_WRAPPER_KEYS: [&str; 9] = [
+    "version",
+    "resultDigest",
+    "result_digest",
+    "rowCount",
+    "row_count",
+    "rows",
+    "relation",
+    "table",
+    "columns",
+];
+
+/// Allowed top-level keys on `ExpectedLineage` JSON documents.
+const KNOWN_LINEAGE_TOP_KEYS: [&str; 4] = ["version", "rowCount", "rows", "refs"];
+
+/// Allowed per-row keys on `ExpectedLineage` row objects.
+const KNOWN_LINEAGE_ROW_KEYS: [&str; 3] = ["ordinal", "evidenceRefs", "refs"];
+
+/// Allowed wrapper metadata keys on `ExpectedExplanation` JSON documents carrying a `"rows"` array.
+const KNOWN_EXPLANATION_WRAPPER_KEYS: [&str; 5] =
+    ["version", "rows", "relation", "table", "rowCount"];
+
+/// Derives disclosure-augmented [`CandidateQuerySpec`]s covering every inherited evidence,
+/// input, overlay, receipt, embedded query, and parent-baseline auxiliary surface carried by
+/// a replayable child investigation (`RFC 13` §5, `PR07`, `T14`).
+///
+/// Fails closed if any inherited surface is external/unreadable, exceeds configured entry
+/// limits, fails strict JSON/JSONL parsing, references an unknown or out-of-scope relation,
+/// or contains unrecognized/unclassifiable fields.
+pub(crate) fn augment_replayable_child_candidate_queries(
+    staged_child: &StagedChildInvestigation,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_queries: &[CandidateQuerySpec],
+    staging_limits: &StagingLimits,
+) -> Result<Vec<CandidateQuerySpec>, String> {
+    verify_child_staging_status(staged_child).map_err(|err| err.to_string())?;
+    let bundle = staged_child.bundle();
+    if bundle.manifest.kind != BundleKindV2::Branch || bundle.manifest.parent.is_none() {
+        return Err(
+            "replayable child carrier must be a Branch bundle with a parent reference".to_owned(),
+        );
+    }
+
+    let mut steps_remaining = policy
+        .analysis_limits()
+        .max_work_steps
+        .min(staging_limits.max_work_steps)
+        .max(1);
+
+    let mut candidate_relations = BTreeSet::new();
+    let mut query_scanned_relations = BTreeSet::new();
+    let mut existing_query_digests = BTreeSet::new();
+    for spec in candidate_queries {
+        collect_query_scan_relations(&spec.query.root, &mut query_scanned_relations);
+        let digest = query_ir_digest_hex(&spec.query)
+            .map_err(|err| format!("failed hashing candidate query IR: {err}"))?;
+        existing_query_digests.insert(digest);
+    }
+    candidate_relations.extend(query_scanned_relations.iter().cloned());
+
+    let mut extra_queries: Vec<QueryIr> = Vec::new();
+    inspect_embedded_child_query(
+        bundle,
+        catalog_pair,
+        staging_limits,
+        &mut existing_query_digests,
+        &mut query_scanned_relations,
+        &mut candidate_relations,
+        &mut extra_queries,
+    )?;
+    inspect_embedded_child_overlay_and_receipts(
+        bundle,
+        catalog_pair,
+        policy,
+        staging_limits,
+        &mut candidate_relations,
+    )?;
+    let parent_roles_by_digest = extract_parent_manifest_role_index(bundle, staging_limits)?;
+
+    let mut derived_field_sets: Vec<(String, BTreeSet<SourceFieldRef>)> = Vec::new();
+    for entry in &bundle.manifest.entries {
+        consume_budget_step(&mut steps_remaining, &entry.path)?;
+        let Some(EntryResolutionV2::Embedded { bytes, .. }) = bundle.resolve_path(&entry.path)
+        else {
+            return Err(format!(
+                "inherited child entry {:?} ({:?}) is not embedded and cannot be classified",
+                entry.path, entry.role
+            ));
+        };
+        if bytes.len() > staging_limits.bundle.max_entry_bytes {
+            return Err(format!(
+                "inherited child entry {:?} exceeds max_entry_bytes ({} > {})",
+                entry.path,
+                bytes.len(),
+                staging_limits.bundle.max_entry_bytes
+            ));
+        }
+
+        inspect_child_entry_for_inherited_fields(
+            entry,
+            bytes,
+            catalog_pair,
+            policy,
+            auth_request,
+            &candidate_relations,
+            &query_scanned_relations,
+            &parent_roles_by_digest,
+            &mut existing_query_digests,
+            &mut extra_queries,
+            &mut derived_field_sets,
+            &mut steps_remaining,
+        )?;
+    }
+
+    let mut effective_queries = candidate_queries.to_vec();
+    attach_inherited_surfaces(&mut effective_queries, derived_field_sets);
+    append_extra_embedded_queries(&mut effective_queries, extra_queries);
+    Ok(effective_queries)
+}
+
+fn inspect_embedded_child_query(
+    bundle: &crate::v2::PortableBundleV2,
+    catalog_pair: &CheckedCatalogPair,
+    staging_limits: &StagingLimits,
+    existing_query_digests: &mut BTreeSet<String>,
+    query_scanned_relations: &mut BTreeSet<String>,
+    candidate_relations: &mut BTreeSet<String>,
+    extra_queries: &mut Vec<QueryIr>,
+) -> Result<(), String> {
+    let Some(EntryResolutionV2::Embedded { entry, bytes }) =
+        bundle.resolve_singleton_role(BundleRoleV2::Query)
+    else {
+        return Err("replayable child lacks embedded query entry".to_owned());
+    };
+    if bytes.len() > staging_limits.bundle.max_entry_bytes {
+        return Err(format!(
+            "embedded child query {:?} exceeds max_entry_bytes",
+            entry.path
+        ));
+    }
+    parse_and_register_embedded_query(
+        &entry.path,
+        bytes,
+        catalog_pair,
+        existing_query_digests,
+        query_scanned_relations,
+        candidate_relations,
+        extra_queries,
+    )
+}
+
+fn parse_and_register_embedded_query(
+    path: &str,
+    bytes: &[u8],
+    catalog_pair: &CheckedCatalogPair,
+    existing_query_digests: &mut BTreeSet<String>,
+    query_scanned_relations: &mut BTreeSet<String>,
+    candidate_relations: &mut BTreeSet<String>,
+    extra_queries: &mut Vec<QueryIr>,
+) -> Result<(), String> {
+    let val = decode_strict_json(bytes)
+        .map_err(|err| format!("embedded query {path:?} failed strict JSON decoding: {err}"))?;
+    let query: QueryIr = serde_json::from_value(val)
+        .map_err(|err| format!("embedded query {path:?} is not a valid QueryIr: {err}"))?;
+    validate_ir(&query)
+        .map_err(|err| format!("embedded query {path:?} failed QueryIr validation: {err}"))?;
+
+    let mut rels = BTreeSet::new();
+    collect_query_scan_relations(&query.root, &mut rels);
+    for rel in &rels {
+        if catalog_pair.relation_evidence(rel).is_none() {
+            return Err(format!(
+                "embedded query {path:?} references unknown catalog relation {rel:?}"
+            ));
+        }
+    }
+    query_scanned_relations.extend(rels.iter().cloned());
+    candidate_relations.extend(rels);
+
+    let digest = query_ir_digest_hex(&query)
+        .map_err(|err| format!("failed hashing embedded query {path:?}: {err}"))?;
+    if existing_query_digests.insert(digest) {
+        extra_queries.push(query);
+    }
+    Ok(())
+}
+
+fn inspect_embedded_child_overlay_and_receipts(
+    bundle: &crate::v2::PortableBundleV2,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    staging_limits: &StagingLimits,
+    candidate_relations: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(EntryResolutionV2::Embedded { entry, bytes }) =
+        bundle.resolve_singleton_role(BundleRoleV2::AssertionOverlay)
+    else {
+        return Err("replayable child lacks embedded assertionOverlay".to_owned());
+    };
+    if bytes.len() > staging_limits.bundle.max_entry_bytes {
+        return Err(format!(
+            "embedded assertionOverlay {:?} exceeds max_entry_bytes",
+            entry.path
+        ));
+    }
+    let overlay_str = std::str::from_utf8(bytes)
+        .map_err(|_| "embedded assertionOverlay is not valid UTF-8".to_owned())?;
+    let overlay = parse_assertion_overlay_json(overlay_str)
+        .map_err(|err| format!("invalid embedded assertionOverlay: {err}"))?;
+    let overlay_rel = &overlay.binding().relation;
+    if catalog_pair.relation_evidence(overlay_rel).is_none() {
+        return Err(format!(
+            "embedded assertionOverlay references unknown catalog relation {overlay_rel:?}"
+        ));
+    }
+    if !policy.spec().permitted_cut_scopes.contains(overlay_rel) {
+        return Err(format!(
+            "embedded assertionOverlay relation {overlay_rel:?} is not permitted by release policy"
+        ));
+    }
+    candidate_relations.insert(overlay_rel.clone());
+
+    let Some(EntryResolutionV2::Embedded {
+        entry: br_entry,
+        bytes: br_bytes,
+    }) = bundle.resolve_singleton_role(BundleRoleV2::BaselineReceipt)
+    else {
+        return Err("replayable child lacks embedded baselineReceipt".to_owned());
+    };
+    if br_bytes.len() > staging_limits.bundle.max_entry_bytes {
+        return Err(format!(
+            "embedded baselineReceipt {:?} exceeds max_entry_bytes",
+            br_entry.path
+        ));
+    }
+    let br_val = decode_strict_json(br_bytes)
+        .map_err(|err| format!("embedded baselineReceipt failed strict JSON decoding: {err}"))?;
+    let baseline_receipt: DerivationReceipt = serde_json::from_value(br_val)
+        .map_err(|err| format!("invalid embedded baselineReceipt: {err}"))?;
+    for scope in &baseline_receipt.authorized_scope {
+        if catalog_pair.relation_evidence(scope).is_none() {
+            return Err(format!(
+                "embedded baselineReceipt references unknown catalog scope {scope:?}"
+            ));
+        }
+        if !policy.spec().permitted_cut_scopes.contains(scope) {
+            return Err(format!(
+                "embedded baselineReceipt scope {scope:?} is not permitted by release policy"
+            ));
+        }
+        candidate_relations.insert(scope.clone());
+    }
+
+    let Some(EntryResolutionV2::Embedded {
+        bytes: rcpt_bytes, ..
+    }) = bundle.resolve_singleton_role(BundleRoleV2::BranchReceipt)
+    else {
+        return Err("replayable child lacks embedded branchReceipt".to_owned());
+    };
+    let branch_receipt = decode_branch_receipt_json(rcpt_bytes)
+        .map_err(|err| format!("invalid embedded branchReceipt: {err}"))?;
+    if !branch_receipt.is_counterfactual {
+        return Err("embedded branchReceipt must declare isCounterfactual = true".to_owned());
+    }
+    Ok(())
+}
+
+fn extract_parent_manifest_role_index(
+    bundle: &crate::v2::PortableBundleV2,
+    staging_limits: &StagingLimits,
+) -> Result<BTreeMap<(String, u64), Vec<BundleRoleV2>>, String> {
+    let mut index: BTreeMap<(String, u64), Vec<BundleRoleV2>> = BTreeMap::new();
+    let Some(res) = bundle.resolve_singleton_role(BundleRoleV2::ParentManifest) else {
+        return Ok(index);
+    };
+    let EntryResolutionV2::Embedded { bytes, .. } = res else {
+        return Err("embedded parentManifest is external and cannot be verified".to_owned());
+    };
+    let parent_manifest = parse_manifest_v2_bytes(bytes, staging_limits.bundle)
+        .map_err(|err| format!("embedded parentManifest failed parsing: {err}"))?;
+    if parent_manifest.kind != BundleKindV2::Baseline || parent_manifest.parent.is_some() {
+        return Err("embedded parentManifest is not an observed Baseline parent".to_owned());
+    }
+    for entry in &parent_manifest.entries {
+        if entry.role.is_required_for_parent_replay() {
+            index
+                .entry((entry.sha256.clone(), entry.size_bytes))
+                .or_default()
+                .push(entry.role);
+        }
+    }
+    Ok(index)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches every child bundle entry role into fail-closed inherited field extraction"
+)]
+fn inspect_child_entry_for_inherited_fields(
+    entry: &crate::v2::BundleEntryV2,
+    bytes: &[u8],
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    parent_roles_by_digest: &BTreeMap<(String, u64), Vec<BundleRoleV2>>,
+    existing_query_digests: &mut BTreeSet<String>,
+    extra_queries: &mut Vec<QueryIr>,
+    derived_field_sets: &mut Vec<(String, BTreeSet<SourceFieldRef>)>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    match entry.role {
+        BundleRoleV2::PinnedInput | BundleRoleV2::BaselineInput => {
+            let fields = extract_input_entry_fields(
+                &entry.path,
+                bytes,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                steps_remaining,
+            )?;
+            if !fields.is_empty() {
+                derived_field_sets.push((entry.path.clone(), fields));
+            }
+        }
+        BundleRoleV2::ExpectedResult => {
+            let fields = extract_result_entry_fields(
+                &entry.path,
+                bytes,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                steps_remaining,
+            )?;
+            if !fields.is_empty() {
+                derived_field_sets.push((entry.path.clone(), fields));
+            }
+        }
+        BundleRoleV2::ExpectedLineage => {
+            validate_lineage_entry(&entry.path, bytes, steps_remaining)?;
+        }
+        BundleRoleV2::ExpectedExplanation => {
+            let fields = extract_explanation_entry_fields(
+                &entry.path,
+                bytes,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                steps_remaining,
+            )?;
+            if !fields.is_empty() {
+                derived_field_sets.push((entry.path.clone(), fields));
+            }
+        }
+        BundleRoleV2::Auxiliary => {
+            let key = (entry.sha256.clone(), entry.size_bytes);
+            let Some(parent_roles) = parent_roles_by_digest.get(&key) else {
+                return Err(format!(
+                    "auxiliary entry {:?} is not a required semantic entry of parentManifest",
+                    entry.path
+                ));
+            };
+            let mut local_scanned = query_scanned_relations.clone();
+            let mut local_candidates = candidate_relations.clone();
+            for parent_role in parent_roles {
+                inspect_auxiliary_by_parent_role(
+                    &entry.path,
+                    *parent_role,
+                    bytes,
+                    catalog_pair,
+                    policy,
+                    auth_request,
+                    &mut local_candidates,
+                    &mut local_scanned,
+                    existing_query_digests,
+                    extra_queries,
+                    derived_field_sets,
+                    steps_remaining,
+                )?;
+            }
+        }
+        BundleRoleV2::Query
+        | BundleRoleV2::AssertionOverlay
+        | BundleRoleV2::BaselineReceipt
+        | BundleRoleV2::BranchReceipt
+        | BundleRoleV2::ParentManifest => {}
+        BundleRoleV2::BaseCatalog
+        | BundleRoleV2::EvidenceCatalog
+        | BundleRoleV2::NumericProfile
+        | BundleRoleV2::ExecutionProfile
+        | BundleRoleV2::ResolutionProfile
+        | BundleRoleV2::CoverageManifest
+        | BundleRoleV2::CoverageDecision
+        | BundleRoleV2::TrustSnapshot => {
+            validate_json_object_entry(&entry.path, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "classifies parent-baseline auxiliary blob according to its verified parent role"
+)]
+fn inspect_auxiliary_by_parent_role(
+    path: &str,
+    parent_role: BundleRoleV2,
+    bytes: &[u8],
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &mut BTreeSet<String>,
+    query_scanned_relations: &mut BTreeSet<String>,
+    existing_query_digests: &mut BTreeSet<String>,
+    extra_queries: &mut Vec<QueryIr>,
+    derived_field_sets: &mut Vec<(String, BTreeSet<SourceFieldRef>)>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    match parent_role {
+        BundleRoleV2::PinnedInput | BundleRoleV2::BaselineInput => {
+            let fields = extract_input_entry_fields(
+                path,
+                bytes,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                steps_remaining,
+            )?;
+            if !fields.is_empty() {
+                derived_field_sets.push((path.to_owned(), fields));
+            }
+        }
+        BundleRoleV2::ExpectedResult => {
+            let fields = extract_result_entry_fields(
+                path,
+                bytes,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                steps_remaining,
+            )?;
+            if !fields.is_empty() {
+                derived_field_sets.push((path.to_owned(), fields));
+            }
+        }
+        BundleRoleV2::ExpectedLineage => {
+            validate_lineage_entry(path, bytes, steps_remaining)?;
+        }
+        BundleRoleV2::ExpectedExplanation => {
+            let fields = extract_explanation_entry_fields(
+                path,
+                bytes,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                steps_remaining,
+            )?;
+            if !fields.is_empty() {
+                derived_field_sets.push((path.to_owned(), fields));
+            }
+        }
+        BundleRoleV2::Query => {
+            parse_and_register_embedded_query(
+                path,
+                bytes,
+                catalog_pair,
+                existing_query_digests,
+                query_scanned_relations,
+                candidate_relations,
+                extra_queries,
+            )?;
+        }
+        BundleRoleV2::BaseCatalog
+        | BundleRoleV2::EvidenceCatalog
+        | BundleRoleV2::NumericProfile
+        | BundleRoleV2::ExecutionProfile
+        | BundleRoleV2::ResolutionProfile
+        | BundleRoleV2::CoverageManifest
+        | BundleRoleV2::CoverageDecision
+        | BundleRoleV2::TrustSnapshot => {
+            validate_json_object_entry(path, bytes)?;
+        }
+        other => {
+            return Err(format!(
+                "auxiliary entry {path:?} maps to unexpected parent role {other:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parses strict JSON/JSONL inherited input rows and resolves every field against catalog"
+)]
+fn extract_input_entry_fields(
+    path: &str,
+    bytes: &[u8],
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    steps_remaining: &mut u64,
+) -> Result<BTreeSet<SourceFieldRef>, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| format!("inherited input {path:?} is not valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("inherited input {path:?} is empty"));
+    }
+
+    let mut out = BTreeSet::new();
+    if let Ok(val) = decode_strict_json(trimmed.as_bytes()) {
+        extract_fields_from_input_json_value(
+            path,
+            &val,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            &mut out,
+            steps_remaining,
+        )?;
+        return Ok(out);
+    }
+
+    let mut line_count = 0usize;
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        line_count = line_count.saturating_add(1);
+        consume_budget_step(steps_remaining, path)?;
+        let val = decode_strict_json(line.as_bytes()).map_err(|err| {
+            format!("inherited input {path:?} line {line_count} failed strict JSON decoding: {err}")
+        })?;
+        let Some(obj) = val.as_object() else {
+            return Err(format!(
+                "inherited input {path:?} line {line_count} must be a JSON object"
+            ));
+        };
+        extract_fields_from_row_object(
+            path,
+            obj,
+            None,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            &mut out,
+            steps_remaining,
+        )?;
+    }
+    if line_count == 0 {
+        return Err(format!(
+            "inherited input {path:?} contained zero parseable JSON records"
+        ));
+    }
+    Ok(out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles JSON object/array/relation-map inherited input formats"
+)]
+fn extract_fields_from_input_json_value(
+    path: &str,
+    val: &Value,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    out: &mut BTreeSet<SourceFieldRef>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    match val {
+        Value::Array(items) => extract_fields_from_row_array(
+            path,
+            items,
+            None,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            out,
+            steps_remaining,
+        ),
+        Value::Object(map) => extract_fields_from_input_object(
+            path,
+            map,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            out,
+            steps_remaining,
+        ),
+        _ => Err(format!(
+            "inherited input {path:?} must be a JSON object, JSON array of objects, or JSONL records"
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches wrapped rows, relation-keyed maps, and single-row JSON input objects"
+)]
+fn extract_fields_from_input_object(
+    path: &str,
+    map: &Map<String, Value>,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    out: &mut BTreeSet<SourceFieldRef>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    if let Some(Value::Array(rows)) = map.get("rows")
+        && map
+            .keys()
+            .all(|k| k == "rows" || KNOWN_INPUT_WRAPPER_KEYS.contains(&k.as_str()))
+    {
+        for (k, v) in map {
+            if k != "rows" && value_contains_nested_object(v) {
+                return Err(format!(
+                    "inherited input {path:?} wrapper key {k:?} must not contain nested objects"
+                ));
+            }
+        }
+        let rel_hint = extract_optional_relation_hint(path, map, catalog_pair)?;
+        return extract_fields_from_row_array(
+            path,
+            rows,
+            rel_hint,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            out,
+            steps_remaining,
+        );
+    }
+
+    if !map.is_empty()
+        && map
+            .iter()
+            .all(|(k, v)| catalog_pair.relation_evidence(k).is_some() && v.is_array())
+    {
+        for (rel_name, v) in map {
+            if let Some(rows) = v.as_array() {
+                extract_fields_from_row_array(
+                    path,
+                    rows,
+                    Some(rel_name.as_str()),
+                    catalog_pair,
+                    policy,
+                    auth_request,
+                    candidate_relations,
+                    query_scanned_relations,
+                    out,
+                    steps_remaining,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    extract_fields_from_row_object(
+        path,
+        map,
+        None,
+        catalog_pair,
+        policy,
+        auth_request,
+        candidate_relations,
+        query_scanned_relations,
+        out,
+        steps_remaining,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extracts catalog fields from a JSON array of inherited row objects"
+)]
+fn extract_fields_from_row_array(
+    path: &str,
+    rows: &[Value],
+    relation_hint: Option<&str>,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    out: &mut BTreeSet<SourceFieldRef>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    for item in rows {
+        consume_budget_step(steps_remaining, path)?;
+        let Some(obj) = item.as_object() else {
+            return Err(format!(
+                "inherited input {path:?} row element must be a JSON object"
+            ));
+        };
+        extract_fields_from_row_object(
+            path,
+            obj,
+            relation_hint,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            out,
+            steps_remaining,
+        )?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parses ExpectedResult JSON and resolves every column present in committed rows"
+)]
+fn extract_result_entry_fields(
+    path: &str,
+    bytes: &[u8],
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    steps_remaining: &mut u64,
+) -> Result<BTreeSet<SourceFieldRef>, String> {
+    let val = decode_strict_json(bytes).map_err(|err| {
+        format!("expected result entry {path:?} failed strict JSON decoding: {err}")
+    })?;
+    let Some(map) = val.as_object() else {
+        return Err(format!(
+            "expected result entry {path:?} must be a JSON object"
+        ));
+    };
+    for (key, value) in map {
+        if !KNOWN_RESULT_WRAPPER_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "expected result entry {path:?} contains unrecognized top-level key {key:?}"
+            ));
+        }
+        if key != "rows" && value_contains_nested_object(value) {
+            return Err(format!(
+                "expected result entry {path:?} wrapper key {key:?} must not contain nested objects"
+            ));
+        }
+    }
+    let rel_hint = extract_optional_relation_hint(path, map, catalog_pair)?;
+    let mut out = BTreeSet::new();
+    if let Some(cols_val) = map.get("columns") {
+        let Some(cols) = cols_val.as_array() else {
+            return Err(format!(
+                "expected result entry {path:?} \"columns\" must be an array of field names"
+            ));
+        };
+        for col in cols {
+            consume_budget_step(steps_remaining, path)?;
+            let Some(col_name) = col.as_str() else {
+                return Err(format!(
+                    "expected result entry {path:?} \"columns\" entries must be strings"
+                ));
+            };
+            resolve_inherited_field_key(
+                path,
+                col_name,
+                rel_hint,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                &mut out,
+            )?;
+        }
+    }
+    let Some(Value::Array(rows)) = map.get("rows") else {
+        return Err(format!(
+            "expected result entry {path:?} is missing a JSON array \"rows\" field"
+        ));
+    };
+    for item in rows {
+        consume_budget_step(steps_remaining, path)?;
+        let Some(obj) = item.as_object() else {
+            return Err(format!(
+                "expected result entry {path:?} row must be a JSON object"
+            ));
+        };
+        extract_fields_from_row_object(
+            path,
+            obj,
+            rel_hint,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            &mut out,
+            steps_remaining,
+        )?;
+    }
+    Ok(out)
+}
+
+fn validate_lineage_string_array(
+    path: &str,
+    field_label: &str,
+    value: &Value,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!(
+            "expected lineage entry {path:?} {field_label} must be a JSON array of strings"
+        ));
+    };
+    for item in items {
+        consume_budget_step(steps_remaining, path)?;
+        if !item.is_string() {
+            return Err(format!(
+                "expected lineage entry {path:?} {field_label} entries must be JSON strings"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_lineage_row(
+    path: &str,
+    row_obj: &Map<String, Value>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    for (k, v) in row_obj {
+        if !KNOWN_LINEAGE_ROW_KEYS.contains(&k.as_str()) {
+            return Err(format!(
+                "expected lineage entry {path:?} row contains unrecognized key {k:?}"
+            ));
+        }
+        if value_contains_nested_object(v) {
+            return Err(format!(
+                "expected lineage entry {path:?} row key {k:?} must not contain nested objects"
+            ));
+        }
+        match k.as_str() {
+            "ordinal" => {
+                if v.as_u64().is_none() {
+                    return Err(format!(
+                        "expected lineage entry {path:?} row \"ordinal\" must be a non-negative integer"
+                    ));
+                }
+            }
+            "evidenceRefs" | "refs" => {
+                validate_lineage_string_array(path, &format!("row {k:?}"), v, steps_remaining)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_lineage_entry(
+    path: &str,
+    bytes: &[u8],
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    let val = decode_strict_json(bytes).map_err(|err| {
+        format!("expected lineage entry {path:?} failed strict JSON decoding: {err}")
+    })?;
+    let Some(map) = val.as_object() else {
+        return Err(format!(
+            "expected lineage entry {path:?} must be a JSON object"
+        ));
+    };
+    for (key, value) in map {
+        if !KNOWN_LINEAGE_TOP_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "expected lineage entry {path:?} contains unrecognized key {key:?}"
+            ));
+        }
+        if key != "rows" && value_contains_nested_object(value) {
+            return Err(format!(
+                "expected lineage entry {path:?} top-level key {key:?} must not contain nested objects"
+            ));
+        }
+    }
+    if let Some(version_val) = map.get("version")
+        && !version_val.is_string()
+    {
+        return Err(format!(
+            "expected lineage entry {path:?} \"version\" must be a JSON string"
+        ));
+    }
+    if let Some(row_count_val) = map.get("rowCount")
+        && row_count_val.as_u64().is_none()
+    {
+        return Err(format!(
+            "expected lineage entry {path:?} \"rowCount\" must be a non-negative integer"
+        ));
+    }
+    if let Some(refs_val) = map.get("refs") {
+        validate_lineage_string_array(path, "\"refs\"", refs_val, steps_remaining)?;
+    }
+    if let Some(rows_val) = map.get("rows") {
+        let Some(rows) = rows_val.as_array() else {
+            return Err(format!(
+                "expected lineage entry {path:?} \"rows\" must be a JSON array"
+            ));
+        };
+        for item in rows {
+            consume_budget_step(steps_remaining, path)?;
+            let Some(row_obj) = item.as_object() else {
+                return Err(format!(
+                    "expected lineage entry {path:?} row must be a JSON object"
+                ));
+            };
+            validate_lineage_row(path, row_obj, steps_remaining)?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "classifies ExpectedExplanation entries and rejects opaque or unrecognized data"
+)]
+fn extract_explanation_entry_fields(
+    path: &str,
+    bytes: &[u8],
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    steps_remaining: &mut u64,
+) -> Result<BTreeSet<SourceFieldRef>, String> {
+    let val = decode_strict_json(bytes).map_err(|err| {
+        format!("expected explanation entry {path:?} failed strict JSON decoding: {err}")
+    })?;
+    let Some(map) = val.as_object() else {
+        return Err(format!(
+            "expected explanation entry {path:?} must be a JSON object"
+        ));
+    };
+    for (key, value) in map {
+        if !KNOWN_EXPLANATION_WRAPPER_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "expected explanation entry {path:?} contains unrecognized top-level key {key:?}"
+            ));
+        }
+        if key != "rows" && value_contains_nested_object(value) {
+            return Err(format!(
+                "expected explanation entry {path:?} wrapper key {key:?} must not contain nested objects"
+            ));
+        }
+    }
+    if let Some(version_val) = map.get("version")
+        && !version_val.is_string()
+    {
+        return Err(format!(
+            "expected explanation entry {path:?} \"version\" must be a JSON string"
+        ));
+    }
+    if let Some(row_count_val) = map.get("rowCount")
+        && row_count_val.as_u64().is_none()
+    {
+        return Err(format!(
+            "expected explanation entry {path:?} \"rowCount\" must be a non-negative integer"
+        ));
+    }
+    let rel_hint = extract_optional_relation_hint(path, map, catalog_pair)?;
+    let mut out = BTreeSet::new();
+    if let Some(rows_val) = map.get("rows") {
+        let Some(rows) = rows_val.as_array() else {
+            return Err(format!(
+                "expected explanation entry {path:?} \"rows\" must be a JSON array"
+            ));
+        };
+        for item in rows {
+            consume_budget_step(steps_remaining, path)?;
+            let Some(obj) = item.as_object() else {
+                return Err(format!(
+                    "expected explanation entry {path:?} row must be a JSON object"
+                ));
+            };
+            extract_fields_from_row_object(
+                path,
+                obj,
+                rel_hint,
+                catalog_pair,
+                policy,
+                auth_request,
+                candidate_relations,
+                query_scanned_relations,
+                &mut out,
+                steps_remaining,
+            )?;
+        }
+        return Ok(out);
+    }
+    Err(format!(
+        "expected explanation entry {path:?} carries unclassifiable structure without typed rows"
+    ))
+}
+
+fn validate_json_object_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let val = decode_strict_json(bytes).map_err(|err| {
+        format!("inherited metadata entry {path:?} failed strict JSON decoding: {err}")
+    })?;
+    if !val.is_object() {
+        return Err(format!(
+            "inherited metadata entry {path:?} must be a JSON object"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_optional_relation_hint<'a>(
+    path: &str,
+    map: &'a Map<String, Value>,
+    catalog_pair: &CheckedCatalogPair,
+) -> Result<Option<&'a str>, String> {
+    let mut resolved: Option<&'a str> = None;
+    for key in ["relation", "table"] {
+        let Some(val) = map.get(key) else {
+            continue;
+        };
+        let Some(rel) = val.as_str() else {
+            return Err(format!(
+                "inherited entry {path:?} relation metadata {key:?} must be a string"
+            ));
+        };
+        if catalog_pair.relation_evidence(rel).is_none() {
+            return Err(format!(
+                "inherited entry {path:?} references unknown catalog relation {rel:?}"
+            ));
+        }
+        if let Some(prev) = resolved
+            && prev != rel
+        {
+            return Err(format!(
+                "inherited entry {path:?} has conflicting relation metadata {prev:?} vs {rel:?}"
+            ));
+        }
+        resolved = Some(rel);
+    }
+    Ok(resolved)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves every key in an inherited record object against catalog and policy scope"
+)]
+fn extract_fields_from_row_object(
+    path: &str,
+    obj: &Map<String, Value>,
+    relation_hint: Option<&str>,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    out: &mut BTreeSet<SourceFieldRef>,
+    steps_remaining: &mut u64,
+) -> Result<(), String> {
+    if obj.is_empty() {
+        return Err(format!(
+            "inherited entry {path:?} contains an empty record object"
+        ));
+    }
+    if relation_hint.is_none()
+        && obj.len() == 2
+        && let Some(Value::String(rel)) = obj.get("relation")
+        && let Some(Value::Object(inner)) = obj.get("row").or_else(|| obj.get("fields"))
+    {
+        if catalog_pair.relation_evidence(rel).is_none() {
+            return Err(format!(
+                "inherited entry {path:?} references unknown catalog relation {rel:?}"
+            ));
+        }
+        return extract_fields_from_row_object(
+            path,
+            inner,
+            Some(rel.as_str()),
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            out,
+            steps_remaining,
+        );
+    }
+
+    for (key, value) in obj {
+        consume_budget_step(steps_remaining, path)?;
+        if value_contains_nested_object(value) {
+            return Err(format!(
+                "inherited entry {path:?} field {key:?} contains nested structured objects"
+            ));
+        }
+        resolve_inherited_field_key(
+            path,
+            key,
+            relation_hint,
+            catalog_pair,
+            policy,
+            auth_request,
+            candidate_relations,
+            query_scanned_relations,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+fn value_contains_nested_object(value: &Value) -> bool {
+    match value {
+        Value::Object(_) => true,
+        Value::Array(items) => items.iter().any(value_contains_nested_object),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps qualified or bare inherited field key into catalog SourceFieldRef and checks policy scope"
+)]
+fn resolve_inherited_field_key(
+    path: &str,
+    key: &str,
+    relation_hint: Option<&str>,
+    catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
+    auth_request: &ReleaseAuthRequest,
+    candidate_relations: &BTreeSet<String>,
+    query_scanned_relations: &BTreeSet<String>,
+    out: &mut BTreeSet<SourceFieldRef>,
+) -> Result<(), String> {
+    let mut matched = Vec::new();
+    if let Some((rel, field_id)) = key.split_once('.') {
+        if catalog_pair.field_evidence(rel, field_id).is_none() {
+            return Err(format!(
+                "inherited entry {path:?} contains unrecognized qualified field {key:?}"
+            ));
+        }
+        matched.push(SourceFieldRef::new(rel, field_id));
+    } else if let Some(rel) = relation_hint {
+        if catalog_pair.field_evidence(rel, key).is_none() {
+            return Err(format!(
+                "inherited entry {path:?} contains unrecognized field {key:?} for relation {rel:?}"
+            ));
+        }
+        matched.push(SourceFieldRef::new(rel, key));
+    } else {
+        for rel in candidate_relations {
+            if catalog_pair.field_evidence(rel, key).is_some() {
+                matched.push(SourceFieldRef::new(rel, key));
+            }
+        }
+        if matched.is_empty() {
+            return Err(format!(
+                "inherited entry {path:?} contains unrecognized field {key:?} not present in candidate relations"
+            ));
+        }
+    }
+
+    for src in matched {
+        if !policy.spec().permitted_cut_scopes.contains(&src.relation) {
+            return Err(format!(
+                "inherited entry {path:?} field {} references out-of-scope relation {:?}",
+                src.canonical_id(),
+                src.relation
+            ));
+        }
+        if src.relation != auth_request.scope && !query_scanned_relations.contains(&src.relation) {
+            return Err(format!(
+                "inherited entry {path:?} field {} references relation {:?} outside authorized request scope {:?}",
+                src.canonical_id(),
+                src.relation,
+                auth_request.scope
+            ));
+        }
+        out.insert(src);
+    }
+    Ok(())
+}
+
+fn collect_query_scan_relations(node: &QueryNode, out: &mut BTreeSet<String>) {
+    match node {
+        QueryNode::Scan { relation } => {
+            out.insert(relation.name.clone());
+        }
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. }
+        | QueryNode::Group { input, .. }
+        | QueryNode::Project { input, .. } => {
+            collect_query_scan_relations(input, out);
+        }
+    }
+}
+
+fn attach_inherited_surfaces(
+    effective_queries: &mut [CandidateQuerySpec],
+    derived_field_sets: Vec<(String, BTreeSet<SourceFieldRef>)>,
+) {
+    let Some(first) = effective_queries.first_mut() else {
+        return;
+    };
+    let mut used_locations: BTreeSet<String> = first
+        .extra_surfaces
+        .iter()
+        .map(|s| s.logical_location.clone())
+        .collect();
+    let mut seq = 0usize;
+    for (_path, source_fields) in derived_field_sets {
+        let mut loc = format!("child_inherited.evidence.{seq}");
+        while !used_locations.insert(loc.clone()) {
+            seq = seq.saturating_add(1);
+            loc = format!("child_inherited.evidence.{seq}");
+        }
+        seq = seq.saturating_add(1);
+        first.extra_surfaces.push(SurfaceAttachment {
+            logical_location: loc,
+            surface_kind: SurfaceKind::Metadata,
+            source_fields,
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::new(),
+            association_label: None,
+            unclassified: false,
+        });
+    }
+}
+
+fn append_extra_embedded_queries(
+    effective_queries: &mut Vec<CandidateQuerySpec>,
+    extra_queries: Vec<QueryIr>,
+) {
+    let mut used_ids: BTreeSet<String> = effective_queries
+        .iter()
+        .map(|q| q.dataset_id.clone())
+        .collect();
+    let mut seq = 0usize;
+    for query in extra_queries {
+        let mut dataset_id = format!("child.inherited_query.{seq}");
+        while !used_ids.insert(dataset_id.clone()) {
+            seq = seq.saturating_add(1);
+            dataset_id = format!("child.inherited_query.{seq}");
+        }
+        seq = seq.saturating_add(1);
+        effective_queries.push(CandidateQuerySpec {
+            dataset_id,
+            query,
+            hidden_joins: Vec::new(),
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        });
+    }
+}
+
+fn consume_budget_step(steps_remaining: &mut u64, path: &str) -> Result<(), String> {
+    if *steps_remaining == 0 {
+        return Err(format!(
+            "inherited evidence inspection work budget exhausted while inspecting {path:?}"
+        ));
+    }
+    *steps_remaining = steps_remaining.saturating_sub(1);
+    Ok(())
 }

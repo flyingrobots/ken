@@ -37,7 +37,8 @@ use super::super::staging::{
 use super::super::store::{CommitCandidateInput, DeliveryIntentState, FaultPlan, PublisherStore};
 use super::inventory::{
     ChildCarrierInventory, ChildParentLinkPolicy, ChildReleaseBindingError,
-    inspect_child_carrier_inventory, verify_detached_child_decision,
+    augment_replayable_child_candidate_queries, inspect_child_carrier_inventory,
+    verify_detached_child_decision,
 };
 use super::rebuild::{RebuiltAggregateOnlyChild, verify_aggregate_only_carrier_clean};
 
@@ -277,25 +278,60 @@ impl ManagedChildPublisher {
             Err(reason) => return record_blocked_child(audit_log, meta, reason),
         };
 
-        let disclosure = match preflight_child_disclosure(gate, request) {
-            Ok(d) => d,
-            Err(detail) => {
-                return record_blocked_child(
-                    audit_log,
-                    meta,
-                    PrivilegedAuditReason::DeliveryWorkerError { detail },
-                );
-            }
-        };
+        if request.candidate_queries.is_empty() {
+            return record_blocked_child(
+                audit_log,
+                meta,
+                PrivilegedAuditReason::DeliveryWorkerError {
+                    detail: "child publication request supplied zero candidate queries".to_owned(),
+                },
+            );
+        }
 
-        let prepared = match prepare_child_candidate(request, &disclosure) {
-            Ok(p) => p,
-            Err(detail) => {
-                return record_blocked_child(
-                    audit_log,
-                    meta,
-                    PrivilegedAuditReason::DeliveryWorkerError { detail },
-                );
+        let (effective_queries, inherited_block) =
+            match derive_effective_child_candidate_queries(request) {
+                Ok(queries) => (queries, None),
+                Err(detail) => (
+                    request.candidate_queries.to_vec(),
+                    Some(StagingOutcome::Blocked {
+                        verdict: ReleaseVerdict::Deny,
+                        deny_reasons: vec![StagingBlockReason::PolicyBindingMismatch { detail }],
+                        review_reasons: Vec::new(),
+                    }),
+                ),
+            };
+
+        let prepared = if let Some(blocked_outcome) = inherited_block {
+            PreparedChildSubmission {
+                staging: PreparedStaging::Blocked(blocked_outcome),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                child_inventory: None,
+            }
+        } else {
+            let disclosure = match preflight_child_disclosure(gate, request, &effective_queries) {
+                Ok(d) => d,
+                Err(detail) => {
+                    return record_blocked_child(
+                        audit_log,
+                        meta,
+                        PrivilegedAuditReason::DeliveryWorkerError { detail },
+                    );
+                }
+            };
+
+            match prepare_child_candidate(request, &disclosure) {
+                Ok(p) => p,
+                Err(detail) => {
+                    return record_blocked_child(
+                        audit_log,
+                        meta,
+                        PrivilegedAuditReason::DeliveryWorkerError { detail },
+                    );
+                }
             }
         };
 
@@ -303,7 +339,8 @@ impl ManagedChildPublisher {
             PreparedStaging::Staged(cand) => StagedCandidateInput::Staged(cand),
             PreparedStaging::Blocked(outcome) => StagedCandidateInput::Blocked(outcome),
         };
-        let submission = build_managed_child_submission(request, &prepared, staged_input);
+        let submission =
+            build_managed_child_submission(request, &effective_queries, &prepared, staged_input);
 
         let gate_outcome =
             gate.submit_with_faults_and_deliver(&submission, fault_plan, sink, audit_log);
@@ -571,11 +608,32 @@ struct PreparedChildSubmission<'a> {
     child_inventory: Option<ChildCarrierInventory>,
 }
 
+fn derive_effective_child_candidate_queries(
+    request: &ChildPublishRequest<'_>,
+) -> Result<Vec<CandidateQuerySpec>, String> {
+    match &request.carrier {
+        ChildCandidateCarrier::ReplayableBranch {
+            staged_child,
+            staging_limits,
+            ..
+        } => augment_replayable_child_candidate_queries(
+            staged_child,
+            request.catalog_pair,
+            request.policy,
+            request.auth_request,
+            request.candidate_queries,
+            staging_limits,
+        ),
+        ChildCandidateCarrier::AggregateOnly { .. } => Ok(request.candidate_queries.to_vec()),
+    }
+}
+
 fn preflight_child_disclosure(
     gate: &ManagedPublicationGate,
     request: &ChildPublishRequest<'_>,
+    effective_queries: &[CandidateQuerySpec],
 ) -> Result<DisclosureDecision, String> {
-    if request.candidate_queries.is_empty() {
+    if effective_queries.is_empty() {
         return Err("child publication request supplied zero candidate queries".to_owned());
     }
     let snapshot = gate
@@ -600,13 +658,13 @@ fn preflight_child_disclosure(
         trusted_association_labels: request.trusted_association_labels.clone(),
     };
     let classifier = DisclosureClassifier::new();
-    if request.candidate_queries.len() == 1 {
+    if effective_queries.len() == 1 {
         classifier
             .evaluate(
                 request.catalog_pair,
                 &authorizer,
                 request.auth_request,
-                &request.candidate_queries[0],
+                &effective_queries[0],
                 &context,
             )
             .map_err(|err| format!("disclosure evaluation failed: {err}"))
@@ -614,14 +672,14 @@ fn preflight_child_disclosure(
         let pkg_id = request
             .package_id
             .as_deref()
-            .unwrap_or(&request.candidate_queries[0].dataset_id);
+            .unwrap_or(&effective_queries[0].dataset_id);
         classifier
             .evaluate_multi_dataset(
                 request.catalog_pair,
                 &authorizer,
                 request.auth_request,
                 pkg_id,
-                request.candidate_queries,
+                effective_queries,
                 &context,
             )
             .map_err(|err| format!("multi-dataset disclosure evaluation failed: {err}"))
@@ -694,6 +752,37 @@ fn prepare_replayable_branch<'a>(
     ) {
         return Ok(PreparedChildSubmission {
             staging: PreparedStaging::Blocked(blocked),
+            parent_artifact_digest: None,
+            scenario_digest: None,
+            overlay_digest: None,
+            branch_receipt_digest: None,
+            staged_projection: None,
+            child_inventory: None,
+        });
+    }
+
+    if disclosure.verdict() != ReleaseVerdict::Allow {
+        let (deny_reasons, review_reasons) = match disclosure.verdict() {
+            ReleaseVerdict::Deny => (
+                vec![StagingBlockReason::DisclosureBlocked {
+                    verdict: ReleaseVerdict::Deny,
+                }],
+                Vec::new(),
+            ),
+            ReleaseVerdict::Review => (
+                Vec::new(),
+                vec![StagingBlockReason::DisclosureBlocked {
+                    verdict: ReleaseVerdict::Review,
+                }],
+            ),
+            ReleaseVerdict::Allow => (Vec::new(), Vec::new()),
+        };
+        return Ok(PreparedChildSubmission {
+            staging: PreparedStaging::Blocked(StagingOutcome::Blocked {
+                verdict: disclosure.verdict(),
+                deny_reasons,
+                review_reasons,
+            }),
             parent_artifact_digest: None,
             scenario_digest: None,
             overlay_digest: None,
@@ -836,6 +925,7 @@ fn prepare_aggregate_only<'a>(
 
 fn build_managed_child_submission<'a>(
     request: &'a ChildPublishRequest<'a>,
+    effective_queries: &'a [CandidateQuerySpec],
     prepared: &PreparedChildSubmission<'a>,
     staged_input: StagedCandidateInput<'a>,
 ) -> ManagedSubmission<'a> {
@@ -850,7 +940,7 @@ fn build_managed_child_submission<'a>(
             artifact_name: request.artifact_name.clone(),
             auth_request: request.auth_request,
             catalog_pair: request.catalog_pair,
-            candidate_queries: request.candidate_queries,
+            candidate_queries: effective_queries,
             auxiliary_associations: request.auxiliary_associations,
             trusted_association_labels: request.trusted_association_labels,
             coverage: request.coverage.clone(),

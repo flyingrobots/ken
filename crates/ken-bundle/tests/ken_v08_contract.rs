@@ -4779,4 +4779,1853 @@ mod ken_v08_contract {
             outcome_b.delivered_bytes_count
         );
     }
+
+    /// F-1 regression (1/3): Empty projection (`Project { fields: [] }`) over a post-join
+    /// `Filter(Order.cents IS NOT NULL)` must still record the hidden predicate association and
+    /// fail closed with `Deny(UnauthorizedAssociation)`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3, V08.
+    #[test]
+    fn empty_projection_over_hidden_filter_denies_unauthorized_association() {
+        let (_fixture, pair) = load_j07_fixture();
+        let granted_policy = build_j07_policy(&pair, true, false);
+        let mut reg = TrustedPolicyRegistry::new([ISSUER_ID]);
+        reg.register_policy(granted_policy)
+            .expect("register granted policy");
+        let authz = ReleaseAuthorizer::new(reg);
+
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Filter {
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Inner,
+                        relationship: "purchase".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: silver_scan_v2("Order"),
+                        right: silver_scan_v2("Customer"),
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        }],
+                    })),
+                    predicate: ExprV2::IsNull {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        negated: true,
+                    },
+                }),
+                fields: Vec::new(),
+            },
+        );
+        let candidate = JoinCandidateSpec {
+            dataset_id: "F1EmptyProjHiddenFilter".to_owned(),
+            query: ir,
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &[],
+            &["purchase"],
+        );
+        let dec = evaluate_join_disclosure(&JoinDisclosureEvalRequest {
+            auth_request: &auth,
+            authorizer: &authz,
+            catalog_pair: &pair,
+            candidate: &candidate,
+            context: &DisclosureContext::default(),
+            history_snapshot: None,
+            witness_store: None,
+            coverage: build_coverage("F1EmptyProjHiddenFilter"),
+            joined_cells: &[],
+            restricted_value_basis: BranchValueBasis::FrozenContributions,
+            restricted_known_units: &[],
+        })
+        .expect("evaluate empty projection over hidden filter");
+
+        assert_eq!(
+            dec.verdict(),
+            ReleaseVerdict::Deny,
+            "empty projection over hidden filter must Deny, got {:?} (deny={:?}, review={:?})",
+            dec.verdict(),
+            dec.deny_reasons(),
+            dec.review_reasons()
+        );
+        assert!(
+            dec.deny_reasons().iter().any(|r| matches!(
+                r,
+                JoinDisclosureReason::Disclosure(DisclosureReason::UnauthorizedAssociation {
+                    association_id,
+                    kind: AssociationKind::HiddenPredicateSelection,
+                    ..
+                }) if association_id == "assoc.predicate.presence_context<-Order.cents"
+            )),
+            "expected UnauthorizedAssociation for assoc.predicate.presence_context<-Order.cents, got {:?}",
+            dec.deny_reasons()
+        );
+    }
+
+    /// F-1 regression (2/3): Empty projection (`Project { fields: [] }`) over
+    /// `Limit(1) -> Sort(Order.cents)` must record hidden ordering/ranking associations and fail
+    /// closed with `Deny(UnauthorizedAssociation)`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3, V08.
+    #[test]
+    fn empty_projection_over_limit_sort_denies_unauthorized_association() {
+        let (_fixture, pair) = load_j07_fixture();
+        let granted_policy = build_j07_policy(&pair, true, false);
+        let mut reg = TrustedPolicyRegistry::new([ISSUER_ID]);
+        reg.register_policy(granted_policy)
+            .expect("register granted policy");
+        let authz = ReleaseAuthorizer::new(reg);
+
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Limit {
+                    input: Box::new(QueryNodeV2::Sort {
+                        input: Box::new(QueryNodeV2::Join(JoinNode {
+                            kind: JoinKind::Inner,
+                            relationship: "purchase".to_owned(),
+                            direction: JoinDirection::Forward,
+                            left: silver_scan_v2("Order"),
+                            right: silver_scan_v2("Customer"),
+                            equality_pairs: vec![JoinEqualityPair {
+                                left_field: "buyer".to_owned(),
+                                right_field: "id".to_owned(),
+                            }],
+                        })),
+                        keys: vec![SortKeyV2 {
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            direction: SortDirection::Asc,
+                            nulls: NullsOrder::Last,
+                        }],
+                    }),
+                    count: 1,
+                }),
+                fields: Vec::new(),
+            },
+        );
+        let candidate = JoinCandidateSpec {
+            dataset_id: "F1EmptyProjLimitSort".to_owned(),
+            query: ir,
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &[],
+            &["purchase"],
+        );
+        let dec = evaluate_join_disclosure(&JoinDisclosureEvalRequest {
+            auth_request: &auth,
+            authorizer: &authz,
+            catalog_pair: &pair,
+            candidate: &candidate,
+            context: &DisclosureContext::default(),
+            history_snapshot: None,
+            witness_store: None,
+            coverage: build_coverage("F1EmptyProjLimitSort"),
+            joined_cells: &[],
+            restricted_value_basis: BranchValueBasis::FrozenContributions,
+            restricted_known_units: &[],
+        })
+        .expect("evaluate empty projection over limit/sort");
+
+        assert_eq!(
+            dec.verdict(),
+            ReleaseVerdict::Deny,
+            "empty projection over Limit(1) -> Sort(Order.cents) must Deny, got {:?} (deny={:?}, review={:?})",
+            dec.verdict(),
+            dec.deny_reasons(),
+            dec.review_reasons()
+        );
+        assert!(
+            dec.deny_reasons().iter().any(|r| matches!(
+                r,
+                JoinDisclosureReason::Disclosure(DisclosureReason::UnauthorizedAssociation {
+                    association_id,
+                    kind: AssociationKind::HiddenRankingDependency,
+                    ..
+                }) if association_id == "assoc.ranking.presence_context<-Order.cents"
+            )),
+            "expected UnauthorizedAssociation for assoc.ranking.presence_context<-Order.cents, got {:?}",
+            dec.deny_reasons()
+        );
+    }
+
+    /// F-1 regression (3/3): Positive control verifying an unfiltered granted `JoinKind::Anti`
+    /// with empty projection (`Project { fields: [] }`) still returns `Allow` (preserving
+    /// `join_absence_keys` vs `filter_predicate_sources`), while adding a filter on the join key
+    /// `Order.buyer` flips it to `Deny(UnauthorizedAssociation)`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3, V08.
+    #[test]
+    fn empty_projection_over_unfiltered_granted_anti_join_allows_while_key_filter_denies() {
+        let (_fixture, pair) = load_j07_fixture();
+        let granted_policy = build_j07_policy(&pair, true, false);
+        let mut reg = TrustedPolicyRegistry::new([ISSUER_ID]);
+        reg.register_policy(granted_policy)
+            .expect("register granted policy");
+        let authz = ReleaseAuthorizer::new(reg);
+
+        let unfiltered_ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Anti,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Forward,
+                    left: silver_scan_v2("Order"),
+                    right: silver_scan_v2("Customer"),
+                    equality_pairs: vec![JoinEqualityPair {
+                        left_field: "buyer".to_owned(),
+                        right_field: "id".to_owned(),
+                    }],
+                })),
+                fields: Vec::new(),
+            },
+        );
+        let unfiltered_candidate = JoinCandidateSpec {
+            dataset_id: "F1EmptyProjGrantedAnti".to_owned(),
+            query: unfiltered_ir,
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &[],
+            &["purchase"],
+        );
+        let unfiltered_dec = evaluate_join_disclosure(&JoinDisclosureEvalRequest {
+            auth_request: &auth,
+            authorizer: &authz,
+            catalog_pair: &pair,
+            candidate: &unfiltered_candidate,
+            context: &DisclosureContext::default(),
+            history_snapshot: None,
+            witness_store: None,
+            coverage: build_coverage("F1EmptyProjGrantedAnti"),
+            joined_cells: &[],
+            restricted_value_basis: BranchValueBasis::FrozenContributions,
+            restricted_known_units: &[],
+        })
+        .expect("evaluate empty projection over unfiltered anti join");
+
+        assert_eq!(
+            unfiltered_dec.verdict(),
+            ReleaseVerdict::Allow,
+            "unfiltered granted Anti join with empty projection must Allow, got {:?} (deny={:?}, review={:?})",
+            unfiltered_dec.verdict(),
+            unfiltered_dec.deny_reasons(),
+            unfiltered_dec.review_reasons()
+        );
+        assert!(
+            unfiltered_dec
+                .join_inventory()
+                .disclosure_inventory()
+                .associations()
+                .get("assoc.join.purchase")
+                .is_some_and(|a| a.channels.contains(&DependencyChannel::PredicatePresence)),
+            "assoc.join.purchase must retain PredicatePresence channel"
+        );
+        assert!(
+            !unfiltered_dec
+                .join_inventory()
+                .disclosure_inventory()
+                .associations()
+                .keys()
+                .any(|id| id.starts_with("assoc.predicate.presence_context<-")),
+            "unfiltered granted Anti join must not synthesize spurious hidden predicate associations: {:?}",
+            unfiltered_dec
+                .join_inventory()
+                .disclosure_inventory()
+                .associations()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+
+        // Negative control on the same join-absence key `Order.buyer`: an explicit filter on
+        // `Order.buyer` must NOT be masked by `join_absence_keys`.
+        let key_filtered_ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Filter {
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Anti,
+                        relationship: "purchase".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: silver_scan_v2("Order"),
+                        right: silver_scan_v2("Customer"),
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        }],
+                    })),
+                    predicate: ExprV2::IsNull {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "buyer".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        negated: true,
+                    },
+                }),
+                fields: Vec::new(),
+            },
+        );
+        let key_filtered_candidate = JoinCandidateSpec {
+            dataset_id: "F1EmptyProjKeyFilteredAnti".to_owned(),
+            query: key_filtered_ir,
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let key_filtered_dec = evaluate_join_disclosure(&JoinDisclosureEvalRequest {
+            auth_request: &auth,
+            authorizer: &authz,
+            catalog_pair: &pair,
+            candidate: &key_filtered_candidate,
+            context: &DisclosureContext::default(),
+            history_snapshot: None,
+            witness_store: None,
+            coverage: build_coverage("F1EmptyProjKeyFilteredAnti"),
+            joined_cells: &[],
+            restricted_value_basis: BranchValueBasis::FrozenContributions,
+            restricted_known_units: &[],
+        })
+        .expect("evaluate empty projection over key-filtered anti join");
+
+        assert_eq!(
+            key_filtered_dec.verdict(),
+            ReleaseVerdict::Deny,
+            "empty projection over Anti join with Filter(Order.buyer IS NOT NULL) must Deny"
+        );
+        assert!(
+            key_filtered_dec.deny_reasons().iter().any(|r| matches!(
+                r,
+                JoinDisclosureReason::Disclosure(DisclosureReason::UnauthorizedAssociation {
+                    association_id,
+                    kind: AssociationKind::HiddenPredicateSelection,
+                    ..
+                }) if association_id == "assoc.predicate.presence_context<-Order.buyer"
+            )),
+            "expected UnauthorizedAssociation for assoc.predicate.presence_context<-Order.buyer, got {:?}",
+            key_filtered_dec.deny_reasons()
+        );
+    }
+
+    /// F-2 regression (1/2): Stacked `Group2(Group1(Join))` referencing inner measures via
+    /// `ExprV2::AggregateRef` must preserve the inner measure source fields (`Order.id`,
+    /// `Order.cents`) and identity domain (`storeA.order/v1`) in the committed
+    /// `PriorReleaseSummary`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3 & §5, V08.
+    #[test]
+    fn stacked_group_over_group_preserves_inner_measure_fields_and_domains_in_ledger_summary() {
+        let (_fixture, pair) = load_j07_fixture();
+        let mut spec = build_j07_policy_spec(&pair, true, false);
+        spec.permitted_transformations.insert("agg_max".to_owned());
+        let policy = ReleasePolicy::from_spec(spec).expect("valid policy");
+
+        let dir = TempStoreDir::new("f2-stacked-group-over-group");
+        let (gate, submitter_secret, audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Inner,
+                        relationship: "purchase".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: silver_scan_v2("Order"),
+                        right: silver_scan_v2("Customer"),
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        }],
+                    })),
+                    keys: vec![GroupKeyV2 {
+                        alias: "grp_region".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Right,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![
+                        MeasureV2 {
+                            alias: "max_order_id".to_owned(),
+                            op: AggregateOp::Max,
+                            expr: Some(ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "id".to_owned(),
+                                semantic_type: SemanticType::String,
+                            }),
+                            semantic_type: SemanticType::String,
+                        },
+                        MeasureV2 {
+                            alias: "region_cents".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                }),
+                keys: vec![GroupKeyV2 {
+                    alias: "order_bucket".to_owned(),
+                    expr: ExprV2::AggregateRef {
+                        alias: "max_order_id".to_owned(),
+                        agg: AggregateOp::Max,
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![MeasureV2 {
+                    alias: "grand_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::AggregateRef {
+                        alias: "region_cents".to_owned(),
+                        agg: AggregateOp::Sum,
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+
+        let candidate = JoinCandidateSpec {
+            dataset_id: "F2StackedGroupOverGroup".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let inv = JoinDisclosureClassifier::new()
+            .classify_join_candidate(&pair, &candidate, &DisclosureContext::default())
+            .expect("classify stacked group over group");
+        let trusted_labels: BTreeMap<String, String> = inv
+            .disclosure_inventory()
+            .associations()
+            .keys()
+            .filter(|id| !id.starts_with("assoc.join."))
+            .map(|id| (id.clone(), "purchase".to_owned()))
+            .collect();
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"order_bucket": "ord-9", "grand_cents": 300}]),
+        );
+        let mut auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &["Order.id", "Order.cents"],
+            &["purchase"],
+        );
+        auth.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "group_key".to_owned(),
+            "agg_max".to_owned(),
+            "agg_sum".to_owned(),
+            "sum_exact".to_owned(),
+        ]);
+        let hist = build_history_request(COMMERCE_AUDIENCE, "f2-stacked-group-over-group.ken");
+        let mut sink = InstrumentedSink::new(DEST_COMMERCE);
+
+        let outcome = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.f2.stacked-group-over-group".to_owned(),
+                artifact_name: "f2-stacked-group-over-group.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &trusted_labels,
+                coverage: build_coverage("F2StackedGroupOverGroup"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink,
+            &mut audit_log,
+        );
+
+        assert!(
+            outcome.public_response.is_allowed(),
+            "stacked Group2(Group1(Join)) must commit cleanly, got {:?} (audit={:?})",
+            outcome.public_response,
+            audit_log.read_authorized(&audit_secret)
+        );
+        assert!(outcome.delivered_bytes_count > 0);
+        assert_eq!(sink.total_bytes_written(), outcome.delivered_bytes_count);
+
+        let snap = gate
+            .inner_gate()
+            .worker()
+            .store()
+            .read_snapshot()
+            .expect("read store snapshot");
+        let part = snap
+            .ledger()
+            .partition(COMMERCE_DOMAIN)
+            .expect("commerce partition");
+        let exp = part
+            .exposures()
+            .iter()
+            .find(|e| e.artifact_name == "f2-stacked-group-over-group.ken")
+            .expect("committed exposure");
+        let summary = exp
+            .release_summary
+            .as_ref()
+            .expect("committed release_summary");
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "id")),
+            "committed summary must preserve inner measure field Order.id: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "cents")),
+            "committed summary must preserve inner measure field Order.cents: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary.exposed_domains.contains("storeA.order/v1"),
+            "committed summary must preserve inner measure identity domain storeA.order/v1: {:?}",
+            summary.exposed_domains
+        );
+    }
+
+    /// F-2 regression (2/2): Stacked `Group2(Project(Group1(Join)))` where an intermediate
+    /// `Project` re-aliases inner `AggregateRef` measures and outer `Group2` references them via
+    /// `AliasRef` must preserve `Order.id`, `Order.cents`, and identity domain `storeA.order/v1`
+    /// in the committed `PriorReleaseSummary`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3 & §5, V08.
+    #[test]
+    fn stacked_group_over_project_over_group_preserves_inner_measure_fields_and_domains() {
+        let (_fixture, pair) = load_j07_fixture();
+        let mut spec = build_j07_policy_spec(&pair, true, false);
+        spec.permitted_transformations.insert("agg_max".to_owned());
+        let policy = ReleasePolicy::from_spec(spec).expect("valid policy");
+
+        let dir = TempStoreDir::new("f2-stacked-group-project-group");
+        let (gate, submitter_secret, audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(QueryNodeV2::Join(JoinNode {
+                            kind: JoinKind::Inner,
+                            relationship: "purchase".to_owned(),
+                            direction: JoinDirection::Forward,
+                            left: silver_scan_v2("Order"),
+                            right: silver_scan_v2("Customer"),
+                            equality_pairs: vec![JoinEqualityPair {
+                                left_field: "buyer".to_owned(),
+                                right_field: "id".to_owned(),
+                            }],
+                        })),
+                        keys: vec![GroupKeyV2 {
+                            alias: "grp_region".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Right,
+                                field_id: "region".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        }],
+                        measures: vec![
+                            MeasureV2 {
+                                alias: "max_order_id".to_owned(),
+                                op: AggregateOp::Max,
+                                expr: Some(ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                }),
+                                semantic_type: SemanticType::String,
+                            },
+                            MeasureV2 {
+                                alias: "region_cents".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                    }),
+                    fields: vec![
+                        ProjectedFieldV2 {
+                            alias: "mid_order_id".to_owned(),
+                            expr: ExprV2::AggregateRef {
+                                alias: "max_order_id".to_owned(),
+                                agg: AggregateOp::Max,
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedFieldV2 {
+                            alias: "mid_cents".to_owned(),
+                            expr: ExprV2::AggregateRef {
+                                alias: "region_cents".to_owned(),
+                                agg: AggregateOp::Sum,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                }),
+                keys: vec![GroupKeyV2 {
+                    alias: "order_bucket".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "mid_order_id".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![MeasureV2 {
+                    alias: "grand_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::AliasRef {
+                        alias: "mid_cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+
+        let candidate = JoinCandidateSpec {
+            dataset_id: "F2StackedGroupProjectGroup".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let inv = JoinDisclosureClassifier::new()
+            .classify_join_candidate(&pair, &candidate, &DisclosureContext::default())
+            .expect("classify stacked group over project over group");
+        let trusted_labels: BTreeMap<String, String> = inv
+            .disclosure_inventory()
+            .associations()
+            .keys()
+            .filter(|id| !id.starts_with("assoc.join."))
+            .map(|id| (id.clone(), "purchase".to_owned()))
+            .collect();
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"order_bucket": "ord-9", "grand_cents": 300}]),
+        );
+        let mut auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &["Order.id", "Order.cents"],
+            &["purchase"],
+        );
+        auth.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "rename".to_owned(),
+            "expression".to_owned(),
+            "group_key".to_owned(),
+            "agg_max".to_owned(),
+            "agg_sum".to_owned(),
+            "sum_exact".to_owned(),
+        ]);
+        let hist = build_history_request(COMMERCE_AUDIENCE, "f2-stacked-group-project-group.ken");
+        let mut sink = InstrumentedSink::new(DEST_COMMERCE);
+
+        let outcome = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.f2.stacked-group-project-group".to_owned(),
+                artifact_name: "f2-stacked-group-project-group.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &trusted_labels,
+                coverage: build_coverage("F2StackedGroupProjectGroup"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink,
+            &mut audit_log,
+        );
+
+        assert!(
+            outcome.public_response.is_allowed(),
+            "stacked Group2(Project(Group1(Join))) must commit cleanly, got {:?} (audit={:?})",
+            outcome.public_response,
+            audit_log.read_authorized(&audit_secret)
+        );
+        assert!(outcome.delivered_bytes_count > 0);
+        assert_eq!(sink.total_bytes_written(), outcome.delivered_bytes_count);
+
+        let snap = gate
+            .inner_gate()
+            .worker()
+            .store()
+            .read_snapshot()
+            .expect("read store snapshot");
+        let part = snap
+            .ledger()
+            .partition(COMMERCE_DOMAIN)
+            .expect("commerce partition");
+        let exp = part
+            .exposures()
+            .iter()
+            .find(|e| e.artifact_name == "f2-stacked-group-project-group.ken")
+            .expect("committed exposure");
+        let summary = exp
+            .release_summary
+            .as_ref()
+            .expect("committed release_summary");
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "id")),
+            "committed summary must preserve re-aliased inner measure field Order.id: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "cents")),
+            "committed summary must preserve re-aliased inner measure field Order.cents: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary.exposed_domains.contains("storeA.order/v1"),
+            "committed summary must preserve re-aliased inner measure domain storeA.order/v1: {:?}",
+            summary.exposed_domains
+        );
+    }
+
+    /// CR-3 regression: `ManagedJoinPublicationGate` must bind `submission.bundle` to the
+    /// assessed `QueryIrV2` candidate and its projected output schema before staging so an
+    /// authenticated submission cannot pair an allowed `catalog_listing` candidate with a
+    /// bundle carrying a substituted query or unprojected/mismatched result payload.
+    /// Oracle: RFC 11 §J07, RFC 12 §5–§6, V08.
+    #[test]
+    fn cr3_substituted_bundle_query_and_result_fail_closed() {
+        let (_fixture, pair) = load_j07_fixture();
+        let policy = build_j07_policy(&pair, false, false);
+        let dir = TempStoreDir::new("cr3-bundle-binding");
+        let (gate, submitter_secret, _audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        let public_ir = permitted_public_join_ir(&pair);
+        let forbidden_ir = forbidden_purchase_unprojected_ir(&pair);
+        let candidate = JoinCandidateSpec {
+            dataset_id: "Cr3PublicCatalog".to_owned(),
+            query: public_ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let auth = build_auth_request(
+            &pair,
+            PUBLIC_AUDIENCE,
+            "purpose.j07.public-catalog",
+            DEST_PUBLIC,
+            "PublicOffer",
+            ReleaseMode::PublicMaterial,
+            &["PublicOffer.offer_label", "PublicCategory.category_label"],
+            &["catalog_listing"],
+        );
+
+        // Part A: Allowed `catalog_listing` candidate paired with a bundle containing a
+        // substituted `purchase` QueryIrV2 must fail closed with RELEASE_BLOCKED and 0 bytes.
+        let substituted_query_bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&forbidden_ir).expect("forbidden ir json"),
+            &json!([{"item_label": "Starter Pack", "tier_label": "Public Tier"}]),
+        );
+        let hist_a = build_history_request(PUBLIC_AUDIENCE, "cr3-sub-query.ken");
+        let mut sink_a = InstrumentedSink::new(DEST_PUBLIC);
+        let out_a = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr3.sub-query".to_owned(),
+                artifact_name: "cr3-sub-query.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr3PublicCatalog"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_a,
+                bundle: &substituted_query_bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_a,
+            &mut audit_log,
+        );
+        assert_eq!(
+            out_a.public_response,
+            ManagedPublicResponse::blocked(),
+            "bundle with substituted QueryIrV2 must fail closed with RELEASE_BLOCKED, got {:?}",
+            out_a.public_response
+        );
+        assert_eq!(out_a.delivered_bytes_count, 0);
+        assert_eq!(sink_a.total_bytes_written(), 0);
+        assert!(out_a.committed_intent_id.is_none());
+
+        // Part B: Matching QueryIrV2 paired with a substituted result payload carrying an
+        // unprojected column must fail closed with RELEASE_BLOCKED and 0 bytes.
+        let substituted_result_bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&public_ir).expect("public ir json"),
+            &json!([{
+                "item_label": "Starter Pack",
+                "tier_label": "Public Tier",
+                "leaked_buyer": "buyer-A"
+            }]),
+        );
+        let hist_b = build_history_request(PUBLIC_AUDIENCE, "cr3-sub-result.ken");
+        let mut sink_b = InstrumentedSink::new(DEST_PUBLIC);
+        let out_b = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr3.sub-result".to_owned(),
+                artifact_name: "cr3-sub-result.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr3PublicCatalog"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_b,
+                bundle: &substituted_result_bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_b,
+            &mut audit_log,
+        );
+        assert_eq!(
+            out_b.public_response,
+            ManagedPublicResponse::blocked(),
+            "bundle with unprojected result column must fail closed with RELEASE_BLOCKED, got {:?}",
+            out_b.public_response
+        );
+        assert_eq!(out_b.delivered_bytes_count, 0);
+        assert_eq!(sink_b.total_bytes_written(), 0);
+        assert!(out_b.committed_intent_id.is_none());
+
+        // Part C: Positive control — matching QueryIrV2 and exact projected schema allows.
+        let matching_bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&public_ir).expect("public ir json"),
+            &json!([{"item_label": "Starter Pack", "tier_label": "Public Tier"}]),
+        );
+        let hist_c = build_history_request(PUBLIC_AUDIENCE, "cr3-matching.ken");
+        let mut sink_c = InstrumentedSink::new(DEST_PUBLIC);
+        let out_c = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr3.matching".to_owned(),
+                artifact_name: "cr3-matching.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr3PublicCatalog"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_c,
+                bundle: &matching_bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_c,
+            &mut audit_log,
+        );
+        assert!(
+            out_c.public_response.is_allowed(),
+            "matching bundle must allow, got {:?}",
+            out_c.public_response
+        );
+        assert!(out_c.delivered_bytes_count > 0);
+        assert_eq!(sink_c.total_bytes_written(), out_c.delivered_bytes_count);
+    }
+
+    /// CR-5 regression: Keyless stacked `Group(total = Sum(AggregateRef("subtotal")))` over
+    /// `Group(subtotal = Sum(Left.cents))` (nested measure referencing `AggregateRef` without
+    /// any outer `GroupKey`) must preserve `Order.cents` in the v1 ledger bridge and in the
+    /// committed `PriorReleaseSummary`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3 & §5, V08.
+    #[test]
+    fn cr5_keyless_stacked_group_measure_aggregate_ref_preserves_cents_in_summary() {
+        let (_fixture, pair) = load_j07_fixture();
+        let policy = build_j07_policy(&pair, true, false);
+        let dir = TempStoreDir::new("cr5-keyless-stacked-group");
+        let (gate, submitter_secret, audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Inner,
+                        relationship: "purchase".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: silver_scan_v2("Order"),
+                        right: silver_scan_v2("Customer"),
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        }],
+                    })),
+                    keys: vec![GroupKeyV2 {
+                        alias: "grp_region".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Right,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![MeasureV2 {
+                        alias: "subtotal".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                }),
+                keys: Vec::new(),
+                measures: vec![MeasureV2 {
+                    alias: "total".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::AggregateRef {
+                        alias: "subtotal".to_owned(),
+                        agg: AggregateOp::Sum,
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+
+        let candidate = JoinCandidateSpec {
+            dataset_id: "Cr5KeylessStackedGroup".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let inv = JoinDisclosureClassifier::new()
+            .classify_join_candidate(&pair, &candidate, &DisclosureContext::default())
+            .expect("classify keyless stacked group");
+        let trusted_labels: BTreeMap<String, String> = inv
+            .disclosure_inventory()
+            .associations()
+            .keys()
+            .filter(|id| !id.starts_with("assoc.join."))
+            .map(|id| (id.clone(), "purchase".to_owned()))
+            .collect();
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"total": 300}]),
+        );
+        let mut auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &["Order.cents"],
+            &["purchase"],
+        );
+        auth.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "group_key".to_owned(),
+            "agg_sum".to_owned(),
+            "sum_exact".to_owned(),
+        ]);
+        let hist = build_history_request(COMMERCE_AUDIENCE, "cr5-keyless-stacked-group.ken");
+        let mut sink = InstrumentedSink::new(DEST_COMMERCE);
+
+        let outcome = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr5.keyless-stacked".to_owned(),
+                artifact_name: "cr5-keyless-stacked-group.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &trusted_labels,
+                coverage: build_coverage("Cr5KeylessStackedGroup"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink,
+            &mut audit_log,
+        );
+
+        assert!(
+            outcome.public_response.is_allowed(),
+            "keyless stacked Group(Sum(AggregateRef)) must commit cleanly, got {:?} (audit={:?})",
+            outcome.public_response,
+            audit_log.read_authorized(&audit_secret)
+        );
+        assert!(outcome.delivered_bytes_count > 0);
+
+        let snap = gate
+            .inner_gate()
+            .worker()
+            .store()
+            .read_snapshot()
+            .expect("read store snapshot");
+        let part = snap
+            .ledger()
+            .partition(COMMERCE_DOMAIN)
+            .expect("commerce partition");
+        let exp = part
+            .exposures()
+            .iter()
+            .find(|e| e.artifact_name == "cr5-keyless-stacked-group.ken")
+            .expect("committed exposure");
+        let summary = exp
+            .release_summary
+            .as_ref()
+            .expect("committed release_summary");
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "cents")),
+            "committed summary must preserve Order.cents from keyless Group(Sum(AggregateRef)): {:?}",
+            summary.exposed_fields
+        );
+    }
+
+    /// CR-6 regression: `Sort` (and `Limit`) after `Project` drops the left relation grain
+    /// (`PublicOffer.id`) still breaks ties using the preserved left grain during execution
+    /// (`ken-exec/src/forward_join/eval.rs`). The disclosure inventory must retain the hidden
+    /// left-grain dependency so a `Forbidden` classification on `PublicOffer.id` returns `Deny`
+    /// and `0` delivered bytes, while a `Public` classification on `PublicOffer.id` still allows.
+    /// Oracle: RFC 11 §J05 & §J07, RFC 12 §3, V08.
+    #[test]
+    fn cr6_post_project_constant_sort_retains_dropped_left_grain_dependency() {
+        let (_fixture, pair) = load_j07_fixture();
+
+        // Project ONLY `PublicOffer.offer_label` (dropping `PublicOffer.id`), then Sort on a
+        // constant so execution tie-breaks by preserved left grain `PublicOffer.id`.
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Sort {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Inner,
+                        relationship: "catalog_listing".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: silver_scan_v2("PublicOffer"),
+                        right: silver_scan_v2("PublicCategory"),
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "category_code".to_owned(),
+                            right_field: "code".to_owned(),
+                        }],
+                    })),
+                    fields: vec![ProjectedFieldV2 {
+                        alias: "offer_label".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "offer_label".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    }],
+                }),
+                keys: vec![SortKeyV2 {
+                    expr: ExprV2::Literal {
+                        value: LiteralValue::ExactInt("1".to_owned()),
+                    },
+                    direction: SortDirection::Asc,
+                    nulls: NullsOrder::Last,
+                }],
+            },
+        );
+        let candidate = JoinCandidateSpec {
+            dataset_id: "Cr6DroppedGrainSort".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"offer_label": "Starter Pack"}]),
+        );
+        let auth = build_auth_request(
+            &pair,
+            PUBLIC_AUDIENCE,
+            "purpose.j07.public-catalog",
+            DEST_PUBLIC,
+            "PublicOffer",
+            ReleaseMode::PublicMaterial,
+            &["PublicOffer.offer_label"],
+            &["catalog_listing"],
+        );
+        let renderer = build_renderer_approval();
+
+        // Negative case: `PublicOffer.id` classified `Forbidden` -> MUST Deny + 0 bytes.
+        let mut forbidden_spec = build_j07_policy_spec(&pair, false, false);
+        forbidden_spec
+            .field_classifications
+            .insert("PublicOffer.id".to_owned(), FieldClassification::Forbidden);
+        let forbidden_policy = ReleasePolicy::from_spec(forbidden_spec).expect("valid policy");
+        let dir_deny = TempStoreDir::new("cr6-grain-forbidden");
+        let (gate_deny, sub_secret_deny, _audit_secret_deny, mut audit_deny) =
+            build_gate_and_store(&dir_deny, forbidden_policy, false);
+        let hist_deny = build_history_request(PUBLIC_AUDIENCE, "cr6-grain-forbidden.ken");
+        let mut sink_deny = InstrumentedSink::new(DEST_PUBLIC);
+
+        let deny_out = gate_deny.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &sub_secret_deny,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr6.grain-forbidden".to_owned(),
+                artifact_name: "cr6-grain-forbidden.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr6DroppedGrainSort"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_deny,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_deny,
+            &mut audit_deny,
+        );
+        assert_eq!(
+            deny_out.public_response,
+            ManagedPublicResponse::blocked(),
+            "post-Project constant Sort with Forbidden left grain PublicOffer.id must Deny, got {:?}",
+            deny_out.public_response
+        );
+        assert_eq!(deny_out.delivered_bytes_count, 0);
+        assert_eq!(sink_deny.total_bytes_written(), 0);
+        let priv_dec = deny_out
+            .private_decision
+            .as_ref()
+            .expect("private decision present");
+        assert_eq!(priv_dec.verdict(), ReleaseVerdict::Deny);
+        assert!(
+            priv_dec.deny_reasons().iter().any(|r| matches!(
+                r,
+                JoinDisclosureReason::Disclosure(DisclosureReason::PropagatedForbiddenDependency {
+                    source,
+                    channel: DependencyChannel::Ordering,
+                    ..
+                }) if source == &SourceFieldRef::new("PublicOffer", "id")
+            )),
+            "deny reasons must record Ordering PropagatedForbiddenDependency on PublicOffer.id, got {:?}",
+            priv_dec.deny_reasons()
+        );
+
+        // Positive control: base policy (`PublicOffer.id = Public`) still allows cleanly.
+        let public_policy = build_j07_policy(&pair, false, false);
+        let dir_allow = TempStoreDir::new("cr6-grain-public");
+        let (gate_allow, sub_secret_allow, audit_secret_allow, mut audit_allow) =
+            build_gate_and_store(&dir_allow, public_policy, false);
+        let hist_allow = build_history_request(PUBLIC_AUDIENCE, "cr6-grain-public.ken");
+        let mut sink_allow = InstrumentedSink::new(DEST_PUBLIC);
+
+        let allow_out = gate_allow.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &sub_secret_allow,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr6.grain-public".to_owned(),
+                artifact_name: "cr6-grain-public.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr6DroppedGrainSort"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_allow,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_allow,
+            &mut audit_allow,
+        );
+        assert!(
+            allow_out.public_response.is_allowed(),
+            "public-grain tie-break on authorized PublicOffer must allow, got {:?} (audit={:?})",
+            allow_out.public_response,
+            audit_allow.read_authorized(&audit_secret_allow)
+        );
+        assert!(allow_out.delivered_bytes_count > 0);
+
+        // Also verify `Limit` directly after `Project` retains the dropped left grain (`Ranking`).
+        let limit_ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Limit {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Inner,
+                        relationship: "catalog_listing".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: silver_scan_v2("PublicOffer"),
+                        right: silver_scan_v2("PublicCategory"),
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "category_code".to_owned(),
+                            right_field: "code".to_owned(),
+                        }],
+                    })),
+                    fields: vec![ProjectedFieldV2 {
+                        alias: "offer_label".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "offer_label".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    }],
+                }),
+                count: 1,
+            },
+        );
+        let limit_candidate = JoinCandidateSpec {
+            dataset_id: "Cr6DroppedGrainLimit".to_owned(),
+            query: limit_ir,
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let mut reg = TrustedPolicyRegistry::new([ISSUER_ID]);
+        let mut limit_forbidden_spec = build_j07_policy_spec(&pair, false, false);
+        limit_forbidden_spec
+            .field_classifications
+            .insert("PublicOffer.id".to_owned(), FieldClassification::Forbidden);
+        reg.register_policy(ReleasePolicy::from_spec(limit_forbidden_spec).expect("valid policy"))
+            .expect("register policy");
+        let limit_authz = ReleaseAuthorizer::new(reg);
+        let limit_dec = evaluate_join_disclosure(&JoinDisclosureEvalRequest {
+            auth_request: &auth,
+            authorizer: &limit_authz,
+            catalog_pair: &pair,
+            candidate: &limit_candidate,
+            context: &DisclosureContext::default(),
+            history_snapshot: None,
+            witness_store: None,
+            coverage: build_coverage("Cr6DroppedGrainLimit"),
+            joined_cells: &[],
+            restricted_value_basis: BranchValueBasis::FrozenContributions,
+            restricted_known_units: &[],
+        })
+        .expect("evaluate post-project limit");
+        assert_eq!(limit_dec.verdict(), ReleaseVerdict::Deny);
+        assert!(
+            limit_dec.deny_reasons().iter().any(|r| matches!(
+                r,
+                JoinDisclosureReason::Disclosure(DisclosureReason::PropagatedForbiddenDependency {
+                    source,
+                    channel: DependencyChannel::Ranking,
+                    ..
+                }) if source == &SourceFieldRef::new("PublicOffer", "id")
+            )),
+            "post-Project Limit with Forbidden PublicOffer.id must record Ranking PropagatedForbiddenDependency, got {:?}",
+            limit_dec.deny_reasons()
+        );
+    }
+
+    /// CR-7 regression: `resolve_joined_cell_units` must enforce policy field classification
+    /// overrides on a `privacyUnit = null` right relation (`PublicCategory`). Overriding
+    /// `PublicCategory.code` to `Protected` (or `Unknown`) must return `Review` (`0` delivered
+    /// bytes) in `RestrictedAggregate` mode rather than `Allow`, while the base `Public`
+    /// classification stays `Allow`.
+    /// Oracle: RFC 11 §J01 & §J07, RFC 12 §4, V08.
+    #[test]
+    fn cr7_right_null_privacy_unit_honors_policy_protected_override_in_restricted_mode() {
+        let mut fixture: Value =
+            serde_json::from_str(J07_FIXTURE_JSON).expect("parse J07 fixture JSON");
+
+        // Extend `Order` with `category_code` and declare `order_category` (`Order -> PublicCategory`)
+        // so `Order` (privacyUnit = customer) joins `PublicCategory` (privacyUnit = null, catalog
+        // roles = ["public"]) in `RestrictedAggregate` mode.
+        let order_rel = fixture["baseCatalog"]["relations"]
+            .as_array_mut()
+            .expect("base relations")
+            .iter_mut()
+            .find(|r| r["name"] == "Order")
+            .expect("Order base relation");
+        order_rel["fields"]
+            .as_array_mut()
+            .expect("Order fields")
+            .push(json!({
+                "id": "category_code",
+                "physicalType": "String",
+                "semanticType": {
+                    "quantityKind": "CategoryCode",
+                    "unit": "code",
+                    "currency": null,
+                    "temporalRole": null,
+                    "law": "NON_ADDITIVE",
+                    "additiveAcross": [],
+                    "zeroDenominator": null
+                }
+            }));
+        let base_str =
+            serde_json::to_string(&fixture["baseCatalog"]).expect("serialize extended base");
+        let base_cat = ken_catalog::load_catalog_v2_json(&base_str).expect("valid extended base");
+        let base_digest = ken_catalog::catalog_digest_hex(&base_cat).expect("base digest");
+
+        fixture["evidenceCompanion"]["baseCatalogDigest"] = json!(base_digest);
+        fixture["evidenceCompanion"]["relations"]["Order"]["fields"]["category_code"] = json!({
+            "nullable": false,
+            "domain": "storeA.public_category/v1",
+            "roles": ["public"]
+        });
+        fixture["evidenceCompanion"]["relationships"]["order_category"] = json!({
+            "from": { "relation": "Order", "key": ["category_code"] },
+            "to": { "relation": "PublicCategory", "key": ["code"] },
+            "cardinality": "MANY_TO_ONE",
+            "alignment": "SAME_CUT",
+            "roles": ["public"]
+        });
+        let comp_str = serde_json::to_string(&fixture["evidenceCompanion"])
+            .expect("serialize extended companion");
+        let pair = load_checked_catalog_pair_json(&base_str, &comp_str)
+            .expect("valid extended CheckedCatalogPair");
+
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Inner,
+                    relationship: "order_category".to_owned(),
+                    direction: JoinDirection::Forward,
+                    left: silver_scan_v2("Order"),
+                    right: silver_scan_v2("PublicCategory"),
+                    equality_pairs: vec![JoinEqualityPair {
+                        left_field: "category_code".to_owned(),
+                        right_field: "code".to_owned(),
+                    }],
+                })),
+                keys: Vec::new(),
+                measures: vec![MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+        let candidate = JoinCandidateSpec {
+            dataset_id: "Cr7OrderPublicCategorySum".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"total_cents": 300}]),
+        );
+        let cell = JoinedCellResolutionSpec {
+            cell_id: "cell.cr7.order-cat".to_owned(),
+            cut_digest: CUT_DIGEST.to_owned(),
+            measure_name: "cents".to_owned(),
+            time_basis: "EVENT_TIME".to_owned(),
+            left_relation: "Order".to_owned(),
+            right_relation: "PublicCategory".to_owned(),
+            unit_spec: None,
+            preaggregation: PreaggregationMode::OneRecordPerUnit,
+            rows: vec![
+                make_buyer_row("1", Some("A"), 100),
+                make_buyer_row("2", Some("B"), 200),
+            ],
+        };
+
+        let build_policy_for_code_class = |code_class: FieldClassification| {
+            let mut spec = build_j07_policy_spec(&pair, true, false);
+            spec.exportable_fields
+                .insert("Order.category_code".to_owned());
+            spec.exportable_relationships
+                .insert("order_category".to_owned());
+            spec.field_classifications.insert(
+                "Order.category_code".to_owned(),
+                FieldClassification::Public,
+            );
+            spec.field_classifications
+                .insert("PublicCategory.code".to_owned(), code_class);
+            for grant in &mut spec.grants {
+                if grant.grant_id == "grant.j07.commerce-restricted" {
+                    grant.scopes.insert("PublicCategory".to_owned());
+                    grant
+                        .allowed_fields
+                        .insert("Order.category_code".to_owned());
+                    grant
+                        .allowed_fields
+                        .insert("PublicCategory.code".to_owned());
+                    grant
+                        .allowed_fields
+                        .insert("PublicCategory.category_label".to_owned());
+                    grant
+                        .allowed_relationships
+                        .insert("order_category".to_owned());
+                }
+            }
+            ReleasePolicy::from_spec(spec).expect("valid policy")
+        };
+
+        let auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::RestrictedAggregate,
+            &["Order.cents"],
+            &["order_category"],
+        );
+        let renderer = build_renderer_approval();
+
+        // Negative case A: policy overrides `PublicCategory.code` to `Protected` -> MUST Review + 0 bytes.
+        let protected_policy = build_policy_for_code_class(FieldClassification::Protected);
+        let direct_protected = resolve_joined_cell_units(&protected_policy, &pair, &cell)
+            .expect("resolve units with protected override");
+        assert!(
+            matches!(
+                direct_protected,
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ..
+                }
+            ),
+            "Protected override on PublicCategory.code with privacyUnit=null must return Review, got {direct_protected:?}"
+        );
+
+        let dir_prot = TempStoreDir::new("cr7-protected-override");
+        let (gate_prot, sub_prot, _audit_prot_sec, mut audit_prot) =
+            build_gate_and_store(&dir_prot, protected_policy, true);
+        let hist_prot = build_history_request(COMMERCE_AUDIENCE, "cr7-protected.ken");
+        let mut sink_prot = InstrumentedSink::new(DEST_COMMERCE);
+        let prot_out = gate_prot.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &sub_prot,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr7.protected".to_owned(),
+                artifact_name: "cr7-protected.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr7OrderPublicCategorySum"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_prot,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: std::slice::from_ref(&cell),
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_prot,
+            &mut audit_prot,
+        );
+        assert_eq!(
+            prot_out.public_response,
+            ManagedPublicResponse::blocked(),
+            "RestrictedAggregate with policy-Protected right relation (privacyUnit=null) must block, got {:?}",
+            prot_out.public_response
+        );
+        assert_eq!(prot_out.delivered_bytes_count, 0);
+        assert_eq!(sink_prot.total_bytes_written(), 0);
+        let prot_dec = prot_out
+            .private_decision
+            .as_ref()
+            .expect("private decision");
+        assert_eq!(prot_dec.verdict(), ReleaseVerdict::Review);
+
+        // Negative case B: policy overrides `PublicCategory.code` to `Unknown` -> Review.
+        let unknown_policy = build_policy_for_code_class(FieldClassification::Unknown);
+        let direct_unknown = resolve_joined_cell_units(&unknown_policy, &pair, &cell)
+            .expect("resolve units with unknown override");
+        assert!(
+            matches!(
+                direct_unknown,
+                UnitResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ..
+                }
+            ),
+            "Unknown override on PublicCategory.code with privacyUnit=null must return Review, got {direct_unknown:?}"
+        );
+
+        // Positive control: `PublicCategory.code = Public` -> Checked and Allow.
+        let public_policy = build_policy_for_code_class(FieldClassification::Public);
+        let direct_public = resolve_joined_cell_units(&public_policy, &pair, &cell)
+            .expect("resolve units with public policy");
+        assert!(
+            matches!(direct_public, UnitResolutionOutcome::Checked(_)),
+            "Public PublicCategory.code must remain Checked, got {direct_public:?}"
+        );
+        let dir_pub = TempStoreDir::new("cr7-public-control");
+        let (gate_pub, sub_pub, audit_pub_sec, mut audit_pub) =
+            build_gate_and_store(&dir_pub, public_policy, true);
+        let hist_pub = build_history_request(COMMERCE_AUDIENCE, "cr7-public.ken");
+        let mut sink_pub = InstrumentedSink::new(DEST_COMMERCE);
+        let pub_out = gate_pub.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &sub_pub,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr7.public".to_owned(),
+                artifact_name: "cr7-public.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr7OrderPublicCategorySum"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_pub,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: std::slice::from_ref(&cell),
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_pub,
+            &mut audit_pub,
+        );
+        assert!(
+            pub_out.public_response.is_allowed(),
+            "positive control with PublicCategory.code = Public must Allow, got {:?} (audit={:?})",
+            pub_out.public_response,
+            audit_pub.read_authorized(&audit_pub_sec)
+        );
+        assert!(pub_out.delivered_bytes_count > 0);
+    }
+
+    /// CR-4 end-to-end regression: a 20-stage doubling projection chain (`x = AND(x, x)`)
+    /// feeding a `Group` submitted to `ManagedJoinPublicationGate` must fail closed cleanly
+    /// with `RELEASE_BLOCKED` and `0` delivered bytes instead of expanding 2^20 nodes.
+    /// Oracle: RFC 12 §5–§6, V08.
+    #[test]
+    fn cr4_doubling_projection_chain_rejected_fail_closed_at_managed_gate() {
+        let (_fixture, pair) = load_j07_fixture();
+        let mut spec = build_j07_policy_spec(&pair, false, false);
+        spec.permitted_transformations
+            .insert("agg_count".to_owned());
+        spec.permitted_transformations
+            .insert("count_exact".to_owned());
+        let policy = ReleasePolicy::from_spec(spec).expect("valid policy");
+        let dir = TempStoreDir::new("cr4-doubling-gate");
+        let (gate, submitter_secret, _audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        let mut inner = QueryNodeV2::Project {
+            input: Box::new(QueryNodeV2::Join(JoinNode {
+                kind: JoinKind::Inner,
+                relationship: "catalog_listing".to_owned(),
+                direction: JoinDirection::Forward,
+                left: silver_scan_v2("PublicOffer"),
+                right: silver_scan_v2("PublicCategory"),
+                equality_pairs: vec![JoinEqualityPair {
+                    left_field: "category_code".to_owned(),
+                    right_field: "code".to_owned(),
+                }],
+            })),
+            fields: vec![ProjectedFieldV2 {
+                alias: "x".to_owned(),
+                expr: ExprV2::IsNull {
+                    input: Box::new(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "offer_label".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    negated: true,
+                },
+                semantic_type: SemanticType::Bool,
+            }],
+        };
+        for _ in 0..20 {
+            inner = QueryNodeV2::Project {
+                input: Box::new(inner),
+                fields: vec![ProjectedFieldV2 {
+                    alias: "x".to_owned(),
+                    expr: ExprV2::Boolean {
+                        bool_op: ken_compiler::BooleanOp::And,
+                        args: vec![
+                            ExprV2::AliasRef {
+                                alias: "x".to_owned(),
+                                semantic_type: SemanticType::Bool,
+                            },
+                            ExprV2::AliasRef {
+                                alias: "x".to_owned(),
+                                semantic_type: SemanticType::Bool,
+                            },
+                        ],
+                    },
+                    semantic_type: SemanticType::Bool,
+                }],
+            };
+        }
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(inner),
+                keys: vec![GroupKeyV2 {
+                    alias: "flag".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "x".to_owned(),
+                        semantic_type: SemanticType::Bool,
+                    },
+                }],
+                measures: vec![MeasureV2 {
+                    alias: "cnt".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+        let candidate = JoinCandidateSpec {
+            dataset_id: "Cr4DoublingChain".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"flag": true, "cnt": 1}]),
+        );
+        let mut auth = build_auth_request(
+            &pair,
+            PUBLIC_AUDIENCE,
+            "purpose.j07.public-catalog",
+            DEST_PUBLIC,
+            "PublicOffer",
+            ReleaseMode::PublicMaterial,
+            &["PublicOffer.offer_label"],
+            &["catalog_listing"],
+        );
+        auth.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "expression".to_owned(),
+            "group_key".to_owned(),
+            "agg_count".to_owned(),
+            "count_exact".to_owned(),
+        ]);
+        let hist = build_history_request(PUBLIC_AUDIENCE, "cr4-doubling.ken");
+        let mut sink = InstrumentedSink::new(DEST_PUBLIC);
+
+        let out = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.cr4.doubling".to_owned(),
+                artifact_name: "cr4-doubling.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("Cr4DoublingChain"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink,
+            &mut audit_log,
+        );
+        assert_eq!(
+            out.public_response,
+            ManagedPublicResponse::blocked(),
+            "20-stage doubling projection chain must fail closed with RELEASE_BLOCKED, got {:?}",
+            out.public_response
+        );
+        assert_eq!(out.delivered_bytes_count, 0);
+        assert_eq!(sink.total_bytes_written(), 0);
+        assert!(out.committed_intent_id.is_none());
+    }
 }
