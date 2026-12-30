@@ -51,7 +51,10 @@ pub use adapter::{
 pub use error::{
     ContainmentError, CoverageGap, CoverageGapKind, CoverageRejection, CoverageRejectionKind,
 };
-pub use partition::{AtomicCell, AxisAtom, CutPoint, PartitionBudget};
+pub use partition::{
+    AtomicCell, AxisAtom, CutPoint, MultiSegmentDischarge, PartitionBudget,
+    discharge_demand_over_segments,
+};
 pub use solver::{
     CellAssignment, ClaimVerificationInput, CoveragePlanProposal, CoverageSolveOutcome,
     CoverageSolverConfig, DEFAULT_MAX_ENDPOINTS_PER_AXIS, DEFAULT_MAX_OVERLAP_CHECKS,

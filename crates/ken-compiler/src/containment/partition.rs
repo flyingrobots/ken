@@ -6,16 +6,21 @@
 //! endpoint and cell budgets before allocating.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::domain::algebra::{AxisDomain, AxisSpec, IntervalBound, NonNullDomain};
+use crate::domain::algebra::{
+    AxisDomain, AxisSpec, DomainSatisfiability, IntervalBound, NonNullDomain,
+    evaluate_population_domain,
+};
 use crate::domain::order::{
     DiscreteAxis, canonical_values_equal, compare_canonical_values, is_valid_iso_day,
     step_next_discrete,
 };
+use crate::domain::solver::ScanDemand;
 use crate::evidence::{
-    CanonicalValue, FieldEquality, FieldInterval, FieldNullConstraint, NullConstraintKind,
-    PopulationDomain, TemporalAxis, TypedFieldRef,
+    CanonicalValue, CompletenessKind, ContentRef, FieldEquality, FieldInterval,
+    FieldNullConstraint, NullConstraintKind, PopulationDomain, SegmentDescriptor, TemporalAxis,
+    TypedFieldRef,
 };
 use crate::ir::SemanticType;
 use crate::typecheck::{FieldMeta, MeasureLaw, RelationMeta, TemporalRole};
@@ -1210,6 +1215,253 @@ const fn charge_step(used: &mut usize, delta: usize, max: usize) -> Result<(), P
     }
     *used = next;
     Ok(())
+}
+
+/// Outcome of discharging a normalized [`ScanDemand`] across multiple local
+/// [`SegmentDescriptor`]s using exact F06 multi-axis endpoint partitioning (`EF02`, `EF03`, `Z01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiSegmentDischarge {
+    /// Every atomic partition cell of every demand cell is covered by at least one valid
+    /// complete local segment (including certified `EmptyCompleteRange` segments verified
+    /// empty against embedded resolved rows).
+    Discharged {
+        /// Canonical UTF-8 sorted unique segment IDs supplying the discharged cells.
+        covering_segment_ids: Vec<String>,
+    },
+    /// One or more atomic partition cells lacked verified complete coverage.
+    RequiresEvidence {
+        /// Number of uncovered atomic cells observed.
+        uncovered_cells: usize,
+    },
+    /// Contradictory coverage (such as an `EmptyCompleteRange` segment containing rows),
+    /// malformed domain, mixed temporal basis, or partition budget exhaustion.
+    Rejected {
+        /// Safe internal refusal reason (consumer surfaces apply disclosure policy).
+        reason: String,
+    },
+}
+
+fn segment_supplies_required_fields(seg: &SegmentDescriptor, required: &[TypedFieldRef]) -> bool {
+    if seg.completeness_kind == CompletenessKind::EmptyCompleteRange {
+        return true;
+    }
+    let seg_map: BTreeMap<&str, &TypedFieldRef> = seg
+        .fields
+        .iter()
+        .map(|f| (f.field_id.as_str(), f))
+        .collect();
+    required.iter().all(|req| {
+        seg_map.get(req.field_id.as_str()).is_some_and(|cand| {
+            cand.semantic_type == req.semantic_type
+                && cand.unit == req.unit
+                && cand.currency == req.currency
+                && cand.temporal_role == req.temporal_role
+        })
+    })
+}
+
+fn collect_discharge_candidates<'a>(
+    demand: &ScanDemand,
+    segments: &'a [SegmentDescriptor],
+    unestablished_segment_ids: &BTreeSet<String>,
+    resolved_rows: &[BTreeMap<String, CanonicalValue>],
+    rel_meta: &RelationMeta,
+    demand_field_types: &BTreeMap<String, SemanticType>,
+) -> Result<Vec<(&'a SegmentDescriptor, ParsedDomain)>, String> {
+    let demand_temporal_role = demand.domain.temporal_role;
+    let mut candidates = Vec::new();
+    for seg in segments {
+        if seg.relation != demand.relation
+            || seg.layer != demand.layer
+            || unestablished_segment_ids.contains(&seg.segment_id)
+            || !matches!(seg.content_ref, ContentRef::Local { .. })
+            || !matches!(
+                seg.completeness_kind,
+                CompletenessKind::CompleteRange
+                    | CompletenessKind::CompleteRelation
+                    | CompletenessKind::CompleteKeySet
+                    | CompletenessKind::EmptyCompleteRange
+            )
+            || seg.grain != rel_meta.grain
+            || !segment_supplies_required_fields(seg, &demand.fields)
+        {
+            continue;
+        }
+
+        let seg_types = merged_field_types(demand_field_types, &seg.fields);
+        let parsed = parse_population_domain(
+            &seg.domain,
+            seg.temporal_axis.as_ref(),
+            rel_meta,
+            &seg_types,
+        )
+        .map_err(|err| format!("invalid coverage segment {:?}: {err:?}", seg.segment_id))?;
+
+        if let (Some(req_role), Some(seg_role)) = (
+            demand_temporal_role,
+            seg.temporal_axis
+                .as_ref()
+                .map(|a| a.temporal_role)
+                .or(parsed.temporal_role),
+        ) && req_role != seg_role
+        {
+            continue;
+        }
+
+        if seg.completeness_kind == CompletenessKind::EmptyCompleteRange
+            && resolved_rows
+                .iter()
+                .any(|row| evaluate_population_domain(row, &seg.domain))
+        {
+            return Err(format!(
+                "EmptyCompleteRange segment {:?} contradicts non-empty resolved rows",
+                seg.segment_id
+            ));
+        }
+
+        candidates.push((seg, parsed));
+    }
+    candidates.sort_by(|(a, _), (b, _)| a.segment_id.cmp(&b.segment_id));
+    Ok(candidates)
+}
+
+fn discharge_demand_cell(
+    cell: &crate::domain::solver::DemandCell,
+    candidates: &[(&SegmentDescriptor, ParsedDomain)],
+    rel_meta: &RelationMeta,
+    demand_field_types: &BTreeMap<String, SemanticType>,
+    budget: &PartitionBudget,
+    steps_used: &mut usize,
+    covering_segment_ids: &mut BTreeSet<String>,
+) -> Result<usize, String> {
+    let req_parsed = parse_population_domain(&cell.domain, None, rel_meta, demand_field_types)
+        .map_err(|err| format!("invalid demand cell {:?}: {err:?}", cell.cell_id))?;
+
+    let mut intersecting: Vec<(&SegmentDescriptor, ParsedDomain)> = Vec::new();
+    for (seg, seg_parsed) in candidates {
+        let seg_types = merged_field_types(demand_field_types, &seg.fields);
+        let hits = segment_intersects_requirement(&req_parsed, seg_parsed, rel_meta, &seg_types)
+            .map_err(|err| format!("segment intersection failed: {err:?}"))?;
+        if hits {
+            intersecting.push((*seg, seg_parsed.clone()));
+        }
+    }
+    if intersecting.is_empty() {
+        return Ok(1);
+    }
+
+    let intersecting_domains: Vec<ParsedDomain> =
+        intersecting.iter().map(|(_, p)| p.clone()).collect();
+    let (atomic_cells, _) = partition_requirement_domain(
+        &cell.domain,
+        &req_parsed,
+        &intersecting_domains,
+        budget,
+        steps_used,
+    )
+    .map_err(|err| format!("demand partition failed: {err:?}"))?;
+
+    let mut uncovered = 0usize;
+    for atomic in &atomic_cells {
+        let mut supplier_id: Option<&str> = None;
+        for (seg, seg_parsed) in &intersecting {
+            let covers = segment_covers_cell(seg_parsed, &req_parsed, atomic)
+                .map_err(|err| format!("cell coverage check failed: {err:?}"))?;
+            if covers {
+                supplier_id = Some(seg.segment_id.as_str());
+                break;
+            }
+        }
+        if let Some(id) = supplier_id {
+            covering_segment_ids.insert(id.to_owned());
+        } else {
+            uncovered = uncovered.saturating_add(1);
+        }
+    }
+    Ok(uncovered)
+}
+
+/// Discharges `demand` against local `segments` using exact multi-axis endpoint
+/// partitioning (`F06` / `EF02` / `EF03` / `Z01`).
+///
+/// Enforces fail-closed checks:
+/// - Only `ContentRef::Local` segments with complete row/empty-range kinds
+///   (`CompleteRange`, `CompleteRelation`, `CompleteKeySet`, `EmptyCompleteRange`) and
+///   not listed in `unestablished_segment_ids` may supply coverage.
+/// - Every `EmptyCompleteRange` segment is checked against `resolved_rows`; any row
+///   falling inside a claimed empty range rejects fail-closed as contradictory coverage.
+/// - Temporal role conflicts and malformed segment domains reject fail-closed.
+/// - Every demand cell is partitioned against all intersecting candidates and every
+///   atomic cell must be covered by at least one valid candidate segment.
+#[must_use]
+pub fn discharge_demand_over_segments(
+    demand: &ScanDemand,
+    segments: &[SegmentDescriptor],
+    unestablished_segment_ids: &BTreeSet<String>,
+    resolved_rows: &[BTreeMap<String, CanonicalValue>],
+    catalog: &BTreeMap<String, RelationMeta>,
+    budget: PartitionBudget,
+) -> MultiSegmentDischarge {
+    let Some(rel_meta) = catalog.get(&demand.relation) else {
+        return MultiSegmentDischarge::Rejected {
+            reason: format!("unknown relation {:?} in catalog", demand.relation),
+        };
+    };
+
+    let demand_field_types = field_types_from_refs(&demand.fields);
+    let candidates = match collect_discharge_candidates(
+        demand,
+        segments,
+        unestablished_segment_ids,
+        resolved_rows,
+        rel_meta,
+        &demand_field_types,
+    ) {
+        Ok(c) => c,
+        Err(reason) => return MultiSegmentDischarge::Rejected { reason },
+    };
+
+    if matches!(
+        demand.satisfiability,
+        DomainSatisfiability::Unsatisfiable { .. }
+    ) {
+        return MultiSegmentDischarge::Discharged {
+            covering_segment_ids: Vec::new(),
+        };
+    }
+
+    if candidates.is_empty() {
+        return MultiSegmentDischarge::RequiresEvidence {
+            uncovered_cells: demand.cells.len().max(1),
+        };
+    }
+
+    let mut steps_used = 0usize;
+    let mut uncovered_cells = 0usize;
+    let mut covering_segment_ids = BTreeSet::new();
+
+    for cell in &demand.cells {
+        match discharge_demand_cell(
+            cell,
+            &candidates,
+            rel_meta,
+            &demand_field_types,
+            &budget,
+            &mut steps_used,
+            &mut covering_segment_ids,
+        ) {
+            Ok(uncovered) => uncovered_cells = uncovered_cells.saturating_add(uncovered),
+            Err(reason) => return MultiSegmentDischarge::Rejected { reason },
+        }
+    }
+
+    if uncovered_cells > 0 {
+        MultiSegmentDischarge::RequiresEvidence { uncovered_cells }
+    } else {
+        MultiSegmentDischarge::Discharged {
+            covering_segment_ids: covering_segment_ids.into_iter().collect(),
+        }
+    }
 }
 
 #[cfg(test)]

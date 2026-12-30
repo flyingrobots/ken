@@ -1,0 +1,110 @@
+{
+  "format": "ken.z01-portable-questions-fixture/v1",
+  "description": "Three synthetic scope fixtures for Z01 (RFC 10 EF02 / EF07): two-day KEN slice (330), three-day certified empty extension (330), and three-day slice with a 70-view third day (400), plus unauthorized fact selector canaries.",
+  "namespace": "flyingrobots/ken",
+  "relation": "gh_profile_repo_daily",
+  "baselineQuerySql": "SELECT day, repo, views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' ORDER BY day ASC",
+  "twoDayQuestionSql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+  "threeDayQuestionSql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' GROUP BY repo",
+  "parameterizedRangeSql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = $repo AND day >= $day_start AND day < $day_end GROUP BY repo",
+  "twoDayKenScope": {
+    "title": "Z01 Fixture 1 · Two-Day KEN Slice (2026-01-01..2026-01-03)",
+    "staticSummary": "Unverified static summary: two-day KEN slice with 240 and 90 views.",
+    "files": [
+      {
+        "logicalName": "history/gh_profile_repo_daily_d1_d2.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-ken\",\"seq\":1,\"fact_id\":\"ken-2026-01-01\",\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"day\":\"2026-01-01\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-01T12:05:00Z\",\"commits\":9,\"views\":240,\"clones\":60,\"unique_visitors\":150,\"unique_cloners\":40,\"clone_to_view_ratio\":null}}",
+          "{\"run\":\"run-ken\",\"seq\":2,\"fact_id\":\"ken-2026-01-02\",\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"day\":\"2026-01-02\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-02T12:05:00Z\",\"commits\":5,\"views\":90,\"clones\":15,\"unique_visitors\":62,\"unique_cloners\":11,\"clone_to_view_ratio\":null}}"
+        ]
+      }
+    ],
+    "coveredIntervals": [
+      {
+        "segmentId": "seg-ken-d1-d2",
+        "completenessKind": "completeRange",
+        "lowerInclusive": "2026-01-01",
+        "upperExclusive": "2026-01-03"
+      }
+    ],
+    "expectedTwoDayViews": "330"
+  },
+  "threeDayCertifiedEmptyScope": {
+    "title": "Z01 Fixture 2 · Three-Day KEN Slice With Certified Empty Day 3",
+    "staticSummary": "Unverified static summary: two-day KEN rows plus certified empty 2026-01-03.",
+    "files": [
+      {
+        "logicalName": "history/gh_profile_repo_daily_d1_d2.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-ken\",\"seq\":1,\"fact_id\":\"ken-2026-01-01\",\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"day\":\"2026-01-01\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-01T12:05:00Z\",\"commits\":9,\"views\":240,\"clones\":60,\"unique_visitors\":150,\"unique_cloners\":40,\"clone_to_view_ratio\":null}}",
+          "{\"run\":\"run-ken\",\"seq\":2,\"fact_id\":\"ken-2026-01-02\",\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"day\":\"2026-01-02\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-02T12:05:00Z\",\"commits\":5,\"views\":90,\"clones\":15,\"unique_visitors\":62,\"unique_cloners\":11,\"clone_to_view_ratio\":null}}"
+        ]
+      }
+    ],
+    "coveredIntervals": [
+      {
+        "segmentId": "seg-ken-d1-d2",
+        "completenessKind": "completeRange",
+        "lowerInclusive": "2026-01-01",
+        "upperExclusive": "2026-01-03"
+      },
+      {
+        "segmentId": "seg-ken-d3-empty",
+        "completenessKind": "emptyCompleteRange",
+        "lowerInclusive": "2026-01-03",
+        "upperExclusive": "2026-01-04"
+      }
+    ],
+    "expectedThreeDayViews": "330",
+    "expectedCoveringSegments": ["seg-ken-d1-d2", "seg-ken-d3-empty"]
+  },
+  "threeDayWithDay3SeventyScope": {
+    "title": "Z01 Fixture 3 · Three-Day KEN Slice With 70-View Day 3",
+    "staticSummary": "Unverified static summary: three-day KEN rows with 240, 90, and 70 views.",
+    "files": [
+      {
+        "logicalName": "history/gh_profile_repo_daily_d1_d3.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"run\":\"run-ken\",\"seq\":1,\"fact_id\":\"ken-2026-01-01\",\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"day\":\"2026-01-01\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-01T12:05:00Z\",\"commits\":9,\"views\":240,\"clones\":60,\"unique_visitors\":150,\"unique_cloners\":40,\"clone_to_view_ratio\":null}}",
+          "{\"run\":\"run-ken\",\"seq\":2,\"fact_id\":\"ken-2026-01-02\",\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"day\":\"2026-01-02\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-02T12:05:00Z\",\"commits\":5,\"views\":90,\"clones\":15,\"unique_visitors\":62,\"unique_cloners\":11,\"clone_to_view_ratio\":null}}",
+          "{\"run\":\"run-ken\",\"seq\":3,\"fact_id\":\"ken-2026-01-03\",\"kind\":\"assert\",\"observed_at\":3000,\"effective_at\":3000,\"payload\":{\"day\":\"2026-01-03\",\"repo\":\"flyingrobots/ken\",\"observed_at\":\"2026-01-03T12:05:00Z\",\"commits\":3,\"views\":70,\"clones\":10,\"unique_visitors\":44,\"unique_cloners\":8,\"clone_to_view_ratio\":null}}"
+        ]
+      }
+    ],
+    "coveredIntervals": [
+      {
+        "segmentId": "seg-ken-d1-d2",
+        "completenessKind": "completeRange",
+        "lowerInclusive": "2026-01-01",
+        "upperExclusive": "2026-01-03"
+      },
+      {
+        "segmentId": "seg-ken-d3-70",
+        "completenessKind": "completeRange",
+        "lowerInclusive": "2026-01-03",
+        "upperExclusive": "2026-01-04"
+      }
+    ],
+    "expectedTwoDayViews": "330",
+    "expectedThreeDayViews": "400"
+  },
+  "unauthorizedFactSelectors": [
+    "secret-fact-raw-9f8e7d6c",
+    "restricted-canary-fact-4242"
+  ],
+  "unauthorizedQueries": [
+    "SELECT repo, SUM(views) AS views FROM secret_restricted_audit WHERE fact_id = 'secret-raw-audit-id-9911' GROUP BY repo",
+    "SELECT repo, SUM(views) AS views FROM bronze.gh_profile_events WHERE event_id = 'secret-raw-event-id-7733' GROUP BY repo",
+    "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'private-org/secret-raw-repo-8844' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo"
+  ],
+  "forbiddenRawIds": [
+    "secret-fact-raw-9f8e7d6c",
+    "restricted-canary-fact-4242",
+    "secret-raw-audit-id-9911",
+    "secret-raw-event-id-7733",
+    "private-org/secret-raw-repo-8844"
+  ]
+}
