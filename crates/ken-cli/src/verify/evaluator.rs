@@ -14,30 +14,31 @@ use ken_catalog::{
     load_checked_catalog_pair_json,
 };
 use ken_compiler::containment::{
-    ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
+    ClaimVerificationInput, CoverageRejectionKind, CoverageSolverConfig, CutBoundSegmentStore,
+    ProofBudget, SegmentRow,
 };
 use ken_compiler::domain::DomainBudget;
 use ken_compiler::evidence::{
     AuthorityKind, AuthorityRef, COVERAGE_MANIFEST_DOMAIN, COVERAGE_WITNESS_DOMAIN, CanonicalValue,
-    CompletenessKind, ContentRef, CoverageClaim, CoverageManifest, CoverageWitness,
-    DEFAULT_COVERAGE_CHECK_VERSION, EstablishmentKind, EvidenceLimits, EvidenceSubject,
-    ObservationKind, PopulationDomain, SegmentDescriptor, TypedFieldRef, WitnessCheckResult,
-    decode_coverage_manifest_json, manifest_digest_hex, witness_digest_hex,
+    ContentRef, CoverageClaim, CoverageManifest, CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION,
+    EstablishmentKind, EvidenceLimits, EvidenceSubject, ObservationKind, TypedFieldRef,
+    WitnessCheckResult, decode_coverage_manifest_json, manifest_digest_hex, witness_digest_hex,
 };
 use ken_compiler::footprint::FootprintLimits;
 use ken_compiler::operations::{
     DEFAULT_SOURCE_REHEARSAL_VERSION, OperationAdmissionOutcome, OperationAdmissionRequest,
     OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
-    SourceHistoryInventory, SourceRehearsalSpec, SourceRetractionTarget, admit_operation,
+    OperationRefusalReason, SourceHistoryInventory, SourceRehearsalSpec, SourceRetractionTarget,
+    admit_operation,
 };
 use ken_compiler::trust::{
     AuthoritativeInventoryRecord, OfflineTrustVerifier, PinnedCatalogPair, ScopeBinding,
-    WitnessProof, trust_snapshot_digest_hex, validate_trust_snapshot,
+    WitnessProof, WitnessRejectionReason, trust_snapshot_digest_hex, validate_trust_snapshot,
 };
 use ken_compiler::{
-    AdmittedPlan, AudienceGrant, CheckedAuthorization, DEFAULT_EXECUTION_PROFILE, FieldMeta, Layer,
-    MeasureLaw, QueryIr, QueryNode, RelationMeta, RelationRef, SemanticType, TemporalRole,
-    decode_query_ir_json, query_ir_digest_hex,
+    AdmittedPlan, AudienceGrant, CheckedAuthorization, CheckedRefusalReason,
+    DEFAULT_EXECUTION_PROFILE, FieldMeta, Layer, MeasureLaw, QueryIr, QueryNode, RelationMeta,
+    RelationRef, SemanticType, TemporalRole, decode_query_ir_json, query_ir_digest_hex,
 };
 use ken_delta::{
     BranchLineageRecord, BranchTraceRecord, RESOLUTION_PROFILE_DOMAIN,
@@ -52,9 +53,10 @@ use ken_exec::{
 };
 use ken_history::{
     AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND,
-    ScenarioResolutionOutcome, ScenarioResolutionRequest, build_source_history_inventory_from_cut,
-    compute_assertion_overlay_digest, parse_assertion_overlay_json, resolve_parley_scenario,
-    resolve_verified_cut, scan_verified_cut, verify_cut_against_inventory,
+    PARLEY_RESOLVER_VERSION, ScenarioResolutionOutcome, ScenarioResolutionRequest,
+    build_source_history_inventory_from_cut, compute_assertion_overlay_digest,
+    parse_assertion_overlay_json, resolve_parley_scenario, resolve_verified_cut, scan_verified_cut,
+    verify_cut_against_inventory,
 };
 use ken_numeric::{
     EXACT_PROFILE_ID, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex,
@@ -229,10 +231,18 @@ pub fn evaluate_isolated(
 
     let (inputs, fs_mem, baseline_silver_rows) = loaded;
 
-    let mut current_verifier =
-        build_offline_verifier(&policy.pinned_keys, &inputs.inventory_records)
-            .map_err(|detail| VerifyError::InvalidPolicy { detail })?;
-    let _ = &mut current_verifier;
+    let mut current_verifier = build_offline_verifier(&policy.pinned_keys, &[])
+        .map_err(|detail| VerifyError::InvalidPolicy { detail })?;
+    for inv in authorized_inventory_records(policy, &inputs) {
+        if let Err(err) = current_verifier.register_inventory(inv.clone()) {
+            return Ok(failed_coverage_output(
+                current_trust_digest,
+                op_label,
+                "INVALID_AUTHORITATIVE_INVENTORY",
+                &format!("failed to register authoritative inventory: {err}"),
+            ));
+        }
+    }
 
     let auth = build_checked_authorization(policy);
     let current_solver_config = CoverageSolverConfig {
@@ -589,6 +599,24 @@ pub fn build_checked_authorization(policy: &RecipientVerifyPolicy) -> CheckedAut
     }
 }
 
+/// Returns `inputs.inventory_records` ONLY when the carrier's cut inventory digest is
+/// explicitly pinned in `policy.authorized_inventory_digests`; otherwise returns an empty
+/// slice so untrusted carrier inventories are never registered into [`OfflineTrustVerifier`].
+#[must_use]
+pub(crate) fn authorized_inventory_records<'a>(
+    policy: &RecipientVerifyPolicy,
+    inputs: &'a EvaluatedInputs,
+) -> &'a [AuthoritativeInventoryRecord] {
+    if policy
+        .authorized_inventory_digests
+        .contains(&inputs.inventory.digest)
+    {
+        &inputs.inventory_records
+    } else {
+        &[]
+    }
+}
+
 /// Builds an [`OfflineTrustVerifier`] loaded with recipient-owned keys and verified
 /// authoritative inventory records.
 ///
@@ -714,7 +742,8 @@ fn load_and_verify_inputs(
             detail: e.to_string(),
         })?;
 
-    let numeric_profile_digest = verify_numeric_profile_entry(&num_prof_entry.bytes, &ir)?;
+    let numeric_profile_digest =
+        verify_numeric_profile_entry(&num_prof_entry.bytes, &ir, &base_catalog)?;
     verify_execution_profile_entry(&exec_prof_entry.bytes, &ir)?;
 
     let cov_manifest_str =
@@ -906,7 +935,11 @@ fn read_req_singleton<'a>(
         })
 }
 
-fn verify_numeric_profile_entry(bytes: &[u8], ir: &QueryIr) -> Result<String, LoadFailure> {
+fn verify_numeric_profile_entry(
+    bytes: &[u8],
+    ir: &QueryIr,
+    base_catalog: &CatalogV2,
+) -> Result<String, LoadFailure> {
     let val = decode_strict_json(bytes).map_err(|e| LoadFailure::Denied {
         code: "INVALID_NUMERIC_PROFILE",
         detail: e.to_string(),
@@ -932,6 +965,19 @@ fn verify_numeric_profile_entry(bytes: &[u8], ir: &QueryIr) -> Result<String, Lo
             detail: format!(
                 "numericProfile {:?} disagreed with query IR {:?}",
                 entry.profile, ir.numeric_profile
+            ),
+        });
+    }
+    if !base_catalog
+        .numeric_profiles
+        .iter()
+        .any(|p| p == &ir.numeric_profile)
+    {
+        return Err(LoadFailure::Denied {
+            code: "NUMERIC_PROFILE_NOT_ENABLED_IN_CATALOG",
+            detail: format!(
+                "numericProfile {:?} is not enabled in baseCatalog.numericProfiles ({:?})",
+                ir.numeric_profile, base_catalog.numeric_profiles
             ),
         });
     }
@@ -1019,6 +1065,14 @@ fn verify_resolution_profile_entry(
         }
         None => subject_resolver_version.to_owned(),
     };
+    if resolver_version != PARLEY_RESOLVER_VERSION {
+        return Err(LoadFailure::Denied {
+            code: "UNSUPPORTED_RESOLUTION_PROFILE",
+            detail: format!(
+                "unsupported resolverVersion {resolver_version:?}; expected {PARLEY_RESOLVER_VERSION:?}"
+            ),
+        });
+    }
     let digest = canonical_resolution_profile_digest_hex(&resolver_version).map_err(|e| {
         LoadFailure::Denied {
             code: "INVALID_RESOLUTION_PROFILE",
@@ -1264,10 +1318,17 @@ fn build_verified_segment_store(
             detail: e.to_string(),
         })?;
 
-    let mut silver_seg_digests = BTreeSet::new();
-    let mut bronze_seg_digests = BTreeSet::new();
+    let verified_prefixes: Vec<String> = cut_manifest
+        .entries
+        .iter()
+        .map(|e| e.sha256.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut records = Vec::new();
     for seg in &cov_manifest.segments {
-        match seg.layer {
+        let verified_digest = match seg.layer {
             Layer::Silver => {
                 let (d, _) = store
                     .register_segment_rows(&seg.segment_id, seg_rows.clone())
@@ -1275,7 +1336,7 @@ fn build_verified_segment_store(
                         code: "SEGMENT_STORE_ERROR",
                         detail: e.to_string(),
                     })?;
-                silver_seg_digests.insert(d);
+                Some(d)
             }
             Layer::Bronze => {
                 store
@@ -1284,70 +1345,33 @@ fn build_verified_segment_store(
                         code: "SEGMENT_STORE_ERROR",
                         detail: e.to_string(),
                     })?;
-                bronze_seg_digests.insert(bronze_digest.clone());
+                Some(bronze_digest.clone())
             }
-            Layer::Gold => {}
+            Layer::Gold => None,
+        };
+
+        if let Some(verified_digest) = verified_digest
+            && seg.relation == relation
+            && matches!(
+                &seg.content_ref,
+                ContentRef::Local { content_digest, .. } if content_digest == &verified_digest
+            )
+        {
+            records.push(AuthoritativeInventoryRecord {
+                inventory_digest: inventory.digest.clone(),
+                provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: inventory.namespace.clone(),
+                native_cut_digest: cut_id.to_owned(),
+                layer: seg.layer,
+                relation: seg.relation.clone(),
+                claim_kind: seg.completeness_kind,
+                domain: seg.domain.clone(),
+                verified_prefix_digests: verified_prefixes.clone(),
+                resolved_segment_digests: vec![verified_digest],
+            });
         }
     }
 
-    // Also register deterministic local-reconstruction segment IDs for rotated-trust re-admission.
-    let (local_silver_digest, _) = store
-        .register_segment_rows("local-reconstructed-silver", seg_rows.clone())
-        .map_err(|e| LoadFailure::Denied {
-            code: "SEGMENT_STORE_ERROR",
-            detail: e.to_string(),
-        })?;
-    silver_seg_digests.insert(local_silver_digest);
-    store
-        .register_verified_segment("local-reconstructed-bronze", &bronze_digest, seg_rows)
-        .map_err(|e| LoadFailure::Denied {
-            code: "SEGMENT_STORE_ERROR",
-            detail: e.to_string(),
-        })?;
-    bronze_seg_digests.insert(bronze_digest);
-
-    let verified_prefixes: Vec<String> = cut_manifest
-        .entries
-        .iter()
-        .map(|e| e.sha256.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let unrestricted = PopulationDomain {
-        equalities: Vec::new(),
-        key_sets: Vec::new(),
-        intervals: Vec::new(),
-        null_constraints: Vec::new(),
-        temporal_role: None,
-        unrestricted: true,
-    };
-
-    let records = vec![
-        AuthoritativeInventoryRecord {
-            inventory_digest: inventory.digest.clone(),
-            provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
-            namespace: inventory.namespace.clone(),
-            native_cut_digest: cut_id.to_owned(),
-            layer: Layer::Silver,
-            relation: relation.to_owned(),
-            claim_kind: CompletenessKind::CompleteRelation,
-            domain: unrestricted.clone(),
-            verified_prefix_digests: verified_prefixes.clone(),
-            resolved_segment_digests: silver_seg_digests.into_iter().collect(),
-        },
-        AuthoritativeInventoryRecord {
-            inventory_digest: inventory.digest.clone(),
-            provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
-            namespace: inventory.namespace.clone(),
-            native_cut_digest: cut_id.to_owned(),
-            layer: Layer::Bronze,
-            relation: relation.to_owned(),
-            claim_kind: CompletenessKind::ResolutionHistory,
-            domain: unrestricted,
-            verified_prefix_digests: verified_prefixes,
-            resolved_segment_digests: bronze_seg_digests.into_iter().collect(),
-        },
-    ];
     Ok((store, records))
 }
 
@@ -1388,8 +1412,17 @@ fn admit_under_current_authority(
         solver_config,
     };
 
-    let direct_err = match admit_operation(&direct_req, verifier) {
-        OperationAdmissionOutcome::Admitted(tok) => return Ok((*tok, false)),
+    let direct_outcome = admit_operation(&direct_req, verifier);
+    let direct_err = match &direct_outcome {
+        OperationAdmissionOutcome::Admitted(_) => {
+            if let OperationAdmissionOutcome::Admitted(tok) = direct_outcome {
+                return Ok((*tok, false));
+            }
+            return Err((
+                "INTERNAL_ADMISSION_STATE",
+                "unexpected admission outcome transition".to_owned(),
+            ));
+        }
         OperationAdmissionOutcome::RequiresEvidence {
             reason,
             disclosure_policy,
@@ -1401,20 +1434,31 @@ fn admit_under_current_authority(
             ..
         } => (
             reason.code(),
-            reason.to_consumer_diagnostic(disclosure_policy).message,
+            reason.to_consumer_diagnostic(*disclosure_policy).message,
         ),
     };
 
-    // If recipient configured an authorized local reconstructor and the bundle's claims
-    // were bound to a different historical trust snapshot, re-admit via fresh local
-    // reconstruction under the recipient's current trust snapshot.
+    // Only allow local reconstruction fallback when ALL of:
+    // (a) recipient configured an authorized local reconstructor,
+    // (b) the carrier's cut inventory digest is explicitly pinned in
+    //     `policy.authorized_inventory_digests`, AND
+    // (c) direct admission failed specifically due to trust-snapshot rotation
+    //     (never on domain containment gaps, missing Bronze segments, malformed
+    //     manifests, or revoked/forged signatures under current trust).
     let Some(reconstructor) = policy.local_reconstructor.as_ref() else {
         return Err(direct_err);
     };
-    let witnesses_pinned_elsewhere = inputs.bundle_claim_inputs.values().any(|ci| {
-        ci.witness.authority_ref.trust_snapshot_digest.as_deref() != Some(current_trust_digest)
-    });
-    if !witnesses_pinned_elsewhere {
+    if !policy
+        .authorized_inventory_digests
+        .contains(&inputs.inventory.digest)
+    {
+        return Err(direct_err);
+    }
+    if !is_pure_trust_rotation_rejection(
+        &direct_outcome,
+        &inputs.bundle_claim_inputs,
+        current_trust_digest,
+    ) {
         return Err(direct_err);
     }
 
@@ -1448,6 +1492,59 @@ fn admit_under_current_authority(
     }
 }
 
+fn is_pure_trust_rotation_rejection(
+    outcome: &OperationAdmissionOutcome,
+    claim_inputs: &BTreeMap<String, ClaimVerificationInput>,
+    current_trust_digest: &str,
+) -> bool {
+    if claim_inputs.is_empty() {
+        return false;
+    }
+    let all_witnesses_rotated_with_proof = claim_inputs.values().all(|ci| {
+        ci.witness
+            .authority_ref
+            .trust_snapshot_digest
+            .as_deref()
+            .is_some_and(|d| d != current_trust_digest)
+            && matches!(
+                ci.proof,
+                WitnessProof::Attestation(_) | WitnessProof::LocalReconstruction(_)
+            )
+    });
+    if !all_witnesses_rotated_with_proof {
+        return false;
+    }
+
+    let OperationAdmissionOutcome::Rejected {
+        reason:
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::CoverageRejected { rejections, .. },
+            },
+        ..
+    } = outcome
+    else {
+        return false;
+    };
+    if rejections.is_empty() {
+        return false;
+    }
+    rejections.iter().all(|rej| match &rej.kind {
+        CoverageRejectionKind::RejectedWitness { reasons, .. } => {
+            reasons.contains(&WitnessRejectionReason::TrustSnapshotMismatch)
+                && reasons.iter().all(|r| {
+                    matches!(
+                        r,
+                        WitnessRejectionReason::TrustSnapshotMismatch
+                            | WitnessRejectionReason::UntrustedSigningKey { .. }
+                            | WitnessRejectionReason::InvalidAttestation { .. }
+                            | WitnessRejectionReason::ReconstructionFailed { .. }
+                    )
+                })
+        }
+        _ => false,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_local_reconstructed_coverage(
     inputs: &EvaluatedInputs,
@@ -1455,57 +1552,57 @@ fn build_local_reconstructed_coverage(
     local_rec: &LocalReconstructorPolicy,
     current_trust_digest: &str,
 ) -> Result<(CoverageManifest, BTreeMap<String, ClaimVerificationInput>), String> {
-    let silver_rec = inputs
-        .inventory_records
+    let established_segment_ids: BTreeSet<&str> = inputs
+        .bundle_coverage_manifest
+        .coverage_claims
         .iter()
-        .find(|r| r.layer == Layer::Silver)
-        .ok_or_else(|| "missing Silver authoritative inventory record".to_owned())?;
-    let bronze_rec = inputs
-        .inventory_records
-        .iter()
-        .find(|r| r.layer == Layer::Bronze)
-        .ok_or_else(|| "missing Bronze authoritative inventory record".to_owned())?;
-    let silver_digest = silver_rec
-        .resolved_segment_digests
-        .first()
-        .ok_or_else(|| "missing Silver segment digest".to_owned())?
-        .clone();
-    let bronze_digest = bronze_rec
-        .resolved_segment_digests
-        .first()
-        .ok_or_else(|| "missing Bronze segment digest".to_owned())?
-        .clone();
+        .filter(|claim| {
+            claim.establishment_kind != EstablishmentKind::Unestablished
+                && inputs.bundle_claim_inputs.contains_key(&claim.claim_id)
+        })
+        .map(|claim| claim.segment_id.as_str())
+        .collect();
 
-    let schema = relation_schema_from_catalog(&inputs.base_catalog, &inputs.relation)?;
-    let grain = inputs
-        .catalog_meta
-        .get(&inputs.relation)
-        .map_or_else(|| vec!["group".to_owned()], |m| m.grain.clone());
-    let unrestricted = PopulationDomain {
-        equalities: Vec::new(),
-        key_sets: Vec::new(),
-        intervals: Vec::new(),
-        null_constraints: Vec::new(),
-        temporal_role: None,
-        unrestricted: true,
-    };
+    let mut segments = Vec::with_capacity(inputs.bundle_coverage_manifest.segments.len());
+    let mut coverage_claims = Vec::new();
+    let mut claims = BTreeMap::new();
 
-    let build_one = |wid: &str,
-                     layer: Layer,
-                     claim_kind: CompletenessKind,
-                     content_digest: &str,
-                     rec: &AuthoritativeInventoryRecord|
-     -> Result<(String, ClaimVerificationInput), String> {
+    for (idx, seg) in inputs.bundle_coverage_manifest.segments.iter().enumerate() {
+        // Preserve each manifest segment's exact layer, completeness kind, domain,
+        // relation, grain, fields, temporal axis, and content reference — never
+        // upgrading partial domains or fabricating missing Bronze segments.
+        segments.push(seg.clone());
+
+        if !established_segment_ids.contains(seg.segment_id.as_str()) {
+            continue;
+        }
+        let ContentRef::Local { content_digest, .. } = &seg.content_ref else {
+            continue;
+        };
+        let Some(rec) = inputs.inventory_records.iter().find(|r| {
+            r.layer == seg.layer
+                && r.relation == seg.relation
+                && r.claim_kind == seg.completeness_kind
+                && r.domain == seg.domain
+                && r.resolved_segment_digests
+                    .iter()
+                    .any(|d| d == content_digest)
+        }) else {
+            continue;
+        };
+
+        let wid = format!("wit-local-{idx}-{}", seg.segment_id);
+        let claim_id = format!("claim-local-{idx}-{}", seg.segment_id);
         let mut w = CoverageWitness {
             format: COVERAGE_WITNESS_DOMAIN.to_owned(),
-            witness_id: wid.to_owned(),
+            witness_id: wid,
             subject: inputs.bundle_coverage_manifest.subject.clone(),
-            layer,
-            relation: inputs.relation.clone(),
-            claim_kind,
-            domain: unrestricted.clone(),
+            layer: seg.layer,
+            relation: seg.relation.clone(),
+            claim_kind: seg.completeness_kind,
+            domain: seg.domain.clone(),
             check_result: WitnessCheckResult::Verified,
-            covered_content_digests: vec![content_digest.to_owned()],
+            covered_content_digests: vec![content_digest.clone()],
             check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
             authority_ref: AuthorityRef {
                 authority_kind: AuthorityKind::Reconstructed,
@@ -1523,7 +1620,7 @@ fn build_local_reconstructed_coverage(
         };
         let wd = witness_digest_hex(&w).map_err(|e| e.to_string())?;
         w.witness_digest = Some(wd.clone());
-        let resolved_digests = vec![content_digest.to_owned()];
+        let resolved_digests = vec![content_digest.clone()];
         let proof = OfflineTrustVerifier::build_reconstruction_proof(
             &w,
             current_trust_digest,
@@ -1533,77 +1630,34 @@ fn build_local_reconstructed_coverage(
             &resolved_digests,
         )
         .map_err(|e| e.to_string())?;
-        Ok((
-            wd,
+
+        coverage_claims.push(CoverageClaim {
+            claim_id: claim_id.clone(),
+            segment_id: seg.segment_id.clone(),
+            witness_digest: Some(wd),
+            establishment_kind: EstablishmentKind::Reconstructed,
+        });
+        claims.insert(
+            claim_id,
             ClaimVerificationInput {
                 witness: w,
                 proof: WitnessProof::LocalReconstruction(proof),
             },
-        ))
-    };
+        );
+    }
 
-    let (silver_wd, silver_ci) = build_one(
-        "wit-local-silver",
-        Layer::Silver,
-        CompletenessKind::CompleteRelation,
-        &silver_digest,
-        silver_rec,
-    )?;
-    let (bronze_wd, bronze_ci) = build_one(
-        "wit-local-bronze",
-        Layer::Bronze,
-        CompletenessKind::ResolutionHistory,
-        &bronze_digest,
-        bronze_rec,
-    )?;
+    if coverage_claims.is_empty() {
+        return Err(
+            "no verified established manifest segments eligible for local reconstruction"
+                .to_owned(),
+        );
+    }
 
     let mut manifest = CoverageManifest {
         format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
         subject: inputs.bundle_coverage_manifest.subject.clone(),
-        segments: vec![
-            SegmentDescriptor {
-                segment_id: "local-reconstructed-silver".to_owned(),
-                layer: Layer::Silver,
-                relation: inputs.relation.clone(),
-                grain: grain.clone(),
-                fields: schema.fields.clone(),
-                domain: unrestricted.clone(),
-                temporal_axis: None,
-                completeness_kind: CompletenessKind::CompleteRelation,
-                content_ref: ContentRef::Local {
-                    content_digest: silver_digest,
-                    byte_length: 1,
-                },
-            },
-            SegmentDescriptor {
-                segment_id: "local-reconstructed-bronze".to_owned(),
-                layer: Layer::Bronze,
-                relation: inputs.relation.clone(),
-                grain,
-                fields: schema.fields,
-                domain: unrestricted,
-                temporal_axis: None,
-                completeness_kind: CompletenessKind::ResolutionHistory,
-                content_ref: ContentRef::Local {
-                    content_digest: bronze_digest,
-                    byte_length: 1,
-                },
-            },
-        ],
-        coverage_claims: vec![
-            CoverageClaim {
-                claim_id: "claim-local-silver".to_owned(),
-                segment_id: "local-reconstructed-silver".to_owned(),
-                witness_digest: Some(silver_wd),
-                establishment_kind: EstablishmentKind::Reconstructed,
-            },
-            CoverageClaim {
-                claim_id: "claim-local-bronze".to_owned(),
-                segment_id: "local-reconstructed-bronze".to_owned(),
-                witness_digest: Some(bronze_wd),
-                establishment_kind: EstablishmentKind::Reconstructed,
-            },
-        ],
+        segments,
+        coverage_claims,
         issuer_id: local_rec.issuer_id.clone(),
         verifier_profile_id: local_rec.verifier_profile_id.clone(),
         manifest_digest: None,
@@ -1611,10 +1665,6 @@ fn build_local_reconstructed_coverage(
         metadata: None,
     };
     manifest.manifest_digest = Some(manifest_digest_hex(&manifest).map_err(|e| e.to_string())?);
-    let claims = BTreeMap::from([
-        ("claim-local-silver".to_owned(), silver_ci),
-        ("claim-local-bronze".to_owned(), bronze_ci),
-    ]);
     Ok((manifest, claims))
 }
 
@@ -1954,19 +2004,13 @@ fn rows_to_segment_rows(rows: &[Row]) -> Result<Vec<SegmentRow>, String> {
                     ken_canon::ExactInt::parse(&i.to_canonical_string())
                         .map_err(|e| e.to_string())?,
                 ),
-                Value::ExactRational(r) => {
-                    let num = r
-                        .num_string()
-                        .parse::<i128>()
-                        .map_err(|e| format!("rational numerator out of i128: {e}"))?;
-                    let den = r
-                        .den_string()
-                        .parse::<i128>()
-                        .map_err(|e| format!("rational denominator out of i128: {e}"))?;
-                    CanonicalValue::ExactRational(
-                        ken_canon::ExactRational::from_i128(num, den).map_err(|e| e.to_string())?,
+                Value::ExactRational(r) => CanonicalValue::ExactRational(
+                    ken_canon::ExactRational::from_decimal_strings(
+                        &r.num_string(),
+                        &r.den_string(),
                     )
-                }
+                    .map_err(|e| e.to_string())?,
+                ),
                 Value::Binary64Finite(f) => CanonicalValue::Binary64Finite(*f),
             };
             values.insert(k.clone(), cv);
@@ -1974,4 +2018,41 @@ fn rows_to_segment_rows(rows: &[Row]) -> Result<Vec<SegmentRow>, String> {
         out.push(SegmentRow { values });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests fail loudly on invariant violations"
+)]
+mod tests {
+    use super::*;
+    use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget};
+
+    /// Oracle: PR #146 JB-7 (`H-F-5`) — `rows_to_segment_rows` MUST preserve
+    /// `Value::ExactRational` values exceeding `i128` range (e.g. `2^127 / 1`)
+    /// without narrowing through `i128`.
+    #[test]
+    fn jb7_rows_to_segment_rows_preserves_exact_rational_beyond_i128() {
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let two_pow_127 = "170141183460469231731687303715884105728";
+        let num = ExactBigInt::parse_str(two_pow_127, &mut tracker).expect("parse 2^127");
+        let den = ExactBigInt::parse_str("1", &mut tracker).expect("parse 1");
+        let rat = ExactBigRational::from_ints(&num, &den, &tracker).expect("build 2^127/1");
+
+        let row = Row::with_evidence(
+            BTreeMap::from([("ratio".to_owned(), Value::ExactRational(rat))]),
+            Vec::new(),
+        );
+        let seg_rows = rows_to_segment_rows(&[row]).expect("2^127/1 must not fail i128 narrowing");
+        assert_eq!(seg_rows.len(), 1);
+        match seg_rows[0].values.get("ratio") {
+            Some(CanonicalValue::ExactRational(actual)) => {
+                assert_eq!(actual.num(), two_pow_127);
+                assert_eq!(actual.den(), "1");
+            }
+            other => panic!("expected CanonicalValue::ExactRational, got {other:?}"),
+        }
+    }
 }

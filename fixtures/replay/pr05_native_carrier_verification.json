@@ -27,6 +27,9 @@
       "namespace": "pr05-ranked",
       "relation": "items",
       "authorizationScope": "scope:pr05:ranked-complete",
+      "authorizedInventoryDigests": [
+        "73a92ca5790177503e5bd66caa4e01934c0686265d5278c3ed9b4b9e6d04cd23"
+      ],
       "files": [
         {
           "logicalName": "history/01_base.jsonl",
@@ -68,6 +71,9 @@
       "namespace": "pr05-e19",
       "relation": "metrics",
       "authorizationScope": "scope:pr05:e19-complete",
+      "authorizedInventoryDigests": [
+        "9da540ba33999fb83de097b4898f955f041c12870e24c5d8ad9710630a490ed2"
+      ],
       "files": [
         {
           "logicalName": "history/01_base.jsonl",
