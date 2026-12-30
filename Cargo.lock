@@ -162,6 +162,8 @@ dependencies = [
  "ken-canon",
  "ken-catalog",
  "ken-compiler",
+ "ken-exec",
+ "ken-numeric",
  "serde",
  "serde_json",
  "sha2",
