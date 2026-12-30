@@ -51,11 +51,18 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod aggregate;
+pub mod checked;
 pub mod exec;
 pub mod receipt;
 pub mod rehearsal;
+pub mod spy;
 
 pub use aggregate::{eval_gold_ratio, eval_group, execute_query, execute_with_budget};
+pub use checked::{
+    CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION, CheckedDispatchContracts,
+    CheckedDispatchRequest, CheckedExecError, CheckedExecutionReceipt, CheckedExecutionResult,
+    execute_checked, verify_checked_execution_receipt,
+};
 pub use exec::{
     CutProvider, ExecContext, ExecError, InMemoryCutProvider, Row, Value, execute_linear,
 };
@@ -70,3 +77,4 @@ pub use rehearsal::{
     compute_overlay_digest, rehearse_counterfactual, rehearse_with_policy_filter,
     verify_rehearsal_receipt,
 };
+pub use spy::{ScanSpyEvent, ScanSpyFault, ScanSpyLog, ScanSpyOutcome, ScanSpyProvider};

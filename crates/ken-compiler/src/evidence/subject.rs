@@ -210,7 +210,7 @@ pub enum OperationKind {
 }
 
 /// Independently identifiable observation demanded by an operation (`ADR 0001`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ObservationKind {
     /// Logical result row values.
