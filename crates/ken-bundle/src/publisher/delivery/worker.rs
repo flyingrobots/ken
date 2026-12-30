@@ -10,10 +10,11 @@ use super::super::authority::{
     PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseAuthDecision, ReleaseVerdict,
 };
 use super::super::decision::StagedCandidateInput;
+use super::super::store::engine::{LockedMutationPlan, LockedVerifiedStore};
 use super::super::store::{
     CommitCandidateInput, CommitOutcome, CommittedDecisionEntry, DeliveryAttemptKind,
     DeliveryAttemptRecord, DeliveryIntentRecord, DeliveryIntentState, FaultPlan, PublisherStore,
-    RecoveryReport, StoreSnapshot,
+    RecoveryReport, StoreError, StoreSnapshot, UncommittedTrailingCommit,
 };
 use super::error::{DeliveryError, ReauthorizationBlockReason, SubjectMismatchKind};
 use super::records::{
@@ -55,10 +56,11 @@ impl PublisherDeliveryWorker {
     pub fn open_and_reconcile(
         root: impl AsRef<Path>,
     ) -> Result<(Self, ReconciliationReport), DeliveryError> {
-        let (store, store_recovery) = PublisherStore::open_and_recover(root)?;
-        let worker = Self { store };
-        let report = worker.build_reconciliation_report(store_recovery)?;
-        Ok((worker, report))
+        let (store, (store_recovery, snapshot, uncommitted_trailing_commits)) =
+            PublisherStore::open_and_recover_reconciliation_snapshot(root)?;
+        let report =
+            build_reconciliation_report(store_recovery, &snapshot, uncommitted_trailing_commits);
+        Ok((Self { store }, report))
     }
 
     /// Reconciles and classifies all persisted delivery intents on the currently open store
@@ -68,8 +70,13 @@ impl PublisherDeliveryWorker {
     ///
     /// Returns [`DeliveryError`] if integrity verification or snapshot loading fails.
     pub fn reconcile_pending_deliveries(&self) -> Result<ReconciliationReport, DeliveryError> {
-        let store_recovery = self.store.verify_integrity()?;
-        self.build_reconciliation_report(store_recovery)
+        let (store_recovery, snapshot, uncommitted_trailing_commits) =
+            self.store.read_reconciliation_snapshot()?;
+        Ok(build_reconciliation_report(
+            store_recovery,
+            &snapshot,
+            uncommitted_trailing_commits,
+        ))
     }
 
     /// Evaluates and commits (or reuses an identical committed `Allow`) `candidate`, then
@@ -138,7 +145,8 @@ impl PublisherDeliveryWorker {
     }
 
     /// Delivers (or retries) the committed immutable bytes bound to `handoff.request_id`
-    /// after verifying request identity, intent state, live authority, and exact byte identity.
+    /// after verifying request identity, intent state, live authority, and exact byte identity
+    /// atomically under the store's exclusive writer lock before invoking `sink`.
     ///
     /// # Errors
     ///
@@ -149,53 +157,22 @@ impl PublisherDeliveryWorker {
         handoff: &HandoffRequest<'_>,
         sink: &mut S,
     ) -> Result<DeliveryHandoffOutcome, DeliveryError> {
-        let _ = self.store.verify_integrity()?;
-        let snapshot = self.store.read_snapshot()?;
-        let (intent, decision_entry) = lookup_committed_intent(&snapshot, &handoff.request_id)?;
-        let reauth = snapshot.authorizer().authorize(handoff.auth_request);
-
-        verify_request_identity_and_subject(&intent, decision_entry, handoff, &reauth)?;
-        verify_sink_destination(&intent, sink.destination_id())?;
-
-        let mut trace = init_trace(&intent);
-        push_trace(
-            &mut trace,
-            "verify_request_identity",
-            intent.state(),
-            intent.state(),
-            0,
-            "verified request id, destination, audience, subject digest, and sink binding",
-        );
-
-        if let Some(early) = self.handle_non_transferable_state(
-            &intent,
-            &reauth,
-            handoff.recorded_at_epoch_secs,
-            &mut trace,
-        )? {
-            return Ok(early);
+        match self.begin_reauthorized_delivery(handoff, sink.destination_id())? {
+            PreparedDelivery::Early(outcome) => Ok(outcome),
+            PreparedDelivery::ReadyToTransfer {
+                active_intent,
+                attempt_number,
+                committed_bytes,
+                trace,
+            } => self.execute_sink_transfer(
+                &active_intent,
+                attempt_number,
+                &committed_bytes,
+                handoff.recorded_at_epoch_secs,
+                sink,
+                trace,
+            ),
         }
-
-        if let Some(blocked) = self.enforce_live_reauthorization(
-            &snapshot,
-            &intent,
-            &reauth,
-            handoff.recorded_at_epoch_secs,
-            &mut trace,
-        )? {
-            return Ok(blocked);
-        }
-
-        let committed_bytes =
-            self.load_and_verify_committed_bytes(&intent, decision_entry, handoff, &mut trace)?;
-        self.execute_sink_transfer(
-            &snapshot,
-            &intent,
-            &committed_bytes,
-            handoff.recorded_at_epoch_secs,
-            sink,
-            trace,
-        )
     }
 
     /// Flags a committed delivery intent as [`DeliveryIntentState::AmbiguousCommit`]
@@ -217,26 +194,30 @@ impl PublisherDeliveryWorker {
                 detail: "ambiguous commit detail must be non-empty".to_owned(),
             });
         }
-        let snapshot = self.store.read_snapshot()?;
-        let (intent, _) = lookup_committed_intent(&snapshot, request_id)?;
-        let next_state = DeliveryIntentState::AmbiguousCommit {
-            detail: detail.clone(),
-        };
-        let attempt = DeliveryAttemptRecord {
-            intent_id: intent.intent_id().to_owned(),
-            request_id: intent.request_id().to_owned(),
-            attempt_number: 0,
-            recorded_at_epoch_secs,
-            destination: intent.destination().to_owned(),
-            kind: DeliveryAttemptKind::FlaggedAmbiguousCommit,
-            state_before: intent.state().clone(),
-            state_after: next_state.clone(),
-            bytes_written_this_attempt: 0,
-            detail,
-        };
-        Ok(self
-            .store
-            .record_delivery_transition(intent.intent_id(), next_state, attempt)?)
+        self.store.with_locked_verified_state(|locked| {
+            let (intent, _) = lookup_committed_intent_locked(locked, request_id)?;
+            let next_state = DeliveryIntentState::AmbiguousCommit {
+                detail: detail.clone(),
+            };
+            let attempt = DeliveryAttemptRecord {
+                intent_id: intent.intent_id().to_owned(),
+                request_id: intent.request_id().to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs,
+                destination: intent.destination().to_owned(),
+                kind: DeliveryAttemptKind::FlaggedAmbiguousCommit,
+                state_before: intent.state().clone(),
+                state_after: next_state.clone(),
+                bytes_written_this_attempt: 0,
+                detail,
+            };
+            let updated =
+                locked.record_delivery_transition(intent.intent_id(), next_state, attempt)?;
+            Ok(LockedMutationPlan::Publish {
+                operation: "record_delivery_transition",
+                value: updated,
+            })
+        })
     }
 
     /// Reconciles an intent in [`DeliveryIntentState::AmbiguousCommit`]
@@ -252,312 +233,157 @@ impl PublisherDeliveryWorker {
         resolution: AmbiguousCommitResolution,
         recorded_at_epoch_secs: i64,
     ) -> Result<DeliveryIntentRecord, DeliveryError> {
-        let _ = self.store.verify_integrity()?;
-        let snapshot = self.store.read_snapshot()?;
-        let (intent, _) = lookup_committed_intent(&snapshot, request_id)?;
-        if !matches!(intent.state(), DeliveryIntentState::AmbiguousCommit { .. }) {
-            return Err(DeliveryError::IntentNotAmbiguous {
-                intent_id: intent.intent_id().to_owned(),
-                current_state: intent.state().clone(),
-            });
-        }
+        self.store.with_locked_verified_state(|locked| {
+            let (intent, _) = lookup_committed_intent_locked(locked, request_id)?;
+            if !matches!(intent.state(), DeliveryIntentState::AmbiguousCommit { .. }) {
+                return Err(DeliveryError::IntentNotAmbiguous {
+                    intent_id: intent.intent_id().to_owned(),
+                    current_state: intent.state().clone(),
+                });
+            }
 
-        let (next_state, detail) = build_reconciled_state(&intent, resolution)?;
-        let attempt = DeliveryAttemptRecord {
-            intent_id: intent.intent_id().to_owned(),
-            request_id: intent.request_id().to_owned(),
-            attempt_number: 0,
-            recorded_at_epoch_secs,
-            destination: intent.destination().to_owned(),
-            kind: DeliveryAttemptKind::ReconciledAmbiguousCommit,
-            state_before: intent.state().clone(),
-            state_after: next_state.clone(),
-            bytes_written_this_attempt: 0,
-            detail,
-        };
-        Ok(self
-            .store
-            .record_delivery_transition(intent.intent_id(), next_state, attempt)?)
-    }
-
-    fn build_reconciliation_report(
-        &self,
-        store_recovery: RecoveryReport,
-    ) -> Result<ReconciliationReport, DeliveryError> {
-        let snapshot = self.store.read_snapshot()?;
-        let uncommitted_trailing_commits = self.store.inspect_uncommitted_trailing_commits()?;
-        let intents = snapshot
-            .delivery_intents()
-            .values()
-            .map(|intent| ReconciledIntentEntry {
+            let min_confirm_attempts = locked.highest_transfer_attempt(intent.intent_id()).max(1);
+            let (next_state, detail) =
+                build_reconciled_state(&intent, min_confirm_attempts, resolution)?;
+            let attempt = DeliveryAttemptRecord {
                 intent_id: intent.intent_id().to_owned(),
                 request_id: intent.request_id().to_owned(),
-                decision_id: intent.decision_id().to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs,
                 destination: intent.destination().to_owned(),
-                audience: intent.audience().to_owned(),
-                final_byte_digest: intent.final_byte_digest().to_owned(),
-                final_byte_len: intent.final_byte_len(),
-                exposure_ids: intent.exposure_ids().clone(),
-                classification: classify_intent_state(intent.state()),
-                recorded_attempt_count: snapshot.delivery_attempts_for(intent.intent_id()).len(),
+                kind: DeliveryAttemptKind::ReconciledAmbiguousCommit,
+                state_before: intent.state().clone(),
+                state_after: next_state.clone(),
+                bytes_written_this_attempt: 0,
+                detail,
+            };
+            let updated =
+                locked.record_delivery_transition(intent.intent_id(), next_state, attempt)?;
+            Ok(LockedMutationPlan::Publish {
+                operation: "record_delivery_transition",
+                value: updated,
             })
-            .collect();
-
-        Ok(ReconciliationReport {
-            store_recovery,
-            committed_generation: snapshot.generation(),
-            publication_enabled: snapshot.publication_enabled(),
-            total_exposure_count: snapshot.total_exposure_count(),
-            intents,
-            uncommitted_trailing_commits,
         })
     }
 
-    fn handle_non_transferable_state(
+    fn begin_reauthorized_delivery(
         &self,
-        intent: &DeliveryIntentRecord,
-        reauth: &ReleaseAuthDecision,
-        recorded_at_epoch_secs: i64,
-        trace: &mut DeliveryStateTrace,
-    ) -> Result<Option<DeliveryHandoffOutcome>, DeliveryError> {
-        match intent.state() {
-            DeliveryIntentState::Delivered { .. } => {
-                push_trace(
-                    trace,
-                    "check_intent_state",
-                    intent.state(),
-                    intent.state(),
-                    0,
-                    "intent already in terminal Delivered state; zero extra bytes written",
-                );
-                "already_delivered".clone_into(&mut trace.outcome_label);
-                Ok(Some(DeliveryHandoffOutcome::AlreadyDelivered {
-                    intent: intent.clone(),
-                    current_authorization_verdict: reauth.verdict(),
-                    exposure_ids: intent.exposure_ids().clone(),
-                    trace: trace.clone(),
-                }))
-            }
-            DeliveryIntentState::AmbiguousCommit { detail } => {
-                let audit = DeliveryAttemptRecord {
-                    intent_id: intent.intent_id().to_owned(),
-                    request_id: intent.request_id().to_owned(),
-                    attempt_number: 0,
-                    recorded_at_epoch_secs,
-                    destination: intent.destination().to_owned(),
-                    kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
-                    state_before: intent.state().clone(),
-                    state_after: intent.state().clone(),
-                    bytes_written_this_attempt: 0,
-                    detail: format!("handoff blocked pending reconciliation: {detail}"),
-                };
-                let unchanged = self
-                    .store
-                    .record_delivery_audit_event(intent.intent_id(), audit)?;
-                push_trace(
-                    trace,
-                    "check_intent_state",
-                    intent.state(),
-                    unchanged.state(),
-                    0,
-                    "blocked delivery because commit state is ambiguous; awaiting reconciliation",
-                );
-                "blocked_ambiguous_commit".clone_into(&mut trace.outcome_label);
-                Ok(Some(DeliveryHandoffOutcome::BlockedAmbiguousCommit {
-                    intent: unchanged,
-                    detail: detail.clone(),
-                    public_status: PublicReleaseStatus::Blocked {
-                        code: RELEASE_BLOCKED_CODE,
-                    },
-                    exposure_ids: intent.exposure_ids().clone(),
-                    trace: trace.clone(),
-                }))
-            }
-            DeliveryIntentState::Pending
-            | DeliveryIntentState::InProgress { .. }
-            | DeliveryIntentState::BlockedOnReauthorization { .. } => Ok(None),
-        }
-    }
+        handoff: &HandoffRequest<'_>,
+        sink_destination: &str,
+    ) -> Result<PreparedDelivery, DeliveryError> {
+        self.store.with_locked_verified_state(|locked| {
+            let (intent, decision_entry) =
+                lookup_committed_intent_locked(locked, &handoff.request_id)?;
+            let decision_entry = decision_entry.clone();
+            let reauth = locked.authorizer().authorize(handoff.auth_request);
 
-    fn enforce_live_reauthorization(
-        &self,
-        snapshot: &StoreSnapshot,
-        intent: &DeliveryIntentRecord,
-        reauth: &ReleaseAuthDecision,
-        recorded_at_epoch_secs: i64,
-        trace: &mut DeliveryStateTrace,
-    ) -> Result<Option<DeliveryHandoffOutcome>, DeliveryError> {
-        let maybe_block = if snapshot.publication_enabled() {
-            match reauth.verdict() {
-                ReleaseVerdict::Allow => None,
-                ReleaseVerdict::Deny => Some((
-                    ReauthorizationBlockReason::AuthorizationDenied {
-                        reasons: reauth.deny_reasons().to_vec(),
-                    },
-                    format!("live reauthorization denied: {:?}", reauth.deny_reasons()),
-                )),
-                ReleaseVerdict::Review => Some((
-                    ReauthorizationBlockReason::AuthorizationReviewRequired {
-                        reasons: reauth.review_reasons().to_vec(),
-                    },
-                    format!(
-                        "live reauthorization requires review: {:?}",
-                        reauth.review_reasons()
-                    ),
-                )),
-            }
-        } else {
-            Some((
-                ReauthorizationBlockReason::PublicationDisabled,
-                "publication is disabled (rollback) before handoff".to_owned(),
-            ))
-        };
+            verify_request_identity_and_subject(&intent, &decision_entry, handoff, &reauth)?;
+            verify_sink_destination(&intent, sink_destination)?;
 
-        let Some((block_reason, reason_text)) = maybe_block else {
+            let mut trace = init_trace(&intent);
             push_trace(
-                trace,
-                "reauthorize_live",
+                &mut trace,
+                "verify_request_identity",
                 intent.state(),
                 intent.state(),
                 0,
-                "live pre-handoff reauthorization returned Allow",
+                "verified request id, destination, audience, subject digest, and sink binding",
             );
-            return Ok(None);
-        };
 
-        let next_state = DeliveryIntentState::BlockedOnReauthorization {
-            reason: reason_text.clone(),
-        };
-        let attempt = DeliveryAttemptRecord {
-            intent_id: intent.intent_id().to_owned(),
-            request_id: intent.request_id().to_owned(),
-            attempt_number: 0,
-            recorded_at_epoch_secs,
-            destination: intent.destination().to_owned(),
-            kind: DeliveryAttemptKind::BlockedOnReauthorization,
-            state_before: intent.state().clone(),
-            state_after: next_state.clone(),
-            bytes_written_this_attempt: 0,
-            detail: reason_text,
-        };
-        let updated =
-            self.store
-                .record_delivery_transition(intent.intent_id(), next_state, attempt)?;
-        push_trace(
-            trace,
-            "reauthorize_live",
-            intent.state(),
-            updated.state(),
-            0,
-            "live reauthorization blocked handoff; zero bytes written and exposures retained",
-        );
-        "blocked_reauthorization".clone_into(&mut trace.outcome_label);
+            if let Some(plan) = handle_non_transferable_state_locked(
+                locked,
+                &intent,
+                &reauth,
+                handoff.recorded_at_epoch_secs,
+                &mut trace,
+            )? {
+                return Ok(plan);
+            }
 
-        Ok(Some(DeliveryHandoffOutcome::BlockedReauthorization {
-            intent: updated,
-            block_reason,
-            public_status: PublicReleaseStatus::Blocked {
-                code: RELEASE_BLOCKED_CODE,
-            },
-            exposure_ids: intent.exposure_ids().clone(),
-            trace: trace.clone(),
-        }))
-    }
+            if let Some(plan) = enforce_live_reauthorization_locked(
+                locked,
+                &intent,
+                &reauth,
+                handoff.recorded_at_epoch_secs,
+                &mut trace,
+            )? {
+                return Ok(plan);
+            }
 
-    fn load_and_verify_committed_bytes(
-        &self,
-        intent: &DeliveryIntentRecord,
-        decision_entry: &CommittedDecisionEntry,
-        handoff: &HandoffRequest<'_>,
-        trace: &mut DeliveryStateTrace,
-    ) -> Result<Vec<u8>, DeliveryError> {
-        let bytes = self.store.read_committed_blob(intent.intent_id())?;
-        let actual_sha = sha256_hex(&bytes);
-        if bytes.len() != intent.final_byte_len()
-            || actual_sha != intent.final_byte_digest()
-            || !decision_entry.decision().verify_staged_bytes_match(&bytes)
-        {
-            return Err(DeliveryError::CommittedBytesIntegrityFailed {
+            let committed_bytes = load_and_verify_committed_bytes_locked(
+                locked,
+                &intent,
+                &decision_entry,
+                handoff,
+                &mut trace,
+            )?;
+
+            let next_attempt = locked
+                .highest_transfer_attempt(intent.intent_id())
+                .checked_add(1)
+                .ok_or_else(|| {
+                    DeliveryError::Store(StoreError::InvalidIntentTransition {
+                        intent_id: intent.intent_id().to_owned(),
+                        from: intent.state().clone(),
+                        to: intent.state().clone(),
+                    })
+                })?;
+            let in_progress_start = DeliveryIntentState::InProgress {
+                attempt_count: next_attempt,
+                bytes_written: 0,
+            };
+            let start_record = DeliveryAttemptRecord {
                 intent_id: intent.intent_id().to_owned(),
-                expected_sha256: intent.final_byte_digest().to_owned(),
-                expected_len: intent.final_byte_len(),
-                detail: format!(
-                    "recomputed len={} sha256={actual_sha} disagreed with committed decision",
-                    bytes.len()
-                ),
-            });
-        }
-        if let Some(expected_bytes) = handoff.expected_subject.staged_bytes
-            && expected_bytes != bytes.as_slice()
-        {
-            return Err(DeliveryError::SubjectConflict {
-                request_id: handoff.request_id.clone(),
-                kind: SubjectMismatchKind::StagedBytesMismatch,
-                requires_new_evaluation: false,
-                detail: "caller staged bytes disagreed byte-for-byte with committed blob"
-                    .to_owned(),
-            });
-        }
-        push_trace(
-            trace,
-            "verify_committed_bytes",
-            intent.state(),
-            intent.state(),
-            0,
-            &format!(
-                "verified committed immutable bytes (len={}, sha256={})",
-                bytes.len(),
-                intent.final_byte_digest()
-            ),
-        );
-        Ok(bytes)
+                request_id: intent.request_id().to_owned(),
+                attempt_number: next_attempt,
+                recorded_at_epoch_secs: handoff.recorded_at_epoch_secs,
+                destination: intent.destination().to_owned(),
+                kind: DeliveryAttemptKind::Started,
+                state_before: intent.state().clone(),
+                state_after: in_progress_start.clone(),
+                bytes_written_this_attempt: 0,
+                detail: format!("starting reauthorized handoff attempt {next_attempt}"),
+            };
+            let active_intent = locked.record_delivery_transition(
+                intent.intent_id(),
+                in_progress_start,
+                start_record,
+            )?;
+            push_trace(
+                &mut trace,
+                "begin_transfer",
+                intent.state(),
+                active_intent.state(),
+                0,
+                &format!("persisted InProgress before sink write (attempt {next_attempt})"),
+            );
+
+            Ok(LockedMutationPlan::Publish {
+                operation: "begin_reauthorized_delivery",
+                value: PreparedDelivery::ReadyToTransfer {
+                    active_intent,
+                    attempt_number: next_attempt,
+                    committed_bytes,
+                    trace,
+                },
+            })
+        })
     }
 
     fn execute_sink_transfer<S: DeliverySink>(
         &self,
-        snapshot: &StoreSnapshot,
-        intent: &DeliveryIntentRecord,
+        active_intent: &DeliveryIntentRecord,
+        attempt_number: u64,
         committed_bytes: &[u8],
         recorded_at_epoch_secs: i64,
         sink: &mut S,
-        mut trace: DeliveryStateTrace,
+        trace: DeliveryStateTrace,
     ) -> Result<DeliveryHandoffOutcome, DeliveryError> {
-        let next_attempt = highest_transfer_attempt(snapshot, intent).saturating_add(1);
-        let in_progress_start = DeliveryIntentState::InProgress {
-            attempt_count: next_attempt,
-            bytes_written: 0,
-        };
-        let start_record = DeliveryAttemptRecord {
-            intent_id: intent.intent_id().to_owned(),
-            request_id: intent.request_id().to_owned(),
-            attempt_number: next_attempt,
-            recorded_at_epoch_secs,
-            destination: intent.destination().to_owned(),
-            kind: DeliveryAttemptKind::Started,
-            state_before: intent.state().clone(),
-            state_after: in_progress_start.clone(),
-            bytes_written_this_attempt: 0,
-            detail: format!("starting reauthorized handoff attempt {next_attempt}"),
-        };
-        let active_intent = self.store.record_delivery_transition(
-            intent.intent_id(),
-            in_progress_start,
-            start_record,
-        )?;
-        push_trace(
-            &mut trace,
-            "begin_transfer",
-            intent.state(),
-            active_intent.state(),
-            0,
-            &format!("persisted InProgress before sink write (attempt {next_attempt})"),
-        );
-
         let sink_req = SinkDeliveryRequest {
             intent_id: active_intent.intent_id(),
             request_id: active_intent.request_id(),
             destination: active_intent.destination(),
-            attempt_number: next_attempt,
+            attempt_number,
             final_byte_digest: active_intent.final_byte_digest(),
             bytes: committed_bytes,
         };
@@ -567,8 +393,8 @@ impl PublisherDeliveryWorker {
         match sink_outcome {
             SinkWriteOutcome::Accepted { bytes_written } if bytes_written == expected_len => self
                 .finalize_delivered_transfer(
-                    &active_intent,
-                    next_attempt,
+                    active_intent,
+                    attempt_number,
                     bytes_written,
                     expected_len,
                     recorded_at_epoch_secs,
@@ -580,8 +406,8 @@ impl PublisherDeliveryWorker {
                     "sink reported Accepted with mismatched byte count {bytes_written} (expected {expected_len}); treating as incomplete transfer"
                 );
                 self.finalize_interrupted_transfer(
-                    &active_intent,
-                    next_attempt,
+                    active_intent,
+                    attempt_number,
                     clamped,
                     expected_len,
                     true,
@@ -596,8 +422,8 @@ impl PublisherDeliveryWorker {
             } => {
                 let clamped = bytes_written.min(expected_len);
                 self.finalize_interrupted_transfer(
-                    &active_intent,
-                    next_attempt,
+                    active_intent,
+                    attempt_number,
                     clamped,
                     expected_len,
                     false,
@@ -612,8 +438,8 @@ impl PublisherDeliveryWorker {
             } => {
                 let clamped = bytes_written.min(expected_len);
                 self.finalize_interrupted_transfer(
-                    &active_intent,
-                    next_attempt,
+                    active_intent,
+                    attempt_number,
                     clamped,
                     expected_len,
                     true,
@@ -743,21 +569,282 @@ impl PublisherDeliveryWorker {
     }
 }
 
-fn lookup_committed_intent<'a>(
-    snapshot: &'a StoreSnapshot,
+enum PreparedDelivery {
+    Early(DeliveryHandoffOutcome),
+    ReadyToTransfer {
+        active_intent: DeliveryIntentRecord,
+        attempt_number: u64,
+        committed_bytes: Vec<u8>,
+        trace: DeliveryStateTrace,
+    },
+}
+
+fn build_reconciliation_report(
+    store_recovery: RecoveryReport,
+    snapshot: &StoreSnapshot,
+    uncommitted_trailing_commits: Vec<UncommittedTrailingCommit>,
+) -> ReconciliationReport {
+    let intents = snapshot
+        .delivery_intents()
+        .values()
+        .map(|intent| ReconciledIntentEntry {
+            intent_id: intent.intent_id().to_owned(),
+            request_id: intent.request_id().to_owned(),
+            decision_id: intent.decision_id().to_owned(),
+            destination: intent.destination().to_owned(),
+            audience: intent.audience().to_owned(),
+            final_byte_digest: intent.final_byte_digest().to_owned(),
+            final_byte_len: intent.final_byte_len(),
+            exposure_ids: intent.exposure_ids().clone(),
+            classification: classify_intent_state(intent.state()),
+            recorded_attempt_count: snapshot.delivery_attempts_for(intent.intent_id()).len(),
+        })
+        .collect();
+
+    ReconciliationReport {
+        store_recovery,
+        committed_generation: snapshot.generation(),
+        publication_enabled: snapshot.publication_enabled(),
+        total_exposure_count: snapshot.total_exposure_count(),
+        intents,
+        uncommitted_trailing_commits,
+    }
+}
+
+fn handle_non_transferable_state_locked(
+    locked: &mut LockedVerifiedStore<'_>,
+    intent: &DeliveryIntentRecord,
+    reauth: &ReleaseAuthDecision,
+    recorded_at_epoch_secs: i64,
+    trace: &mut DeliveryStateTrace,
+) -> Result<Option<LockedMutationPlan<PreparedDelivery>>, DeliveryError> {
+    match intent.state() {
+        DeliveryIntentState::Delivered { .. } => {
+            push_trace(
+                trace,
+                "check_intent_state",
+                intent.state(),
+                intent.state(),
+                0,
+                "intent already in terminal Delivered state; zero extra bytes written",
+            );
+            "already_delivered".clone_into(&mut trace.outcome_label);
+            Ok(Some(LockedMutationPlan::ReadOnly(PreparedDelivery::Early(
+                DeliveryHandoffOutcome::AlreadyDelivered {
+                    intent: intent.clone(),
+                    current_authorization_verdict: reauth.verdict(),
+                    exposure_ids: intent.exposure_ids().clone(),
+                    trace: trace.clone(),
+                },
+            ))))
+        }
+        DeliveryIntentState::AmbiguousCommit { detail } => {
+            let audit = DeliveryAttemptRecord {
+                intent_id: intent.intent_id().to_owned(),
+                request_id: intent.request_id().to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs,
+                destination: intent.destination().to_owned(),
+                kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
+                state_before: intent.state().clone(),
+                state_after: intent.state().clone(),
+                bytes_written_this_attempt: 0,
+                detail: format!("handoff blocked pending reconciliation: {detail}"),
+            };
+            let unchanged = locked.record_delivery_audit_event(intent.intent_id(), audit)?;
+            push_trace(
+                trace,
+                "check_intent_state",
+                intent.state(),
+                unchanged.state(),
+                0,
+                "blocked delivery because commit state is ambiguous; awaiting reconciliation",
+            );
+            "blocked_ambiguous_commit".clone_into(&mut trace.outcome_label);
+            Ok(Some(LockedMutationPlan::Publish {
+                operation: "record_delivery_audit_event",
+                value: PreparedDelivery::Early(DeliveryHandoffOutcome::BlockedAmbiguousCommit {
+                    intent: unchanged,
+                    detail: detail.clone(),
+                    public_status: PublicReleaseStatus::Blocked {
+                        code: RELEASE_BLOCKED_CODE,
+                    },
+                    exposure_ids: intent.exposure_ids().clone(),
+                    trace: trace.clone(),
+                }),
+            }))
+        }
+        DeliveryIntentState::Pending
+        | DeliveryIntentState::InProgress { .. }
+        | DeliveryIntentState::BlockedOnReauthorization { .. } => Ok(None),
+    }
+}
+
+fn enforce_live_reauthorization_locked(
+    locked: &mut LockedVerifiedStore<'_>,
+    intent: &DeliveryIntentRecord,
+    reauth: &ReleaseAuthDecision,
+    recorded_at_epoch_secs: i64,
+    trace: &mut DeliveryStateTrace,
+) -> Result<Option<LockedMutationPlan<PreparedDelivery>>, DeliveryError> {
+    let maybe_block = if locked.publication_enabled() {
+        match reauth.verdict() {
+            ReleaseVerdict::Allow => {
+                if reauth.policy_digest() == Some(intent.policy_digest()) {
+                    None
+                } else {
+                    let current = reauth.policy_digest().map(ToOwned::to_owned);
+                    let detail = format!(
+                        "live policy digest {current:?} superseded committed policy digest {}",
+                        intent.policy_digest()
+                    );
+                    Some((
+                        ReauthorizationBlockReason::PolicySuperseded {
+                            committed_policy_digest: intent.policy_digest().to_owned(),
+                            current_policy_digest: current,
+                        },
+                        detail,
+                    ))
+                }
+            }
+            ReleaseVerdict::Deny => Some((
+                ReauthorizationBlockReason::AuthorizationDenied {
+                    reasons: reauth.deny_reasons().to_vec(),
+                },
+                format!("live reauthorization denied: {:?}", reauth.deny_reasons()),
+            )),
+            ReleaseVerdict::Review => Some((
+                ReauthorizationBlockReason::AuthorizationReviewRequired {
+                    reasons: reauth.review_reasons().to_vec(),
+                },
+                format!(
+                    "live reauthorization requires review: {:?}",
+                    reauth.review_reasons()
+                ),
+            )),
+        }
+    } else {
+        Some((
+            ReauthorizationBlockReason::PublicationDisabled,
+            "publication is disabled (rollback) before handoff".to_owned(),
+        ))
+    };
+
+    let Some((block_reason, reason_text)) = maybe_block else {
+        push_trace(
+            trace,
+            "reauthorize_live",
+            intent.state(),
+            intent.state(),
+            0,
+            "live pre-handoff reauthorization returned Allow for matching policy digest",
+        );
+        return Ok(None);
+    };
+
+    let next_state = DeliveryIntentState::BlockedOnReauthorization {
+        reason: reason_text.clone(),
+    };
+    let attempt = DeliveryAttemptRecord {
+        intent_id: intent.intent_id().to_owned(),
+        request_id: intent.request_id().to_owned(),
+        attempt_number: 0,
+        recorded_at_epoch_secs,
+        destination: intent.destination().to_owned(),
+        kind: DeliveryAttemptKind::BlockedOnReauthorization,
+        state_before: intent.state().clone(),
+        state_after: next_state.clone(),
+        bytes_written_this_attempt: 0,
+        detail: reason_text,
+    };
+    let updated = locked.record_delivery_transition(intent.intent_id(), next_state, attempt)?;
+    push_trace(
+        trace,
+        "reauthorize_live",
+        intent.state(),
+        updated.state(),
+        0,
+        "live reauthorization blocked handoff; zero bytes written and exposures retained",
+    );
+    "blocked_reauthorization".clone_into(&mut trace.outcome_label);
+
+    Ok(Some(LockedMutationPlan::Publish {
+        operation: "record_delivery_transition",
+        value: PreparedDelivery::Early(DeliveryHandoffOutcome::BlockedReauthorization {
+            intent: updated,
+            block_reason,
+            public_status: PublicReleaseStatus::Blocked {
+                code: RELEASE_BLOCKED_CODE,
+            },
+            exposure_ids: intent.exposure_ids().clone(),
+            trace: trace.clone(),
+        }),
+    }))
+}
+
+fn load_and_verify_committed_bytes_locked(
+    locked: &LockedVerifiedStore<'_>,
+    intent: &DeliveryIntentRecord,
+    decision_entry: &CommittedDecisionEntry,
+    handoff: &HandoffRequest<'_>,
+    trace: &mut DeliveryStateTrace,
+) -> Result<Vec<u8>, DeliveryError> {
+    let bytes = locked.read_committed_blob(intent.intent_id())?;
+    let actual_sha = sha256_hex(&bytes);
+    if bytes.len() != intent.final_byte_len()
+        || actual_sha != intent.final_byte_digest()
+        || !decision_entry.decision().verify_staged_bytes_match(&bytes)
+    {
+        return Err(DeliveryError::CommittedBytesIntegrityFailed {
+            intent_id: intent.intent_id().to_owned(),
+            expected_sha256: intent.final_byte_digest().to_owned(),
+            expected_len: intent.final_byte_len(),
+            detail: format!(
+                "recomputed len={} sha256={actual_sha} disagreed with committed decision",
+                bytes.len()
+            ),
+        });
+    }
+    if let Some(expected_bytes) = handoff.expected_subject.staged_bytes
+        && expected_bytes != bytes.as_slice()
+    {
+        return Err(DeliveryError::SubjectConflict {
+            request_id: handoff.request_id.clone(),
+            kind: SubjectMismatchKind::StagedBytesMismatch,
+            requires_new_evaluation: false,
+            detail: "caller staged bytes disagreed byte-for-byte with committed blob".to_owned(),
+        });
+    }
+    push_trace(
+        trace,
+        "verify_committed_bytes",
+        intent.state(),
+        intent.state(),
+        0,
+        &format!(
+            "verified committed immutable bytes (len={}, sha256={})",
+            bytes.len(),
+            intent.final_byte_digest()
+        ),
+    );
+    Ok(bytes)
+}
+
+fn lookup_committed_intent_locked<'a>(
+    locked: &'a LockedVerifiedStore<'_>,
     request_id: &str,
 ) -> Result<(DeliveryIntentRecord, &'a CommittedDecisionEntry), DeliveryError> {
-    let Some(binding) = snapshot.request_binding(request_id) else {
+    let Some(binding) = locked.request_binding(request_id) else {
         return Err(DeliveryError::UnknownRequestId {
             request_id: request_id.to_owned(),
         });
     };
-    let Some(intent) = snapshot.delivery_intent(&binding.delivery_intent_id) else {
+    let Some(intent) = locked.delivery_intent(&binding.delivery_intent_id) else {
         return Err(DeliveryError::UnknownIntentId {
             intent_id: binding.delivery_intent_id.clone(),
         });
     };
-    let Some(decision_entry) = snapshot.decision(&binding.decision_id) else {
+    let Some(decision_entry) = locked.decision(&binding.decision_id) else {
         return Err(DeliveryError::CommittedBytesIntegrityFailed {
             intent_id: intent.intent_id().to_owned(),
             expected_sha256: intent.final_byte_digest().to_owned(),
@@ -862,19 +949,37 @@ fn verify_request_identity_and_subject(
         ));
     }
 
-    if let Some(auth_snap) = decision_entry.decision().authorization_snapshot()
-        && reauth.subject_digest() != auth_snap.authority_subject_digest
-    {
+    verify_authorization_snapshot_binding(intent, decision_entry, &handoff.request_id, reauth)?;
+    verify_expected_bytes(intent, &handoff.request_id, handoff.expected_subject)
+}
+
+fn verify_authorization_snapshot_binding(
+    intent: &DeliveryIntentRecord,
+    decision_entry: &CommittedDecisionEntry,
+    request_id: &str,
+    reauth: &ReleaseAuthDecision,
+) -> Result<(), DeliveryError> {
+    let Some(auth_snap) = decision_entry.decision().authorization_snapshot() else {
+        return Err(DeliveryError::CommittedBytesIntegrityFailed {
+            intent_id: intent.intent_id().to_owned(),
+            expected_sha256: intent.final_byte_digest().to_owned(),
+            expected_len: intent.final_byte_len(),
+            detail: format!(
+                "committed Allow decision {} missing required authorization_snapshot",
+                intent.decision_id()
+            ),
+        });
+    };
+    if reauth.subject_digest() != auth_snap.authority_subject_digest {
         return Err(subject_conflict(
-            &handoff.request_id,
+            request_id,
             SubjectMismatchKind::AuthSubjectDigestMismatch,
             true,
             "handoff authorization subject coordinates disagreed with committed decision subject"
                 .to_owned(),
         ));
     }
-
-    verify_expected_bytes(intent, &handoff.request_id, handoff.expected_subject)
+    Ok(())
 }
 
 fn verify_expected_bytes(
@@ -953,23 +1058,6 @@ fn verify_sink_destination(
     Ok(())
 }
 
-fn highest_transfer_attempt(snapshot: &StoreSnapshot, intent: &DeliveryIntentRecord) -> u64 {
-    let from_state = match intent.state() {
-        DeliveryIntentState::InProgress { attempt_count, .. }
-        | DeliveryIntentState::Delivered { attempt_count, .. } => *attempt_count,
-        DeliveryIntentState::Pending
-        | DeliveryIntentState::BlockedOnReauthorization { .. }
-        | DeliveryIntentState::AmbiguousCommit { .. } => 0,
-    };
-    let from_log = snapshot
-        .delivery_attempts_for(intent.intent_id())
-        .iter()
-        .map(|a| a.attempt_number)
-        .max()
-        .unwrap_or(0);
-    from_state.max(from_log)
-}
-
 fn classify_intent_state(state: &DeliveryIntentState) -> ReconciledIntentClassification {
     match state {
         DeliveryIntentState::Pending => ReconciledIntentClassification::PendingReady,
@@ -1002,6 +1090,7 @@ fn classify_intent_state(state: &DeliveryIntentState) -> ReconciledIntentClassif
 
 fn build_reconciled_state(
     intent: &DeliveryIntentRecord,
+    min_confirm_attempts: u64,
     resolution: AmbiguousCommitResolution,
 ) -> Result<(DeliveryIntentState, String), DeliveryError> {
     match resolution {
@@ -1034,14 +1123,14 @@ fn build_reconciled_state(
             audit_note,
         } => {
             let expected_bytes = u64::try_from(intent.final_byte_len()).unwrap_or(u64::MAX);
-            if attempt_count == 0
+            if attempt_count < min_confirm_attempts
                 || bytes_delivered != expected_bytes
                 || audit_note.trim().is_empty()
             {
                 return Err(DeliveryError::InvalidReconciliationResolution {
                     intent_id: intent.intent_id().to_owned(),
                     detail: format!(
-                        "confirm-delivered requires attempt_count >= 1, bytes_delivered == {expected_bytes}, and non-empty audit_note"
+                        "confirm-delivered requires attempt_count >= {min_confirm_attempts}, bytes_delivered == {expected_bytes}, and non-empty audit_note"
                     ),
                 });
             }
@@ -1101,4 +1190,127 @@ fn push_trace(
         bytes_written_delta,
         detail: detail.to_owned(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::publisher::authority::{
+        HistoryAvailability, OverlapResolution, QueryAccessState, ReleaseAuthRequest,
+        ReleaseAuthorizer, SessionExportState, TrustedPolicyRegistry,
+    };
+    use crate::publisher::decision::record::ReleaseDecisionParts;
+    use crate::publisher::decision::{DecisionPhase, ReleaseDecision};
+    use crate::publisher::policy::{CatalogPairBinding, ReleaseMode};
+    use crate::publisher::staging::StagedCarrierKind;
+
+    #[test]
+    fn verify_request_identity_fails_closed_when_authorization_snapshot_is_missing() {
+        let auth_req = ReleaseAuthRequest {
+            policy_id: "policy.unit".to_owned(),
+            policy_revision: 1,
+            principal: "analyst.alice".to_owned(),
+            audience: "aud.partner-a".to_owned(),
+            purpose: "purpose.partner-aggregate".to_owned(),
+            destination: "dest.partner-sftp".to_owned(),
+            operation: "export_bundle".to_owned(),
+            catalog_pair: CatalogPairBinding::new("1".repeat(64), "2".repeat(64))
+                .expect("catalog pair"),
+            provider_namespace: "parley.synthetic".to_owned(),
+            scope: "ClinicRoster".to_owned(),
+            mode: ReleaseMode::RestrictedAggregate,
+            requested_fields: BTreeSet::from(["display_name".to_owned()]),
+            requested_relationships: BTreeSet::new(),
+            requested_transformations: BTreeSet::from(["identity".to_owned()]),
+            output_shape: "bundle.portable/v2".to_owned(),
+            template: "template.ken-v2/v1".to_owned(),
+            distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            evaluated_at_epoch_secs: 1_775_000_000,
+            query_access: QueryAccessState::Established,
+            session_export: SessionExportState::Authorized,
+            overlap_resolution: OverlapResolution::Resolved,
+            history_availability: HistoryAvailability::Available,
+            active_review_triggers: BTreeSet::new(),
+        };
+
+        let decision = ReleaseDecision::build(ReleaseDecisionParts {
+            phase: DecisionPhase::FullyStagedEvaluation,
+            verdict: ReleaseVerdict::Allow,
+            request_id: "req.unit.missing-auth-snap".to_owned(),
+            principal: auth_req.principal.clone(),
+            destination: auth_req.destination.clone(),
+            audience: auth_req.audience.clone(),
+            purpose: auth_req.purpose.clone(),
+            release_mode: auth_req.mode,
+            policy_id: auth_req.policy_id.clone(),
+            policy_revision: auth_req.policy_revision,
+            policy_digest: Some("a".repeat(64)),
+            authorization_snapshot: None,
+            source_identities: None,
+            projected_identities: None,
+            coverage_outcome: None,
+            disclosure_inventory_digest: None,
+            staged_subject: None,
+            overlap_index_generation: None,
+            overlap_index_digest: None,
+            history_snapshot_digest: None,
+            ordered_domain_heads_read: None,
+            residual_partition_digest: None,
+            deny_reasons: Vec::new(),
+            review_reasons: Vec::new(),
+        })
+        .expect("build decision");
+
+        let mut intent = DeliveryIntentRecord {
+            intent_id: "intent.unit.missing-auth-snap".to_owned(),
+            intent_digest: String::new(),
+            committed_generation: 1,
+            request_id: "req.unit.missing-auth-snap".to_owned(),
+            decision_id: decision.decision_digest().to_owned(),
+            principal: auth_req.principal.clone(),
+            destination: auth_req.destination.clone(),
+            audience: auth_req.audience.clone(),
+            purpose: auth_req.purpose.clone(),
+            policy_id: auth_req.policy_id.clone(),
+            policy_revision: auth_req.policy_revision,
+            policy_digest: "a".repeat(64),
+            release_mode: auth_req.mode,
+            staged_candidate_digest: "b".repeat(64),
+            final_byte_digest: "c".repeat(64),
+            final_byte_len: 16,
+            artifact_digest: "d".repeat(64),
+            distribution_digest: "e".repeat(64),
+            carrier_kind: StagedCarrierKind::KenBinaryV2,
+            applicable_domains: BTreeSet::from(["comp.a".to_owned()]),
+            exposure_ids: BTreeSet::from(["exp.1".to_owned()]),
+            state: DeliveryIntentState::Pending,
+        };
+        intent.intent_digest = intent.compute_digest().expect("digest");
+
+        let entry = CommittedDecisionEntry {
+            decision,
+            committed_generation: 1,
+            recorded_at_epoch_secs: 1_775_000_000,
+            exposure_ids: BTreeSet::from(["exp.1".to_owned()]),
+            delivery_intent_id: Some(intent.intent_id().to_owned()),
+        };
+
+        let reauth = ReleaseAuthorizer::new(TrustedPolicyRegistry::new(std::iter::empty::<&str>()))
+            .authorize(&auth_req);
+        let handoff = HandoffRequest {
+            request_id: "req.unit.missing-auth-snap".to_owned(),
+            auth_request: &auth_req,
+            expected_subject: ExpectedDeliverySubject::default(),
+            recorded_at_epoch_secs: 1_775_000_001,
+        };
+
+        let err = verify_request_identity_and_subject(&intent, &entry, &handoff, &reauth)
+            .expect_err("missing authorization_snapshot must fail closed");
+        assert!(matches!(
+            err,
+            DeliveryError::CommittedBytesIntegrityFailed { .. }
+        ));
+    }
 }
