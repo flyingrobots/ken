@@ -115,6 +115,14 @@ fn run_submit(args: &[String]) -> Result<PublishCliOutcome, (&'static str, Strin
     )
     .map_err(|e| ("PUBLISH_ERROR", e.to_string()))?;
 
+    if let Some(warning) = outcome.audit_export_error.as_deref() {
+        let warn_json = json!({
+            "warning": "AUDIT_EXPORT_FAILED",
+            "message": warning,
+        });
+        eprintln!("{warn_json}");
+    }
+
     Ok(PublishCliOutcome {
         stdout_json: outcome.stdout_json,
         success: outcome.success,
