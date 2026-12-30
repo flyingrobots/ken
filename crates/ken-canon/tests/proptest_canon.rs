@@ -127,6 +127,43 @@ proptest! {
         let encoded = encode_exact_rational(&rat);
         let decoded = decode_exact_rational(&encoded).expect("round-trip decode");
         assert_eq!(decoded, rat);
+
+        let from_dec = ExactRational::from_decimal_strings(&num.to_string(), &den.to_string())
+            .expect("from_decimal_strings matches from_i128");
+        assert_eq!(from_dec, rat);
+    }
+
+    #[test]
+    fn exact_rational_wide_scaling_reduces_and_rejects_unreduced_wire(
+        num in -1_000_000i64..=1_000_000i64,
+        den in 1u64..=1_000_000u64,
+        extra_zeros in 38usize..80,
+    ) {
+        // Scale both num and den by 10^extra_zeros (> 2^126) so both exceed i128 whenever non-zero.
+        let scale_zeros = "0".repeat(extra_zeros);
+        let scaled_num = if num == 0 {
+            "0".to_owned()
+        } else {
+            format!("{num}{scale_zeros}")
+        };
+        let scaled_den = format!("{den}{scale_zeros}");
+
+        let expected = ExactRational::from_i128(i128::from(num), i128::from(den))
+            .expect("reduced reference");
+        let reduced = ExactRational::from_decimal_strings(&scaled_num, &scaled_den)
+            .expect("wide decimal reduction");
+        assert_eq!(reduced, expected);
+
+        // Wire decoder must reject the unreduced wide form (since gcd >= 10^38 > 1).
+        let unreduced_wire = serde_json::json!({
+            "$type": "ken.rational/v1",
+            "num": scaled_num,
+            "den": scaled_den,
+        });
+        assert!(
+            decode_exact_rational(&unreduced_wire).is_err(),
+            "unreduced wide rational {scaled_num}/{scaled_den} must be rejected"
+        );
     }
 
     #[test]
