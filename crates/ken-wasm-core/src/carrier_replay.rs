@@ -393,15 +393,36 @@ struct ValidatedCarrierProfiles {
     resolution_profile_digest: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NumericProfileCompatDoc {
+    profile: String,
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    profile_digest: Option<String>,
+}
+
 fn validate_carrier_profiles(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     query_ir: &QueryIr,
 ) -> Result<ValidatedCarrierProfiles, WasmAdapterError> {
-    let num_doc: CarrierNumericProfileDoc =
+    let num_doc: NumericProfileCompatDoc =
         parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::NumericProfile)?;
+    let declared_digest = match (num_doc.digest.as_deref(), num_doc.profile_digest.as_deref()) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::NumericProfileMismatch,
+                format!("numericProfile digest {a:?} disagrees with profileDigest {b:?}"),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let (numeric_profile, numeric_profile_digest) =
-        verify_numeric_profile_binding(&num_doc.profile, num_doc.digest.as_deref())?;
+        verify_numeric_profile_binding(&num_doc.profile, declared_digest)?;
     if query_ir.numeric_profile != numeric_profile.id() {
         return Err(WasmAdapterError::new(
             WasmErrorCode::NumericProfileMismatch,
@@ -725,7 +746,12 @@ fn load_carrier_inputs(
 
     let cut_manifest = parse_pinned_cut_manifest(&pinned_entries)?;
     let inventory = parse_pinned_inventory(&pinned_entries)?;
-    let claims = parse_pinned_claims(&pinned_entries)?;
+    let claims = parse_pinned_claims(&pinned_entries)?.ok_or_else(|| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("carrier missing pinned input {CARRIER_CLAIMS_PATH:?}"),
+        )
+    })?;
     let segment_rows = parse_pinned_segments(&pinned_entries)?;
     let fs = mount_in_memory_cut_fs(&pinned_entries, limits.max_cut_files)?;
 
@@ -1602,70 +1628,201 @@ pub(crate) fn parse_singleton_role_json<T: serde::de::DeserializeOwned>(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PinnedParleyCutCompatDoc {
+    format: String,
+    inventory: AuthoritativeInventory,
+    manifest: CutManifest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum CompatWitnessProof {
+    None,
+    Attestation {
+        #[serde(alias = "proof")]
+        attestation: ken_compiler::trust::AttestationProof,
+    },
+    LocalReconstruction {
+        #[serde(alias = "proof")]
+        reconstruction: ken_compiler::trust::ReconstructionProof,
+    },
+    HistoryUnavailable {
+        detail: String,
+    },
+}
+
+impl From<CompatWitnessProof> for ken_compiler::trust::WitnessProof {
+    fn from(value: CompatWitnessProof) -> Self {
+        match value {
+            CompatWitnessProof::None => Self::None,
+            CompatWitnessProof::Attestation { attestation } => Self::Attestation(attestation),
+            CompatWitnessProof::LocalReconstruction { reconstruction } => {
+                Self::LocalReconstruction(reconstruction)
+            }
+            CompatWitnessProof::HistoryUnavailable { detail } => {
+                Self::HistoryUnavailable { detail }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CoverageClaimProofCompatEntry {
+    claim_id: String,
+    witness: ken_compiler::evidence::CoverageWitness,
+    proof: CompatWitnessProof,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CoverageClaimProofsCompatDoc {
+    format: String,
+    claims: Vec<CoverageClaimProofCompatEntry>,
+}
+
+fn find_pinned_parley_cut_compat(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<Option<PinnedParleyCutCompatDoc>, WasmAdapterError> {
+    let mut found: Option<PinnedParleyCutCompatDoc> = None;
+    for bytes in pinned.values() {
+        let Ok(JsonValue::Object(obj)) = decode_strict_json(bytes) else {
+            continue;
+        };
+        if obj.get("format").and_then(JsonValue::as_str) == Some("ken.pinned-parley-cut/v1") {
+            if found.is_some() {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    "multiple ken.pinned-parley-cut/v1 entries in pinnedInput",
+                ));
+            }
+            let parsed: PinnedParleyCutCompatDoc = serde_json::from_value(JsonValue::Object(obj))
+                .map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("invalid ken.pinned-parley-cut/v1 entry: {e}"),
+                )
+            })?;
+            if parsed.format != "ken.pinned-parley-cut/v1" {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    "unexpected format in pinned parley cut entry",
+                ));
+            }
+            found = Some(parsed);
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn parse_pinned_cut_manifest(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<CutManifest, WasmAdapterError> {
-    let bytes = pinned
-        .get(CARRIER_CUT_MANIFEST_PATH)
-        .copied()
-        .ok_or_else(|| {
+    let compat = find_pinned_parley_cut_compat(pinned)?;
+    if let Some(bytes) = pinned.get(CARRIER_CUT_MANIFEST_PATH).copied() {
+        if compat.is_some() {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!(
+                    "carrier contains both {CARRIER_CUT_MANIFEST_PATH:?} and ken.pinned-parley-cut/v1 entries"
+                ),
+            ));
+        }
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "cut manifest not UTF-8")
+        })?;
+        return parse_manifest_json(s).map_err(|e| {
             WasmAdapterError::new(
                 WasmErrorCode::MalformedCarrier,
-                format!("carrier missing pinned input {CARRIER_CUT_MANIFEST_PATH:?}"),
+                format!("invalid cut manifest: {e}"),
             )
-        })?;
-    let s = std::str::from_utf8(bytes).map_err(|_| {
-        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "cut manifest not UTF-8")
-    })?;
-    parse_manifest_json(s).map_err(|e| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("invalid cut manifest: {e}"),
-        )
-    })
+        });
+    }
+    if let Some(compat) = compat {
+        return Ok(compat.manifest);
+    }
+    Err(WasmAdapterError::new(
+        WasmErrorCode::MalformedCarrier,
+        format!("carrier missing pinned input {CARRIER_CUT_MANIFEST_PATH:?}"),
+    ))
 }
 
 pub(crate) fn parse_pinned_inventory(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<AuthoritativeInventory, WasmAdapterError> {
-    let bytes = pinned
-        .get(CARRIER_CUT_INVENTORY_PATH)
-        .copied()
-        .ok_or_else(|| {
+    let compat = find_pinned_parley_cut_compat(pinned)?;
+    if let Some(bytes) = pinned.get(CARRIER_CUT_INVENTORY_PATH).copied() {
+        if compat.is_some() {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!(
+                    "carrier contains both {CARRIER_CUT_INVENTORY_PATH:?} and ken.pinned-parley-cut/v1 entries"
+                ),
+            ));
+        }
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "inventory not UTF-8")
+        })?;
+        return parse_authoritative_inventory_json(s).map_err(|e| {
             WasmAdapterError::new(
                 WasmErrorCode::MalformedCarrier,
-                format!("carrier missing pinned input {CARRIER_CUT_INVENTORY_PATH:?}"),
+                format!("invalid authoritative inventory: {e}"),
             )
-        })?;
-    let s = std::str::from_utf8(bytes).map_err(|_| {
-        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "inventory not UTF-8")
-    })?;
-    parse_authoritative_inventory_json(s).map_err(|e| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("invalid authoritative inventory: {e}"),
-        )
-    })
+        });
+    }
+    if let Some(compat) = compat {
+        return Ok(compat.inventory);
+    }
+    Err(WasmAdapterError::new(
+        WasmErrorCode::MalformedCarrier,
+        format!("carrier missing pinned input {CARRIER_CUT_INVENTORY_PATH:?}"),
+    ))
 }
 
-fn parse_pinned_claims(
-    pinned: &BTreeMap<&str, &[u8]>,
+fn parse_coverage_claim_proofs_compat(
+    val: JsonValue,
 ) -> Result<BTreeMap<String, ClaimVerificationInput>, WasmAdapterError> {
-    let bytes = pinned.get(CARRIER_CLAIMS_PATH).copied().ok_or_else(|| {
+    let parsed: CoverageClaimProofsCompatDoc = serde_json::from_value(val).map_err(|e| {
         WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
-            format!("carrier missing pinned input {CARRIER_CLAIMS_PATH:?}"),
+            format!("invalid ken.coverage-claim-proofs/v1 entry: {e}"),
         )
     })?;
-    let s = std::str::from_utf8(bytes).map_err(|_| {
-        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "claims JSON not UTF-8")
-    })?;
-    let strict_val = decode_strict_json(s.as_bytes()).map_err(|e| {
-        WasmAdapterError::new(
+    if parsed.format != "ken.coverage-claim-proofs/v1" {
+        return Err(WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
-            format!("strict JSON error in claims: {e}"),
-        )
-    })?;
+            "unexpected format in coverage claim proofs entry",
+        ));
+    }
+    let mut claim_map = BTreeMap::new();
+    for c in parsed.claims {
+        if claim_map
+            .insert(
+                c.claim_id.clone(),
+                ClaimVerificationInput {
+                    witness: c.witness,
+                    proof: c.proof.into(),
+                },
+            )
+            .is_some()
+        {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!(
+                    "duplicate claimId {:?} in ken.coverage-claim-proofs/v1 entry",
+                    c.claim_id
+                ),
+            ));
+        }
+    }
+    Ok(claim_map)
+}
+
+fn parse_legacy_claims_map(
+    strict_val: JsonValue,
+) -> Result<BTreeMap<String, ClaimVerificationInput>, WasmAdapterError> {
     let wire_map: BTreeMap<String, WasmClaimVerificationInput> = serde_json::from_value(strict_val)
         .map_err(|e| {
             WasmAdapterError::new(
@@ -1685,6 +1842,68 @@ fn parse_pinned_claims(
             )
         })
         .collect())
+}
+
+pub(crate) fn parse_pinned_claims(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<Option<BTreeMap<String, ClaimVerificationInput>>, WasmAdapterError> {
+    let mut legacy_claims: Option<BTreeMap<String, ClaimVerificationInput>> = None;
+    let mut compat_claims: Option<BTreeMap<String, ClaimVerificationInput>> = None;
+
+    for (&path, &bytes) in pinned {
+        if path == CARRIER_CLAIMS_PATH {
+            let s = std::str::from_utf8(bytes).map_err(|_| {
+                WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "claims JSON not UTF-8")
+            })?;
+            let strict_val = decode_strict_json(s.as_bytes()).map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("strict JSON error in claims: {e}"),
+                )
+            })?;
+            if strict_val
+                .as_object()
+                .and_then(|obj| obj.get("format"))
+                .and_then(JsonValue::as_str)
+                == Some("ken.coverage-claim-proofs/v1")
+            {
+                if compat_claims.is_some() {
+                    return Err(WasmAdapterError::new(
+                        WasmErrorCode::MalformedCarrier,
+                        "multiple ken.coverage-claim-proofs/v1 entries in pinnedInput",
+                    ));
+                }
+                compat_claims = Some(parse_coverage_claim_proofs_compat(strict_val)?);
+            } else {
+                legacy_claims = Some(parse_legacy_claims_map(strict_val)?);
+            }
+            continue;
+        }
+
+        let Ok(JsonValue::Object(obj)) = decode_strict_json(bytes) else {
+            continue;
+        };
+        if obj.get("format").and_then(JsonValue::as_str) == Some("ken.coverage-claim-proofs/v1") {
+            if compat_claims.is_some() {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    "multiple ken.coverage-claim-proofs/v1 entries in pinnedInput",
+                ));
+            }
+            compat_claims = Some(parse_coverage_claim_proofs_compat(JsonValue::Object(obj))?);
+        }
+    }
+
+    match (legacy_claims, compat_claims) {
+        (Some(_), Some(_)) => Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "carrier contains both {CARRIER_CLAIMS_PATH:?} and ken.coverage-claim-proofs/v1 entries"
+            ),
+        )),
+        (Some(map), None) | (None, Some(map)) => Ok(Some(map)),
+        (None, None) => Ok(None),
+    }
 }
 
 fn parse_pinned_segments(
@@ -1992,7 +2211,7 @@ struct ExpectedLineageRefsDoc {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitmentComparison {
+pub(crate) enum CommitmentComparison {
     NotProvided,
     Matched,
     Mismatch,
@@ -2535,7 +2754,7 @@ fn canonical_expected_rows_digest_hex(
     })
 }
 
-fn compare_expected_result_bytes(
+pub(crate) fn compare_expected_result_bytes(
     bytes: &[u8],
     executed: &ExecutedInvestigation,
     numeric_profile: NumericProfile,
@@ -2629,7 +2848,7 @@ fn compare_expected_result_bytes(
     })
 }
 
-fn compare_expected_lineage_bytes(
+pub(crate) fn compare_expected_lineage_bytes(
     bytes: &[u8],
     executed: &ExecutedInvestigation,
 ) -> Result<CommitmentComparison, WasmAdapterError> {
@@ -2877,4 +3096,339 @@ pub fn build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
     let carrier_b64 = encode_base64(&carrier_bytes);
     Ok((bundle.manifest.artifact_digest, carrier_bytes, carrier_b64))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ken_compiler::evidence::{
+        CompletenessKind, ContentRef, CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION,
+        PopulationDomain,
+    };
+    use ken_history::{
+        CaptureInput, CutFileSource, DEFAULT_VERIFIER_PROFILE_ID, PARLEY_ADAPTER_ISSUER_ID,
+        ReconstructionAuthority, ReconstructionRequest, SegmentSpec, SubjectBinding,
+        capture_manifest, pin_authoritative_inventory_from_manifest, reconstruct_segment_coverage,
+        serialize_authoritative_inventory_jcs, serialize_manifest_jcs,
+    };
+    use ken_numeric::profile_digest_hex;
+
+    use crate::protocol::WasmWitnessProof;
+
+    fn sample_cut_and_inventory() -> (MemoryFilesystem, CutManifest, AuthoritativeInventory) {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+        fs.create_dir_all("/cut", Access::Default)
+            .expect("mkdir /cut");
+        let line = r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"day":"2026-01-01","views":10}}"#;
+        let content = format!("{line}\n");
+        fs.create_new("/cut/events.jsonl", content.as_bytes(), Access::Default)
+            .expect("write events.jsonl");
+        let manifest = capture_manifest(
+            &fs,
+            "ns/test",
+            &[CaptureInput {
+                logical_name: "events.jsonl".to_owned(),
+                path: "/cut/events.jsonl".to_owned(),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture manifest");
+        let inventory =
+            pin_authoritative_inventory_from_manifest("ken.test-authority/v1", &manifest)
+                .expect("pin inventory");
+        (fs, manifest, inventory)
+    }
+
+    fn sample_pinned_cut_compat_bytes(
+        manifest: &CutManifest,
+        inventory: &AuthoritativeInventory,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "format": "ken.pinned-parley-cut/v1",
+            "inventory": inventory,
+            "manifest": manifest,
+        }))
+        .expect("serialize pinned parley cut compat")
+    }
+
+    fn sample_witness(
+        fs: &MemoryFilesystem,
+        manifest: &CutManifest,
+        inventory: &AuthoritativeInventory,
+    ) -> CoverageWitness {
+        let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("numeric digest");
+        let recon = reconstruct_segment_coverage(
+            fs,
+            "/cut",
+            inventory,
+            manifest,
+            &ReconstructionRequest {
+                segment_spec: SegmentSpec {
+                    segment_id: "seg-silver".to_owned(),
+                    witness_id: "wit-silver".to_owned(),
+                    layer: Layer::Silver,
+                    relation: "metrics".to_owned(),
+                    grain: vec!["day".to_owned()],
+                    fields: vec![
+                        TypedFieldRef {
+                            field_id: "day".to_owned(),
+                            semantic_type: SemanticType::String,
+                            unit: Some("day".to_owned()),
+                            currency: None,
+                            temporal_role: Some(TemporalRole::EventTime),
+                        },
+                        TypedFieldRef {
+                            field_id: "views".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                            unit: Some("count".to_owned()),
+                            currency: None,
+                            temporal_role: None,
+                        },
+                    ],
+                    domain: PopulationDomain {
+                        unrestricted: true,
+                        equalities: Vec::new(),
+                        key_sets: Vec::new(),
+                        intervals: Vec::new(),
+                        null_constraints: Vec::new(),
+                        temporal_role: None,
+                    },
+                    temporal_axis: None,
+                },
+                subject_binding: SubjectBinding {
+                    resolver_version: PARLEY_RESOLVER_VERSION.to_owned(),
+                    catalog_digest: "a".repeat(64),
+                    evidence_catalog_digest: Some("b".repeat(64)),
+                    numeric_profile_id: NumericProfile::ExactV1.id().to_owned(),
+                    numeric_profile_digest: num_digest,
+                    execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    authorization_scope: "offline-reader:local".to_owned(),
+                },
+                authority: ReconstructionAuthority {
+                    issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
+                    verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
+                    trust_snapshot_digest: None,
+                    valid_from: None,
+                    valid_until: None,
+                    check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                },
+            },
+        )
+        .expect("reconstruct witness");
+        assert_eq!(
+            recon.segment.completeness_kind,
+            CompletenessKind::CompleteRelation
+        );
+        assert!(matches!(
+            recon.segment.content_ref,
+            ContentRef::Local { .. }
+        ));
+        recon.witness
+    }
+
+    #[test]
+    fn parse_pinned_cut_manifest_and_inventory_reject_duplicate_parley_cut_compat_entries() {
+        let (_, manifest, inventory) = sample_cut_and_inventory();
+        let bytes_a = sample_pinned_cut_compat_bytes(&manifest, &inventory);
+        let bytes_b = sample_pinned_cut_compat_bytes(&manifest, &inventory);
+        let pinned = BTreeMap::from([
+            ("inputs/parley-cut-1.json", bytes_a.as_slice()),
+            ("inputs/parley-cut-2.json", bytes_b.as_slice()),
+        ]);
+
+        let manifest_err = parse_pinned_cut_manifest(&pinned)
+            .expect_err("duplicate ken.pinned-parley-cut/v1 entries must fail closed");
+        assert_eq!(manifest_err.code, WasmErrorCode::MalformedCarrier);
+
+        let inv_err = parse_pinned_inventory(&pinned)
+            .expect_err("duplicate ken.pinned-parley-cut/v1 entries must fail closed");
+        assert_eq!(inv_err.code, WasmErrorCode::MalformedCarrier);
+    }
+
+    #[test]
+    fn parse_pinned_cut_manifest_and_inventory_reject_coexistence_with_legacy_paths() {
+        let (_, manifest, inventory) = sample_cut_and_inventory();
+        let compat_bytes = sample_pinned_cut_compat_bytes(&manifest, &inventory);
+        let manifest_bytes = serialize_manifest_jcs(&manifest)
+            .expect("manifest jcs")
+            .into_bytes();
+        let inv_bytes = serialize_authoritative_inventory_jcs(&inventory)
+            .expect("inventory jcs")
+            .into_bytes();
+
+        let pinned_manifest_both = BTreeMap::from([
+            (CARRIER_CUT_MANIFEST_PATH, manifest_bytes.as_slice()),
+            ("inputs/parley-cut.json", compat_bytes.as_slice()),
+        ]);
+        let err = parse_pinned_cut_manifest(&pinned_manifest_both)
+            .expect_err("coexisting cut manifest and ken.pinned-parley-cut/v1 must fail closed");
+        assert_eq!(err.code, WasmErrorCode::MalformedCarrier);
+
+        let pinned_inv_both = BTreeMap::from([
+            (CARRIER_CUT_INVENTORY_PATH, inv_bytes.as_slice()),
+            ("inputs/parley-cut.json", compat_bytes.as_slice()),
+        ]);
+        let inv_err = parse_pinned_inventory(&pinned_inv_both)
+            .expect_err("coexisting inventory and ken.pinned-parley-cut/v1 must fail closed");
+        assert_eq!(inv_err.code, WasmErrorCode::MalformedCarrier);
+    }
+
+    #[test]
+    fn parse_pinned_claims_rejects_duplicate_compat_entries() {
+        let (fs, manifest, inventory) = sample_cut_and_inventory();
+        let witness = sample_witness(&fs, &manifest, &inventory);
+        let doc_a = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [{
+                "claimId": "claim-1",
+                "witness": witness,
+                "proof": WasmWitnessProof::None,
+            }]
+        }))
+        .expect("claims compat doc a");
+        let doc_b = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [{
+                "claimId": "claim-2",
+                "witness": witness,
+                "proof": WasmWitnessProof::None,
+            }]
+        }))
+        .expect("claims compat doc b");
+        let pinned = BTreeMap::from([
+            ("inputs/claims-1.json", doc_a.as_slice()),
+            ("inputs/claims-2.json", doc_b.as_slice()),
+        ]);
+
+        let err = parse_pinned_claims(&pinned)
+            .expect_err("duplicate ken.coverage-claim-proofs/v1 entries must fail closed");
+        assert_eq!(err.code, WasmErrorCode::MalformedCarrier);
+    }
+
+    #[test]
+    fn parse_pinned_claims_rejects_duplicate_claim_id_within_compat_doc() {
+        let (fs, manifest, inventory) = sample_cut_and_inventory();
+        let witness = sample_witness(&fs, &manifest, &inventory);
+        let dup_doc = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [
+                {
+                    "claimId": "claim-dup",
+                    "witness": witness,
+                    "proof": WasmWitnessProof::None,
+                },
+                {
+                    "claimId": "claim-dup",
+                    "witness": witness,
+                    "proof": WasmWitnessProof::None,
+                }
+            ]
+        }))
+        .expect("duplicate claimId compat doc");
+        let pinned = BTreeMap::from([("inputs/coverage-claims.json", dup_doc.as_slice())]);
+
+        let err = parse_pinned_claims(&pinned)
+            .expect_err("duplicate claimId inside ken.coverage-claim-proofs/v1 must fail closed");
+        assert_eq!(err.code, WasmErrorCode::MalformedCarrier);
+    }
+
+    #[test]
+    fn parse_pinned_claims_rejects_coexistence_with_legacy_claims_path() {
+        let (fs, manifest, inventory) = sample_cut_and_inventory();
+        let witness = sample_witness(&fs, &manifest, &inventory);
+        let legacy_map = BTreeMap::from([(
+            "claim-legacy".to_owned(),
+            WasmClaimVerificationInput {
+                witness: witness.clone(),
+                proof: WasmWitnessProof::None,
+            },
+        )]);
+        let legacy_bytes = serde_json::to_vec(&legacy_map).expect("legacy claims json");
+        let compat_bytes = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [{
+                "claimId": "claim-compat",
+                "witness": witness,
+                "proof": WasmWitnessProof::None,
+            }]
+        }))
+        .expect("compat claims json");
+        let pinned = BTreeMap::from([
+            (CARRIER_CLAIMS_PATH, legacy_bytes.as_slice()),
+            ("inputs/coverage-claims.json", compat_bytes.as_slice()),
+        ]);
+
+        let err = parse_pinned_claims(&pinned)
+            .expect_err("coexisting legacy claims and compat claims must fail closed");
+        assert_eq!(err.code, WasmErrorCode::MalformedCarrier);
+    }
+
+    #[test]
+    fn parse_pinned_claims_decodes_native_compat_attestation_and_reconstruction_proofs() {
+        use ken_compiler::trust::{AttestationProof, WitnessProof};
+
+        let (fs, manifest, inventory) = sample_cut_and_inventory();
+        let witness = sample_witness(&fs, &manifest, &inventory);
+        let trust_snapshot_digest = "c".repeat(64);
+        let prefix_digests: Vec<String> =
+            manifest.entries.iter().map(|e| e.sha256.clone()).collect();
+        let resolved_digests = witness.covered_content_digests.clone();
+
+        let expected_att = AttestationProof {
+            key_id: "key-1".to_owned(),
+            algorithm: "ken-hmac-sha256/v1".to_owned(),
+            signature: "d".repeat(64),
+            bound_audience: "offline-reader:local".to_owned(),
+            embedded_key_material: None,
+        };
+        let expected_recon = OfflineTrustVerifier::build_reconstruction_proof(
+            &witness,
+            &trust_snapshot_digest,
+            "offline-reader:local",
+            &inventory.digest,
+            &prefix_digests,
+            &resolved_digests,
+        )
+        .expect("build reconstruction proof");
+
+        let native_doc = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [
+                {
+                    "claimId": "claim-att",
+                    "witness": witness,
+                    "proof": {
+                        "kind": "attestation",
+                        "attestation": expected_att,
+                    },
+                },
+                {
+                    "claimId": "claim-recon",
+                    "witness": witness,
+                    "proof": {
+                        "kind": "localReconstruction",
+                        "reconstruction": expected_recon,
+                    },
+                },
+            ]
+        }))
+        .expect("serialize native ken.coverage-claim-proofs/v1");
+        let pinned = BTreeMap::from([("inputs/coverage-claims.json", native_doc.as_slice())]);
+
+        let parsed = parse_pinned_claims(&pinned)
+            .expect(
+                "native ken.coverage-claim-proofs/v1 with attestation/reconstruction must decode",
+            )
+            .expect("claims map must be Some");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("claim-att").map(|c| &c.proof),
+            Some(&WitnessProof::Attestation(expected_att))
+        );
+        assert_eq!(
+            parsed.get("claim-recon").map(|c| &c.proof),
+            Some(&WitnessProof::LocalReconstruction(expected_recon))
+        );
+    }
 }

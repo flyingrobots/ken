@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ken_bundle::{BundleKindV2, BundleLimitsV2};
 use ken_compiler::trust::{AttestationProof, ReconstructionProof, WitnessProof};
-use ken_compiler::{AdmittedPlan, DiagnosticDisclosurePolicy, QueryIr, SemanticType};
+use ken_compiler::{AdmittedPlan, DiagnosticDisclosurePolicy, LiteralValue, QueryIr, SemanticType};
 use ken_delta::{BranchDeltaStatus, BranchReceipt, OrderStatKind};
 use ken_exec::{DerivationReceipt, ExecError, RehearsalReceipt};
 use ken_history::ScenarioResolutionBudget;
@@ -28,6 +28,9 @@ pub const WASM_REQUEST_DOMAIN: &str = "ken.wasm-request/v1";
 
 /// Canonical G0 digest domain for WASM responses.
 pub const WASM_RESPONSE_DOMAIN: &str = "ken.wasm-response/v1";
+
+/// Canonical G0 digest domain for derived offline follow-up question commitments (`Z01`, `EF02`).
+pub const OFFLINE_QUESTION_DOMAIN: &str = "ken.offline-question/v1";
 
 /// Default maximum encoded request byte length accepted across the WASM boundary (16 MiB).
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -707,7 +710,7 @@ pub struct ReaderRetractionTarget {
 }
 
 /// Specific operation requested by the offline HTML reader (`T10`, `RFC 13 §1 & §5`, `PR01`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "action",
     rename_all = "camelCase",
@@ -743,6 +746,22 @@ pub enum ReaderActionRequest {
     AskQuestion {
         /// Raw SQL query text submitted by the reader.
         sql: String,
+    },
+    /// Opt-in portable follow-up question supporting typed `$name` parameters, explicit
+    /// preview-only mode, and fail-closed fact-selector checks (`Z01`, `RFC 10` `EF02`/`EF07`).
+    AskPortableQuestion {
+        /// Raw SQL query text submitted by the reader (may reference `$name` parameters).
+        sql: String,
+        /// Explicit typed parameter bindings recorded on `data-query-ir/v1`.
+        #[serde(default)]
+        parameters: BTreeMap<String, LiteralValue>,
+        /// Explicit opt-in preview over released Silver rows only (never claims completeness).
+        #[serde(default)]
+        preview: bool,
+        /// Optional fact-selector IDs; unauthorized or unembedded selectors refuse fail-closed
+        /// with zero raw ID disclosure.
+        #[serde(default)]
+        fact_selector: Vec<String>,
     },
 }
 
@@ -821,6 +840,10 @@ pub struct ReaderGroupDelta {
 /// coverage, fresh request footprint, and hypothetical labeling (`T10`, `RFC 13 §1 & §5`, `PR01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire DTO mirrors explicit boolean fields on the versioned JSON contract"
+)]
 pub struct EvaluateReaderOperationResult {
     /// Stable operation discriminant (`baseline`, `filterResultRows`, `retractSourceAssertion`, `askQuestion`).
     pub operation_kind: String,
@@ -834,6 +857,17 @@ pub struct EvaluateReaderOperationResult {
     /// Fresh canonical SHA-256 footprint/binding digest derived specifically for this request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_footprint_digest: Option<String>,
+    /// Fresh canonical `ken.offline-question/v1` commitment derived separately from the
+    /// immutable parent carrier and source cut (`Z01`, `EF02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_question_digest: Option<String>,
+    /// Canonical UTF-8 sorted segment IDs that discharged an admitted offline question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covering_segment_ids: Vec<String>,
+    /// `true` iff this result is an explicit preview over released rows only (completeness
+    /// is never established on a preview).
+    #[serde(default)]
+    pub is_preview: bool,
     /// Canonical v2 `artifactDigest` of the verified `.ken` carrier (never mutated).
     pub carrier_artifact_digest: String,
     /// Verified bundle kind (`baseline` or `branch`).

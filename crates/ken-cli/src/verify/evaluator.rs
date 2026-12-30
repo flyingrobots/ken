@@ -1588,7 +1588,7 @@ fn admit_under_current_authority(
     }
 }
 
-fn is_pure_trust_rotation_rejection(
+pub(crate) fn is_pure_trust_rotation_rejection(
     outcome: &OperationAdmissionOutcome,
     claim_inputs: &BTreeMap<String, ClaimVerificationInput>,
     current_trust_digest: &str,
@@ -1642,7 +1642,7 @@ fn is_pure_trust_rotation_rejection(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_local_reconstructed_coverage(
+pub(crate) fn build_local_reconstructed_coverage(
     inputs: &EvaluatedInputs,
     policy: &RecipientVerifyPolicy,
     local_rec: &LocalReconstructorPolicy,

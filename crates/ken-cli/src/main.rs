@@ -1,7 +1,9 @@
-//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), `verify` (`PR05`, `T09`), and `reader` (`PR08`, `T13`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), `verify` (`PR05`, `T09`), `reader` (`PR08`, `T13`), `ask` (`EF02`, `EF07`, `Z01`), and `compare` (`PR05` / `PR08`, `Z02`).
 
 #![forbid(unsafe_code)]
 
+mod ask_cmd;
+mod compare_cmd;
 mod cross_policy_cli;
 mod reader_cmd;
 mod rehearsal_cmd;
@@ -100,6 +102,46 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("ask") {
+        return match ask_cmd::run_ask(&args[1..]) {
+            Ok(outcome) => {
+                println!("{}", outcome.stdout_json);
+                if outcome.success {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err((code, msg)) => {
+                let err_json = json!({
+                    "error": code,
+                    "message": msg,
+                });
+                eprintln!("{err_json}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("compare") {
+        return match compare_cmd::run_compare(&args[1..]) {
+            Ok(outcome) => {
+                println!("{}", outcome.stdout_json);
+                if outcome.success {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err((code, msg)) => {
+                let err_json = json!({
+                    "error": code,
+                    "message": msg,
+                });
+                eprintln!("{err_json}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(&args) {
         Ok(json_out) => {
             println!("{json_out}");
@@ -121,14 +163,14 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken <explain-delta|check-sql|rehearse|why|verify|reader> ... (run `ken --help` for commands)"
+            "usage: ken <explain-delta|check-sql|rehearse|why|verify|reader|ask|compare> ... (run `ken --help` for commands)"
                 .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ... | ken verify --carrier <PATH> --policy <POLICY_JSON> [--format auto|ken|html] [--require-historical-trust] | ken reader --carrier <PATH> --policy <POLICY_JSON> [--provider-config <CONFIG_JSON>] [--format auto|ken|html] [--export-fresh <OUT_KEN_PATH>] [--require-historical-trust]",
-            "commands": ["explain-delta", "check-sql", "rehearse", "why", "verify", "reader"],
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ... | ken verify --carrier <PATH> --policy <POLICY_JSON> [--format auto|ken|html] [--require-historical-trust] | ken reader --carrier <PATH> --policy <POLICY_JSON> [--provider-config <CONFIG_JSON>] [--format auto|ken|html] [--export-fresh <OUT_KEN_PATH>] [--require-historical-trust] | ken ask --carrier <PATH> --sql <SQL> [--params <JSON>] [--params-file <PATH>] [--format auto|ken|html] [--preview] [--fact-selector <ID>] | ken compare --left <PATH> --right <PATH> --policy <POLICY_JSON> [--left-format auto|ken|html] [--right-format auto|ken|html] [--policy-mapping <MAPPING_JSON>] [--require-historical-trust]",
+            "commands": ["explain-delta", "check-sql", "rehearse", "why", "verify", "reader", "ask", "compare"],
             "commandOperations": {
                 "rehearse": {
                     "operationKind": RESULT_FILTER_OPERATION_LABEL,

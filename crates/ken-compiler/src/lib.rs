@@ -63,11 +63,12 @@ pub use admit::{
 pub use containment::{
     AtomicCell, AxisAtom, CellAssignment, ClaimVerificationInput, ContainmentError, CoverageGap,
     CoverageGapKind, CoveragePlanProposal, CoverageRejection, CoverageRejectionKind,
-    CoverageSolveOutcome, CoverageSolverConfig, CutBoundSegmentStore, CutPoint, PartitionBudget,
-    ProofBudget, ProofBudgetUsage, RequirementCoveragePlan, SEGMENT_ROWS_DOMAIN,
-    SegmentContentAdapter, SegmentContentQuery, SegmentContentResult, SegmentRow,
-    VerifiedSegmentClaim, VerifyAndSolveRequest, canonical_segment_rows_digest_hex,
-    evaluate_proposal_rows, solve_coverage, verify_and_solve_coverage,
+    CoverageSolveOutcome, CoverageSolverConfig, CutBoundSegmentStore, CutPoint,
+    MultiSegmentDischarge, PartitionBudget, ProofBudget, ProofBudgetUsage, RequirementCoveragePlan,
+    SEGMENT_ROWS_DOMAIN, SegmentContentAdapter, SegmentContentQuery, SegmentContentResult,
+    SegmentRow, VerifiedSegmentClaim, VerifyAndSolveRequest, canonical_segment_rows_digest_hex,
+    discharge_demand_over_segments, evaluate_proposal_rows, solve_coverage,
+    verify_and_solve_coverage,
 };
 pub use domain::{
     AxisDomain, AxisSpec, DemandCell, DemandSatisfiability, DischargeRefusal, DischargeVerdict,
@@ -139,7 +140,9 @@ pub use operations::{
     WhySelector, admit_operation, check_delta_subject_compatibility, derive_operation_footprint,
     evaluate_operation_matrix,
 };
-pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
+pub use sql::{
+    SqlError, parse_sql_to_ir, parse_sql_to_ir_with_params, parse_sql_to_ir_with_profile,
+};
 pub use sufficient_stats::{
     CohortDisjointness, CohortGroupStats, CohortMeasureStat, DEFAULT_MAX_COHORT_GROUPS,
     DEFAULT_MAX_COHORTS, ExactPartialSum, SUFFICIENT_STATS_ALT_ID, SUFFICIENT_STATS_COHORT_DOMAIN,

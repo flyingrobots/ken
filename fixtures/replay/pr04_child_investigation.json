@@ -1,0 +1,159 @@
+{
+  "format": "ken.test-fixture.t11-child-investigation/v1",
+  "probe": "PR04",
+  "issue": "flyingrobots/ken#103",
+  "description": "Pinned synthetic PR04 / T11 fixtures for assembling, privately staging, relocating, and independently replaying a counterfactual child investigation across both .ken and .html carriers without the parent file.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "resolverVersion": "ken.resolver/v1",
+  "audience": "audience:pr04-child-recipient",
+  "issuerId": "ken.pr04-attester/v1",
+  "verifierProfileId": "ken.verifier/v1",
+  "localReconstructorId": "ken.recipient-local-reconstructor/v1",
+  "signingKey": {
+    "keyId": "key-pr04-child-v1",
+    "algorithm": "ken-hmac-sha256/v1",
+    "secretHex": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50"
+  },
+  "evaluationTime": "2026-07-15T00:00:00Z",
+  "datasets": {
+    "pr01RetractCorrection": {
+      "title": "PR04 Child Investigation — Retract r1 Correction",
+      "staticSummary": "Counterfactual scenario retracting (r1, run-a, 2): group g1 = 10 (delta -5), group g2 = 20.",
+      "namespace": "pr04-child-retract",
+      "relation": "items",
+      "authorizationScope": "scope:pr04:child-retract-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1000,\"observed_at\":1000,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+            "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":3000,\"observed_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":2000,\"observed_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15}}"
+          ]
+        }
+      ],
+      "unrelatedParentAuxiliaryBlobs": [
+        {
+          "path": "aux/unrelated-parent-notes.txt",
+          "contentUtf8": "UNRELATED-PARENT-CANARY-991: private parent scratch note that must never be inherited by a child."
+        },
+        {
+          "path": "aux/parent-operator-memo.txt",
+          "contentUtf8": "UNRELATED-PARENT-CANARY-992: operator memo excluded from child assembly."
+        }
+      ],
+      "scenarioId": "pr04-retract-r1-run-a-2",
+      "targets": [
+        { "factId": "r1", "run": "run-a", "seq": 2 }
+      ],
+      "expectedBaselineTotals": {
+        "g1": "15",
+        "g2": "20"
+      },
+      "expectedBranchTotals": {
+        "g1": "10",
+        "g2": "20"
+      },
+      "expectedDeltaG1": "-5",
+      "rankedLimit": null
+    },
+    "pr03RankFlip": {
+      "title": "PR04 Child Investigation — Rank Flip 15/12/10",
+      "staticSummary": "Counterfactual rank-flip scenario retracting (r1, run-a, 2): group g2 = 12 promotes over g1 = 10.",
+      "namespace": "pr04-child-ranked",
+      "relation": "items",
+      "authorizationScope": "scope:pr04:child-ranked-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+            "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+            "{\"run\":\"run-a\",\"seq\":4,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":15}}"
+          ]
+        }
+      ],
+      "unrelatedParentAuxiliaryBlobs": [
+        {
+          "path": "aux/unrelated-ranked-scratch.txt",
+          "contentUtf8": "UNRELATED-RANKED-CANARY-777"
+        }
+      ],
+      "scenarioId": "pr04-ranked-retract-r1-promotes-g2",
+      "targets": [
+        { "factId": "r1", "run": "run-a", "seq": 2 }
+      ],
+      "expectedBaselineTotals": {
+        "g1": "15"
+      },
+      "expectedBranchTotals": {
+        "g2": "12"
+      },
+      "expectedDeltaG1": null,
+      "rankedLimit": 1
+    },
+    "e19UnchangedValue": {
+      "title": "PR04 Child Investigation — E19 Evidence-Only Change",
+      "staticSummary": "Counterfactual evidence-only scenario: displayed total stays 150 while winning evidence changes.",
+      "namespace": "pr04-child-e19",
+      "relation": "metrics",
+      "authorizationScope": "scope:pr04:child-e19-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":2,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        }
+      ],
+      "unrelatedParentAuxiliaryBlobs": [
+        {
+          "path": "aux/unrelated-e19-memo.txt",
+          "contentUtf8": "UNRELATED-E19-CANARY-888"
+        }
+      ],
+      "scenarioId": "pr04-e19-evidence-only",
+      "targets": [
+        { "factId": "e1", "run": "run-e19", "seq": 2 }
+      ],
+      "expectedBaselineTotals": {
+        "g_e19": "150"
+      },
+      "expectedBranchTotals": {
+        "g_e19": "150"
+      },
+      "expectedDeltaG1": null,
+      "rankedLimit": null
+    }
+  },
+  "stressConfig": {
+    "seed": 11042026,
+    "iterations": 24,
+    "maxExtraSharedFiles": 6,
+    "maxUnrelatedAuxBlobs": 4
+  }
+}

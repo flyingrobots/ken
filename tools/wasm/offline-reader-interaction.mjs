@@ -581,6 +581,11 @@ async function snapshotStep(cdp, stepName) {
       liveAnnouncement: announcer ? announcer.textContent.trim() : "",
       visibleDetail: detail ? detail.textContent.trim() : "",
       requestFootprintDigest: res ? res.requestFootprintDigest : null,
+      derivedQuestionDigest: res ? (res.derivedQuestionDigest || null) : null,
+      queryIrDigest: res ? (res.queryIrDigest || null) : null,
+      resultDigest: res ? (res.resultDigest || null) : null,
+      isPreview: Boolean(res && res.isPreview),
+      artifactDigest: res ? (res.carrierArtifactDigest || null) : null,
       evidenceCoverageStatus: res ? res.evidenceCoverageStatus : null,
       evidenceCoverageSummary: res ? (res.evidenceCoverageSummary || "") : "",
       covBaselineText: document.getElementById("ken-cov-baseline")?.textContent.trim() || "",
@@ -589,9 +594,26 @@ async function snapshotStep(cdp, stepName) {
       rows: res && Array.isArray(res.rows) ? res.rows : [],
       tableCells,
       deltaTexts,
+      questionHistory: Array.isArray(reader.questionHistory) ? reader.questionHistory : [],
       pageText: document.body ? document.body.innerText : "",
     };
   })()`);
+}
+
+async function runReaderActionAndWait(cdp, jsCall) {
+  const beforeLen = await cdp.evalJson(`window.__kenReader.stateHistory.length`);
+  await cdp.evalJson(jsCall);
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    const done = await cdp.evalJson(
+      `Boolean(window.__kenReader && window.__kenReader.stateHistory.length > ${beforeLen} && window.__kenReader.status !== "running")`
+    );
+    if (done) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`timed out waiting for reader action to settle: ${jsCall}`);
 }
 
 async function runMode(mode, htmlPath, chromeBin) {
@@ -864,6 +886,61 @@ async function runMode(mode, htmlPath, chromeBin) {
 
       finalStep = await snapshotStep(cdp, "rapid-switch-final");
       steps.push(finalStep);
+    } else if (mode === "z01-portable-questions") {
+      const payloadBefore = await cdp.evalJson(
+        `document.getElementById("ken-investigation-payload")?.textContent || ""`
+      );
+      const paramSql =
+        "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = $repo AND day >= $day_start AND day < $day_end GROUP BY repo";
+      const twoDayParams = {
+        repo: { kind: "string", value: "flyingrobots/ken" },
+        day_start: { kind: "string", value: "2026-01-01" },
+        day_end: { kind: "string", value: "2026-01-03" },
+      };
+      const threeDayParams = {
+        repo: { kind: "string", value: "flyingrobots/ken" },
+        day_start: { kind: "string", value: "2026-01-01" },
+        day_end: { kind: "string", value: "2026-01-04" },
+      };
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(twoDayParams)} }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-two-day-param"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(threeDayParams)} }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-three-day-param"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(threeDayParams)}, preview: true }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-three-day-preview"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(threeDayParams)}, preview: false }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-three-day-after-preview"));
+
+      await runReaderActionAndWait(
+        cdp,
+        `(() => { window.__kenReader.askQuestion(${JSON.stringify(paramSql)}, { parameters: ${JSON.stringify(twoDayParams)}, factSelector: ["secret-fact-raw-9f8e7d6c"] }); return true; })()`
+      );
+      steps.push(await snapshotStep(cdp, "z01-unauthorized-selector"));
+
+      const payloadAfter = await cdp.evalJson(
+        `document.getElementById("ken-investigation-payload")?.textContent || ""`
+      );
+      const outerHtmlAfter = await cdp.evalJson(`document.documentElement.outerHTML`);
+      finalStep = {
+        payloadUnchanged: payloadBefore === payloadAfter && payloadBefore.length > 0,
+        leakedRawSecretId: outerHtmlAfter.includes("secret-fact-raw-9f8e7d6c"),
+      };
     } else {
       throw new Error(`unknown interaction mode: ${mode}`);
     }

@@ -18,7 +18,7 @@ use super::policy::{
 pub const RELEASE_BLOCKED_CODE: &str = "RELEASE_BLOCKED";
 
 /// Status of query admission and source access prior to publisher authority checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryAccessState {
     /// Query admission and coverage were established for this cut.
