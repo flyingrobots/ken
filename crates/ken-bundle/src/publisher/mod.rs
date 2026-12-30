@@ -67,6 +67,7 @@ pub mod authority;
 pub mod classifier;
 pub mod decision;
 pub mod delivery;
+pub mod gate;
 pub mod history;
 pub mod inventory;
 mod linkage;
@@ -106,6 +107,13 @@ pub use delivery::{
     InstrumentedSink, PublisherDeliveryWorker, ReauthorizationBlockReason,
     ReconciledIntentClassification, ReconciledIntentEntry, ReconciliationReport, SinkAttemptRecord,
     SinkDeliveryRequest, SinkFaultAction, SinkWriteOutcome, SubjectMismatchKind,
+};
+pub use gate::{
+    AdapterInterface, AtomicFileDeliverySink, AuditEntryMeta, GateOperatorError,
+    InterfaceSinkTrace, MANAGED_GATE_AUDIT_VERSION, MANAGED_PUBLIC_RESPONSE_VERSION,
+    ManagedGateConfig, ManagedGateOutcome, ManagedPublicResponse, ManagedPublicationGate,
+    ManagedRetrySubmission, ManagedSubmission, PrivilegedAuditLog, PrivilegedAuditReason,
+    PrivilegedAuditRecord, RedactedPublicLog, SubmitterSecret, TracingDeliverySink,
 };
 pub use history::{
     AudienceRecord, DOMAIN_HEAD_DOMAIN, DomainHeadBinding, DomainWatermark, EXPOSURE_RECORD_DOMAIN,

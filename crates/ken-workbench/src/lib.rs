@@ -28,12 +28,17 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod inspector;
+pub mod managed_publish;
 pub mod operation_adapter;
 pub mod sql_tab;
 
 pub use inspector::{
     DeltaTransitionView, ExplainDeltaView, InspectorError, LineageInspectionView, LineageLink,
     REDACTED_EVIDENCE, build_explain_delta_view, inspect_lineage,
+};
+pub use managed_publish::{
+    ManagedWorkbenchPublisher, WorkbenchExportAction, WorkbenchManagedPublishRequest,
+    WorkbenchPublishOutcome,
 };
 pub use operation_adapter::{
     CheckedExplainDeltaView, WorkbenchOperationBadge, WorkbenchOperationError,
