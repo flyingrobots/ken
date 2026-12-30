@@ -320,7 +320,7 @@ pub(crate) fn eval_node(
         allow_group,
         false,
     ) {
-        Ok(rows) => Ok(rows),
+        Ok(evaluated) => Ok(evaluated.rows.into_iter().map(|r| r.row).collect()),
         Err(CheckedEvalError::Exec(err)) => Err(err),
         Err(CheckedEvalError::AmbiguousLineageTie { detail }) => {
             Err(ExecError::TypeMismatch { detail })
@@ -338,7 +338,7 @@ pub(crate) fn eval_node_checked(
     tracker: &mut ExactTracker,
     check_lineage_ties: bool,
 ) -> Result<Vec<Row>, CheckedEvalError> {
-    eval_node_inner(
+    let evaluated = eval_node_inner(
         node,
         cut_digest,
         numeric_profile,
@@ -347,7 +347,106 @@ pub(crate) fn eval_node_checked(
         tracker,
         true,
         check_lineage_ties,
-    )
+    )?;
+    if check_lineage_ties {
+        if let Some(detail) = evaluated.committed_tie_ambiguity {
+            return Err(CheckedEvalError::AmbiguousLineageTie { detail });
+        }
+        if let Some(detail) = find_any_surviving_tie_ambiguity(&evaluated.rows) {
+            return Err(CheckedEvalError::AmbiguousLineageTie { detail });
+        }
+    }
+    Ok(evaluated.rows.into_iter().map(|r| r.row).collect())
+}
+
+struct TrackedRow {
+    row: Row,
+    /// Contiguous equivalence class assigned by the most recent `Sort` for rows with
+    /// identical sort keys and visible fields; `None` when unordered (`Scan` / `Group`).
+    sort_tie_group: Option<usize>,
+}
+
+struct EvalRows {
+    rows: Vec<TrackedRow>,
+    /// Set when a `Limit` truncates inside an ambiguous `sort_tie_group` with distinct
+    /// evidence references, locking in membership ambiguity even across an outer `Group`.
+    committed_tie_ambiguity: Option<String>,
+}
+
+fn find_tie_group_distinct_evidence(run: &[TrackedRow]) -> Option<String> {
+    let first = run.first()?;
+    let ev_first: BTreeSet<&str> = first.row.evidence_refs.iter().map(String::as_str).collect();
+    for other in run.iter().skip(1) {
+        let ev_other: BTreeSet<&str> = other.row.evidence_refs.iter().map(String::as_str).collect();
+        if ev_first != ev_other {
+            let tie_desc = first.row.canonical_tie_key();
+            return Some(format!(
+                "ambiguous lineage tie on identical sort and tie keys ({tie_desc}) with distinct evidence references"
+            ));
+        }
+    }
+    None
+}
+
+fn find_any_surviving_tie_ambiguity(rows: &[TrackedRow]) -> Option<String> {
+    let mut i = 0usize;
+    while i < rows.len() {
+        let Some(group_id) = rows.get(i).and_then(|r| r.sort_tie_group) else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < rows.len() && rows.get(j).and_then(|r| r.sort_tie_group) == Some(group_id) {
+            j += 1;
+        }
+        if j - i > 1
+            && let Some(run) = rows.get(i..j)
+            && let Some(detail) = find_tie_group_distinct_evidence(run)
+        {
+            return Some(detail);
+        }
+        i = j;
+    }
+    None
+}
+
+fn compare_value_canonical(a: &Value, b: &Value) -> Ordering {
+    let tag = |v: &Value| -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Bool(_) => 1,
+            Value::String(_) => 2,
+            Value::ExactInt(_) => 3,
+            Value::ExactRational(_) => 4,
+            Value::Binary64Finite(_) => 5,
+        }
+    };
+    tag(a).cmp(&tag(b)).then_with(|| match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::ExactInt(x), Value::ExactInt(y)) => x.cmp(y),
+        (Value::ExactRational(x), Value::ExactRational(y)) => x.cmp(y),
+        (Value::Binary64Finite(x), Value::Binary64Finite(y)) => x.total_cmp(y),
+        _ => Ordering::Equal,
+    })
+}
+
+fn compare_row_fields(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> Ordering {
+    let mut ai = a.iter();
+    let mut bi = b.iter();
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some((ka, va)), Some((kb, vb))) => {
+                let ord = ka.cmp(kb).then_with(|| compare_value_canonical(va, vb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -360,12 +459,24 @@ fn eval_node_inner(
     tracker: &mut ExactTracker,
     allow_group: bool,
     check_lineage_ties: bool,
-) -> Result<Vec<Row>, CheckedEvalError> {
+) -> Result<EvalRows, CheckedEvalError> {
     ctx.check_cancelled()?;
     match node {
-        QueryNode::Scan { relation } => Ok(provider.scan(relation, cut_digest, ctx)?),
+        QueryNode::Scan { relation } => {
+            let rows = provider.scan(relation, cut_digest, ctx)?;
+            Ok(EvalRows {
+                rows: rows
+                    .into_iter()
+                    .map(|row| TrackedRow {
+                        row,
+                        sort_tie_group: None,
+                    })
+                    .collect(),
+                committed_tie_ambiguity: None,
+            })
+        }
         QueryNode::Filter { input, predicate } => {
-            let rows = eval_node_inner(
+            let child = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -376,16 +487,19 @@ fn eval_node_inner(
                 check_lineage_ties,
             )?;
             let mut out = Vec::new();
-            for row in rows {
+            for tracked in child.rows {
                 ctx.check_cancelled()?;
-                if eval_predicate(predicate, &row, tracker, allow_group)? {
-                    out.push(row);
+                if eval_predicate(predicate, &tracked.row, tracker, allow_group)? {
+                    out.push(tracked);
                 }
             }
-            Ok(out)
+            Ok(EvalRows {
+                rows: out,
+                committed_tie_ambiguity: child.committed_tie_ambiguity,
+            })
         }
         QueryNode::Project { input, fields } => {
-            let rows = eval_node_inner(
+            let child = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -395,20 +509,26 @@ fn eval_node_inner(
                 allow_group,
                 check_lineage_ties,
             )?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
+            let mut out = Vec::with_capacity(child.rows.len());
+            for tracked in child.rows {
                 ctx.check_cancelled()?;
                 let mut projected = BTreeMap::new();
                 for field in fields {
-                    let val = eval_expr(&field.expr, &row, tracker, allow_group)?;
+                    let val = eval_expr(&field.expr, &tracked.row, tracker, allow_group)?;
                     projected.insert(field.alias.clone(), val);
                 }
-                out.push(Row::with_evidence(projected, row.evidence_refs));
+                out.push(TrackedRow {
+                    row: Row::with_evidence(projected, tracked.row.evidence_refs),
+                    sort_tie_group: tracked.sort_tie_group,
+                });
             }
-            Ok(out)
+            Ok(EvalRows {
+                rows: out,
+                committed_tie_ambiguity: child.committed_tie_ambiguity,
+            })
         }
         QueryNode::Sort { input, keys } => {
-            let mut rows = eval_node_inner(
+            let mut child = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -418,44 +538,48 @@ fn eval_node_inner(
                 allow_group,
                 check_lineage_ties,
             )?;
-            let mut keyed = Vec::with_capacity(rows.len());
-            for row in rows.drain(..) {
+            let mut keyed = Vec::with_capacity(child.rows.len());
+            for tracked in child.rows.drain(..) {
                 ctx.check_cancelled()?;
                 let mut sort_vals = Vec::with_capacity(keys.len());
                 for key in keys {
-                    sort_vals.push(eval_expr(&key.expr, &row, tracker, allow_group)?);
+                    sort_vals.push(eval_expr(&key.expr, &tracked.row, tracker, allow_group)?);
                 }
-                let tie = row.canonical_tie_key();
-                keyed.push((sort_vals, tie, row));
+                keyed.push((sort_vals, tracked.row));
             }
-            keyed.sort_by(|(a_vals, a_tie, _), (b_vals, b_tie, _)| {
-                compare_sort_tuples(a_vals, b_vals, keys).then_with(|| a_tie.cmp(b_tie))
+            keyed.sort_by(|(a_vals, a_row), (b_vals, b_row)| {
+                compare_sort_tuples(a_vals, b_vals, keys)
+                    .then_with(|| compare_row_fields(&a_row.fields, &b_row.fields))
             });
-            if check_lineage_ties {
-                for pair in keyed.windows(2) {
-                    let (a_vals, a_tie, a_row) = &pair[0];
-                    let (b_vals, b_tie, b_row) = &pair[1];
-                    if compare_sort_tuples(a_vals, b_vals, keys) == Ordering::Equal
-                        && a_tie == b_tie
-                    {
-                        let ev_a: BTreeSet<&str> =
-                            a_row.evidence_refs.iter().map(String::as_str).collect();
-                        let ev_b: BTreeSet<&str> =
-                            b_row.evidence_refs.iter().map(String::as_str).collect();
-                        if ev_a != ev_b {
-                            return Err(CheckedEvalError::AmbiguousLineageTie {
-                                detail: format!(
-                                    "ambiguous lineage tie on identical sort and tie keys ({a_tie}) with distinct evidence references"
-                                ),
-                            });
-                        }
+            let mut group_id = 0usize;
+            let mut out = Vec::with_capacity(keyed.len());
+            let mut prev_vals: Option<Vec<Value>> = None;
+            let mut prev_fields: Option<BTreeMap<String, Value>> = None;
+            for (sort_vals, row) in keyed {
+                let same_as_prev = match (&prev_vals, &prev_fields) {
+                    (Some(pv), Some(pf)) => {
+                        compare_sort_tuples(pv, &sort_vals, keys) == Ordering::Equal
+                            && compare_row_fields(pf, &row.fields) == Ordering::Equal
                     }
+                    _ => false,
+                };
+                if !same_as_prev && prev_vals.is_some() {
+                    group_id = group_id.saturating_add(1);
                 }
+                prev_vals = Some(sort_vals);
+                prev_fields = Some(row.fields.clone());
+                out.push(TrackedRow {
+                    row,
+                    sort_tie_group: Some(group_id),
+                });
             }
-            Ok(keyed.into_iter().map(|(_, _, r)| r).collect())
+            Ok(EvalRows {
+                rows: out,
+                committed_tie_ambiguity: child.committed_tie_ambiguity,
+            })
         }
         QueryNode::Limit { input, count } => {
-            let rows = eval_node_inner(
+            let mut child = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -466,7 +590,40 @@ fn eval_node_inner(
                 check_lineage_ties,
             )?;
             let limit = usize::try_from(*count).unwrap_or(usize::MAX);
-            Ok(rows.into_iter().take(limit).collect())
+            if limit == 0 {
+                return Ok(EvalRows {
+                    rows: Vec::new(),
+                    committed_tie_ambiguity: None,
+                });
+            }
+            if check_lineage_ties
+                && child.committed_tie_ambiguity.is_none()
+                && limit < child.rows.len()
+                && let (Some(left), Some(right)) = (
+                    child.rows.get(limit.saturating_sub(1)),
+                    child.rows.get(limit),
+                )
+                && let Some(group_id) = left.sort_tie_group
+                && right.sort_tie_group == Some(group_id)
+            {
+                let mut lo = limit.saturating_sub(1);
+                while lo > 0
+                    && child.rows.get(lo - 1).and_then(|r| r.sort_tie_group) == Some(group_id)
+                {
+                    lo -= 1;
+                }
+                let mut hi = limit + 1;
+                while hi < child.rows.len()
+                    && child.rows.get(hi).and_then(|r| r.sort_tie_group) == Some(group_id)
+                {
+                    hi += 1;
+                }
+                if let Some(run) = child.rows.get(lo..hi) {
+                    child.committed_tie_ambiguity = find_tie_group_distinct_evidence(run);
+                }
+            }
+            child.rows.truncate(limit);
+            Ok(child)
         }
         QueryNode::Group {
             input,
@@ -476,7 +633,7 @@ fn eval_node_inner(
             if !allow_group {
                 return Err(ExecError::UnsupportedOperator { op: "group" }.into());
             }
-            let rows = eval_node_inner(
+            let child = eval_node_inner(
                 input,
                 cut_digest,
                 numeric_profile,
@@ -486,14 +643,25 @@ fn eval_node_inner(
                 true,
                 check_lineage_ties,
             )?;
-            Ok(crate::aggregate::eval_group(
-                rows,
+            let plain_rows: Vec<Row> = child.rows.into_iter().map(|r| r.row).collect();
+            let grouped = crate::aggregate::eval_group(
+                plain_rows,
                 keys,
                 measures,
                 numeric_profile,
                 tracker,
                 ctx,
-            )?)
+            )?;
+            Ok(EvalRows {
+                rows: grouped
+                    .into_iter()
+                    .map(|row| TrackedRow {
+                        row,
+                        sort_tie_group: None,
+                    })
+                    .collect(),
+                committed_tie_ambiguity: child.committed_tie_ambiguity,
+            })
         }
     }
 }
@@ -848,4 +1016,210 @@ fn simple_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
         pi += 1;
     }
     pi == pb.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::{
+        AggregateOp, CompareOp, GroupKey, Layer, LiteralValue, Measure, ProjectedField,
+        SemanticType, parse_sql_to_ir,
+    };
+    use ken_numeric::EXACT_PROFILE_ID;
+
+    fn rank_row(repo: &str, views: i128, ev: &str) -> Result<Row, ExecError> {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        let mut fields = BTreeMap::new();
+        fields.insert("repo".to_owned(), Value::String(repo.to_owned()));
+        fields.insert(
+            "views".to_owned(),
+            Value::ExactInt(ExactBigInt::from_i128(views, &tracker)?),
+        );
+        Ok(Row::with_evidence(fields, vec![ev.to_owned()]))
+    }
+
+    #[test]
+    fn checked_eval_allows_unique_top_one_leader_despite_tied_discarded_rows() -> Result<(), String>
+    {
+        // Oracle: CR-11 — ORDER BY views DESC LIMIT 1 with a unique leader and two identical
+        // lower-ranked rows with distinct evidence must return the unique leader rather than
+        // failing with AmbiguousLineageTie on discarded positions.
+        let ir = parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1")
+            .map_err(|e| e.to_string())?;
+        let mut provider = InMemoryCutProvider::new();
+        let rows = vec![
+            rank_row("alpha", 200, "ev-leader").map_err(|e| e.to_string())?,
+            rank_row("beta", 100, "ev-tie-1").map_err(|e| e.to_string())?,
+            rank_row("beta", 100, "ev-tie-2").map_err(|e| e.to_string())?,
+        ];
+        provider.insert("cut-1", "repo_rank", rows);
+        let ctx = ExecContext::with_scopes(["repo_rank"]);
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+
+        let result = eval_node_checked(
+            &ir.root,
+            "cut-1",
+            EXACT_PROFILE_ID,
+            &provider,
+            &ctx,
+            &mut tracker,
+            true,
+        );
+        let out = match result {
+            Ok(r) => r,
+            Err(CheckedEvalError::Exec(e)) => return Err(format!("unexpected exec error: {e}")),
+            Err(CheckedEvalError::AmbiguousLineageTie { detail }) => {
+                return Err(format!(
+                    "unexpected ambiguous tie on discarded rows: {detail}"
+                ));
+            }
+        };
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].fields.get("repo"),
+            Some(&Value::String("alpha".to_owned()))
+        );
+        assert_eq!(out[0].evidence_refs, vec!["ev-leader".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_eval_rejects_lineage_tie_straddling_limit_cutoff() -> Result<(), String> {
+        // Oracle: CR-11 — ORDER BY views DESC LIMIT 2 where rank 2 and rank 3 tie with distinct
+        // evidence must still reject with AmbiguousLineageTie.
+        let ir = parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 2")
+            .map_err(|e| e.to_string())?;
+        let mut provider = InMemoryCutProvider::new();
+        let rows = vec![
+            rank_row("alpha", 200, "ev-leader").map_err(|e| e.to_string())?,
+            rank_row("beta", 100, "ev-tie-1").map_err(|e| e.to_string())?,
+            rank_row("beta", 100, "ev-tie-2").map_err(|e| e.to_string())?,
+        ];
+        provider.insert("cut-1", "repo_rank", rows);
+        let ctx = ExecContext::with_scopes(["repo_rank"]);
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+
+        let result = eval_node_checked(
+            &ir.root,
+            "cut-1",
+            EXACT_PROFILE_ID,
+            &provider,
+            &ctx,
+            &mut tracker,
+            true,
+        );
+        assert!(
+            matches!(result, Err(CheckedEvalError::AmbiguousLineageTie { .. })),
+            "tie straddling LIMIT 2 cutoff must fail with AmbiguousLineageTie"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checked_eval_handles_sort_group_and_sort_filter_limit_boundaries() -> Result<(), String> {
+        // Oracle: CR-11 / CR-5 — Sort absorbed by Group(COUNT(*)) succeeds with merged evidence,
+        // while Sort -> Limit(1) -> Group and Sort -> Filter -> Limit(1) on tied rows reject.
+        let mut provider = InMemoryCutProvider::new();
+        let rows = vec![
+            rank_row("alpha", 200, "ev-leader").map_err(|e| e.to_string())?,
+            rank_row("beta", 100, "ev-tie-1").map_err(|e| e.to_string())?,
+            rank_row("beta", 100, "ev-tie-2").map_err(|e| e.to_string())?,
+        ];
+        provider.insert("cut-1", "repo_rank", rows);
+        let ctx = ExecContext::with_scopes(["repo_rank"]);
+
+        let sort_views = QueryNode::Sort {
+            input: Box::new(QueryNode::Project {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "repo_rank".to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                fields: vec![ProjectedField {
+                    alias: "views".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "views".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            }),
+            keys: vec![SortKey {
+                expr: Expr::Field {
+                    field_id: "views".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+            }],
+        };
+
+        let group_over_sort = QueryNode::Group {
+            input: Box::new(sort_views.clone()),
+            keys: Vec::<GroupKey>::new(),
+            measures: vec![Measure {
+                alias: "cnt".to_owned(),
+                op: AggregateOp::Count,
+                expr: None,
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let grouped = eval_node_checked(
+            &group_over_sort,
+            "cut-1",
+            EXACT_PROFILE_ID,
+            &provider,
+            &ctx,
+            &mut tracker,
+            true,
+        )
+        .map_err(|_| "Sort absorbed by Group must succeed".to_owned())?;
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped[0].evidence_refs,
+            vec![
+                "ev-leader".to_owned(),
+                "ev-tie-1".to_owned(),
+                "ev-tie-2".to_owned()
+            ]
+        );
+
+        let filter_reveals_tie = QueryNode::Limit {
+            input: Box::new(QueryNode::Filter {
+                input: Box::new(sort_views),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Lt,
+                    left: Box::new(Expr::Field {
+                        field_id: "views".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::ExactInt("200".to_owned()),
+                    }),
+                },
+            }),
+            count: 1,
+        };
+        let mut tracker2 = ExactTracker::new(ExactBudget::default());
+        let filtered_res = eval_node_checked(
+            &filter_reveals_tie,
+            "cut-1",
+            EXACT_PROFILE_ID,
+            &provider,
+            &ctx,
+            &mut tracker2,
+            true,
+        );
+        assert!(
+            matches!(
+                filtered_res,
+                Err(CheckedEvalError::AmbiguousLineageTie { .. })
+            ),
+            "Filter dropping unique leader before Limit(1) must expose the tie"
+        );
+        Ok(())
+    }
 }
