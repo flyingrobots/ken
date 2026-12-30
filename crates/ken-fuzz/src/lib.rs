@@ -14,6 +14,7 @@ pub mod adversarial;
 pub mod differential;
 pub mod footprint_conformance;
 pub mod r#gen;
+pub mod join_conformance;
 pub mod shrink;
 
 pub use adversarial::{
@@ -51,6 +52,25 @@ pub use r#gen::{
     SchemaIdentities, fixture_digest_hex, generate_valid_catalog, generate_valid_catalog_json,
     generate_valid_catalog_with_config, generate_valid_fixture, generate_valid_fixture_for_catalog,
     serialize_catalog_canonical, serialize_fixture_canonical,
+};
+pub use join_conformance::{
+    BoundaryRefusalOutcome, J07ProtectedBranchOutcome, J08ConformanceExamReport,
+    JOIN_EXAM_LEDGER_DOMAIN, JOIN_EXAM_LEDGER_VERSION, JOIN_ORACLE_VERSION,
+    JoinCapabilityGateError, JoinConformanceExamConfig, JoinConformanceExamLedger,
+    JoinDisagreement, JoinExamLimits, JoinExamProbeId, JoinExamProbeRecord, JoinExamProbeVerdict,
+    JoinFuzzCategory, JoinOracleGrain, JoinOracleMatchState, JoinOracleOutcome,
+    JoinOracleOutputRow, JoinOracleRefusal, JoinOracleRow, JoinOracleScalar, JoinRefusalKind,
+    JoinShrinkEvidence, JoinedRehearsalCapabilityGate, JoinedRehearsalGateDecision,
+    PermutationConformanceReport, SeededJoinFuzzReport, SyntheticJoinMutation,
+    SyntheticJoinShrinkOutcome, WitnessMatrixCategory, WitnessMatrixEntry,
+    all_36_customer_order_permutations, build_default_j03_to_j08_exam_ledger,
+    compare_anti_outcome_with_oracle, compare_forward_result_with_oracle,
+    compare_join_receipt_with_oracle, evaluate_nested_loop_join, exec_rows_to_oracle_rows,
+    exercise_cancel_during_index_build, exercise_j07_protected_membership_branch_through_gate,
+    exercise_one_key_budget_against_three_demanded_keys, oracle_rows_to_exec_rows,
+    oracle_rows_to_segment_rows, rfc11_customers, rfc11_orders,
+    run_36_permutation_operator_conformance, run_j08_conformance_exam, run_seeded_join_fuzz_suite,
+    run_synthetic_disagreement_shrink_controls, shrink_join_disagreement,
 };
 pub use shrink::{
     ExecutorMutation, MutationDetectionReport, SHRINK_TOOL_VERSION, ShrinkError, ShrinkEvidence,

@@ -1,0 +1,127 @@
+{
+  "format": "ken.test-fixture.v09-join-conformance-exam/v1",
+  "probe": "J08",
+  "issue": "flyingrobots/ken#128",
+  "spec": "RFC-11 §J08; ADR-0002; ADR-0004; V09",
+  "description": "Independent nested-loop join conformance oracle, 36-permutation RFC 11 fixture verification across Inner/Left/Anti operators, J07 branch restoration + zero-byte protected-membership refusal, witness matrix separating query refusal from unpublishable correct answer, J03-J08 conformance exam ledger and opt-in v2 capability gate, cancellation and 1-key-vs-3-demanded-keys budget refusals, and bounded seeded fuzz/stress + shrinker controls.",
+  "oracleVersion": "ken-fuzz-j08-nested-loop-oracle/v1",
+  "examLedgerVersion": "ken.join-conformance-exam/v1",
+  "catalogs": {
+    "base": "vectors/evidence_catalog_v1_customer_order_base.json",
+    "companion": "vectors/evidence_catalog_v1_customer_order_companion.json",
+    "baseDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+    "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39"
+  },
+  "seedManifest": {
+    "baseSeed": "2026122908",
+    "fuzzCaseCount": 30,
+    "maxShrinkIterations": 64
+  },
+  "requiredExamProbes": [
+    "J03",
+    "J04",
+    "J05",
+    "J06",
+    "J07",
+    "J08"
+  ],
+  "rfc11Dataset": {
+    "expectedPermutationCount": 36,
+    "customers": [
+      { "id": "A", "region": "us-east", "evidenceRef": "ev:customer:A" },
+      { "id": "B", "region": "us-west", "evidenceRef": "ev:customer:B" },
+      { "id": "C", "region": "eu-west", "evidenceRef": "ev:customer:C" }
+    ],
+    "orders": [
+      { "id": "1", "buyer": "A", "cents": 100, "evidenceRef": "ev:order:1" },
+      { "id": "2", "buyer": "A", "cents": 200, "evidenceRef": "ev:order:2" },
+      { "id": "3", "buyer": null, "cents": 300, "evidenceRef": "ev:order:3" }
+    ],
+    "threeDemandedKeyOrders": [
+      { "id": "1", "buyer": "A", "cents": 100, "evidenceRef": "ev:order:1" },
+      { "id": "2", "buyer": "B", "cents": 200, "evidenceRef": "ev:order:2" },
+      { "id": "3", "buyer": "C", "cents": 300, "evidenceRef": "ev:order:3" }
+    ]
+  },
+  "golden": {
+    "operators": [
+      {
+        "id": "forward_inner_36_perms",
+        "kind": "inner",
+        "direction": "forward",
+        "expectedRowCount": 2,
+        "expectedLeftGrains": ["1", "2"],
+        "expectedSumCents": "300"
+      },
+      {
+        "id": "forward_left_36_perms",
+        "kind": "left",
+        "direction": "forward",
+        "expectedRowCount": 3,
+        "expectedLeftGrains": ["1", "2", "3"],
+        "expectedSumCents": "600"
+      },
+      {
+        "id": "forward_anti_36_perms",
+        "kind": "anti",
+        "direction": "forward",
+        "expectedRowCount": 1,
+        "expectedLeftGrains": ["3"],
+        "expectedAbsenceKinds": ["null_key"]
+      },
+      {
+        "id": "reverse_anti_36_perms",
+        "kind": "anti",
+        "direction": "reverse",
+        "expectedRowCount": 2,
+        "expectedLeftGrains": ["B", "C"],
+        "expectedAbsenceKinds": ["witnessed_zero_match", "witnessed_zero_match"]
+      }
+    ],
+    "j07ProtectedMembershipBranch": {
+      "scenarioId": "j07-retract-order-2-buyer-a-restores-b",
+      "expectedBaselineReverseAnti": ["B", "C"],
+      "expectedBranchReverseAnti": ["C"],
+      "expectedLeftSumCents": "600",
+      "expectedBaselineDemandedKeys": ["A"],
+      "expectedBranchDemandedKeys": ["A", "B"],
+      "expectedPublicResponseCode": "RELEASE_BLOCKED",
+      "expectedDeliveredBytes": 0,
+      "expectedWitnessMatrixCategory": "unpublishable_correct_answer"
+    },
+    "capabilityGate": {
+      "defaultEnabled": false,
+      "v1SqlJoinSample": "SELECT o.id FROM Order o JOIN Customer c ON o.buyer = c.id"
+    }
+  },
+  "boundary": {
+    "cancelDuringBuild": {
+      "afterInserts": 1,
+      "expectedErrorCode": "CANCELLED",
+      "expectedPhase": "right_index_build",
+      "expectedReceiptEmitted": false,
+      "expectedWitnessMatrixCategory": "query_refusal"
+    },
+    "oneKeyBudgetAgainstThreeDemandedKeys": {
+      "maxDistinctKeys": 1,
+      "demandedKeyCount": 3,
+      "expectedErrorCode": "BUDGET_EXCEEDED",
+      "expectedReceiptEmitted": false,
+      "expectedWitnessMatrixCategory": "query_refusal"
+    },
+    "fuzzCategories": [
+      "null_keys_and_payloads",
+      "duplicate_targets",
+      "skewed_keys",
+      "stale_witness",
+      "permit_change",
+      "shuffled_multi_operator"
+    ],
+    "syntheticDisagreementControls": [
+      "drop_matching_row",
+      "swap_match_state",
+      "allow_duplicate_right_key",
+      "leak_right_evidence_on_anti"
+    ]
+  }
+}
