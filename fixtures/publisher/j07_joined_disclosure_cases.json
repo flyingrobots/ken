@@ -1,0 +1,575 @@
+{
+  "fixtureVersion": "ken.j07-joined-disclosure-fixture/v1",
+  "probe": "J07",
+  "card": "V08",
+  "description": "Synthetic joined disclosure rules, relationship grants, repeated-buyer protected-unit accounting, unresolved-unit Review checks, earlier-audience-file review triggers, and seeded fuzz/stress corpus for RFC 11 J07 and RFC 12 DC03-DC08 (V08).",
+  "policy": {
+    "policyId": "policy.v08.joined-disclosure",
+    "policyRevision": 1,
+    "issuerId": "ken.policy-owner.synthetic/v1",
+    "providerNamespace": "storeA.parley.synthetic",
+    "evaluatedAtEpochSecs": 1775000000,
+    "intervalStartEpochSecs": 1770000000,
+    "intervalEndEpochSecs": 1790000000,
+    "publicDomain": "domain.public.j07",
+    "commerceDomain": "comp.j07.commerce",
+    "disjointDomain": "comp.j07.disjoint",
+    "publicAudience": "audience.j07.public",
+    "commerceAudience": "audience.j07.commerce",
+    "disjointAudience": "audience.j07.disjoint",
+    "authorizedPrincipal": "analyst.alice",
+    "authorizedSubmitterId": "publisher.worker.j07",
+    "destinationPublic": "dest.j07.public-cdn",
+    "destinationCommerce": "dest.j07.commerce-vault",
+    "publicRefusalCode": "RELEASE_BLOCKED"
+  },
+  "baseCatalog": {
+    "format": "wesley-data-catalog/v2",
+    "semanticProfile": "ken.semantic/v1",
+    "numericProfiles": [
+      "bunny.exact/v1",
+      "ken.binary64.finite/v1"
+    ],
+    "lawIds": [
+      "D01",
+      "D02",
+      "D03",
+      "D04",
+      "D05",
+      "D06",
+      "S01"
+    ],
+    "relations": [
+      {
+        "name": "Customer",
+        "layer": "silver",
+        "grain": [
+          "id"
+        ],
+        "fields": [
+          {
+            "id": "id",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CustomerId",
+              "unit": "id",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "public_tier",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CatalogTier",
+              "unit": "label",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "region",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "RegionCode",
+              "unit": "code",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          }
+        ]
+      },
+      {
+        "name": "Order",
+        "layer": "silver",
+        "grain": [
+          "id"
+        ],
+        "fields": [
+          {
+            "id": "buyer",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CustomerId",
+              "unit": "id",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "cents",
+            "physicalType": "Int64",
+            "semanticType": {
+              "quantityKind": "OrderAmountCents",
+              "unit": "cent",
+              "currency": "USD",
+              "temporalRole": null,
+              "law": "SUM",
+              "additiveAcross": [
+                "id"
+              ],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "id",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "OrderId",
+              "unit": "id",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "public_label",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "OfferLabel",
+              "unit": "label",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          }
+        ]
+      },
+      {
+        "name": "PublicCategory",
+        "layer": "silver",
+        "grain": [
+          "code"
+        ],
+        "fields": [
+          {
+            "id": "category_label",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CatalogTier",
+              "unit": "label",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "code",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CategoryCode",
+              "unit": "code",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          }
+        ]
+      },
+      {
+        "name": "PublicOffer",
+        "layer": "silver",
+        "grain": [
+          "id"
+        ],
+        "fields": [
+          {
+            "id": "category_code",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CategoryCode",
+              "unit": "code",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "id",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "OfferId",
+              "unit": "id",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "offer_label",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "OfferLabel",
+              "unit": "label",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          }
+        ]
+      },
+      {
+        "name": "UnmappedOrder",
+        "layer": "silver",
+        "grain": [
+          "id"
+        ],
+        "fields": [
+          {
+            "id": "buyer",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "CustomerId",
+              "unit": "id",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "cents",
+            "physicalType": "Int64",
+            "semanticType": {
+              "quantityKind": "OrderAmountCents",
+              "unit": "cent",
+              "currency": "USD",
+              "temporalRole": null,
+              "law": "SUM",
+              "additiveAcross": [
+                "id"
+              ],
+              "zeroDenominator": null
+            }
+          },
+          {
+            "id": "id",
+            "physicalType": "String",
+            "semanticType": {
+              "quantityKind": "OrderId",
+              "unit": "id",
+              "currency": null,
+              "temporalRole": null,
+              "law": "NON_ADDITIVE",
+              "additiveAcross": [],
+              "zeroDenominator": null
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "evidenceCompanion": {
+    "format": "ken.evidence-catalog/v1",
+    "baseCatalogDigest": "b7a977f71727072f64045c4c42c6d18c93f71210e7dcce281d70950b56e0f63a",
+    "relations": {
+      "Customer": {
+        "privacyUnit": {
+          "domain": "storeA.customer/v1",
+          "key": [
+            "id"
+          ]
+        },
+        "fields": {
+          "id": {
+            "nullable": false,
+            "domain": "storeA.customer/v1",
+            "roles": [
+              "pseudonymous"
+            ]
+          },
+          "public_tier": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "public"
+            ]
+          },
+          "region": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "quasi"
+            ]
+          }
+        }
+      },
+      "Order": {
+        "privacyUnit": {
+          "domain": "storeA.customer/v1",
+          "key": [
+            "buyer"
+          ]
+        },
+        "fields": {
+          "buyer": {
+            "nullable": true,
+            "domain": "storeA.customer/v1",
+            "roles": [
+              "pseudonymous"
+            ]
+          },
+          "cents": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "sensitive"
+            ]
+          },
+          "id": {
+            "nullable": false,
+            "domain": "storeA.order/v1",
+            "roles": [
+              "pseudonymous"
+            ]
+          },
+          "public_label": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "public"
+            ]
+          }
+        }
+      },
+      "PublicCategory": {
+        "privacyUnit": null,
+        "fields": {
+          "category_label": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "public"
+            ]
+          },
+          "code": {
+            "nullable": false,
+            "domain": "storeA.public_category/v1",
+            "roles": [
+              "public"
+            ]
+          }
+        }
+      },
+      "PublicOffer": {
+        "privacyUnit": null,
+        "fields": {
+          "category_code": {
+            "nullable": false,
+            "domain": "storeA.public_category/v1",
+            "roles": [
+              "public"
+            ]
+          },
+          "id": {
+            "nullable": false,
+            "domain": "storeA.public_offer/v1",
+            "roles": [
+              "public"
+            ]
+          },
+          "offer_label": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "public"
+            ]
+          }
+        }
+      },
+      "UnmappedOrder": {
+        "privacyUnit": null,
+        "fields": {
+          "buyer": {
+            "nullable": true,
+            "domain": "storeA.customer/v1",
+            "roles": [
+              "pseudonymous"
+            ]
+          },
+          "cents": {
+            "nullable": false,
+            "domain": null,
+            "roles": [
+              "sensitive"
+            ]
+          },
+          "id": {
+            "nullable": false,
+            "domain": "storeA.unmapped_order/v1",
+            "roles": [
+              "pseudonymous"
+            ]
+          }
+        }
+      }
+    },
+    "relationships": {
+      "catalog_listing": {
+        "from": {
+          "relation": "PublicOffer",
+          "key": [
+            "category_code"
+          ]
+        },
+        "to": {
+          "relation": "PublicCategory",
+          "key": [
+            "code"
+          ]
+        },
+        "cardinality": "MANY_TO_ONE",
+        "alignment": "SAME_CUT",
+        "roles": [
+          "public"
+        ]
+      },
+      "purchase": {
+        "from": {
+          "relation": "Order",
+          "key": [
+            "buyer"
+          ]
+        },
+        "to": {
+          "relation": "Customer",
+          "key": [
+            "id"
+          ]
+        },
+        "cardinality": "MANY_TO_ONE",
+        "alignment": "SAME_CUT",
+        "roles": [
+          "sensitive"
+        ]
+      },
+      "unmapped_purchase": {
+        "from": {
+          "relation": "UnmappedOrder",
+          "key": [
+            "buyer"
+          ]
+        },
+        "to": {
+          "relation": "Customer",
+          "key": [
+            "id"
+          ]
+        },
+        "cardinality": "MANY_TO_ONE",
+        "alignment": "SAME_CUT",
+        "roles": [
+          "sensitive"
+        ]
+      }
+    }
+  },
+  "golden": {
+    "permittedPublicJoin": {
+      "relationship": "catalog_listing",
+      "projectedAliases": [
+        "item_label",
+        "tier_label"
+      ],
+      "expectedVerdict": "allow"
+    },
+    "forbiddenPurchaseUnprojected": {
+      "relationship": "purchase",
+      "projectedAliases": [
+        "item_label",
+        "tier_label"
+      ],
+      "expectedVerdict": "deny",
+      "expectedPublicCode": "RELEASE_BLOCKED",
+      "expectedDeliveredBytes": 0
+    }
+  },
+  "boundary": {
+    "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "measureName": "cents",
+    "timeBasis": "EVENT_TIME",
+    "minDistinctUnits": 2,
+    "minMinorUnits": 0,
+    "maxMinorUnits": 500,
+    "repeatedBuyerOrders": [
+      {
+        "orderId": "1",
+        "buyer": "A",
+        "cents": 100
+      },
+      {
+        "orderId": "2",
+        "buyer": "A",
+        "cents": 200
+      }
+    ],
+    "twoDistinctBuyerOrders": [
+      {
+        "orderId": "1",
+        "buyer": "A",
+        "cents": 100
+      },
+      {
+        "orderId": "2",
+        "buyer": "B",
+        "cents": 200
+      }
+    ],
+    "nullBuyerOrders": [
+      {
+        "orderId": "1",
+        "buyer": "A",
+        "cents": 100
+      },
+      {
+        "orderId": "2",
+        "buyer": "B",
+        "cents": 200
+      },
+      {
+        "orderId": "3",
+        "buyer": null,
+        "cents": 300
+      }
+    ],
+    "earlierAudienceArtifact": "prior-customer-summary.ken",
+    "unrelatedAudienceArtifact": "disjoint-public-catalog.ken"
+  },
+  "fuzzStress": {
+    "seed": 127082026,
+    "trialCount": 64
+  },
+  "syntheticMarkers": [
+    "SYNTH-J07-PURCHASE-SECRET-001",
+    "SYNTH-J07-BUYER-A-TOKEN-002",
+    "SYNTH-J07-UNMAPPED-UNIT-003",
+    "SYNTH-J07-EARLIER-FILE-004"
+  ]
+}

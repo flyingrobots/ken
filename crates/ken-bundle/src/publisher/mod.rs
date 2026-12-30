@@ -64,12 +64,14 @@
 //! ```
 
 pub mod authority;
+pub mod child_gate;
 pub mod classifier;
 pub mod decision;
 pub mod delivery;
 pub mod gate;
 pub mod history;
 pub mod inventory;
+pub mod join_disclosure;
 mod linkage;
 pub mod policy;
 pub mod projection;
@@ -83,6 +85,17 @@ pub use authority::{
     PublicReleaseStatus, QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthDecision,
     ReleaseAuthRequest, ReleaseAuthorizer, ReleaseVerdict, SessionExportState,
     TrustedPolicyRegistry, authorize_before_staging,
+};
+pub use child_gate::{
+    AggregateOnlyAuditSummary, AggregateOnlyChildRequest, AggregateOnlyRebuildError,
+    AggregateOnlyRebuildOutcome, CHILD_CARRIER_INVENTORY_DOMAIN, CHILD_CARRIER_INVENTORY_VERSION,
+    ChildCandidateCarrier, ChildCarrierInventory, ChildInheritedEvidenceEntry,
+    ChildParentLinkPolicy, ChildPublishOutcome, ChildPublishRequest, ChildReleaseBindingError,
+    ChildRetryRequest, ChildShellBinding, ChildStableReferences, CommittedChildAudit,
+    ManagedChildPublisher, RebuiltAggregateOnlyChild, inspect_child_carrier_inventory,
+    rebuild_aggregate_only_child, replayable_child_allowed_roles,
+    verify_aggregate_only_carrier_clean, verify_committed_child_release,
+    verify_detached_child_decision,
 };
 pub use classifier::{
     AuxiliaryAssociation, CandidateQuerySpec, DisclosureClassifier, DisclosureContext,
@@ -130,6 +143,13 @@ pub use inventory::{
     DependencyChannel, DependencyEdge, DependencyGraphSnapshot, DisclosureInventory,
     DisclosureInventorySpec, FieldProvenance, InventoryError, SchemaSimplificationAudit,
     SourceFieldRef, StableReference, StableReferenceKind, SurfaceKind,
+};
+pub use join_disclosure::{
+    EarlierAudienceFileReview, JOIN_DISCLOSURE_INVENTORY_DOMAIN, JOIN_DISCLOSURE_INVENTORY_VERSION,
+    JoinCandidateSpec, JoinDisclosureClassifier, JoinDisclosureDecision, JoinDisclosureEvalRequest,
+    JoinDisclosureInventory, JoinDisclosureReason, JoinMatchLineageSummary,
+    JoinedCellResolutionSpec, JoinedUnitRow, ManagedJoinGateOutcome, ManagedJoinPublicationGate,
+    ManagedJoinSubmission, evaluate_join_disclosure, resolve_joined_cell_units,
 };
 pub use policy::{
     AnalysisLimits, CatalogPairBinding, ContributionBounds, EffectiveInterval, FieldClassification,
