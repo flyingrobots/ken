@@ -19,13 +19,14 @@ use std::sync::atomic::AtomicBool;
 
 use ken_bundle::{BundleKindV2, BundleRoleV2, PortableBundleV2, verify_bundle_v2};
 use ken_canon::{decode_strict_json, domain_digest_hex};
+use ken_compiler::containment::ClaimVerificationInput;
 use ken_compiler::domain::{
     DischargeVerdict, DomainBudget, ScanDemand, SliceSpec, check_slice_discharge,
     solve_query_demand,
 };
 use ken_compiler::evidence::{
-    CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind, EvidenceSubject,
-    ObservationKind, SegmentDescriptor,
+    CompletenessKind, ContentRef, CoverageClaim, CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION,
+    EstablishmentKind, EvidenceSubject, ObservationKind, SegmentDescriptor,
 };
 use ken_compiler::footprint::{FootprintLimits, FootprintRequest};
 use ken_compiler::operations::{
@@ -33,6 +34,7 @@ use ken_compiler::operations::{
     SourceRehearsalSpec, SourceRetractionTarget, SourceRoleCoverageState,
     derive_operation_footprint,
 };
+use ken_compiler::trust::{OfflineTrustVerifier, ReconstructionProof, WitnessProof};
 use ken_compiler::{
     AdmittedPlan, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, Layer, QueryIr, QueryNode,
     RelationRef, SemanticType, parse_sql_to_ir_with_profile, query_ir_digest_hex,
@@ -45,11 +47,13 @@ use ken_exec::{
     decode_silver_rows, execute_with_budget, rehearse_counterfactual,
 };
 use ken_history::{
-    AssertionOverlay, AssertionOverlayTarget, AuthoritativeInventory, OverlayBinding,
-    PARLEY_PROVIDER_KIND, RETRACT_SOURCE_ASSERTION_LABEL, ResolvedCut, ScenarioResolutionOutcome,
-    ScenarioResolutionRequest, build_source_history_inventory_from_cut,
-    compute_assertion_overlay_digest, compute_inventory_scope_digest,
-    resolve_parley_scenario_cancellable, verify_cut_against_inventory,
+    AssertionOverlay, AssertionOverlayTarget, AuthoritativeInventory, DEFAULT_VERIFIER_PROFILE_ID,
+    OverlayBinding, PARLEY_ADAPTER_ISSUER_ID, PARLEY_PROVIDER_KIND, RETRACT_SOURCE_ASSERTION_LABEL,
+    ReconstructionAuthority, ReconstructionRequest, ResolvedCut, ScenarioResolutionOutcome,
+    ScenarioResolutionRequest, SegmentSpec, SubjectBinding,
+    build_source_history_inventory_from_cut, compute_assertion_overlay_digest,
+    compute_inventory_scope_digest, resolve_parley_scenario_cancellable,
+    verify_cut_against_inventory, verify_reconstructed_witness,
 };
 use ken_numeric::ExactTracker;
 use serde::Deserialize;
@@ -57,15 +61,17 @@ use serde_json::json;
 
 use crate::adapter::CancelSignal;
 use crate::carrier_replay::{
-    CARRIER_CUT_INVENTORY_PATH, CARRIER_SOURCE_HISTORY_PATH, ExecutedInvestigation,
-    IN_MEMORY_CUT_ROOT, LoadedInvestigationInputs, compare_withheld_expected_commitments,
-    decode_base64_carrier_v2, execute_resolved_investigation, load_investigation_evaluator_inputs,
-    parse_pinned_inventory, parse_singleton_role_json, resolve_investigation_cut_cancellable,
+    CARRIER_CLAIMS_PATH, CARRIER_CUT_INVENTORY_PATH, CARRIER_SOURCE_HISTORY_PATH,
+    ExecutedInvestigation, IN_MEMORY_CUT_ROOT, LoadedInvestigationInputs,
+    compare_withheld_expected_commitments, decode_base64_carrier_v2,
+    execute_resolved_investigation, load_investigation_evaluator_inputs, parse_pinned_inventory,
+    parse_singleton_role_json, resolve_investigation_cut_cancellable,
 };
 use crate::protocol::{
     EvaluateReaderOperationRequest, EvaluateReaderOperationResult, ReaderActionRequest,
     ReaderCoverageStatus, ReaderGroupDelta, ReaderOperationCapability, ReaderRetractionTarget,
-    ReaderVisibleTarget, ReplayMatchStatus, WasmAdapterError, WasmErrorCode, WasmLimits,
+    ReaderVisibleTarget, ReplayMatchStatus, WasmAdapterError, WasmClaimVerificationInput,
+    WasmErrorCode, WasmLimits,
 };
 use crate::value_codec::encode_rows_to_wire;
 
@@ -113,6 +119,7 @@ struct ReaderCarrierContext {
     baseline_match: ReplayMatchStatus,
     segments: Vec<SegmentDescriptor>,
     coverage_claims: Vec<CoverageClaim>,
+    claim_inputs: BTreeMap<String, ClaimVerificationInput>,
     inventory: Option<AuthoritativeInventory>,
     source_history: Option<SourceHistoryInventory>,
     has_complete_bronze_history: bool,
@@ -229,6 +236,7 @@ fn load_reader_carrier_context(
     let segments = coverage_manifest.segments;
     let coverage_claims = coverage_manifest.coverage_claims;
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
+    let claim_inputs = parse_optional_claim_inputs(&pinned_entries);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
 
@@ -259,6 +267,7 @@ fn load_reader_carrier_context(
         baseline_match,
         segments,
         coverage_claims,
+        claim_inputs,
         inventory,
         source_history,
         has_complete_bronze_history,
@@ -298,6 +307,36 @@ fn parse_coverage_manifest_view(
         BundleRoleV2::CoverageManifest,
     )
     .unwrap_or_default()
+}
+
+fn parse_optional_claim_inputs(
+    pinned_entries: &BTreeMap<&str, &[u8]>,
+) -> BTreeMap<String, ClaimVerificationInput> {
+    let Some(bytes) = pinned_entries.get(CARRIER_CLAIMS_PATH).copied() else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return BTreeMap::new();
+    };
+    let Ok(val) = decode_strict_json(raw.as_bytes()) else {
+        return BTreeMap::new();
+    };
+    let Ok(wire_map) = serde_json::from_value::<BTreeMap<String, WasmClaimVerificationInput>>(val)
+    else {
+        return BTreeMap::new();
+    };
+    wire_map
+        .into_iter()
+        .map(|(claim_id, input)| {
+            (
+                claim_id,
+                ClaimVerificationInput {
+                    witness: input.witness,
+                    proof: input.proof.into(),
+                },
+            )
+        })
+        .collect()
 }
 
 fn parse_optional_source_history(
@@ -1071,6 +1110,171 @@ fn check_question_relation_and_layer(
     Ok(())
 }
 
+fn canonical_cut_prefix_digests(ctx: &ReaderCarrierContext) -> Vec<String> {
+    ctx.loaded
+        .cut_manifest
+        .entries
+        .iter()
+        .map(|e| e.sha256.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn build_silver_reconstruction_request(
+    ctx: &ReaderCarrierContext,
+    seg: &SegmentDescriptor,
+    witness_id: &str,
+    trust_snapshot_digest: Option<String>,
+) -> ReconstructionRequest {
+    ReconstructionRequest {
+        segment_spec: SegmentSpec {
+            segment_id: seg.segment_id.clone(),
+            witness_id: witness_id.to_owned(),
+            layer: seg.layer,
+            relation: seg.relation.clone(),
+            grain: seg.grain.clone(),
+            fields: seg.fields.clone(),
+            domain: seg.domain.clone(),
+            temporal_axis: seg.temporal_axis.clone(),
+        },
+        subject_binding: SubjectBinding {
+            resolver_version: ctx.loaded.resolver_version.clone(),
+            catalog_digest: ctx.loaded.base_catalog_digest.clone(),
+            evidence_catalog_digest: Some(ctx.loaded.evidence_catalog_digest.clone()),
+            numeric_profile_id: ctx.loaded.numeric_profile.id().to_owned(),
+            numeric_profile_digest: ctx.loaded.numeric_profile_digest.clone(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            authorization_scope: OFFLINE_SCOPE_LABEL.to_owned(),
+        },
+        authority: ReconstructionAuthority {
+            issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
+            verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
+            trust_snapshot_digest,
+            valid_from: None,
+            valid_until: None,
+            check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+        },
+    }
+}
+
+fn verify_local_reconstruction_proof(
+    ctx: &ReaderCarrierContext,
+    inventory: &AuthoritativeInventory,
+    witness: &CoverageWitness,
+    trust_snapshot_digest: &str,
+    segment_content_digest: &str,
+    recon_proof: &ReconstructionProof,
+) -> bool {
+    let prefix_digests = canonical_cut_prefix_digests(ctx);
+    let resolved_digests = vec![segment_content_digest.to_owned()];
+    OfflineTrustVerifier::build_reconstruction_proof(
+        witness,
+        trust_snapshot_digest,
+        OFFLINE_SCOPE_LABEL,
+        &inventory.digest,
+        &prefix_digests,
+        &resolved_digests,
+    )
+    .is_ok_and(|expected| expected == *recon_proof)
+}
+
+fn verify_single_silver_claim(
+    ctx: &ReaderCarrierContext,
+    seg: &SegmentDescriptor,
+    inventory: &AuthoritativeInventory,
+    claim: &CoverageClaim,
+) -> bool {
+    if claim.segment_id != seg.segment_id
+        || claim.establishment_kind != EstablishmentKind::Reconstructed
+    {
+        return false;
+    }
+    let Some(claim_witness_digest) = claim.witness_digest.as_deref() else {
+        return false;
+    };
+    let Some(claim_input) = ctx.claim_inputs.get(&claim.claim_id) else {
+        return false;
+    };
+
+    let (expected_ts_digest, recon_proof_opt) = match &claim_input.proof {
+        WitnessProof::None => {
+            if claim_input
+                .witness
+                .authority_ref
+                .trust_snapshot_digest
+                .is_some()
+            {
+                return false;
+            }
+            (None, None)
+        }
+        WitnessProof::LocalReconstruction(proof) => {
+            let Some(ts_digest) = claim_input
+                .witness
+                .authority_ref
+                .trust_snapshot_digest
+                .clone()
+            else {
+                return false;
+            };
+            (Some(ts_digest), Some(proof))
+        }
+        WitnessProof::Attestation(_) | WitnessProof::HistoryUnavailable { .. } => return false,
+    };
+
+    let recon_req = build_silver_reconstruction_request(
+        ctx,
+        seg,
+        &claim_input.witness.witness_id,
+        expected_ts_digest.clone(),
+    );
+    let Ok(reconstructed) = verify_reconstructed_witness(
+        &ctx.loaded.fs,
+        IN_MEMORY_CUT_ROOT,
+        inventory,
+        &ctx.loaded.cut_manifest,
+        &recon_req,
+        &claim_input.witness,
+    ) else {
+        return false;
+    };
+
+    if claim_witness_digest != reconstructed.witness_digest
+        || reconstructed.witness.subject != ctx.subject
+        || seg.completeness_kind != reconstructed.segment.completeness_kind
+        || seg.temporal_axis != reconstructed.segment.temporal_axis
+        || seg.content_ref != reconstructed.segment.content_ref
+    {
+        return false;
+    }
+
+    if let (Some(ts_digest), Some(recon_proof)) = (expected_ts_digest.as_deref(), recon_proof_opt) {
+        return verify_local_reconstruction_proof(
+            ctx,
+            inventory,
+            &claim_input.witness,
+            ts_digest,
+            &reconstructed.segment_content_digest,
+            recon_proof,
+        );
+    }
+
+    true
+}
+
+fn silver_claim_verified(ctx: &ReaderCarrierContext, seg: &SegmentDescriptor) -> bool {
+    let Some(inventory) = ctx.inventory.as_ref() else {
+        return false;
+    };
+    if ctx.coverage_claims.is_empty() {
+        return false;
+    }
+    ctx.coverage_claims
+        .iter()
+        .any(|claim| verify_single_silver_claim(ctx, seg, inventory, claim))
+}
+
 fn silver_segment_discharges_demand(
     ctx: &ReaderCarrierContext,
     seg: &SegmentDescriptor,
@@ -1100,15 +1304,7 @@ fn silver_segment_discharges_demand(
     if !fields_covered {
         return false;
     }
-    let claim_established = ctx.coverage_claims.is_empty()
-        || ctx.coverage_claims.iter().any(|claim| {
-            claim.segment_id == seg.segment_id
-                && matches!(
-                    claim.establishment_kind,
-                    EstablishmentKind::Reconstructed | EstablishmentKind::Attested
-                )
-        });
-    if !claim_established {
+    if !silver_claim_verified(ctx, seg) {
         return false;
     }
     matches!(
@@ -1177,7 +1373,7 @@ fn admit_question_ir(
         ));
     };
 
-    let fp_req = FootprintRequest::query(
+    let mut fp_req = FootprintRequest::query(
         &ctx.subject,
         &ctx.loaded.relation_catalog,
         vec![
@@ -1187,6 +1383,7 @@ fn admit_question_ir(
             ObservationKind::Lineage,
         ],
     );
+    fp_req.field_types.clone_from(&ctx.field_types);
     let Ok(demand_norm) = solve_query_demand(&new_ir, &fp_req, &DomainBudget::DEFAULT) else {
         return Err(refuse_question(
             ctx,

@@ -43,13 +43,15 @@ mod ken_t10_contract {
     };
     use ken_canon::domain_digest_hex;
     use ken_compiler::evidence::{
-        CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind,
-        FieldKeySet, PopulationDomain, SegmentDescriptor, TypedFieldRef,
+        AuthorityKind, CanonicalValue, CompletenessKind, ContentRef, CoverageClaim,
+        DEFAULT_COVERAGE_CHECK_VERSION, EstablishmentKind, FieldKeySet, PopulationDomain,
+        SegmentDescriptor, TypedFieldRef, witness_digest_hex,
     };
     use ken_compiler::operations::{
         NativeAssertionRef, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
         SourceRoleEntry,
     };
+    use ken_compiler::trust::OfflineTrustVerifier;
     use ken_compiler::{
         AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr,
         GroupKey, Layer, Measure, NullsOrder, ProjectedField, QueryIr, QueryNode, RelationRef,
@@ -61,21 +63,24 @@ mod ken_t10_contract {
         emit_derivation_receipt, execute_with_budget,
     };
     use ken_history::{
-        CaptureInput, CutFileSource, RETRACT_SOURCE_ASSERTION_LABEL,
-        build_source_history_inventory_from_cut, capture_manifest,
-        pin_authoritative_inventory_from_manifest, resolve_verified_cut,
-        serialize_authoritative_inventory_jcs, serialize_manifest_jcs,
+        CaptureInput, CutFileSource, DEFAULT_VERIFIER_PROFILE_ID, PARLEY_ADAPTER_ISSUER_ID,
+        RETRACT_SOURCE_ASSERTION_LABEL, ReconstructionAuthority, ReconstructionRequest,
+        SegmentSpec, SubjectBinding, build_source_history_inventory_from_cut, capture_manifest,
+        parse_authoritative_inventory_json, pin_authoritative_inventory_from_manifest,
+        reconstruct_segment_coverage, resolve_verified_cut, serialize_authoritative_inventory_jcs,
+        serialize_manifest_jcs,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile,
         profile_digest_hex,
     };
     use ken_wasm::{
-        BaselineCarrierInputs, CARRIER_CUT_INVENTORY_PATH, CARRIER_SOURCE_HISTORY_PATH,
-        CarrierExecutionProfileDoc, CarrierNumericProfileDoc, CarrierResolutionProfileDoc,
-        EvaluateReaderOperationRequest, EvaluateReaderOperationResult, ReaderActionRequest,
-        ReaderCoverageStatus, ReaderRetractionTarget, ReplayMatchStatus, WASM_REQUEST_VERSION,
-        WASM_RESPONSE_VERSION, WasmLimits, WasmOperation, WasmRequest, WasmResponse,
+        BaselineCarrierInputs, CARRIER_CLAIMS_PATH, CARRIER_CUT_INVENTORY_PATH,
+        CARRIER_SOURCE_HISTORY_PATH, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
+        CarrierResolutionProfileDoc, EvaluateReaderOperationRequest, EvaluateReaderOperationResult,
+        ReaderActionRequest, ReaderCoverageStatus, ReaderRetractionTarget, ReplayMatchStatus,
+        WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmClaimVerificationInput, WasmLimits,
+        WasmOperation, WasmRequest, WasmResponse, WasmWitnessProof,
         build_baseline_investigation_carrier_v2_with_pinned_inputs_base64, execute_request_bytes,
         verify_zero_host_imports,
     };
@@ -566,7 +571,9 @@ mod ken_t10_contract {
         bundle: ken_bundle::PortableBundleV2,
     }
 
-    fn build_pr01_catalog(relation: &str) -> (Vec<u8>, Vec<u8>, String, BranchRelationSchema) {
+    fn build_pr01_catalog(
+        relation: &str,
+    ) -> (Vec<u8>, Vec<u8>, String, String, BranchRelationSchema) {
         let base_catalog_val = json!({
             "format": "wesley-data-catalog/v2",
             "semanticProfile": "ken.semantic/v1",
@@ -624,6 +631,8 @@ mod ken_t10_contract {
             },
             "relationships": {}
         });
+        let evidence_digest = domain_digest_hex("ken.evidence-catalog/v1", &evidence_catalog_val)
+            .expect("evidence catalog digest");
         let branch_schema = BranchRelationSchema {
             relation: relation.to_owned(),
             fact_id_field: None,
@@ -648,6 +657,7 @@ mod ken_t10_contract {
             serde_json::to_vec(&base_catalog_val).expect("base catalog json"),
             serde_json::to_vec(&evidence_catalog_val).expect("evidence catalog json"),
             base_digest,
+            evidence_digest,
             branch_schema,
         )
     }
@@ -730,6 +740,10 @@ mod ken_t10_contract {
         namespace: &'a str,
         relation: &'a str,
         branch_schema: &'a BranchRelationSchema,
+        base_catalog_digest: &'a str,
+        evidence_catalog_digest: &'a str,
+        numeric_profile_id: &'a str,
+        numeric_profile_digest: &'a str,
         cut_manifest: &'a ken_history::CutManifest,
         fs: &'a MemoryFilesystem,
         cut_id: &'a str,
@@ -738,9 +752,58 @@ mod ken_t10_contract {
         restricted_canaries: &'a [String],
     }
 
-    fn build_pr01_coverage_and_pinned(
+    fn reconstruct_pr01_silver_coverage(
         args: &Pr01CoverageArgs<'_>,
-    ) -> (Vec<SegmentDescriptor>, BTreeMap<String, Vec<u8>>) {
+        inventory: &ken_history::AuthoritativeInventory,
+        silver_segment_id: &str,
+        domain: PopulationDomain,
+    ) -> ken_history::ReconstructedCoverage {
+        reconstruct_segment_coverage(
+            args.fs,
+            "/cut",
+            inventory,
+            args.cut_manifest,
+            &ReconstructionRequest {
+                segment_spec: SegmentSpec {
+                    segment_id: silver_segment_id.to_owned(),
+                    witness_id: format!("wit-{}-silver", args.namespace),
+                    layer: Layer::Silver,
+                    relation: args.relation.to_owned(),
+                    grain: vec!["group".to_owned()],
+                    fields: args.branch_schema.fields.clone(),
+                    domain,
+                    temporal_axis: None,
+                },
+                subject_binding: SubjectBinding {
+                    resolver_version: RESOLVER_VERSION.to_owned(),
+                    catalog_digest: args.base_catalog_digest.to_owned(),
+                    evidence_catalog_digest: Some(args.evidence_catalog_digest.to_owned()),
+                    numeric_profile_id: args.numeric_profile_id.to_owned(),
+                    numeric_profile_digest: args.numeric_profile_digest.to_owned(),
+                    execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    authorization_scope: "offline-reader:local".to_owned(),
+                },
+                authority: ReconstructionAuthority {
+                    issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
+                    verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
+                    trust_snapshot_digest: None,
+                    valid_from: None,
+                    valid_until: None,
+                    check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                },
+            },
+        )
+        .expect("reconstruct PR01 silver coverage witness")
+    }
+
+    fn build_complete_history_coverage(
+        args: &Pr01CoverageArgs<'_>,
+        silver_segment_id: String,
+    ) -> (
+        Vec<SegmentDescriptor>,
+        Vec<CoverageClaim>,
+        BTreeMap<String, Vec<u8>>,
+    ) {
         let unrestricted_domain = PopulationDomain {
             unrestricted: true,
             equalities: Vec::new(),
@@ -749,43 +812,42 @@ mod ken_t10_contract {
             null_constraints: Vec::new(),
             temporal_role: None,
         };
-        let silver_domain = if args.complete_history {
-            unrestricted_domain.clone()
-        } else {
-            PopulationDomain {
-                unrestricted: false,
-                equalities: Vec::new(),
-                key_sets: vec![FieldKeySet {
-                    field_id: "group".to_owned(),
-                    values: vec![
-                        CanonicalValue::String("g1".to_owned()),
-                        CanonicalValue::String("g2".to_owned()),
-                    ],
-                }],
-                intervals: Vec::new(),
-                null_constraints: Vec::new(),
-                temporal_role: None,
-            }
-        };
+        let inventory =
+            pin_authoritative_inventory_from_manifest("ken.pr01-authority/v1", args.cut_manifest)
+                .expect("pin authoritative inventory");
+        let source_history = build_source_history_inventory_from_cut(
+            args.fs,
+            "/cut",
+            &inventory,
+            args.cut_manifest,
+            args.relation,
+        )
+        .expect("build source history inventory");
 
-        let mut segments = vec![SegmentDescriptor {
-            segment_id: format!("seg-{}-silver", args.namespace),
-            layer: Layer::Silver,
-            relation: args.relation.to_owned(),
-            grain: vec!["group".to_owned()],
-            fields: args.branch_schema.fields.clone(),
-            domain: silver_domain,
-            temporal_axis: None,
-            completeness_kind: CompletenessKind::CompleteRange,
-            content_ref: ContentRef::Local {
-                content_digest: args.expected_result_digest.to_owned(),
-                byte_length: 64,
-            },
+        let recon = reconstruct_pr01_silver_coverage(
+            args,
+            &inventory,
+            &silver_segment_id,
+            unrestricted_domain.clone(),
+        );
+        let claim_id = format!("claim:{silver_segment_id}");
+        let coverage_claims = vec![CoverageClaim {
+            claim_id: claim_id.clone(),
+            segment_id: silver_segment_id,
+            witness_digest: Some(recon.witness_digest),
+            establishment_kind: EstablishmentKind::Reconstructed,
         }];
+        let claims_map = BTreeMap::from([(
+            claim_id,
+            WasmClaimVerificationInput {
+                witness: recon.witness,
+                proof: WasmWitnessProof::None,
+            },
+        )]);
 
-        let mut extra_pinned = BTreeMap::new();
-        if args.complete_history {
-            segments.push(SegmentDescriptor {
+        let segments = vec![
+            recon.segment,
+            SegmentDescriptor {
                 segment_id: format!("seg-{}-bronze", args.namespace),
                 layer: Layer::Bronze,
                 relation: args.relation.to_owned(),
@@ -798,42 +860,89 @@ mod ken_t10_contract {
                     content_digest: args.cut_id.to_owned(),
                     byte_length: 128,
                 },
-            });
-            let inventory = pin_authoritative_inventory_from_manifest(
-                "ken.pr01-authority/v1",
-                args.cut_manifest,
-            )
-            .expect("pin authoritative inventory");
-            let source_history = build_source_history_inventory_from_cut(
-                args.fs,
-                "/cut",
-                &inventory,
-                args.cut_manifest,
-                args.relation,
-            )
-            .expect("build source history inventory");
-            extra_pinned.insert(
-                CARRIER_CUT_INVENTORY_PATH.to_owned(),
-                serialize_authoritative_inventory_jcs(&inventory)
-                    .expect("serialize inventory")
-                    .into_bytes(),
-            );
-            extra_pinned.insert(
-                CARRIER_SOURCE_HISTORY_PATH.to_owned(),
-                serde_json::to_vec(&source_history).expect("serialize source history"),
-            );
+            },
+        ];
+
+        let mut extra_pinned = BTreeMap::new();
+        extra_pinned.insert(
+            CARRIER_CUT_INVENTORY_PATH.to_owned(),
+            serialize_authoritative_inventory_jcs(&inventory)
+                .expect("serialize inventory")
+                .into_bytes(),
+        );
+        extra_pinned.insert(
+            CARRIER_SOURCE_HISTORY_PATH.to_owned(),
+            serde_json::to_vec(&source_history).expect("serialize source history"),
+        );
+        extra_pinned.insert(
+            CARRIER_CLAIMS_PATH.to_owned(),
+            serde_json::to_vec(&claims_map).expect("serialize verified claims"),
+        );
+        (segments, coverage_claims, extra_pinned)
+    }
+
+    fn build_winners_only_coverage(
+        args: &Pr01CoverageArgs<'_>,
+        silver_segment_id: String,
+    ) -> (
+        Vec<SegmentDescriptor>,
+        Vec<CoverageClaim>,
+        BTreeMap<String, Vec<u8>>,
+    ) {
+        let silver_domain = PopulationDomain {
+            unrestricted: false,
+            equalities: Vec::new(),
+            key_sets: vec![FieldKeySet {
+                field_id: "group".to_owned(),
+                values: vec![
+                    CanonicalValue::String("g1".to_owned()),
+                    CanonicalValue::String("g2".to_owned()),
+                ],
+            }],
+            intervals: Vec::new(),
+            null_constraints: Vec::new(),
+            temporal_role: None,
+        };
+        let segments = vec![SegmentDescriptor {
+            segment_id: silver_segment_id,
+            layer: Layer::Silver,
+            relation: args.relation.to_owned(),
+            grain: vec!["group".to_owned()],
+            fields: args.branch_schema.fields.clone(),
+            domain: silver_domain,
+            temporal_axis: None,
+            completeness_kind: CompletenessKind::CompleteRange,
+            content_ref: ContentRef::Local {
+                content_digest: args.expected_result_digest.to_owned(),
+                byte_length: 64,
+            },
+        }];
+        let redacted = build_winners_only_redacted_history(
+            args.relation,
+            args.cut_id,
+            args.restricted_canaries,
+        );
+        let mut extra_pinned = BTreeMap::new();
+        extra_pinned.insert(
+            CARRIER_SOURCE_HISTORY_PATH.to_owned(),
+            serde_json::to_vec(&redacted).expect("serialize redacted history"),
+        );
+        (segments, Vec::new(), extra_pinned)
+    }
+
+    fn build_pr01_coverage_and_pinned(
+        args: &Pr01CoverageArgs<'_>,
+    ) -> (
+        Vec<SegmentDescriptor>,
+        Vec<CoverageClaim>,
+        BTreeMap<String, Vec<u8>>,
+    ) {
+        let silver_segment_id = format!("seg-{}-silver", args.namespace);
+        if args.complete_history {
+            build_complete_history_coverage(args, silver_segment_id)
         } else {
-            let redacted = build_winners_only_redacted_history(
-                args.relation,
-                args.cut_id,
-                args.restricted_canaries,
-            );
-            extra_pinned.insert(
-                CARRIER_SOURCE_HISTORY_PATH.to_owned(),
-                serde_json::to_vec(&redacted).expect("serialize redacted history"),
-            );
+            build_winners_only_coverage(args, silver_segment_id)
         }
-        (segments, extra_pinned)
     }
 
     fn execute_pr01_baseline(
@@ -885,38 +994,49 @@ mod ken_t10_contract {
         )
     }
 
-    fn build_pr01_carrier_with_coverage_override<F>(
+    fn build_pr01_carrier_with_full_override<F>(
         namespace: &str,
         relation: &str,
         files: &[FixtureFile],
         complete_history: bool,
         restricted_canaries: &[String],
-        override_coverage: F,
+        override_all: F,
     ) -> BuiltPr01Carrier
     where
-        F: FnOnce(&mut Vec<SegmentDescriptor>, &mut Vec<CoverageClaim>),
+        F: FnOnce(
+            &mut Vec<SegmentDescriptor>,
+            &mut Vec<CoverageClaim>,
+            &mut BTreeMap<String, Vec<u8>>,
+        ),
     {
         let (fs, capture_inputs, cut_files) = mount_pr01_cut(files);
         let cut_manifest = capture_manifest(&fs, namespace, &capture_inputs).expect("capture");
         let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
         let ir = build_grouped_sum_ir(relation);
-        let (base_json, evidence_json, base_digest, branch_schema) = build_pr01_catalog(relation);
+        let (base_json, evidence_json, base_digest, evidence_digest, branch_schema) =
+            build_pr01_catalog(relation);
         let (expected_result_digest, expected_lineage_refs, derivation_digest) =
             execute_pr01_baseline(&resolved, relation, &ir, &base_digest, &branch_schema);
+        let profile_digest =
+            profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
 
-        let (mut segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
-            namespace,
-            relation,
-            branch_schema: &branch_schema,
-            cut_manifest: &cut_manifest,
-            fs: &fs,
-            cut_id: &resolved.cut_id,
-            expected_result_digest: &expected_result_digest,
-            complete_history,
-            restricted_canaries,
-        });
-        let mut coverage_claims = Vec::new();
-        override_coverage(&mut segments, &mut coverage_claims);
+        let (mut segments, mut coverage_claims, mut extra_pinned) =
+            build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+                namespace,
+                relation,
+                branch_schema: &branch_schema,
+                base_catalog_digest: &base_digest,
+                evidence_catalog_digest: &evidence_digest,
+                numeric_profile_id: EXACT_PROFILE_ID,
+                numeric_profile_digest: &profile_digest,
+                cut_manifest: &cut_manifest,
+                fs: &fs,
+                cut_id: &resolved.cut_id,
+                expected_result_digest: &expected_result_digest,
+                complete_history,
+                restricted_canaries,
+            });
+        override_all(&mut segments, &mut coverage_claims, &mut extra_pinned);
 
         let coverage_manifest_val = if coverage_claims.is_empty() {
             json!({
@@ -935,8 +1055,6 @@ mod ken_t10_contract {
             })
         };
 
-        let profile_digest =
-            profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
         let inputs = BaselineCarrierInputs {
             query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
             base_catalog_json: base_json,
@@ -987,6 +1105,27 @@ mod ken_t10_contract {
             carrier_b64,
             bundle,
         }
+    }
+
+    fn build_pr01_carrier_with_coverage_override<F>(
+        namespace: &str,
+        relation: &str,
+        files: &[FixtureFile],
+        complete_history: bool,
+        restricted_canaries: &[String],
+        override_coverage: F,
+    ) -> BuiltPr01Carrier
+    where
+        F: FnOnce(&mut Vec<SegmentDescriptor>, &mut Vec<CoverageClaim>),
+    {
+        build_pr01_carrier_with_full_override(
+            namespace,
+            relation,
+            files,
+            complete_history,
+            restricted_canaries,
+            |segments, claims, _| override_coverage(segments, claims),
+        )
     }
 
     fn build_pr01_carrier(
@@ -1904,6 +2043,57 @@ mod ken_t10_contract {
             );
         }
 
+        fn mutate_silver_claim_witness(
+            claims: &mut [CoverageClaim],
+            extra_pinned: &mut BTreeMap<String, Vec<u8>>,
+            mutate: impl FnOnce(&mut CoverageClaim, &mut WasmClaimVerificationInput),
+        ) {
+            let raw_claims = extra_pinned
+                .get(CARRIER_CLAIMS_PATH)
+                .expect("claims entry present");
+            let mut wire_map: BTreeMap<String, WasmClaimVerificationInput> =
+                serde_json::from_slice(raw_claims).expect("decode claims");
+            let claim = claims.first_mut().expect("silver claim");
+            let entry = wire_map.get_mut(&claim.claim_id).expect("claim witness");
+            mutate(claim, entry);
+            extra_pinned.insert(
+                CARRIER_CLAIMS_PATH.to_owned(),
+                serde_json::to_vec(&wire_map).expect("re-encode claims"),
+            );
+        }
+
+        fn attach_valid_local_reconstruction_proof(
+            claims: &mut [CoverageClaim],
+            extra_pinned: &mut BTreeMap<String, Vec<u8>>,
+            ts_digest: &str,
+        ) {
+            let inv_bytes = extra_pinned
+                .get(CARRIER_CUT_INVENTORY_PATH)
+                .expect("inventory entry");
+            let inv = parse_authoritative_inventory_json(
+                std::str::from_utf8(inv_bytes).expect("inventory utf8"),
+            )
+            .expect("parse inventory");
+            let prefixes: Vec<String> = inv.entries.iter().map(|e| e.sha256.clone()).collect();
+            mutate_silver_claim_witness(claims, extra_pinned, |claim, entry| {
+                entry.witness.authority_ref.trust_snapshot_digest = Some(ts_digest.to_owned());
+                entry.witness.witness_digest = None;
+                let new_wd = witness_digest_hex(&entry.witness).expect("rehash witness");
+                entry.witness.witness_digest = Some(new_wd.clone());
+                claim.witness_digest = Some(new_wd);
+                let proof = OfflineTrustVerifier::build_reconstruction_proof(
+                    &entry.witness,
+                    ts_digest,
+                    "offline-reader:local",
+                    &inv.digest,
+                    &prefixes,
+                    &entry.witness.covered_content_digests,
+                )
+                .expect("build reconstruction proof");
+                entry.proof = WasmWitnessProof::LocalReconstruction { proof };
+            });
+        }
+
         #[test]
         fn ask_question_enforces_coverage_claim_establishment_when_claims_present() {
             let fx = load_fixture().complete_history_pr01;
@@ -1918,6 +2108,7 @@ mod ken_t10_contract {
                 true,
                 &[],
                 |_, claims| {
+                    claims.clear();
                     claims.push(CoverageClaim {
                         claim_id: "claim-silver-unestablished".to_owned(),
                         segment_id: silver_id.clone(),
@@ -1945,6 +2136,7 @@ mod ken_t10_contract {
                 true,
                 &[],
                 |_, claims| {
+                    claims.clear();
                     claims.push(CoverageClaim {
                         claim_id: "claim-bronze-only".to_owned(),
                         segment_id: format!("seg-{}-bronze", fx.namespace),
@@ -1964,42 +2156,51 @@ mod ken_t10_contract {
                 "non-empty coverageClaims missing claim for silver segment",
             );
 
-            // 3. Reconstructed and Attested claims for Silver segment -> Established.
-            for kind in [
-                EstablishmentKind::Reconstructed,
-                EstablishmentKind::Attested,
-            ] {
-                let established = build_pr01_carrier_with_coverage_override(
-                    &fx.namespace,
-                    &fx.relation,
-                    &fx.files,
-                    true,
-                    &[],
-                    |_, claims| {
-                        claims.push(CoverageClaim {
-                            claim_id: "claim-silver-ok".to_owned(),
-                            segment_id: silver_id.clone(),
-                            witness_digest: Some(witness_digest.clone()),
-                            establishment_kind: kind,
-                        });
-                    },
-                );
-                let (_, res_ok) = invoke_reader_op(
-                    &established.carrier_b64,
-                    ReaderActionRequest::AskQuestion {
-                        sql: fx.supported_question_sql.clone(),
-                    },
-                );
-                assert_eq!(
-                    res_ok.evidence_coverage_status,
-                    ReaderCoverageStatus::Established,
-                    "expected Established for claim kind {kind:?}"
-                );
-                assert_eq!(
-                    extract_group_totals(&res_ok.rows),
-                    fx.expected_supported_question_totals
-                );
-            }
+            // 3. Verified Reconstructed claim with matching witness -> Established.
+            let verified = build_pr01_carrier(&fx.namespace, &fx.relation, &fx.files, true, &[]);
+            let (_, res_ok) = invoke_reader_op(
+                &verified.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_eq!(
+                res_ok.evidence_coverage_status,
+                ReaderCoverageStatus::Established,
+                "expected Established for verified Reconstructed coverage witness"
+            );
+            assert_eq!(
+                extract_group_totals(&res_ok.rows),
+                fx.expected_supported_question_totals
+            );
+
+            // 4. Verified Reconstructed claim with matching LocalReconstruction proof -> Established.
+            let ts_digest = "7".repeat(64);
+            let with_recon_proof = build_pr01_carrier_with_full_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims, extra_pinned| {
+                    attach_valid_local_reconstruction_proof(claims, extra_pinned, &ts_digest);
+                },
+            );
+            let (_, res_proof_ok) = invoke_reader_op(
+                &with_recon_proof.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_eq!(
+                res_proof_ok.evidence_coverage_status,
+                ReaderCoverageStatus::Established,
+                "expected Established for verified LocalReconstruction proof"
+            );
+            assert_eq!(
+                extract_group_totals(&res_proof_ok.rows),
+                fx.expected_supported_question_totals
+            );
         }
 
         const DELTA_LABEL_HARNESS_JS: &str = r#"
@@ -2320,30 +2521,36 @@ run();
                     .and_then(|v| v.as_str())
                     .is_none_or(|rel| rel == relation)
             });
-            let (base_json, evidence_json, base_digest, branch_schema) =
+            let (base_json, evidence_json, base_digest, evidence_digest, branch_schema) =
                 build_pr01_catalog(relation);
             let (expected_result_digest, expected_lineage_refs, derivation_digest) =
                 execute_pr01_baseline(&resolved, relation, ir, &base_digest, &branch_schema);
+            let profile_digest =
+                profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
 
-            let (segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
-                namespace,
-                relation,
-                branch_schema: &branch_schema,
-                cut_manifest: &cut_manifest,
-                fs: &fs,
-                cut_id: &resolved.cut_id,
-                expected_result_digest: &expected_result_digest,
-                complete_history: true,
-                restricted_canaries: &[],
-            });
+            let (segments, coverage_claims, extra_pinned) =
+                build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+                    namespace,
+                    relation,
+                    branch_schema: &branch_schema,
+                    base_catalog_digest: &base_digest,
+                    evidence_catalog_digest: &evidence_digest,
+                    numeric_profile_id: EXACT_PROFILE_ID,
+                    numeric_profile_digest: &profile_digest,
+                    cut_manifest: &cut_manifest,
+                    fs: &fs,
+                    cut_id: &resolved.cut_id,
+                    expected_result_digest: &expected_result_digest,
+                    complete_history: true,
+                    restricted_canaries: &[],
+                });
             let coverage_manifest_val = json!({
                 "format": "ken.coverage-manifest/v1",
                 "namespace": namespace,
                 "cutDigest": resolved.cut_id,
                 "segments": segments,
+                "coverageClaims": coverage_claims,
             });
-            let profile_digest =
-                profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
             let inputs = BaselineCarrierInputs {
                 query_ir_json: serde_json::to_vec(ir).expect("ir json"),
                 base_catalog_json: base_json,
@@ -2519,23 +2726,28 @@ run();
             let cut_manifest =
                 capture_manifest(&fs, "cr8-conflict", &capture_inputs).expect("capture");
             let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve");
-            let (base_json, evidence_json, base_digest, branch_schema) =
+            let (base_json, evidence_json, base_digest, evidence_digest, branch_schema) =
                 build_pr01_catalog("items");
             let (expected_result_digest, expected_lineage_refs, derivation_digest) =
                 execute_pr01_baseline(&resolved, "items", &ir, &base_digest, &branch_schema);
-            let (segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
-                namespace: "cr8-conflict",
-                relation: "items",
-                branch_schema: &branch_schema,
-                cut_manifest: &cut_manifest,
-                fs: &fs,
-                cut_id: &resolved.cut_id,
-                expected_result_digest: &expected_result_digest,
-                complete_history: false,
-                restricted_canaries: &[],
-            });
             let profile_digest =
                 profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
+            let (segments, _claims, extra_pinned) =
+                build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+                    namespace: "cr8-conflict",
+                    relation: "items",
+                    branch_schema: &branch_schema,
+                    base_catalog_digest: &base_digest,
+                    evidence_catalog_digest: &evidence_digest,
+                    numeric_profile_id: EXACT_PROFILE_ID,
+                    numeric_profile_digest: &profile_digest,
+                    cut_manifest: &cut_manifest,
+                    fs: &fs,
+                    cut_id: &resolved.cut_id,
+                    expected_result_digest: &expected_result_digest,
+                    complete_history: false,
+                    restricted_canaries: &[],
+                });
             let (_, _, conflict_b64) =
                 build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
                     BaselineCarrierInputs {
@@ -2761,6 +2973,478 @@ run();
                     panic!("expected BudgetExhausted on rational delta overflow, got {other:?}")
                 }
             }
+        }
+        /// Regression (`CR2-3`): Empty `coverageClaims` must NEVER establish Silver segment
+        /// coverage for `AskQuestion`; fail closed with `RequiresEvidence`.
+        #[test]
+        fn cr2_3_ask_question_refuses_empty_coverage_claims() {
+            let fx = load_fixture().complete_history_pr01;
+            let built = build_pr01_carrier_with_coverage_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims| {
+                    claims.clear();
+                },
+            );
+            let (_, res) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(&res, "empty coverageClaims");
+        }
+
+        /// Regression (`CR2-3`): Unverified claims (no witness in `CARRIER_CLAIMS_PATH`,
+        /// unauthenticated `Attested` claim, forged witness digest/content, or invalid proof)
+        /// must NEVER establish coverage for `AskQuestion`; fail closed with `RequiresEvidence`.
+        #[test]
+        fn cr2_3_ask_question_refuses_unverified_and_forged_coverage_claims() {
+            let fx = load_fixture().complete_history_pr01;
+            let silver_id = format!("seg-{}-silver", fx.namespace);
+            let fake_digest = "a".repeat(64);
+
+            // 1. Reconstructed / Attested claims with a bare fake witness digest and NO witness.
+            for kind in [
+                EstablishmentKind::Reconstructed,
+                EstablishmentKind::Attested,
+            ] {
+                let built = build_pr01_carrier_with_full_override(
+                    &fx.namespace,
+                    &fx.relation,
+                    &fx.files,
+                    true,
+                    &[],
+                    |_, claims, extra_pinned| {
+                        claims.clear();
+                        claims.push(CoverageClaim {
+                            claim_id: "claim-unverified".to_owned(),
+                            segment_id: silver_id.clone(),
+                            witness_digest: Some(fake_digest.clone()),
+                            establishment_kind: kind,
+                        });
+                        extra_pinned.remove(CARRIER_CLAIMS_PATH);
+                    },
+                );
+                let (_, res) = invoke_reader_op(
+                    &built.carrier_b64,
+                    ReaderActionRequest::AskQuestion {
+                        sql: fx.supported_question_sql.clone(),
+                    },
+                );
+                assert_ask_question_requires_evidence(
+                    &res,
+                    &format!("unverified {kind:?} claim without verified witness"),
+                );
+            }
+
+            // 2. Forged CoverageWitness with matching claim.witness_digest but tampered content digest.
+            let forged_content = build_pr01_carrier_with_full_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |segments, claims, extra_pinned| {
+                    mutate_silver_claim_witness(claims, extra_pinned, |claim, entry| {
+                        entry.witness.covered_content_digests = vec!["f".repeat(64)];
+                        entry.witness.witness_digest = None;
+                        let forged_wd = witness_digest_hex(&entry.witness).expect("forged digest");
+                        entry.witness.witness_digest = Some(forged_wd.clone());
+                        claim.witness_digest = Some(forged_wd);
+                    });
+                    let silver = segments
+                        .iter_mut()
+                        .find(|s| s.layer == Layer::Silver)
+                        .expect("silver segment");
+                    silver.content_ref = ContentRef::Local {
+                        content_digest: "f".repeat(64),
+                        byte_length: 64,
+                    };
+                },
+            );
+            let (_, res_forged) = invoke_reader_op(
+                &forged_content.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res_forged,
+                "forged witness with tampered coveredContentDigests",
+            );
+
+            // 3. Unauthenticated Attested claim in keyless offline reader -> RequiresEvidence.
+            let attested_claim = build_pr01_carrier_with_full_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims, extra_pinned| {
+                    mutate_silver_claim_witness(claims, extra_pinned, |claim, entry| {
+                        claim.establishment_kind = EstablishmentKind::Attested;
+                        entry.witness.authority_ref.authority_kind = AuthorityKind::Attested;
+                        entry.witness.witness_digest = None;
+                        let wd = witness_digest_hex(&entry.witness).expect("attested digest");
+                        entry.witness.witness_digest = Some(wd.clone());
+                        claim.witness_digest = Some(wd);
+                    });
+                },
+            );
+            let (_, res_attested) = invoke_reader_op(
+                &attested_claim.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res_attested,
+                "unauthenticated Attested claim in keyless offline reader",
+            );
+        }
+
+        /// Regression (`CR2-3`): Invalid or tampered reconstruction proofs (`HistoryUnavailable`
+        /// or forged `LocalReconstruction` receipts) must fail closed with `RequiresEvidence`.
+        #[test]
+        fn cr2_3_ask_question_refuses_invalid_reconstruction_proofs() {
+            let fx = load_fixture().complete_history_pr01;
+
+            // 1. Valid witness paired with HistoryUnavailable proof -> RequiresEvidence.
+            let history_unavail = build_pr01_carrier_with_full_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims, extra_pinned| {
+                    mutate_silver_claim_witness(claims, extra_pinned, |_, entry| {
+                        entry.proof = WasmWitnessProof::HistoryUnavailable {
+                            detail: "history omitted".to_owned(),
+                        };
+                    });
+                },
+            );
+            let (_, res_unavail) = invoke_reader_op(
+                &history_unavail.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res_unavail,
+                "valid witness with HistoryUnavailable proof",
+            );
+
+            // 2. Valid witness with tampered LocalReconstruction receipt -> RequiresEvidence.
+            let tampered_receipt = build_pr01_carrier_with_full_override(
+                &fx.namespace,
+                &fx.relation,
+                &fx.files,
+                true,
+                &[],
+                |_, claims, extra_pinned| {
+                    mutate_silver_claim_witness(claims, extra_pinned, |claim, entry| {
+                        let ts_digest = "7".repeat(64);
+                        entry.witness.authority_ref.trust_snapshot_digest = Some(ts_digest.clone());
+                        entry.witness.witness_digest = None;
+                        let new_wd = witness_digest_hex(&entry.witness).expect("rehash witness");
+                        entry.witness.witness_digest = Some(new_wd.clone());
+                        claim.witness_digest = Some(new_wd);
+                        let mut proof = OfflineTrustVerifier::build_reconstruction_proof(
+                            &entry.witness,
+                            &ts_digest,
+                            "offline-reader:local",
+                            "1".repeat(64),
+                            &["2".repeat(64)],
+                            &entry.witness.covered_content_digests,
+                        )
+                        .expect("build forged reconstruction proof");
+                        proof.reconstruction_receipt_digest = "0".repeat(64);
+                        entry.proof = WasmWitnessProof::LocalReconstruction { proof };
+                    });
+                },
+            );
+            let (_, res_tampered) = invoke_reader_op(
+                &tampered_receipt.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql,
+                },
+            );
+            assert_ask_question_requires_evidence(
+                &res_tampered,
+                "tampered LocalReconstruction proof receipt",
+            );
+        }
+
+        fn build_float64_sum_catalog(
+            relation: &str,
+        ) -> (Vec<u8>, Vec<u8>, String, String, BranchRelationSchema) {
+            let base_catalog_val = json!({
+                "format": "wesley-data-catalog/v2",
+                "semanticProfile": "ken.semantic/v1",
+                "numericProfiles": [EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID],
+                "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+                "relations": [
+                    {
+                        "name": relation,
+                        "layer": "silver",
+                        "grain": ["group"],
+                        "fields": [
+                            {
+                                "id": "group",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "GroupId",
+                                    "unit": "dimension",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "value",
+                                "physicalType": "Float64",
+                                "semanticType": {
+                                    "quantityKind": "MetricValue",
+                                    "unit": "count",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "SUM",
+                                    "additiveAcross": ["group"],
+                                    "zeroDenominator": null
+                                }
+                            }
+                        ]
+                    }
+                ]
+            });
+            let base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog_val)
+                .expect("base catalog digest");
+            let evidence_catalog_val = json!({
+                "format": "ken.evidence-catalog/v1",
+                "baseCatalogDigest": base_digest,
+                "relations": {
+                    relation: {
+                        "privacyUnit": null,
+                        "fields": {
+                            "group": { "nullable": false, "domain": null, "roles": ["public"] },
+                            "value": { "nullable": false, "domain": null, "roles": ["public"] }
+                        }
+                    }
+                },
+                "relationships": {}
+            });
+            let evidence_digest =
+                domain_digest_hex("ken.evidence-catalog/v1", &evidence_catalog_val)
+                    .expect("evidence catalog digest");
+            let branch_schema = BranchRelationSchema {
+                relation: relation.to_owned(),
+                fact_id_field: None,
+                fields: vec![
+                    TypedFieldRef {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                        unit: Some("dimension".to_owned()),
+                        currency: None,
+                        temporal_role: None,
+                    },
+                    TypedFieldRef {
+                        field_id: "value".to_owned(),
+                        semantic_type: SemanticType::Binary64Finite,
+                        unit: Some("count".to_owned()),
+                        currency: None,
+                        temporal_role: None,
+                    },
+                ],
+            };
+            (
+                serde_json::to_vec(&base_catalog_val).expect("base catalog json"),
+                serde_json::to_vec(&evidence_catalog_val).expect("evidence catalog json"),
+                base_digest,
+                evidence_digest,
+                branch_schema,
+            )
+        }
+
+        fn build_float64_sum_ir(relation: &str) -> QueryIr {
+            let grouped = QueryNode::Group {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: relation.to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                keys: vec![GroupKey {
+                    alias: "group".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![Measure {
+                    alias: "total".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(Expr::Field {
+                        field_id: "value".to_owned(),
+                        semantic_type: SemanticType::Binary64Finite,
+                    }),
+                    semantic_type: SemanticType::Binary64Finite,
+                }],
+            };
+            let projected = QueryNode::Project {
+                input: Box::new(grouped),
+                fields: vec![
+                    ProjectedField {
+                        alias: "group".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedField {
+                        alias: "total".to_owned(),
+                        expr: Expr::AggregateRef {
+                            alias: "total".to_owned(),
+                            agg: AggregateOp::Sum,
+                            semantic_type: SemanticType::Binary64Finite,
+                        },
+                        semantic_type: SemanticType::Binary64Finite,
+                    },
+                ],
+            };
+            QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                numeric_profile: KEN_BINARY64_PROFILE_ID.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Sort {
+                    input: Box::new(projected),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+            }
+        }
+
+        /// Regression (`CR2-4`): `AskQuestion` must pass `ctx.field_types` into the demand
+        /// derivation `FootprintRequest` so `SUM(value)` over a `Float64` field resolves to
+        /// `SemanticType::Binary64Finite` and is admitted (`Established`) when the Silver
+        /// segment provides verified `Binary64Finite` coverage.
+        #[test]
+        fn cr2_4_ask_question_admits_sum_over_float64_field_with_binary64_coverage() {
+            let namespace = "cr2-4-float64-sum";
+            let relation = "items";
+            let files = vec![FixtureFile {
+                logical_name: "history/items.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"fact_id":"r1","run":"run-a","seq":1,"kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"group":"g1","value":10.5}}"#.to_owned(),
+                    r#"{"fact_id":"r1","run":"run-a","seq":2,"kind":"assert","observed_at":2000,"effective_at":2000,"payload":{"group":"g1","value":15.25}}"#.to_owned(),
+                    r#"{"fact_id":"r2","run":"run-a","seq":3,"kind":"assert","observed_at":3000,"effective_at":3000,"payload":{"group":"g2","value":20.5}}"#.to_owned(),
+                ],
+            }];
+
+            let (fs, capture_inputs, cut_files) = mount_pr01_cut(&files);
+            let cut_manifest = capture_manifest(&fs, namespace, &capture_inputs).expect("capture");
+            let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
+            let (base_json, evidence_json, base_digest, evidence_digest, branch_schema) =
+                build_float64_sum_catalog(relation);
+            let ir = build_float64_sum_ir(relation);
+            let (expected_result_digest, expected_lineage_refs, derivation_digest) =
+                execute_pr01_baseline(&resolved, relation, &ir, &base_digest, &branch_schema);
+            let profile_digest = profile_digest_hex(NumericProfile::Binary64FiniteV1)
+                .expect("binary64 profile digest");
+
+            let (segments, coverage_claims, extra_pinned) =
+                build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+                    namespace,
+                    relation,
+                    branch_schema: &branch_schema,
+                    base_catalog_digest: &base_digest,
+                    evidence_catalog_digest: &evidence_digest,
+                    numeric_profile_id: KEN_BINARY64_PROFILE_ID,
+                    numeric_profile_digest: &profile_digest,
+                    cut_manifest: &cut_manifest,
+                    fs: &fs,
+                    cut_id: &resolved.cut_id,
+                    expected_result_digest: &expected_result_digest,
+                    complete_history: true,
+                    restricted_canaries: &[],
+                });
+            let coverage_manifest_val = json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": segments,
+                "coverageClaims": coverage_claims,
+            });
+            let (_, _, carrier_b64) =
+                build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                    BaselineCarrierInputs {
+                        query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+                        base_catalog_json: base_json,
+                        evidence_catalog_json: evidence_json,
+                        numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                            profile: KEN_BINARY64_PROFILE_ID.to_owned(),
+                            digest: Some(profile_digest),
+                        })
+                        .expect("numeric profile json"),
+                        execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                            profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                        })
+                        .expect("exec profile json"),
+                        resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                            resolver_version: RESOLVER_VERSION.to_owned(),
+                        })
+                        .expect("res profile json"),
+                        coverage_manifest_json: serde_json::to_vec(&coverage_manifest_val)
+                            .expect("coverage manifest json"),
+                        cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                            .expect("cut manifest jcs")
+                            .into_bytes(),
+                        cut_files,
+                        expected_result_json: serde_json::to_vec(&json!({
+                            "resultDigest": expected_result_digest,
+                            "derivationDigest": derivation_digest,
+                        }))
+                        .expect("expected result json"),
+                        expected_lineage_json: serde_json::to_vec(&json!({
+                            "lineageRefs": expected_lineage_refs,
+                        }))
+                        .expect("expected lineage json"),
+                    },
+                    extra_pinned,
+                    &WasmLimits::default(),
+                )
+                .expect("build Float64 PR01 carrier");
+
+            let (_, asked) = invoke_reader_op(
+                &carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: "SELECT group, SUM(value) AS total FROM items WHERE group = 'g1' GROUP BY group ORDER BY group ASC".to_owned(),
+                },
+            );
+            assert_eq!(
+                asked.evidence_coverage_status,
+                ReaderCoverageStatus::Established,
+                "SUM over Float64 field with verified Binary64Finite coverage must be admitted"
+            );
+            assert_eq!(asked.rows.len(), 1);
+            assert_eq!(asked.rows[0].fields["group"].as_str(), Some("g1"));
+            assert_eq!(asked.rows[0].fields["total"].as_f64(), Some(15.25));
         }
     }
 }
