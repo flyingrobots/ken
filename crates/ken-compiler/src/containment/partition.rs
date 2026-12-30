@@ -199,8 +199,14 @@ pub struct AtomicCell {
     pub cell_index: usize,
     /// Per-split-axis atomic pieces (sorted by UTF-8 `field_id`).
     pub atoms: BTreeMap<String, AxisAtom>,
-    /// Canonical RFC 10 [`PopulationDomain`] representing this exact cell.
+    /// Canonical RFC 10 [`PopulationDomain`] representing this cell (exact when
+    /// [`Self::domain_is_exact`] is `true`, otherwise a conservative half-open superset of
+    /// [`Self::atoms`]).
     pub domain: PopulationDomain,
+    /// Whether [`Self::domain`] represents [`Self::atoms`] exactly (`true`) or is a conservative
+    /// half-open superset because a dense open-lower (`After(v)`) or non-singleton closed-upper
+    /// cut point cannot be expressed in RFC 10 `[lowerInclusive, upperExclusive)` intervals.
+    pub domain_is_exact: bool,
     /// Field identifier if this cell represents a `NULL` branch atom (for gap classification).
     pub null_branch_field: Option<String>,
 }
@@ -520,6 +526,7 @@ pub(crate) fn partition_requirement_domain(
             cell_index: 0,
             atoms: BTreeMap::new(),
             domain: req_domain.clone(),
+            domain_is_exact: true,
             null_branch_field: None,
         };
         return Ok((vec![cell], 0));
@@ -586,11 +593,13 @@ pub(crate) fn partition_requirement_domain(
             .iter()
             .find(|(_, a)| matches!(a, AxisAtom::Null))
             .map(|(f, _)| f.clone());
-        let domain = build_cell_population_domain(req_domain, &atoms, &split_specs);
+        let (domain, domain_is_exact) =
+            build_cell_population_domain(req_domain, &atoms, &split_specs);
         cells.push(AtomicCell {
             cell_index: idx,
             atoms,
             domain,
+            domain_is_exact,
             null_branch_field,
         });
     }
@@ -838,7 +847,7 @@ fn build_cell_population_domain(
     base: &PopulationDomain,
     atoms: &BTreeMap<String, AxisAtom>,
     split_specs: &BTreeMap<String, AxisSpec>,
-) -> PopulationDomain {
+) -> (PopulationDomain, bool) {
     let mut equalities: Vec<FieldEquality> = base
         .equalities
         .iter()
@@ -863,6 +872,7 @@ fn build_cell_population_domain(
         .filter(|n| !atoms.contains_key(&n.field_id))
         .cloned()
         .collect();
+    let mut domain_is_exact = true;
 
     for (field_id, atom) in atoms {
         match atom {
@@ -876,7 +886,7 @@ fn build_cell_population_domain(
                 let discrete = split_specs
                     .get(field_id)
                     .map_or(DiscreteAxis::Dense, |spec| spec.discrete_axis);
-                lower_cut_span_to_domain(
+                let span_exact = lower_cut_span_to_domain(
                     field_id,
                     lower,
                     upper,
@@ -885,6 +895,7 @@ fn build_cell_population_domain(
                     &mut intervals,
                     &mut null_constraints,
                 );
+                domain_is_exact &= span_exact;
             }
         }
     }
@@ -898,18 +909,21 @@ fn build_cell_population_domain(
         && intervals.is_empty()
         && null_constraints.is_empty();
 
-    PopulationDomain {
-        equalities,
-        key_sets,
-        intervals,
-        null_constraints,
-        temporal_role: if unrestricted {
-            None
-        } else {
-            base.temporal_role
+    (
+        PopulationDomain {
+            equalities,
+            key_sets,
+            intervals,
+            null_constraints,
+            temporal_role: if unrestricted {
+                None
+            } else {
+                base.temporal_role
+            },
+            unrestricted,
         },
-        unrestricted,
-    }
+        domain_is_exact,
+    )
 }
 
 fn validate_half_open_bounds(iv: &FieldInterval, spec: &AxisSpec) -> Result<(), PartitionFailure> {
@@ -984,6 +998,12 @@ fn lookup_field<'a>(
         })
 }
 
+/// Lowers an exact cut span `[lower, upper)` to RFC 10 [`PopulationDomain`] constraints.
+///
+/// Returns `true` when the emitted RFC 10 constraint represents `[lower, upper)` on `discrete`
+/// exactly, or `false` when it is a conservative half-open superset (for example, a dense
+/// open-lower span `(k, z)` lowered as `[k, z)` because RFC 10 intervals only support
+/// `lowerInclusive` and `upperExclusive`). Exact cut bounds remain preserved in [`AtomicCell`].
 fn lower_cut_span_to_domain(
     field_id: &str,
     lower: &CutPoint,
@@ -992,7 +1012,7 @@ fn lower_cut_span_to_domain(
     equalities: &mut Vec<FieldEquality>,
     intervals: &mut Vec<FieldInterval>,
     null_constraints: &mut Vec<FieldNullConstraint>,
-) {
+) -> bool {
     let norm_lower = match lower {
         CutPoint::After(v) => {
             step_next_discrete(v, discrete).map_or_else(|| lower.clone(), CutPoint::At)
@@ -1012,6 +1032,7 @@ fn lower_cut_span_to_domain(
                 field_id: field_id.to_owned(),
                 value: lo.clone(),
             });
+            true
         }
         (CutPoint::At(CanonicalValue::Bool(false)), CutPoint::At(CanonicalValue::Bool(true)))
             if discrete == DiscreteAxis::Bool =>
@@ -1020,6 +1041,7 @@ fn lower_cut_span_to_domain(
                 field_id: field_id.to_owned(),
                 value: CanonicalValue::Bool(false),
             });
+            true
         }
         (CutPoint::NegInf, CutPoint::PosInf)
         | (
@@ -1030,6 +1052,7 @@ fn lower_cut_span_to_domain(
                 field_id: field_id.to_owned(),
                 constraint: NullConstraintKind::IsNotNull,
             });
+            true
         }
         (CutPoint::NegInf, CutPoint::After(CanonicalValue::String(day)))
             if discrete == DiscreteAxis::CalendarDay && day == MAX_CALENDAR_DAY =>
@@ -1038,8 +1061,22 @@ fn lower_cut_span_to_domain(
                 field_id: field_id.to_owned(),
                 constraint: NullConstraintKind::IsNotNull,
             });
+            true
         }
         _ => {
+            let lower_exact = !matches!(norm_lower, CutPoint::After(_));
+            let upper_exact = match &norm_upper {
+                CutPoint::At(_) | CutPoint::PosInf => true,
+                CutPoint::After(CanonicalValue::String(day))
+                    if discrete == DiscreteAxis::CalendarDay && day == MAX_CALENDAR_DAY =>
+                {
+                    true
+                }
+                CutPoint::After(CanonicalValue::Bool(true)) if discrete == DiscreteAxis::Bool => {
+                    true
+                }
+                CutPoint::After(_) | CutPoint::NegInf => false,
+            };
             let lower_inclusive = match &norm_lower {
                 CutPoint::At(v) | CutPoint::After(v) => Some(v.clone()),
                 CutPoint::NegInf | CutPoint::PosInf => None,
@@ -1063,6 +1100,7 @@ fn lower_cut_span_to_domain(
                     upper_exclusive,
                 });
             }
+            lower_exact && upper_exact
         }
     }
 }

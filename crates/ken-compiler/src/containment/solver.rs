@@ -24,8 +24,8 @@ use crate::containment::partition::{
     merged_field_types, parse_population_domain, partition_requirement_domain, segment_covers_cell,
     segment_intersects_requirement,
 };
-use crate::evidence::limits::EvidenceLimits;
-use crate::evidence::subject::validate_digest_hex;
+use crate::evidence::limits::{EvidenceLimits, SortWorkBudget};
+use crate::evidence::subject::{canonicalize_domain, validate_digest_hex};
 use crate::evidence::{
     AuthorityKind, COVERAGE_DECISION_DOMAIN, CompletenessKind, ContentRef, CoverageDecision,
     CoverageDecisionStatus, CoverageManifest, CoverageWitness, DecisionObligation,
@@ -1016,6 +1016,19 @@ fn discharge_requirement(
     let relevant_unestablished = collect_unestablished_gaps(req, unestablished_claims);
 
     if classified.compatible.is_empty() {
+        if let Some(rejections) = check_partial_only_contradictions(
+            ctx,
+            subject,
+            req,
+            &req_parsed,
+            &classified.partial_projections,
+            usage,
+        ) {
+            return RequirementDischarge::Rejected {
+                rejections,
+                fatal_contradiction: true,
+            };
+        }
         if let Some(rejections) = check_non_compatible_rejections(req, &classified, &req_parsed) {
             return RequirementDischarge::Rejected {
                 rejections,
@@ -1039,9 +1052,14 @@ fn discharge_requirement(
     )
 }
 
+struct PartialCandidate<'a> {
+    candidate: PreparedCandidate<'a>,
+    covered_req_fields: BTreeSet<String>,
+}
+
 struct ClassifiedCandidates<'a> {
     compatible: Vec<PreparedCandidate<'a>>,
-    partial_projections: Vec<(&'a SegmentDescriptor, BTreeSet<String>)>,
+    partial_projections: Vec<PartialCandidate<'a>>,
     temporal_mismatches: Vec<CoverageRejection>,
     fatal_rejections: Vec<CoverageRejection>,
     saw_same_relation: bool,
@@ -1075,6 +1093,14 @@ fn classify_candidates_for_requirement<'a>(
             .segment_id
             .as_bytes()
             .cmp(b.admissible.segment.segment_id.as_bytes())
+    });
+    out.partial_projections.sort_by(|a, b| {
+        a.candidate
+            .admissible
+            .segment
+            .segment_id
+            .as_bytes()
+            .cmp(b.candidate.admissible.segment.segment_id.as_bytes())
     });
     out
 }
@@ -1138,10 +1164,16 @@ fn classify_single_candidate<'a>(
             admissible: adm,
             parsed: seg_parsed,
         }),
-        Ok(true) if !covered_req_fields.is_empty() => {
-            out.partial_projections.push((seg, covered_req_fields));
+        Ok(true) => {
+            out.partial_projections.push(PartialCandidate {
+                candidate: PreparedCandidate {
+                    admissible: adm,
+                    parsed: seg_parsed,
+                },
+                covered_req_fields,
+            });
         }
-        Ok(_) => {}
+        Ok(false) => {}
         Err(err) => out.fatal_rejections.push(CoverageRejection {
             requirement_id: Some(req.id.clone()),
             kind: CoverageRejectionKind::MalformedSegmentDomain {
@@ -1193,6 +1225,86 @@ fn parse_candidate_domain(
     })
 }
 
+fn check_partial_only_contradictions(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    req: &EvidenceRequirement,
+    req_parsed: &ParsedDomain,
+    partial_projections: &[PartialCandidate<'_>],
+    usage: &mut ProofBudgetUsage,
+) -> Option<Vec<CoverageRejection>> {
+    if partial_projections.is_empty() {
+        return None;
+    }
+    if let [only] = partial_projections
+        && only.candidate.admissible.segment.completeness_kind
+            != CompletenessKind::EmptyCompleteRange
+    {
+        return None;
+    }
+
+    let cells =
+        match partition_for_requirement(ctx, req, req_parsed, &[], partial_projections, usage) {
+            Ok(cells) => cells,
+            Err(rej) => return Some(vec![*rej]),
+        };
+
+    let mut hard_rejections = Vec::new();
+    let mut ignored_unavailable_gap = None;
+    for cell in &cells {
+        if let Err(rej) =
+            charge_solver_step(usage, ctx.config.proof_budget.max_proof_steps, &req.id)
+        {
+            hard_rejections.push(*rej);
+            return Some(hard_rejections);
+        }
+        let mut covering = Vec::new();
+        for partial in partial_projections {
+            match segment_covers_cell(&partial.candidate.parsed, req_parsed, cell) {
+                Ok(true) => covering.push(&partial.candidate),
+                Ok(false) => {}
+                Err(err) => hard_rejections.push(CoverageRejection {
+                    requirement_id: Some(req.id.clone()),
+                    kind: CoverageRejectionKind::MalformedSegmentDomain {
+                        segment_id: partial.candidate.admissible.segment.segment_id.clone(),
+                    },
+                    detail: format!("cell coverage check failed: {err:?}"),
+                }),
+            }
+        }
+        if let [only] = covering.as_slice() {
+            if let Some(rej) =
+                verify_single_supplier_empty_consistency(ctx, subject, req, only.admissible, cell)
+            {
+                hard_rejections.push(rej);
+            }
+        } else if covering.len() >= 2 {
+            verify_overlapping_pairs(
+                ctx,
+                subject,
+                req,
+                &covering,
+                cell,
+                usage,
+                &mut hard_rejections,
+                &mut ignored_unavailable_gap,
+            );
+        }
+        if hard_rejections
+            .iter()
+            .any(|r| matches!(r.kind, CoverageRejectionKind::ProofBudgetExceeded { .. }))
+        {
+            return Some(hard_rejections);
+        }
+    }
+
+    if hard_rejections.is_empty() {
+        None
+    } else {
+        Some(hard_rejections)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal cell discharge stage combining immutable context, requirement, candidates, and budget usage"
@@ -1204,12 +1316,19 @@ fn discharge_partitioned_cells(
     obligation_id: &str,
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
-    partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
+    partial_projections: &[PartialCandidate<'_>],
     temporal_mismatches: &[CoverageRejection],
     relevant_unestablished: Vec<CoverageGap>,
     usage: &mut ProofBudgetUsage,
 ) -> RequirementDischarge {
-    let cells = match partition_for_requirement(ctx, req, req_parsed, candidates, usage) {
+    let cells = match partition_for_requirement(
+        ctx,
+        req,
+        req_parsed,
+        candidates,
+        partial_projections,
+        usage,
+    ) {
         Ok(cells) => cells,
         Err(rej) => {
             return RequirementDischarge::Rejected {
@@ -1239,6 +1358,7 @@ fn discharge_partitioned_cells(
             req,
             req_parsed,
             candidates,
+            partial_projections,
             cell,
             usage,
             &mut assignments,
@@ -1246,6 +1366,12 @@ fn discharge_partitioned_cells(
             &mut hard_rejections,
             &mut accepted_witnesses,
         );
+        if hard_rejections
+            .iter()
+            .any(|r| matches!(r.kind, CoverageRejectionKind::ProofBudgetExceeded { .. }))
+        {
+            break;
+        }
     }
 
     finalize_requirement_discharge(
@@ -1267,9 +1393,18 @@ fn partition_for_requirement(
     req: &EvidenceRequirement,
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
+    partial_projections: &[PartialCandidate<'_>],
     usage: &mut ProofBudgetUsage,
 ) -> Result<Vec<AtomicCell>, Box<CoverageRejection>> {
-    let seg_domains: Vec<ParsedDomain> = candidates.iter().map(|c| c.parsed.clone()).collect();
+    let seg_domains: Vec<ParsedDomain> = candidates
+        .iter()
+        .map(|c| c.parsed.clone())
+        .chain(
+            partial_projections
+                .iter()
+                .map(|p| p.candidate.parsed.clone()),
+        )
+        .collect();
     let part_budget = PartitionBudget {
         max_endpoints_per_axis: ctx.config.proof_budget.max_endpoints_per_axis,
         max_partition_cells: ctx.config.proof_budget.max_partition_cells,
@@ -1318,6 +1453,7 @@ fn evaluate_cell_suppliers(
     req: &EvidenceRequirement,
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
+    partial_projections: &[PartialCandidate<'_>],
     cell: &AtomicCell,
     usage: &mut ProofBudgetUsage,
     assignments: &mut Vec<CellAssignment>,
@@ -1340,57 +1476,112 @@ fn evaluate_cell_suppliers(
         }
     }
 
-    let Some(&primary) = suppliers.first() else {
-        gaps.push(build_uncovered_cell_gap(req, cell));
-        return;
-    };
+    let mut all_covering: Vec<&PreparedCandidate<'_>> = suppliers.clone();
+    for partial in partial_projections {
+        match segment_covers_cell(&partial.candidate.parsed, req_parsed, cell) {
+            Ok(true) => all_covering.push(&partial.candidate),
+            Ok(false) => {}
+            Err(err) => hard_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::MalformedSegmentDomain {
+                    segment_id: partial.candidate.admissible.segment.segment_id.clone(),
+                },
+                detail: format!("cell coverage check failed: {err:?}"),
+            }),
+        }
+    }
+    all_covering.sort_by(|a, b| {
+        a.admissible
+            .segment
+            .segment_id
+            .as_bytes()
+            .cmp(b.admissible.segment.segment_id.as_bytes())
+    });
 
-    if suppliers.len() == 1 {
+    let mut cell_unavailable_gap: Option<CoverageGap> = None;
+    if let [only] = all_covering.as_slice() {
         if let Some(rej) =
-            verify_single_supplier_empty_consistency(ctx, subject, req, primary.admissible, cell)
+            verify_single_supplier_empty_consistency(ctx, subject, req, only.admissible, cell)
         {
             hard_rejections.push(rej);
             return;
         }
-        record_cell_assignment(
-            primary.admissible,
-            &[],
-            cell,
-            assignments,
-            accepted_witnesses,
-        );
-        return;
-    }
-
-    let mut cell_unavailable_gap: Option<CoverageGap> = None;
-    for &other in &suppliers[1..] {
-        match verify_overlap_agreement(
+    } else if all_covering.len() >= 2 {
+        verify_overlapping_pairs(
             ctx,
             subject,
             req,
-            primary.admissible,
-            other.admissible,
+            &all_covering,
             cell,
             usage,
-        ) {
-            OverlapCheck::Agrees => {}
-            OverlapCheck::Rejected(rej) => hard_rejections.push(*rej),
-            OverlapCheck::Unavailable(gap) => cell_unavailable_gap = Some(*gap),
-        }
+            hard_rejections,
+            &mut cell_unavailable_gap,
+        );
     }
+
+    let Some(&primary) = suppliers.first() else {
+        gaps.push(build_uncovered_cell_gap(req, cell));
+        return;
+    };
 
     if let Some(gap) = cell_unavailable_gap {
         gaps.push(gap);
         return;
     }
     if hard_rejections.is_empty() {
+        let redundant = suppliers.get(1..).unwrap_or_default();
         record_cell_assignment(
             primary.admissible,
-            &suppliers[1..],
+            redundant,
             cell,
             assignments,
             accepted_witnesses,
         );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pairwise overlap verifier accumulating rejections and availability gaps"
+)]
+fn verify_overlapping_pairs(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    req: &EvidenceRequirement,
+    covering: &[&PreparedCandidate<'_>],
+    cell: &AtomicCell,
+    usage: &mut ProofBudgetUsage,
+    hard_rejections: &mut Vec<CoverageRejection>,
+    cell_unavailable_gap: &mut Option<CoverageGap>,
+) {
+    for (i, &left) in covering.iter().enumerate() {
+        let rest = covering.get(i.saturating_add(1)..).unwrap_or_default();
+        for &right in rest {
+            match verify_overlap_agreement(
+                ctx,
+                subject,
+                req,
+                left.admissible,
+                right.admissible,
+                cell,
+                usage,
+            ) {
+                OverlapCheck::Agrees => {}
+                OverlapCheck::Rejected(rej) => {
+                    let budget_exceeded =
+                        matches!(rej.kind, CoverageRejectionKind::ProofBudgetExceeded { .. });
+                    hard_rejections.push(*rej);
+                    if budget_exceeded {
+                        return;
+                    }
+                }
+                OverlapCheck::Unavailable(gap) => {
+                    if cell_unavailable_gap.is_none() {
+                        *cell_unavailable_gap = Some(*gap);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1401,6 +1592,14 @@ fn build_uncovered_cell_gap(req: &EvidenceRequirement, cell: &AtomicCell) -> Cov
                 field_id: null_field.clone(),
             },
             format!("uncovered NULL branch on field `{null_field}`"),
+        )
+    } else if !cell.domain_is_exact {
+        (
+            CoverageGapKind::MissingRangeCoverage,
+            format!(
+                "no verified supplier covers cell {} of relation `{}` (uncovered_domain is a conservative superset; inspect uncovered_cell for exact open bounds)",
+                cell.cell_index, req.relation
+            ),
         )
     } else {
         (
@@ -1417,6 +1616,7 @@ fn build_uncovered_cell_gap(req: &EvidenceRequirement, cell: &AtomicCell) -> Cov
         layer: req.layer,
         kind,
         uncovered_domain: Some(cell.domain.clone()),
+        uncovered_cell: Some(cell.clone()),
         detail,
     }
 }
@@ -1453,7 +1653,7 @@ fn finalize_requirement_discharge(
     req: &EvidenceRequirement,
     obligation_id: &str,
     candidates: &[PreparedCandidate<'_>],
-    partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
+    partial_projections: &[PartialCandidate<'_>],
     temporal_mismatches: &[CoverageRejection],
     assignments: Vec<CellAssignment>,
     cell_gaps: Vec<CoverageGap>,
@@ -1619,8 +1819,8 @@ fn verify_overlap_agreement(
     }
     usage.overlap_checks_used = next_checks;
 
-    // Fast path: identical domain, schema, completeness kind, and local content digest.
-    if primary.segment.domain == other.segment.domain
+    // Fast path: identical canonical domain, schema, completeness kind, and local content digest.
+    if primary.witness.witness().domain == other.witness.witness().domain
         && primary.segment.fields == other.segment.fields
         && primary.content_digest == other.content_digest
         && primary.segment.completeness_kind == other.segment.completeness_kind
@@ -1771,6 +1971,7 @@ fn fetch_overlap_rows(
                     segment_ids: vec![cand.segment.segment_id.clone()],
                 },
                 uncovered_domain: Some(cell.domain.clone()),
+                uncovered_cell: Some(cell.clone()),
                 detail: format!(
                     "cannot verify content agreement for overlapping segment {:?}: {detail}",
                     cand.segment.segment_id
@@ -2116,6 +2317,25 @@ fn verify_checked_witness_segment_binding(
     };
 
     let wit = checked.witness();
+    let mut sort_budget = SortWorkBudget::new(config.evidence_limits.max_sort_work);
+    let domain_matches = match (
+        canonicalize_domain(
+            &seg.domain,
+            "segment.domain",
+            &config.evidence_limits,
+            &mut sort_budget,
+        ),
+        canonicalize_domain(
+            &wit.domain,
+            "witness.domain",
+            &config.evidence_limits,
+            &mut sort_budget,
+        ),
+    ) {
+        (Ok(seg_dom), Ok(wit_dom)) => seg_dom == wit_dom,
+        (Err(_), _) | (_, Err(_)) => false,
+    };
+
     let binding_ok = checked.subject() == subject
         && claim.witness_digest.as_deref() == Some(checked.witness_digest())
         && checked.trust_snapshot_digest() == config.trust_profile_digest
@@ -2125,7 +2345,7 @@ fn verify_checked_witness_segment_binding(
         && wit.layer == seg.layer
         && wit.relation == seg.relation
         && wit.claim_kind == seg.completeness_kind
-        && wit.domain == seg.domain
+        && domain_matches
         && checked
             .covered_content_digests()
             .iter()
@@ -2226,26 +2446,30 @@ fn check_non_compatible_rejections(
 
 fn detect_projection_stitching(
     req: &EvidenceRequirement,
-    partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
+    partial_projections: &[PartialCandidate<'_>],
 ) -> Option<CoverageRejection> {
-    if partial_projections.is_empty() {
+    let contributing: Vec<&PartialCandidate<'_>> = partial_projections
+        .iter()
+        .filter(|p| !p.covered_req_fields.is_empty())
+        .collect();
+    if contributing.is_empty() {
         return None;
     }
     let req_field_set: BTreeSet<String> = req.fields.iter().map(|f| f.field_id.clone()).collect();
     let mut union_fields = BTreeSet::new();
     let mut seg_ids = BTreeSet::new();
-    for (seg, fields) in partial_projections {
-        union_fields.extend(fields.iter().cloned());
-        seg_ids.insert(seg.segment_id.clone());
+    for partial in &contributing {
+        union_fields.extend(partial.covered_req_fields.iter().cloned());
+        seg_ids.insert(partial.candidate.admissible.segment.segment_id.clone());
     }
     // Reject whenever multiple partial-projection segments would need stitching to cover req.fields.
-    if partial_projections.len() >= 2 && req_field_set.is_subset(&union_fields) {
+    if contributing.len() >= 2 && req_field_set.is_subset(&union_fields) {
         let missing_fields: Vec<String> = req_field_set
             .iter()
             .filter(|f| {
-                partial_projections
+                contributing
                     .iter()
-                    .any(|(_, seg_fields)| !seg_fields.contains(*f))
+                    .any(|p| !p.covered_req_fields.contains(*f))
             })
             .cloned()
             .collect();
@@ -2280,6 +2504,7 @@ fn collect_unestablished_gaps(
                 reasons: u.reasons.clone(),
             },
             uncovered_domain: None,
+            uncovered_cell: None,
             detail: format!(
                 "manifest claim {:?} on `{}` ({:?}) did not establish verified coverage",
                 u.claim_id, req.relation, req.layer
@@ -2336,6 +2561,7 @@ fn build_no_candidates_gap(
         layer: req.layer,
         kind,
         uncovered_domain: Some(req.domain.clone()),
+        uncovered_cell: None,
         detail,
     });
 
