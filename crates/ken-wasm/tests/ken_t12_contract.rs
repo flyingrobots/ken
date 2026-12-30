@@ -3027,53 +3027,78 @@ mod ken_t12_contract {
                 &fin.targets,
             );
 
-            // 3. Assemble `ken.replay-parity-report/v1` and verify canonical JCS serialization
-            //    and strict separation of host telemetry from semantic identities.
-            let wasm_info = ensure_compiled_wasm();
-            let host_env = ExamHostEnvironment {
-                native_build_id: format!("ken-wasm/{}", env!("CARGO_PKG_VERSION")),
-                wasm_build_sha256: wasm_info.map(|w| w.build_sha256.clone()),
-                wasm_abi_version: WASM_ABI_VERSION,
-                wasm_import_count: wasm_info.map(|_| 0),
-                wasm_runner_version: exact_rt
-                    .wasm_runner_version
-                    .or(finite_rt.wasm_runner_version),
-                browser_version: exact_rt.browser_version.or(finite_rt.browser_version),
-                wasm_executed: wasm_info.is_some(),
-                browser_executed: ensure_browser_harness().is_some(),
-                peak_memory_regression_ceiling_bytes: fixture.peak_memory_regression_ceiling_bytes,
-            };
-
-            let report = build_replay_parity_report(
-                "PR06-T12-golden-profiles",
-                &built_exact.trust_snapshot_digest,
-                host_env,
-                vec![exact_rt.comparison, finite_rt.comparison],
-                None,
-                Vec::new(),
-            )
-            .expect("build parity report");
-            assert_eq!(report.version, REPLAY_PARITY_REPORT_VERSION);
-            assert!(report.overall_passed);
-            assert!(
-                report.minimized_failing_seeds.is_empty(),
-                "expected zero failing seeds, got {:?}",
-                report.minimized_failing_seeds
+            // 3. Assemble separate `ken.replay-parity-report/v1` artifacts per trust snapshot
+            //    (exact and finite scenarios carry distinct pinned trust snapshots) and verify
+            //    canonical JCS serialization and strict separation of host telemetry from
+            //    semantic identities.
+            assert_ne!(
+                built_exact.trust_snapshot_digest, built_finite.trust_snapshot_digest,
+                "exact and finite scenarios must carry distinct pinned trust snapshots"
             );
-            assert_eq!(report.semantic_corpus_digest.len(), 64);
-
-            let report_jcs = encode_parity_report_jcs(&report).expect("encode parity report jcs");
-            let reparsed: ken_wasm::ReplayParityReport =
-                serde_json::from_slice(&report_jcs).expect("reparse parity report");
-            assert_eq!(reparsed, report);
-            if matches!(
-                std::env::var("KEN_T12_PRINT_REPORT").as_deref(),
-                Ok("1" | "true")
-            ) {
-                println!(
-                    "T12_GOLDEN_PARITY_REPORT={}",
-                    String::from_utf8_lossy(&report_jcs)
+            let wasm_info = ensure_compiled_wasm();
+            let browser_executed = ensure_browser_harness().is_some();
+            let profile_reports = [
+                (
+                    "PR06-T12-golden-exact",
+                    "T12_GOLDEN_EXACT_PARITY_REPORT",
+                    &built_exact.trust_snapshot_digest,
+                    exact_rt,
+                ),
+                (
+                    "PR06-T12-golden-finite",
+                    "T12_GOLDEN_FINITE_PARITY_REPORT",
+                    &built_finite.trust_snapshot_digest,
+                    finite_rt,
+                ),
+            ];
+            for (exam_id, report_env_label, trust_snapshot_digest, rt) in profile_reports {
+                let host_env = ExamHostEnvironment {
+                    native_build_id: format!("ken-wasm/{}", env!("CARGO_PKG_VERSION")),
+                    wasm_build_sha256: wasm_info.map(|w| w.build_sha256.clone()),
+                    wasm_abi_version: WASM_ABI_VERSION,
+                    wasm_import_count: wasm_info.map(|_| 0),
+                    wasm_runner_version: rt.wasm_runner_version,
+                    browser_version: rt.browser_version,
+                    wasm_executed: wasm_info.is_some(),
+                    browser_executed,
+                    peak_memory_regression_ceiling_bytes: fixture
+                        .peak_memory_regression_ceiling_bytes,
+                };
+                let report = build_replay_parity_report(
+                    exam_id,
+                    trust_snapshot_digest,
+                    host_env,
+                    vec![rt.comparison],
+                    None,
+                    Vec::new(),
+                )
+                .expect("build parity report");
+                assert_eq!(report.version, REPLAY_PARITY_REPORT_VERSION);
+                assert_eq!(&report.trust_snapshot_digest, trust_snapshot_digest);
+                assert_eq!(report.probes.len(), 1);
+                assert!(report.probes[0].passed);
+                assert!(report.overall_passed);
+                assert!(
+                    report.minimized_failing_seeds.is_empty(),
+                    "expected zero failing seeds, got {:?}",
+                    report.minimized_failing_seeds
                 );
+                assert_eq!(report.semantic_corpus_digest.len(), 64);
+
+                let report_jcs =
+                    encode_parity_report_jcs(&report).expect("encode parity report jcs");
+                let reparsed: ken_wasm::ReplayParityReport =
+                    serde_json::from_slice(&report_jcs).expect("reparse parity report");
+                assert_eq!(reparsed, report);
+                if matches!(
+                    std::env::var("KEN_T12_PRINT_REPORT").as_deref(),
+                    Ok("1" | "true")
+                ) {
+                    println!(
+                        "{report_env_label}={}",
+                        String::from_utf8_lossy(&report_jcs)
+                    );
+                }
             }
         }
 

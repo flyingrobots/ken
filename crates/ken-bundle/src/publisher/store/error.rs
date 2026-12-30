@@ -95,6 +95,14 @@ pub enum IntegrityViolation {
         /// Delivery intent identifier.
         intent_id: String,
     },
+    /// A persisted delivery intent carried an invalid lifecycle state or violated its
+    /// attempt-count or byte-count invariants.
+    DeliveryIntentInvalidState {
+        /// Delivery intent identifier.
+        intent_id: String,
+        /// Diagnostic failure detail.
+        detail: String,
+    },
     /// A stored decision record's recomputed canonical digest disagreed with its stored digest.
     DecisionDigestMismatch {
         /// Stored decision digest key.
@@ -155,13 +163,6 @@ pub enum IntegrityViolation {
     OrphanDeliveryAttempt {
         /// Unknown delivery intent identifier referenced in delivery attempts.
         intent_id: String,
-    },
-    /// A persisted delivery intent carried an invalid lifecycle state or numeric invariant.
-    InvalidDeliveryIntentState {
-        /// Affected delivery intent identifier.
-        intent_id: String,
-        /// Specific numeric or lifecycle invariant violation detail.
-        detail: String,
     },
     /// A persisted delivery attempt audit record violated identity, attempt-number, or byte-count invariants.
     InvalidDeliveryAttemptRecord {

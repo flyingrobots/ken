@@ -3870,11 +3870,11 @@ mod ken_u10_contract {
                         StoreError::IntegrityCheckFailed { ref violations }
                             if violations.iter().any(|v| matches!(
                                 v,
-                                IntegrityViolation::InvalidDeliveryIntentState { intent_id: id, .. }
+                                IntegrityViolation::DeliveryIntentInvalidState { intent_id: id, .. }
                                     if id == &intent_id
                             ))
                     ),
-                    "expected InvalidDeliveryIntentState on tampered Delivered state, got {err:?}"
+                    "expected DeliveryIntentInvalidState on tampered Delivered state, got {err:?}"
                 );
             }
 

@@ -455,7 +455,8 @@ pub fn compare_host_commitments(
 /// # Errors
 ///
 /// Returns [`WasmAdapterError`] if `probes` is empty, contains duplicate probe IDs,
-/// or canonical digest computation fails.
+/// contains a probe whose `reference_commitment.trust_snapshot_digest` disagrees with
+/// the report's pinned `trust_snapshot_digest`, or canonical digest computation fails.
 pub fn build_replay_parity_report(
     exam_id: impl Into<String>,
     trust_snapshot_digest: impl Into<String>,
@@ -471,11 +472,25 @@ pub fn build_replay_parity_report(
         ));
     }
 
+    let exam_id = exam_id.into();
+    let trust_snapshot_digest = trust_snapshot_digest.into();
+
     let mut semantic_index = BTreeMap::new();
     let mut peak_within_ceiling = true;
     let ceiling = host_environment.peak_memory_regression_ceiling_bytes;
 
     for probe in &probes {
+        if probe.reference_commitment.trust_snapshot_digest != trust_snapshot_digest {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::InvalidRequest,
+                format!(
+                    "probe {:?} trust_snapshot_digest mismatch: expected {}, observed {}",
+                    probe.probe_id,
+                    trust_snapshot_digest,
+                    probe.reference_commitment.trust_snapshot_digest
+                ),
+            ));
+        }
         if semantic_index
             .insert(
                 probe.probe_id.clone(),
@@ -515,9 +530,6 @@ pub fn build_replay_parity_report(
         && wasm_imports_ok
         && stress_ok
         && minimized_failing_seeds.is_empty();
-
-    let exam_id = exam_id.into();
-    let trust_snapshot_digest = trust_snapshot_digest.into();
 
     // Canonical corpus digest commits ONLY to sorted `(probe_id, semantic_identity_digest)`
     // pairs and the pinned trust snapshot digest — NEVER to host timing, memory, build IDs,
@@ -605,6 +617,110 @@ mod tests {
             external_network_requests: Some(0),
             csp_violations: Some(0),
         }
+    }
+
+    fn sample_host_environment() -> ExamHostEnvironment {
+        ExamHostEnvironment {
+            native_build_id: "native-test-build".to_owned(),
+            wasm_build_sha256: Some("aa".repeat(32)),
+            wasm_abi_version: 1,
+            wasm_import_count: Some(0),
+            wasm_runner_version: Some("node v26.13.1".to_owned()),
+            browser_version: Some("HeadlessChrome/159.0".to_owned()),
+            wasm_executed: true,
+            browser_executed: true,
+            peak_memory_regression_ceiling_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn build_replay_parity_report_rejects_mixed_probe_trust_snapshots() {
+        let pinned_trust = "22".repeat(32);
+        let other_trust = "99".repeat(32);
+
+        let exact_commitment = sample_commitment("10");
+        let mut finite_commitment = sample_commitment("10");
+        finite_commitment.probe_id = "probe-finite".to_owned();
+        finite_commitment.numeric_profile_id = "ken.binary64.finite/v1".to_owned();
+        finite_commitment.trust_snapshot_digest = other_trust.clone();
+
+        let exact_cmp = compare_host_commitments(
+            exact_commitment.clone(),
+            &[(
+                sample_telemetry("browser", "build-1", 10, 50_000),
+                exact_commitment,
+            )],
+        )
+        .expect("exact cmp");
+        let finite_cmp = compare_host_commitments(
+            finite_commitment.clone(),
+            &[(
+                sample_telemetry("browser", "build-1", 10, 50_000),
+                finite_commitment,
+            )],
+        )
+        .expect("finite cmp");
+        assert!(exact_cmp.passed);
+        assert!(finite_cmp.passed);
+
+        // Oracle: ReplayParityReport::trust_snapshot_digest is pinned across every probe in the report.
+        let err = build_replay_parity_report(
+            "PR06-T12-mixed-trust",
+            &pinned_trust,
+            sample_host_environment(),
+            vec![exact_cmp, finite_cmp],
+            None,
+            Vec::new(),
+        )
+        .expect_err("mixed-snapshot probe list must be rejected");
+        assert_eq!(err.code, WasmErrorCode::InvalidRequest);
+        assert!(
+            err.message.contains("probe-finite")
+                && err.message.contains("trust_snapshot_digest")
+                && err.message.contains(&pinned_trust)
+                && err.message.contains(&other_trust),
+            "expected actionable trust_snapshot_digest mismatch error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn build_replay_parity_report_accepts_multiple_probes_sharing_pinned_trust_snapshot() {
+        let pinned_trust = "22".repeat(32);
+
+        let exact_commitment = sample_commitment("10");
+        let mut second_commitment = sample_commitment("20");
+        second_commitment.probe_id = "probe-exact-2".to_owned();
+
+        let cmp_a = compare_host_commitments(
+            exact_commitment.clone(),
+            &[(
+                sample_telemetry("browser", "build-1", 10, 50_000),
+                exact_commitment,
+            )],
+        )
+        .expect("cmp_a");
+        let cmp_b = compare_host_commitments(
+            second_commitment.clone(),
+            &[(
+                sample_telemetry("browser", "build-1", 12, 60_000),
+                second_commitment,
+            )],
+        )
+        .expect("cmp_b");
+
+        let report = build_replay_parity_report(
+            "PR06-T12-shared-trust",
+            &pinned_trust,
+            sample_host_environment(),
+            vec![cmp_a, cmp_b],
+            None,
+            Vec::new(),
+        )
+        .expect("shared-snapshot probes must succeed");
+        assert!(report.overall_passed);
+        assert_eq!(report.trust_snapshot_digest, pinned_trust);
+        assert_eq!(report.probes.len(), 2);
     }
 
     #[test]

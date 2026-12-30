@@ -31,7 +31,9 @@ pub(crate) fn validate_delivery_intent_state(
     intent: &DeliveryIntentRecord,
     state: &DeliveryIntentState,
 ) -> Result<(), String> {
-    let expected_bytes = u64::try_from(intent.final_byte_len()).unwrap_or(u64::MAX);
+    let Ok(expected_bytes) = u64::try_from(intent.final_byte_len()) else {
+        return Err("committed final_byte_len exceeds u64 range".to_owned());
+    };
     match state {
         DeliveryIntentState::Delivered {
             attempt_count,
@@ -73,7 +75,9 @@ pub(crate) fn validate_delivery_attempt_record(
     intent: &DeliveryIntentRecord,
     record: &DeliveryAttemptRecord,
 ) -> Result<(), String> {
-    let expected_bytes = u64::try_from(intent.final_byte_len()).unwrap_or(u64::MAX);
+    let Ok(expected_bytes) = u64::try_from(intent.final_byte_len()) else {
+        return Err("committed final_byte_len exceeds u64 range".to_owned());
+    };
     if record.intent_id != intent.intent_id() {
         return Err(format!(
             "attempt intent_id {:?} disagreed with committed intent_id {:?}",
@@ -225,7 +229,14 @@ pub(crate) fn verify_store_integrity(
         &mut violations,
     )?;
     verify_decisions(state, &exposures_by_decision, &mut violations);
-    verify_delivery_intents(root, state, &all_exposures, limits, &mut violations)?;
+    verify_delivery_intents(
+        root,
+        state,
+        &exposures_by_decision,
+        &all_exposures,
+        limits,
+        &mut violations,
+    )?;
     verify_delivery_attempts(state, &mut violations);
     verify_request_bindings(state, &mut violations);
     verify_transaction_chain(root, head, limits, &mut violations)?;
@@ -268,6 +279,23 @@ fn verify_partitions_and_exposures<'a>(
                 .or_default()
                 .insert(exp.exposure_id.as_str());
             verify_exposure_decision_and_witness(domain_id, exp, state, violations);
+        }
+    }
+    for (domain_id, wm) in state.ledger.watermarks() {
+        if wm.min_expected_sequence > 0 && !state.ledger.partitions().contains_key(domain_id) {
+            violations.insert(IntegrityViolation::PartitionWatermarkViolated {
+                domain_id: domain_id.clone(),
+                expected_min_sequence: wm.min_expected_sequence,
+                observed_sequence: 0,
+            });
+        }
+    }
+    for domain_id in state.ledger.expected_domains() {
+        if !state.ledger.partitions().contains_key(domain_id) {
+            violations.insert(IntegrityViolation::PartitionChainCorrupted {
+                domain_id: domain_id.clone(),
+                detail: "expected domain partition missing from ledger".to_owned(),
+            });
         }
     }
     Ok(())
@@ -447,9 +475,8 @@ fn verify_decisions(
                 decision_id: dec_id.clone(),
             });
         }
-        let exp_count = exposures_by_decision
-            .get(dec_id.as_str())
-            .map_or(0, BTreeSet::len);
+        let ledger_exps = exposures_by_decision.get(dec_id.as_str());
+        let exp_count = ledger_exps.map_or(0, BTreeSet::len);
         let intent_count = intents_by_decision
             .get(dec_id.as_str())
             .copied()
@@ -464,7 +491,11 @@ fn verify_decisions(
                         },
                     );
                 }
-                if exp_count == 0 || entry.exposure_ids.is_empty() {
+                let entry_exps: BTreeSet<&str> =
+                    entry.exposure_ids.iter().map(String::as_str).collect();
+                let exposures_match =
+                    ledger_exps.is_some_and(|actual| !actual.is_empty() && actual == &entry_exps);
+                if !exposures_match {
                     violations.insert(IntegrityViolation::AllowDecisionMissingExposure {
                         decision_id: dec_id.clone(),
                     });
@@ -472,7 +503,8 @@ fn verify_decisions(
                 let intent_valid = entry
                     .delivery_intent_id
                     .as_deref()
-                    .is_some_and(|iid| state.delivery_intents.contains_key(iid));
+                    .and_then(|iid| state.delivery_intents.get(iid))
+                    .is_some_and(|i| i.decision_id() == dec_id);
                 if !intent_valid || intent_count != 1 {
                     violations.insert(IntegrityViolation::AllowDecisionMissingDeliveryIntent {
                         decision_id: dec_id.clone(),
@@ -501,6 +533,7 @@ fn verify_decisions(
 fn verify_delivery_intents(
     root: &Path,
     state: &DecodedStoreState,
+    exposures_by_decision: &BTreeMap<&str, BTreeSet<&str>>,
     all_exposures: &BTreeMap<&str, &PriorExposureRecord>,
     limits: StoreLimits,
     violations: &mut BTreeSet<IntegrityViolation>,
@@ -516,7 +549,7 @@ fn verify_delivery_intents(
             }
         }
         if let Err(detail) = validate_delivery_intent_state(intent, intent.state()) {
-            violations.insert(IntegrityViolation::InvalidDeliveryIntentState {
+            violations.insert(IntegrityViolation::DeliveryIntentInvalidState {
                 intent_id: intent_id.clone(),
                 detail,
             });
@@ -529,7 +562,7 @@ fn verify_delivery_intents(
             | DeliveryIntentState::Delivered { attempt_count, .. }
                 if *attempt_count < max_logged_attempt =>
             {
-                violations.insert(IntegrityViolation::InvalidDeliveryIntentState {
+                violations.insert(IntegrityViolation::DeliveryIntentInvalidState {
                     intent_id: intent_id.clone(),
                     detail: format!(
                         "intent state attempt_count {attempt_count} fell below highest logged attempt {max_logged_attempt}"
@@ -565,34 +598,52 @@ fn verify_delivery_intents(
                 });
             }
         }
-        let blob_path = blobs_dir.join(format!("{}.blob", intent.final_byte_digest()));
-        match read_bounded_file(&blob_path, limits.max_blob_bytes) {
-            Ok(bytes) => {
-                let actual_sha = sha256_hex(&bytes);
-                if bytes.len() != intent.final_byte_len()
-                    || actual_sha != intent.final_byte_digest()
-                {
-                    violations.insert(IntegrityViolation::DeliveryIntentMissingOrCorruptedBlob {
+        if let Some(decision_exposures) = exposures_by_decision.get(intent.decision_id()) {
+            for &exp_id in decision_exposures {
+                if !intent.exposure_ids().contains(exp_id) {
+                    violations.insert(IntegrityViolation::DeliveryIntentMissingExposure {
                         intent_id: intent_id.clone(),
-                        expected_sha256: intent.final_byte_digest().to_owned(),
-                        detail: format!(
-                            "blob size/digest mismatch: observed len={}, sha256={actual_sha}",
-                            bytes.len()
-                        ),
+                        exposure_id: exp_id.to_owned(),
                     });
                 }
             }
-            Err(
-                err @ (StoreError::InsecurePermissions { .. }
-                | StoreError::DisallowedFileType { .. }),
-            ) => return Err(err),
-            Err(err) => {
+        }
+        verify_delivery_intent_blob(&blobs_dir, intent_id, intent, limits, violations)?;
+    }
+    Ok(())
+}
+
+fn verify_delivery_intent_blob(
+    blobs_dir: &Path,
+    intent_id: &str,
+    intent: &DeliveryIntentRecord,
+    limits: StoreLimits,
+    violations: &mut BTreeSet<IntegrityViolation>,
+) -> Result<(), StoreError> {
+    let blob_path = blobs_dir.join(format!("{}.blob", intent.final_byte_digest()));
+    match read_bounded_file(&blob_path, limits.max_blob_bytes) {
+        Ok(bytes) => {
+            let actual_sha = sha256_hex(&bytes);
+            if bytes.len() != intent.final_byte_len() || actual_sha != intent.final_byte_digest() {
                 violations.insert(IntegrityViolation::DeliveryIntentMissingOrCorruptedBlob {
-                    intent_id: intent_id.clone(),
+                    intent_id: intent_id.to_owned(),
                     expected_sha256: intent.final_byte_digest().to_owned(),
-                    detail: err.to_string(),
+                    detail: format!(
+                        "blob size/digest mismatch: observed len={}, sha256={actual_sha}",
+                        bytes.len()
+                    ),
                 });
             }
+        }
+        Err(
+            err @ (StoreError::InsecurePermissions { .. } | StoreError::DisallowedFileType { .. }),
+        ) => return Err(err),
+        Err(err) => {
+            violations.insert(IntegrityViolation::DeliveryIntentMissingOrCorruptedBlob {
+                intent_id: intent_id.to_owned(),
+                expected_sha256: intent.final_byte_digest().to_owned(),
+                detail: err.to_string(),
+            });
         }
     }
     Ok(())
@@ -633,20 +684,7 @@ fn verify_request_bindings(
             });
             continue;
         }
-        let dec_ok = state
-            .decisions
-            .get(&binding.decision_id)
-            .is_some_and(|e| e.decision.verdict() == ReleaseVerdict::Allow);
-        let intent_ok = state
-            .delivery_intents
-            .get(&binding.delivery_intent_id)
-            .is_some_and(|i| {
-                i.decision_id() == binding.decision_id
-                    && i.final_byte_digest() == binding.final_byte_digest
-                    && i.destination() == binding.destination
-                    && i.audience() == binding.audience
-            });
-        if !dec_ok || !intent_ok {
+        if !request_binding_matches_decision_and_intent(state, binding) {
             violations.insert(IntegrityViolation::RequestBindingInconsistent {
                 request_id: req_id.clone(),
                 detail: "request binding did not match its committed Allow decision and intent"
@@ -654,6 +692,70 @@ fn verify_request_bindings(
             });
         }
     }
+
+    for (dec_id, entry) in &state.decisions {
+        if entry.decision.verdict() != ReleaseVerdict::Allow {
+            continue;
+        }
+        let req_id = entry.decision.request_id();
+        let binding_present = state
+            .request_bindings
+            .get(req_id)
+            .is_some_and(|b| b.decision_id == *dec_id);
+        if !binding_present {
+            violations.insert(IntegrityViolation::RequestBindingInconsistent {
+                request_id: req_id.to_owned(),
+                detail: format!(
+                    "committed Allow decision {dec_id} missing matching request binding"
+                ),
+            });
+        }
+    }
+}
+
+fn request_binding_matches_decision_and_intent(
+    state: &DecodedStoreState,
+    binding: &super::records::CommittedRequestBinding,
+) -> bool {
+    let Some(entry) = state.decisions.get(&binding.decision_id) else {
+        return false;
+    };
+    let Some(intent) = state.delivery_intents.get(&binding.delivery_intent_id) else {
+        return false;
+    };
+    let dec = &entry.decision;
+    let staged_ok = dec.staged_subject().is_some_and(|s| {
+        s.staged_candidate_digest == binding.staged_candidate_digest
+            && s.final_byte_digest == binding.final_byte_digest
+            && s.final_byte_len == binding.final_byte_len
+    });
+    let dec_ok = dec.verdict() == ReleaseVerdict::Allow
+        && dec.request_id() == binding.request_id
+        && dec.principal() == binding.principal
+        && dec.destination() == binding.destination
+        && dec.audience() == binding.audience
+        && dec.purpose() == binding.purpose
+        && dec.policy_id() == binding.policy_id
+        && dec.policy_revision() == binding.policy_revision
+        && dec.policy_digest() == Some(binding.policy_digest.as_str())
+        && staged_ok
+        && entry.delivery_intent_id.as_deref() == Some(binding.delivery_intent_id.as_str())
+        && entry.exposure_ids == binding.exposure_ids;
+    let intent_ok = intent.intent_id() == binding.delivery_intent_id
+        && intent.request_id() == binding.request_id
+        && intent.decision_id() == binding.decision_id
+        && intent.principal() == binding.principal
+        && intent.destination() == binding.destination
+        && intent.audience() == binding.audience
+        && intent.purpose() == binding.purpose
+        && intent.policy_id() == binding.policy_id
+        && intent.policy_revision() == binding.policy_revision
+        && intent.policy_digest() == binding.policy_digest
+        && intent.staged_candidate_digest() == binding.staged_candidate_digest
+        && intent.final_byte_digest() == binding.final_byte_digest
+        && intent.final_byte_len() == binding.final_byte_len
+        && intent.exposure_ids() == &binding.exposure_ids;
+    dec_ok && intent_ok
 }
 
 fn verify_transaction_chain(
