@@ -27,6 +27,7 @@ mod ken_v01_contract {
         decode_query_ir_v2_for_catalog_pair, decode_query_ir_v2_json,
         decode_query_ir_v2_json_with_limits, decode_versioned_query_ir_json,
         derive_footprint_from_json, parse_sql_to_ir, query_ir_digest_hex, query_ir_v2_digest_hex,
+        query_ir_v2_digest_hex_with_limits, validate_ir_v2,
     };
     use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID};
     use serde_json::{Value, json};
@@ -356,15 +357,11 @@ mod ken_v01_contract {
     }
 
     fn build_random_valid_v2_plan(pair: &CheckedCatalogPair, rng: &mut SplitMix64) -> String {
-        let kind = match rng.next_usize(3) {
-            0 => "inner",
-            1 => "left",
-            _ => "anti",
-        };
-        let direction = if rng.next_usize(2) == 0 {
-            "forward"
-        } else {
-            "reverse"
+        let (kind, direction) = match rng.next_usize(4) {
+            0 => ("inner", "forward"),
+            1 => ("left", "forward"),
+            2 => ("anti", "forward"),
+            _ => ("anti", "reverse"),
         };
         let pair_count = 1 + rng.next_usize(4);
         let pairs: Vec<Value> = (0..pair_count)
@@ -510,6 +507,73 @@ mod ken_v01_contract {
             assert_ne!(
                 query_ir_v2_digest_hex(&other_companion).expect("other companion"),
                 base_digest
+            );
+        }
+
+        #[test]
+        fn negative_zero_in_local_and_post_filters_normalizes_identically_to_positive_zero() {
+            let pair = checked_purchase_pair();
+            let make_plan = |zero: f64| QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: pair.companion_digest().to_owned(),
+                numeric_profile: KEN_BINARY64_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::from([("p".to_owned(), LiteralValue::Binary64Finite(zero))]),
+                root: QueryNodeV2::Filter {
+                    predicate: ExprV2::Compare {
+                        cmp: CompareOp::Gte,
+                        left: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::Binary64Finite,
+                        }),
+                        right: Box::new(ExprV2::Literal {
+                            value: LiteralValue::Binary64Finite(zero),
+                        }),
+                    },
+                    input: Box::new(QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Left,
+                        relationship: "purchase".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: JoinOperand::Filter {
+                            predicate: Expr::Compare {
+                                cmp: CompareOp::Gte,
+                                left: Box::new(Expr::Field {
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::Binary64Finite,
+                                }),
+                                right: Box::new(Expr::Literal {
+                                    value: LiteralValue::Binary64Finite(zero),
+                                }),
+                            },
+                            input: Box::new(JoinOperand::Scan {
+                                relation: RelationRef {
+                                    layer: Layer::Silver,
+                                    name: "Order".to_owned(),
+                                    schema_digest: None,
+                                },
+                            }),
+                        },
+                        right: JoinOperand::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: "Customer".to_owned(),
+                                schema_digest: None,
+                            },
+                        },
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        }],
+                    })),
+                },
+            };
+
+            let neg = make_plan(-0.0);
+            let pos = make_plan(0.0);
+            assert_eq!(
+                query_ir_v2_digest_hex(&neg).expect("neg zero digest"),
+                query_ir_v2_digest_hex(&pos).expect("pos zero digest")
             );
         }
 
@@ -1031,6 +1095,162 @@ mod ken_v01_contract {
                     ..
                 })
             ));
+        }
+
+        #[test]
+        fn in_memory_over_deep_limit_chain_returns_limit_exceeded_without_cloning_overflow() {
+            // Oracle: CR-8 (`ir_v2.rs`): `query_ir_v2_digest_hex*` must enforce `max_node_depth`
+            // before cloning or normalizing the AST so a deep in-memory `Limit` chain returns
+            // `LimitExceeded` rather than overflowing the stack in recursive `Clone`.
+            let pair = checked_purchase_pair();
+            let companion_digest = pair.companion_digest().to_owned();
+
+            let handle = std::thread::Builder::new()
+                .name("cr8-deep-limit-chain".to_owned())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    let mut root = QueryNodeV2::Join(JoinNode {
+                        kind: JoinKind::Left,
+                        relationship: "purchase".to_owned(),
+                        direction: JoinDirection::Forward,
+                        left: JoinOperand::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: "Order".to_owned(),
+                                schema_digest: None,
+                            },
+                        },
+                        right: JoinOperand::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: "Customer".to_owned(),
+                                schema_digest: None,
+                            },
+                        },
+                        equality_pairs: vec![JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        }],
+                    });
+
+                    // Build iteratively so construction never recurses.
+                    for _ in 0..20_000usize {
+                        root = QueryNodeV2::Limit {
+                            input: Box::new(root),
+                            count: 10,
+                        };
+                    }
+
+                    let ir = QueryIrV2 {
+                        version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                        companion_digest,
+                        numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                        execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                        parameters: BTreeMap::new(),
+                        root,
+                    };
+
+                    let default_res = query_ir_v2_digest_hex(&ir);
+                    let tight_limits = IrV2Limits {
+                        max_node_depth: 4,
+                        ..IrV2Limits::DEFAULT
+                    };
+                    let tight_res = query_ir_v2_digest_hex_with_limits(&ir, &tight_limits);
+
+                    // Dismantle iteratively so `Drop` never recurses across 20,000 frames.
+                    let mut cursor = ir.root;
+                    while let QueryNodeV2::Limit { input, .. } = cursor {
+                        cursor = *input;
+                    }
+                    drop(cursor);
+
+                    assert!(matches!(
+                        default_res,
+                        Err(IrV2Error::LimitExceeded {
+                            limit: "maxNodeDepth",
+                            observed: 65,
+                            max: 64,
+                            ..
+                        })
+                    ));
+                    assert!(matches!(
+                        tight_res,
+                        Err(IrV2Error::LimitExceeded {
+                            limit: "maxNodeDepth",
+                            observed: 5,
+                            max: 4,
+                            ..
+                        })
+                    ));
+                })
+                .expect("spawn bounded-stack worker thread");
+
+            handle
+                .join()
+                .expect("over-deep limit chain must return LimitExceeded without stack overflow");
+        }
+
+        #[test]
+        fn rejects_reverse_direction_for_inner_and_left_joins_while_allowing_reverse_anti() {
+            // Oracle: RFC-11 §J03 (`docs/adr/rfc-11-wesley-joins.md:107`):
+            // inner and left joins follow forward direction; only anti-joins may reverse.
+            let pair = checked_purchase_pair();
+            let gateway = GuardedProviderGateway::new();
+
+            for (json_kind, kind) in [("inner", JoinKind::Inner), ("left", JoinKind::Left)] {
+                let expected = Err(IrV2Error::ReverseDirectionNotAllowed {
+                    relationship: "purchase".to_owned(),
+                    kind,
+                    direction: JoinDirection::Reverse,
+                });
+
+                let mut doc = base_purchase_v2_value(&pair);
+                doc["root"]["kind"] = json!(json_kind);
+                doc["root"]["direction"] = json!("reverse");
+
+                assert_eq!(
+                    gateway.decode_v2_and_touch_provider(&doc.to_string(), &pair),
+                    expected,
+                    "reverse {json_kind} join JSON must be rejected with ReverseDirectionNotAllowed"
+                );
+
+                let mut in_memory = composite_outer_v2_plan(&pair);
+                let join = join_node_mut(&mut in_memory.root);
+                join.kind = kind;
+                join.direction = JoinDirection::Reverse;
+
+                assert_eq!(
+                    validate_ir_v2(&in_memory),
+                    expected.clone().map(|_: String| ()),
+                    "reverse {kind:?} join in-memory validation must fail"
+                );
+                assert_eq!(
+                    query_ir_v2_digest_hex(&in_memory),
+                    expected,
+                    "reverse {kind:?} join digesting must fail"
+                );
+            }
+
+            assert_eq!(gateway.call_count(), 0);
+
+            for (json_kind, expected_kind, json_dir, expected_dir) in [
+                ("inner", JoinKind::Inner, "forward", JoinDirection::Forward),
+                ("left", JoinKind::Left, "forward", JoinDirection::Forward),
+                ("anti", JoinKind::Anti, "forward", JoinDirection::Forward),
+                ("anti", JoinKind::Anti, "reverse", JoinDirection::Reverse),
+            ] {
+                let mut doc = base_purchase_v2_value(&pair);
+                doc["root"]["kind"] = json!(json_kind);
+                doc["root"]["direction"] = json!(json_dir);
+                let decoded = decode_query_ir_v2_for_catalog_pair(&doc.to_string(), &pair)
+                    .unwrap_or_else(|err| {
+                        panic!("legal ({json_kind}, {json_dir}) join must decode: {err}")
+                    });
+                assert_eq!(decoded.join_node().kind, expected_kind);
+                assert_eq!(decoded.join_node().direction, expected_dir);
+                assert!(validate_ir_v2(&decoded).is_ok());
+                assert!(query_ir_v2_digest_hex(&decoded).is_ok());
+            }
         }
 
         #[test]
