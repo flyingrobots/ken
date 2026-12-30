@@ -1,0 +1,27 @@
+{
+  "description": "PR04 / T06 independently computed golden HTML carrier vectors proving shell/distribution identity separation from investigation identity over fixtures/replay/pr04_v2_baseline_bundle.json.",
+  "profile": "ken.html-carrier/v1",
+  "sourceBundleFixture": "fixtures/replay/pr04_v2_baseline_bundle.json",
+  "expectedArtifactDigest": "895a199081f1bc2607f066584ca22bfbdc5430a95e9a6080ba2806c0e6a52b11",
+  "expectedCarrierSha256": "ade288df0563c4fcfbc97746b5f6c47fab71767400b2f5f2063be63bb1f6e12d",
+  "shells": [
+    {
+      "name": "default_shell",
+      "title": "KEN Portable Investigation",
+      "shellVersion": "ken.shell-inert/v1",
+      "staticSummary": "Static inert investigation carrier (replay not run).",
+      "expectedShellDigest": "1939b37c41f5f30983076fe862cf7afb487af473ab9fbd462f06e857ae1a9be6",
+      "expectedDistributionDigest": "aa5be8298eab8988f312936d40da358aaa61885ce5d7b724d76cdade79542933",
+      "expectedHtmlBytesLen": 4650
+    },
+    {
+      "name": "alt_shell_with_end_tags",
+      "title": "Alt </title></script> Renderer",
+      "shellVersion": "ken.shell-alt/v2",
+      "staticSummary": "Summary </main></script></body>",
+      "expectedShellDigest": "289c50e60c452bc8430ac8f76220f9fe26652829bb5738ca7f9b4d84e8a8c220",
+      "expectedDistributionDigest": "4bebf01ee5cadebf128eabf981a1aac048c3552116d0b56f88ce436d0c13a437",
+      "expectedHtmlBytesLen": 4661
+    }
+  ]
+}

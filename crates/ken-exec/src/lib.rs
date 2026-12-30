@@ -51,8 +51,11 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod aggregate;
+pub mod anti_join;
 pub mod checked;
 pub mod exec;
+pub mod forward_join;
+mod like;
 pub mod observed_values;
 pub mod receipt;
 pub mod rehearsal;
@@ -60,6 +63,14 @@ pub mod spy;
 pub mod sufficient_stats;
 
 pub use aggregate::{eval_gold_ratio, eval_group, execute_query, execute_with_budget};
+pub use anti_join::{
+    ANTI_JOIN_DIRECTION_MULTIPLICITY_TABLE, ANTI_JOIN_RESULT_DOMAIN, AbsenceBasis, AntiJoinBudget,
+    AntiJoinDispatchRequest, AntiJoinError, AntiJoinExecutionStats, AntiJoinGrainField,
+    AntiJoinMultiplicityAction, AntiJoinMultiplicityBucket, AntiJoinMultiplicityRule,
+    AntiJoinOutcome, AntiJoinOutputRow, AntiJoinRowBasis, DEFAULT_MAX_ANTI_JOIN_COMPARISONS,
+    DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS, NullKeyAbsence, WitnessedAbsence,
+    canonical_anti_join_rows_digest_hex, execute_anti_join,
+};
 pub use checked::{
     CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION, CheckedDispatchContracts,
     CheckedDispatchRequest, CheckedExecError, CheckedExecutionReceipt, CheckedExecutionResult,
@@ -67,6 +78,15 @@ pub use checked::{
 };
 pub use exec::{
     CutProvider, ExecContext, ExecError, InMemoryCutProvider, Row, Value, execute_linear,
+};
+pub use forward_join::{
+    DEFAULT_MAX_FORWARD_COMPARISONS, DEFAULT_MAX_FORWARD_DISTINCT_KEYS,
+    DEFAULT_MAX_FORWARD_LEFT_SCAN_ROWS, DEFAULT_MAX_FORWARD_OUTPUT_ROWS,
+    DEFAULT_MAX_FORWARD_RIGHT_SCAN_ROWS, DEFAULT_MAX_FORWARD_WORKING_MEMORY_BYTES,
+    ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError, ForwardJoinOutputRow,
+    ForwardJoinPhase, ForwardJoinResult, ForwardJoinTraceEvent, ForwardJoinTraceFault,
+    ForwardJoinTracer, ForwardJoinUsage, GrainKey, GrainScalar, JoinMatchState, JoinRowLineage,
+    JoinUnmatchedReason, execute_forward_join, execute_forward_join_traced,
 };
 pub use observed_values::{
     ObservationEquivalenceClaim, ObservedValueDiff, ObservedValuesComparison,

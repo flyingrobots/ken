@@ -36,6 +36,7 @@
 
 pub mod bundle;
 pub mod carrier;
+pub mod html;
 pub mod publisher;
 pub mod v2;
 
@@ -50,6 +51,15 @@ pub use carrier::{
     CARRIER_HEADER_LEN, CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, decode_carrier_v2,
     decode_carrier_v2_reader, encode_carrier_v2, inspect_carrier_version,
     read_carrier_v2_from_path, write_carrier_v2_to_path,
+};
+pub use html::{
+    DecodedHtmlBundleV2, ExtractedHtmlCarrier, HTML_CARRIER_PROFILE_V1, HTML_DISTRIBUTION_DOMAIN,
+    HTML_PAYLOAD_ELEMENT_ID, HTML_PAYLOAD_ENCODING_ATTR, HTML_PAYLOAD_ENCODING_BASE64,
+    HTML_PAYLOAD_MIME_TYPE, HTML_PAYLOAD_PROFILE_ATTR, HTML_SHELL_DOMAIN, HtmlCarrierDocument,
+    HtmlCarrierError, HtmlCarrierLimits, HtmlCarrierProfile, HtmlShellSpec,
+    compute_html_distribution_digest, compute_html_shell_digest, decode_html_carrier_v2,
+    decode_html_carrier_v2_reader, extract_carrier_bytes_from_html, read_html_carrier_v2_from_path,
+    render_html_carrier_v2, write_html_carrier_v2_to_path,
 };
 pub use v2::{
     BUNDLE_V2_FORMAT_VERSION, BUNDLE_V2_MANIFEST_DOMAIN, BundleEntryInputV2, BundleEntryV2,
