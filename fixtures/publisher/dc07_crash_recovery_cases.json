@@ -1,0 +1,140 @@
+{
+  "fixtureVersion": "ken.dc07-crash-recovery-exam/v1",
+  "probe": "DC07",
+  "card": "U12",
+  "description": "Synthetic multi-process crash-recovery exam fixtures for the publication boundary (RFC 12 section 5, DC07, U12).",
+  "workedTrace": {
+    "cutDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "measureName": "bonus_minor_units",
+    "timeBasis": "FISCAL_2026_Q2",
+    "unitDomain": "domain.employee",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "50",
+    "units": [
+      { "unit": "emp-01", "contribution": "20" },
+      { "unit": "emp-02", "contribution": "20" },
+      { "unit": "emp-03", "contribution": "20" },
+      { "unit": "emp-04", "contribution": "20" },
+      { "unit": "emp-05", "contribution": "20" },
+      { "unit": "emp-06", "contribution": "30" },
+      { "unit": "emp-07", "contribution": "30" },
+      { "unit": "emp-08", "contribution": "30" },
+      { "unit": "emp-09", "contribution": "30" },
+      { "unit": "emp-10", "contribution": "30" },
+      { "unit": "emp-11", "contribution": "17" }
+    ],
+    "candidates": {
+      "A": {
+        "cellId": "cell.u12.all11",
+        "expectedSum": "267",
+        "unitIndices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      },
+      "B": {
+        "cellId": "cell.u12.first5",
+        "expectedSum": "100",
+        "unitIndices": [0, 1, 2, 3, 4]
+      },
+      "C": {
+        "cellId": "cell.u12.next5",
+        "expectedSum": "150",
+        "unitIndices": [5, 6, 7, 8, 9]
+      }
+    }
+  },
+  "domains": {
+    "soloDomain": "comp.u12.solo",
+    "publicDomain": "domain.public.u12",
+    "partnerADomain": "comp.u12.partner-a",
+    "partnerBDomain": "comp.u12.partner-b",
+    "partnerCDomain": "comp.u12.partner-c",
+    "disjointDomain": "comp.u12.disjoint"
+  },
+  "destinations": {
+    "primary": "sink.private-recording.primary",
+    "alternate": "sink.private-recording.alternate",
+    "publicSink": "sink.private-recording.public"
+  },
+  "disallowedRealRecipientEndpoints": [
+    "https://recipient.example/upload",
+    "http://127.0.0.1:8080/drop",
+    "sftp://partner.example/inbox",
+    "ftp://partner.example/pub",
+    "ssh://partner.example/export",
+    "mailto:recipient@example.com",
+    "file:///tmp/real-recipient-drop",
+    "../outside-sandbox"
+  ],
+  "restartMatrixCases": [
+    {
+      "scenarioId": "pre_commit_before_publish_head",
+      "interruptionKind": "before_publish_head",
+      "expectedCommittedBeforeRecovery": false,
+      "expectedExposuresAfterInterrupt": 0,
+      "expectedExposuresAfterRecovery": 0,
+      "expectedExposuresAfterRetry": 1,
+      "expectedSinkBytesAfterInterrupt": 0,
+      "expectedUncommittedTrailingCommits": 1
+    },
+    {
+      "scenarioId": "post_commit_after_publish_head",
+      "interruptionKind": "after_publish_head",
+      "expectedCommittedBeforeRecovery": true,
+      "expectedExposuresAfterInterrupt": 1,
+      "expectedExposuresAfterRecovery": 1,
+      "expectedExposuresAfterRetry": 1,
+      "expectedSinkBytesAfterInterrupt": 0,
+      "expectedUncommittedTrailingCommits": 0
+    },
+    {
+      "scenarioId": "mid_write_partial_reported_64",
+      "interruptionKind": "mid_write_partial_reported",
+      "interruptAfterBytes": 64,
+      "expectedCommittedBeforeRecovery": true,
+      "expectedExposuresAfterInterrupt": 1,
+      "expectedExposuresAfterRecovery": 1,
+      "expectedExposuresAfterRetry": 1,
+      "expectedSinkBytesAfterInterrupt": 64,
+      "expectedUncommittedTrailingCommits": 0
+    },
+    {
+      "scenarioId": "mid_write_zero_byte_reported",
+      "interruptionKind": "mid_write_partial_reported",
+      "interruptAfterBytes": 0,
+      "expectedCommittedBeforeRecovery": true,
+      "expectedExposuresAfterInterrupt": 1,
+      "expectedExposuresAfterRecovery": 1,
+      "expectedExposuresAfterRetry": 1,
+      "expectedSinkBytesAfterInterrupt": 0,
+      "expectedUncommittedTrailingCommits": 0
+    },
+    {
+      "scenarioId": "mid_write_unknown_receipt_96",
+      "interruptionKind": "mid_write_unknown_receipt",
+      "interruptAfterBytes": 96,
+      "expectedCommittedBeforeRecovery": true,
+      "expectedExposuresAfterInterrupt": 1,
+      "expectedExposuresAfterRecovery": 1,
+      "expectedExposuresAfterRetry": 1,
+      "expectedSinkBytesAfterInterrupt": 96,
+      "expectedUncommittedTrailingCommits": 0
+    },
+    {
+      "scenarioId": "mid_write_hard_process_exit_128",
+      "interruptionKind": "mid_write_hard_exit",
+      "interruptAfterBytes": 128,
+      "expectedCommittedBeforeRecovery": true,
+      "expectedExposuresAfterInterrupt": 1,
+      "expectedExposuresAfterRecovery": 1,
+      "expectedExposuresAfterRetry": 1,
+      "expectedSinkBytesAfterInterrupt": 128,
+      "expectedUncommittedTrailingCommits": 0
+    }
+  ],
+  "stressConfig": {
+    "seed": 20261230117,
+    "replayCycles": 12,
+    "partialWriteOffsets": [0, 1, 17, 64, 128, 255]
+  }
+}
