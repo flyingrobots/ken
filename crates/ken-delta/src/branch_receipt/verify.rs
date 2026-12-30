@@ -24,10 +24,12 @@ use crate::branch_receipt::{
     BranchMeasureAttribution, BranchReceipt, BranchReceiptDigest, BranchSilverTransition,
     BranchTraceAssertionRef, BranchTraceDisposition, BranchTraceFactRecord, BranchTraceRecord,
     BranchTransitionKind, CanonicalAdditiveDelta, CanonicalAvgDelta, CanonicalContributionKind,
-    CanonicalOrderStatDelta, CanonicalRankBoundaryDelta, SCENARIO_VERSION, ScenarioDigest,
-    ScenarioIdentity, TaggedExactInt, aggregate_contribution_totals,
+    CanonicalContributionReason, CanonicalOrderStatDelta, CanonicalRankBoundaryDelta,
+    SCENARIO_VERSION, ScenarioDigest, ScenarioIdentity, TaggedExactInt,
+    aggregate_contribution_totals,
 };
 use crate::diff::DeltaError;
+use crate::nonlinear::{CODE_DECOMPOSITION_UNSUPPORTED, explain_rank_boundary_delta};
 
 /// Independently supplied artifacts and expected commitments used by
 /// [`verify_branch_receipt_against_artifacts`] to authenticate a private branch receipt
@@ -252,6 +254,14 @@ fn verify_trace_fact_disposition(
                             .to_owned(),
                 });
             }
+            if fact.native_retracted.is_empty() && fact.hypothetical_retracted.is_empty() {
+                return Err(BranchReceiptError::StructuralViolation {
+                    field: format!("{prefix}.disposition"),
+                    reason:
+                        "empty disposition requires at least one nativeRetracted or hypotheticalRetracted assertion"
+                            .to_owned(),
+                });
+            }
         }
         BranchTraceDisposition::Asserted | BranchTraceDisposition::Tombstoned => {
             let Some(winner_ref) = &fact.winner else {
@@ -405,6 +415,16 @@ pub fn verify_branch_delta_explanation(
 
     verify_silver_transitions(&explanation.silver_transitions)?;
     verify_measure_attribution(&explanation.measure_attribution)?;
+    if classify_explanation_status(explanation)? == BranchDeltaStatus::ZeroDelta
+        && explanation.baseline_result_digest != explanation.branch_result_digest
+    {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "delta.branchResultDigest".to_owned(),
+            reason:
+                "zero_delta explanation requires baselineResultDigest to equal branchResultDigest"
+                    .to_owned(),
+        });
+    }
     compute_branch_delta_digest_hex(explanation)
 }
 
@@ -463,14 +483,14 @@ fn verify_measure_attribution(
         } => {
             validate_non_blank_no_nul(group_field, "delta.measureAttribution.groupField")?;
             validate_non_blank_no_nul(measure_field, "delta.measureAttribution.measureField")?;
-            verify_canonical_additive(report, "delta.measureAttribution.report")
+            verify_canonical_additive(report, "delta.measureAttribution.report", false)
         }
         BranchMeasureAttribution::AdditiveCount {
             group_field,
             report,
         } => {
             validate_non_blank_no_nul(group_field, "delta.measureAttribution.groupField")?;
-            verify_canonical_additive(report, "delta.measureAttribution.report")
+            verify_canonical_additive(report, "delta.measureAttribution.report", true)
         }
         BranchMeasureAttribution::Avg { measure_field, avg } => {
             validate_non_blank_no_nul(measure_field, "delta.measureAttribution.measureField")?;
@@ -492,7 +512,7 @@ fn verify_measure_attribution(
         } => {
             validate_non_blank_no_nul(group_field, "delta.measureAttribution.groupField")?;
             validate_non_blank_no_nul(measure_field, "delta.measureAttribution.measureField")?;
-            verify_canonical_additive(additive, "delta.measureAttribution.additive")?;
+            verify_canonical_additive(additive, "delta.measureAttribution.additive", false)?;
             verify_canonical_rank(rank)
         }
     }
@@ -501,6 +521,7 @@ fn verify_measure_attribution(
 fn verify_canonical_additive(
     report: &CanonicalAdditiveDelta,
     prefix: &str,
+    is_count: bool,
 ) -> Result<(), BranchReceiptError> {
     if !report.all_reconciled {
         return Err(BranchReceiptError::StructuralViolation {
@@ -509,34 +530,12 @@ fn verify_canonical_additive(
         });
     }
     let mut tracker = ExactTracker::new(ExactBudget::default());
+    let zero = ExactBigInt::zero();
     for (idx, c) in report.contributions.iter().enumerate() {
-        validate_non_blank_no_nul(
-            &c.grain_key,
-            &format!("{prefix}.contributions[{idx}].grainKey"),
-        )?;
-        validate_non_blank_no_nul(
-            &c.group_key,
-            &format!("{prefix}.contributions[{idx}].groupKey"),
-        )?;
-        validate_ref_list(
-            &c.evidence_refs,
-            &format!("{prefix}.contributions[{idx}].evidenceRefs"),
-        )?;
-        let delta_val = parse_tagged_int(
-            &c.delta,
-            &format!("{prefix}.contributions[{idx}].delta"),
-            &mut tracker,
-        )?;
-        if c.kind == CanonicalContributionKind::EvidenceOnly && delta_val != ExactBigInt::zero() {
-            return Err(BranchReceiptError::StructuralViolation {
-                field: format!("{prefix}.contributions[{idx}].delta"),
-                reason: "evidence_only contribution must carry zero numeric delta".to_owned(),
-            });
-        }
+        verify_canonical_contribution(c, idx, prefix, is_count, &mut tracker)?;
     }
 
     let summed = aggregate_contribution_totals(&report.contributions, &mut tracker)?;
-    let zero = ExactBigInt::zero();
     let mut known_groups = BTreeSet::new();
 
     for (idx, g) in report.group_reconciliations.iter().enumerate() {
@@ -601,6 +600,72 @@ fn verify_canonical_additive(
     Ok(())
 }
 
+fn verify_canonical_contribution(
+    c: &crate::branch_receipt::CanonicalContribution,
+    idx: usize,
+    prefix: &str,
+    is_count: bool,
+    tracker: &mut ExactTracker,
+) -> Result<(), BranchReceiptError> {
+    validate_non_blank_no_nul(
+        &c.grain_key,
+        &format!("{prefix}.contributions[{idx}].grainKey"),
+    )?;
+    validate_non_blank_no_nul(
+        &c.group_key,
+        &format!("{prefix}.contributions[{idx}].groupKey"),
+    )?;
+    validate_ref_list(
+        &c.evidence_refs,
+        &format!("{prefix}.contributions[{idx}].evidenceRefs"),
+    )?;
+    let delta_val = parse_tagged_int(
+        &c.delta,
+        &format!("{prefix}.contributions[{idx}].delta"),
+        tracker,
+    )?;
+    let expected_kind = expected_contribution_kind(c.reason);
+    if c.kind != expected_kind {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: format!("{prefix}.contributions[{idx}].reason"),
+            reason: format!(
+                "contribution reason {:?} is incompatible with kind {:?}",
+                c.reason, c.kind
+            ),
+        });
+    }
+    let zero = ExactBigInt::zero();
+    match c.kind {
+        CanonicalContributionKind::EvidenceOnly if delta_val != zero => {
+            Err(BranchReceiptError::StructuralViolation {
+                field: format!("{prefix}.contributions[{idx}].delta"),
+                reason: "evidence_only contribution must carry zero numeric delta".to_owned(),
+            })
+        }
+        CanonicalContributionKind::Credit if is_count => {
+            let plus_one = ExactBigInt::from_i128(1, tracker).map_err(DeltaError::from)?;
+            if delta_val != plus_one {
+                return Err(BranchReceiptError::StructuralViolation {
+                    field: format!("{prefix}.contributions[{idx}].delta"),
+                    reason: "additive count credit contribution must carry delta +1".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        CanonicalContributionKind::Debit if is_count => {
+            let minus_one = ExactBigInt::from_i128(-1, tracker).map_err(DeltaError::from)?;
+            if delta_val != minus_one {
+                return Err(BranchReceiptError::StructuralViolation {
+                    field: format!("{prefix}.contributions[{idx}].delta"),
+                    reason: "additive count debit contribution must carry delta -1".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn verify_canonical_avg(avg: &CanonicalAvgDelta) -> Result<(), BranchReceiptError> {
     if avg.has_unique_per_row_attribution {
         return Err(BranchReceiptError::StructuralViolation {
@@ -619,6 +684,20 @@ fn verify_canonical_avg(avg: &CanonicalAvgDelta) -> Result<(), BranchReceiptErro
     let ad = parse_tagged_int(&avg.after_denominator, "avg.afterDenominator", &mut tracker)?;
     let nd = parse_tagged_int(&avg.numerator_delta, "avg.numeratorDelta", &mut tracker)?;
     let dd = parse_tagged_int(&avg.denominator_delta, "avg.denominatorDelta", &mut tracker)?;
+
+    let zero = ExactBigInt::zero();
+    if bd < zero {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "delta.measureAttribution.avg.beforeDenominator".to_owned(),
+            reason: "AVG beforeDenominator must be non-negative".to_owned(),
+        });
+    }
+    if ad < zero {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "delta.measureAttribution.avg.afterDenominator".to_owned(),
+            reason: "AVG afterDenominator must be non-negative".to_owned(),
+        });
+    }
 
     if an.sub(&bn, &mut tracker).map_err(DeltaError::from)? != nd
         || ad.sub(&bd, &mut tracker).map_err(DeltaError::from)? != dd
@@ -715,6 +794,27 @@ fn verify_canonical_order_stat(stat: &CanonicalOrderStatDelta) -> Result<(), Bra
         &stat.changed_contributors,
         "delta.measureAttribution.orderStat.changedContributors",
     )?;
+    let added: BTreeSet<&str> = stat.added_contributors.iter().map(String::as_str).collect();
+    let removed: BTreeSet<&str> = stat
+        .removed_contributors
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let changed: BTreeSet<&str> = stat
+        .changed_contributors
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if !added.is_disjoint(&removed)
+        || !added.is_disjoint(&changed)
+        || !removed.is_disjoint(&changed)
+    {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "delta.measureAttribution.orderStat".to_owned(),
+            reason: "addedContributors, removedContributors, and changedContributors must be pairwise disjoint"
+                .to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -735,19 +835,64 @@ fn verify_canonical_rank(rank: &CanonicalRankBoundaryDelta) -> Result<(), Branch
     validate_ref_list(&rank.entered, "delta.measureAttribution.rank.entered")?;
     validate_ref_list(&rank.exited, "delta.measureAttribution.rank.exited")?;
     validate_ref_list(&rank.reordered, "delta.measureAttribution.rank.reordered")?;
+    let mut seen_before = BTreeSet::new();
     for (idx, k) in rank.before_ranking.iter().enumerate() {
         validate_non_blank_no_nul(
             k,
             &format!("delta.measureAttribution.rank.beforeRanking[{idx}]"),
         )?;
+        if !seen_before.insert(k.as_str()) {
+            return Err(BranchReceiptError::StructuralViolation {
+                field: "delta.measureAttribution.rank.beforeRanking".to_owned(),
+                reason: format!("duplicate key {k:?} in beforeRanking"),
+            });
+        }
     }
+    let mut seen_after = BTreeSet::new();
     for (idx, k) in rank.after_ranking.iter().enumerate() {
         validate_non_blank_no_nul(
             k,
             &format!("delta.measureAttribution.rank.afterRanking[{idx}]"),
         )?;
+        if !seen_after.insert(k.as_str()) {
+            return Err(BranchReceiptError::StructuralViolation {
+                field: "delta.measureAttribution.rank.afterRanking".to_owned(),
+                reason: format!("duplicate key {k:?} in afterRanking"),
+            });
+        }
+    }
+    let expected = CanonicalRankBoundaryDelta::from(&explain_rank_boundary_delta(
+        &rank.before_ranking,
+        &rank.after_ranking,
+        rank.limit,
+    ));
+    if rank.entered != expected.entered
+        || rank.exited != expected.exited
+        || rank.reordered != expected.reordered
+    {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "delta.measureAttribution.rank".to_owned(),
+            reason: "entered, exited, and reordered must match canonical derivation from beforeRanking, afterRanking, and limit"
+                .to_owned(),
+        });
     }
     Ok(())
+}
+
+const fn expected_contribution_kind(
+    reason: CanonicalContributionReason,
+) -> CanonicalContributionKind {
+    match reason {
+        CanonicalContributionReason::NewArrival
+        | CanonicalContributionReason::WhereEntered
+        | CanonicalContributionReason::GroupMoveCredit
+        | CanonicalContributionReason::ValueCorrectedCredit => CanonicalContributionKind::Credit,
+        CanonicalContributionReason::Removed
+        | CanonicalContributionReason::WhereExited
+        | CanonicalContributionReason::GroupMoveDebit
+        | CanonicalContributionReason::ValueCorrectedDebit => CanonicalContributionKind::Debit,
+        CanonicalContributionReason::EvidenceChanged => CanonicalContributionKind::EvidenceOnly,
+    }
 }
 
 /// Independently verifies a private `ken.branch-receipt/v1` commitment, enforcing all
@@ -797,6 +942,14 @@ pub fn verify_branch_receipt(
     }
 
     validate_delta_status_nullability(receipt)?;
+    if receipt.delta_status == BranchDeltaStatus::ZeroDelta
+        && receipt.baseline_result_digest != receipt.result_digest
+    {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "deltaStatus".to_owned(),
+            reason: "zero_delta requires baselineResultDigest to equal resultDigest".to_owned(),
+        });
+    }
 
     let receipt_digest = compute_branch_receipt_digest(receipt)?;
     verify_acyclic_commitments(receipt, &receipt_digest)?;
@@ -880,6 +1033,12 @@ pub fn verify_branch_attribution(
     expected: &BranchExpectedBindings<'_>,
     executed: &ExecutedBranch,
 ) -> Result<BranchReceiptDigest, BranchReceiptError> {
+    if !executed.is_counterfactual {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: "executed.isCounterfactual".to_owned(),
+            reason: "ExecutedBranch must carry is_counterfactual = true".to_owned(),
+        });
+    }
     let inputs = BranchVerificationInputs {
         expected_parent_artifact_digest: expected.parent_artifact_digest,
         baseline_receipt: &executed.baseline_receipt,
@@ -900,6 +1059,16 @@ pub fn verify_branch_attribution(
         explanation: attribution.explanation.as_ref(),
     };
     let verified_digest = verify_branch_receipt_against_artifacts(&attribution.receipt, &inputs)?;
+    verify_executed_branch_headers(attribution, executed)?;
+    let expected_trace = BranchTraceRecord::from_resolution_trace(&executed.resolution_trace)?;
+    if attribution.trace != expected_trace {
+        return Err(BranchReceiptError::BindingMismatch {
+            field: "trace",
+            expected: compute_branch_trace_digest_hex(&expected_trace)?,
+            observed: compute_branch_trace_digest_hex(&attribution.trace)?,
+        });
+    }
+    verify_unsupported_binding(attribution)?;
     if verified_digest != attribution.receipt_digest {
         return Err(BranchReceiptError::DigestMismatch {
             domain: BRANCH_RECEIPT_VERSION,
@@ -932,6 +1101,90 @@ pub fn verify_branch_attribution(
         });
     }
     Ok(verified_digest)
+}
+
+fn verify_executed_branch_headers(
+    attribution: &BranchAttribution,
+    executed: &ExecutedBranch,
+) -> Result<(), BranchReceiptError> {
+    check_binding(
+        "executed.scenarioId",
+        &attribution.receipt.scenario_id,
+        &executed.scenario_id,
+    )?;
+    check_binding(
+        "executed.overlayDigest",
+        &attribution.receipt.overlay_digest,
+        &executed.overlay_digest,
+    )?;
+    check_binding(
+        "executed.baseCutId",
+        &attribution.receipt.base_cut_digest,
+        &executed.base_cut_id,
+    )?;
+    check_binding(
+        "executed.branchResultDigest",
+        &attribution.receipt.result_digest,
+        &executed.branch_result_digest,
+    )?;
+    Ok(())
+}
+
+fn verify_unsupported_binding(attribution: &BranchAttribution) -> Result<(), BranchReceiptError> {
+    match (
+        attribution.receipt.delta_status,
+        attribution.unsupported.as_ref(),
+    ) {
+        (BranchDeltaStatus::UnsupportedDecomposition, Some(u)) => {
+            check_binding("unsupported.code", CODE_DECOMPOSITION_UNSUPPORTED, &u.code)?;
+            validate_non_blank_no_nul(&u.measure, "unsupported.measure")?;
+            validate_non_blank_no_nul(&u.reason, "unsupported.reason")?;
+            check_binding(
+                "unsupported.scenarioDigest",
+                &attribution.receipt.scenario_digest,
+                &u.scenario_digest,
+            )?;
+            check_binding(
+                "unsupported.baselineDerivationDigest",
+                &attribution.receipt.baseline_derivation_digest,
+                &u.baseline_derivation_digest,
+            )?;
+            check_binding(
+                "unsupported.baselineResultDigest",
+                &attribution.receipt.baseline_result_digest,
+                &u.baseline_result_digest,
+            )?;
+            check_binding(
+                "unsupported.branchResultDigest",
+                &attribution.receipt.result_digest,
+                &u.branch_result_digest,
+            )?;
+            Ok(())
+        }
+        (BranchDeltaStatus::UnsupportedDecomposition, None) => {
+            Err(BranchReceiptError::BindingMismatch {
+                field: "unsupported",
+                expected: "Some(BranchUnsupportedDecomposition)".to_owned(),
+                observed: "None".to_owned(),
+            })
+        }
+        (
+            BranchDeltaStatus::Explained
+            | BranchDeltaStatus::EvidenceOnly
+            | BranchDeltaStatus::ZeroDelta,
+            None,
+        ) => Ok(()),
+        (
+            BranchDeltaStatus::Explained
+            | BranchDeltaStatus::EvidenceOnly
+            | BranchDeltaStatus::ZeroDelta,
+            Some(_),
+        ) => Err(BranchReceiptError::BindingMismatch {
+            field: "unsupported",
+            expected: "None".to_owned(),
+            observed: "Some(BranchUnsupportedDecomposition)".to_owned(),
+        }),
+    }
 }
 
 fn validate_receipt_digests(receipt: &BranchReceipt) -> Result<(), BranchReceiptError> {
@@ -1391,14 +1644,18 @@ fn classify_measure_changes(
             Ok((changed, false))
         }
         BranchMeasureAttribution::RankBoundary { rank } => {
-            let changed =
-                !rank.entered.is_empty() || !rank.exited.is_empty() || !rank.reordered.is_empty();
+            let changed = rank.before_ranking != rank.after_ranking
+                || !rank.entered.is_empty()
+                || !rank.exited.is_empty()
+                || !rank.reordered.is_empty();
             Ok((changed, false))
         }
         BranchMeasureAttribution::AdditiveWithRankBoundary { additive, rank, .. } => {
             let (add_num, add_ev) = classify_additive_changes(additive, &zero, &mut tracker)?;
-            let rank_changed =
-                !rank.entered.is_empty() || !rank.exited.is_empty() || !rank.reordered.is_empty();
+            let rank_changed = rank.before_ranking != rank.after_ranking
+                || !rank.entered.is_empty()
+                || !rank.exited.is_empty()
+                || !rank.reordered.is_empty();
             Ok((add_num || rank_changed, add_ev))
         }
     }
@@ -1430,7 +1687,7 @@ fn classify_additive_changes(
     Ok((numeric_change, evidence_only))
 }
 
-fn parse_tagged_int(
+pub(crate) fn parse_tagged_int(
     tagged: &TaggedExactInt,
     field: &str,
     tracker: &mut ExactTracker,
@@ -1445,7 +1702,18 @@ fn parse_tagged_int(
             ),
         });
     }
-    Ok(ExactBigInt::parse_str(&tagged.value, tracker).map_err(DeltaError::from)?)
+    let parsed = ExactBigInt::parse_str(&tagged.value, tracker).map_err(DeltaError::from)?;
+    if parsed.to_canonical_string() != tagged.value {
+        return Err(BranchReceiptError::StructuralViolation {
+            field: format!("{field}.value"),
+            reason: format!(
+                "non-canonical ken.int/v1 literal {:?}; expected {:?}",
+                tagged.value,
+                parsed.to_canonical_string()
+            ),
+        });
+    }
+    Ok(parsed)
 }
 
 fn check_binding(

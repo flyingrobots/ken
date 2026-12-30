@@ -5,17 +5,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::domain_digest_hex;
-use ken_compiler::operations::OperationAdmissionToken;
+use ken_compiler::operations::{
+    OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
+};
+use ken_compiler::trust::ScopeBinding;
 use ken_compiler::{
-    AdmittedPlan, DiagnosticDisclosurePolicy, Layer, QueryIr, QueryNode, RelationRef,
-    query_ir_digest_hex,
+    AdmittedPlan, DiagnosticDisclosurePolicy, Expr, Layer, LiteralValue, QueryIr, QueryNode,
+    RelationRef, SemanticType, query_ir_digest_hex,
 };
 use ken_history::{
     Assertion, AssertionKind, AssertionOverlay, AuthoritativeInventory, CoverageError, CutManifest,
-    CutManifestError, PARLEY_PROVIDER_KIND, ScenarioRefusalReason, ScenarioResolutionOutcome,
-    ScenarioResolutionRequest, SilverRow, compute_assertion_overlay_digest, parse_assertion,
-    resolve_assertions, resolve_parley_scenario, scan_verified_cut,
-    validate_authoritative_inventory, verify_cut_against_inventory, verify_manifest,
+    CutManifestError, PARLEY_PROVIDER_KIND, ScanError, ScenarioCancelled, ScenarioRefusalReason,
+    ScenarioResolutionOutcome, ScenarioResolutionRequest, SilverRow,
+    compute_assertion_overlay_digest, parse_assertion, resolve_assertions,
+    resolve_parley_scenario_cancellable, validate_authoritative_inventory,
+    validate_manifest_integrity, verify_and_scan_cut_with_limit_cancellable,
+    verify_cut_against_inventory,
 };
 use ken_numeric::{
     EXACT_PROFILE_ID, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile,
@@ -116,7 +121,7 @@ pub fn verify_replayed_baseline(
 ///    with expected outputs withheld.
 /// 4. Independent baseline receipt verification — any mismatch stops immediately with
 ///    `branch_executions == 0`.
-/// 5. Target validation and branch Silver resolution via [`resolve_parley_scenario`].
+/// 5. Target validation and branch Silver resolution via [`resolve_parley_scenario_cancellable`].
 /// 6. Gated second [`execute_with_budget`] invocation over a branch-local
 ///    [`BranchCutProvider`] rebuilding every operator in IR order without minting an
 ///    observed provider cut or observed branch receipt.
@@ -132,13 +137,26 @@ pub fn orchestrate_parley_scenario_branch(
         return failed(BranchExecError::Cancelled, policy, counts);
     }
 
-    let bound = match check_parley_authority_and_bindings(request, policy, counts) {
-        Ok(v) => v,
-        Err(outcome) => return *outcome,
-    };
+    let (bound, canonical_source_history) =
+        match check_parley_authority_and_bindings(request, policy, counts) {
+            Ok(v) => v,
+            Err(outcome) => return *outcome,
+        };
 
     if let Err(err) = request.schema.validate() {
         return failed(err, policy, counts);
+    }
+
+    if let Err(outcome) =
+        verify_schema_matches_ir_input_fields(request.ir, request.schema, policy, counts)
+    {
+        return *outcome;
+    }
+
+    if let Err(outcome) =
+        check_source_history_role_completeness(&canonical_source_history, policy, counts)
+    {
+        return *outcome;
     }
 
     let baseline_silver = match resolve_baseline_prefix_before_targets(
@@ -249,6 +267,12 @@ pub fn execute_resolved_scenario_branch(
     }
 
     if let Err(outcome) =
+        verify_schema_matches_ir_input_fields(request.ir, request.schema, policy, counts)
+    {
+        return *outcome;
+    }
+
+    if let Err(outcome) =
         check_pre_resolved_bindings(request, &bound.overlay_digest, policy, counts)
     {
         return *outcome;
@@ -338,7 +362,7 @@ fn check_parley_authority_and_bindings<'a>(
     request: &'a ParleyBranchRequest<'a>,
     policy: DiagnosticDisclosurePolicy,
     counts: BranchExecutionCounts,
-) -> Result<VerifiedBindings<'a>, Box<BranchExecutionOutcome>> {
+) -> Result<(VerifiedBindings<'a>, SourceHistoryInventory), Box<BranchExecutionOutcome>> {
     if request.overlay.targets().len() > request.scenario_budget.max_targets {
         return Err(Box::new(rejected(
             BranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
@@ -382,16 +406,48 @@ fn check_parley_authority_and_bindings<'a>(
         counts,
     )?;
 
-    verify_parley_source_history_binding(request, policy, counts)?;
+    verify_parley_authorization_scope_binding(request, policy, counts)?;
+    let canonical_source_history = verify_parley_source_history_binding(request, policy, counts)?;
 
-    Ok(bound)
+    Ok((bound, canonical_source_history))
+}
+
+fn verify_parley_authorization_scope_binding(
+    request: &ParleyBranchRequest<'_>,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
+    let scope_binding = ScopeBinding::new(
+        request.admission_token.audience(),
+        request.authorization_scope,
+    )
+    .map_err(|err| {
+        Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: format!("failed to derive admission token scope binding: {err}"),
+            },
+            policy,
+            counts,
+        ))
+    })?;
+    if scope_binding.scope_digest() != request.admission_token.scope_digest() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "request authorization_scope disagreed with admission token scope binding"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+    Ok(())
 }
 
 fn verify_parley_source_history_binding(
     request: &ParleyBranchRequest<'_>,
     policy: DiagnosticDisclosurePolicy,
     counts: BranchExecutionCounts,
-) -> Result<(), Box<BranchExecutionOutcome>> {
+) -> Result<SourceHistoryInventory, Box<BranchExecutionOutcome>> {
     let Some(token_hist_digest) = request.admission_token.source_history_digest() else {
         return Err(Box::new(rejected(
             BranchRefusalReason::OperationTokenRejected {
@@ -463,6 +519,62 @@ fn verify_parley_source_history_binding(
             counts,
         )));
     }
+    Ok(canonical)
+}
+
+fn check_source_history_role_completeness(
+    canonical: &SourceHistoryInventory,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
+    let role_states: BTreeMap<(&str, SourceHistoryRole), SourceRoleCoverageState> = canonical
+        .entries
+        .iter()
+        .map(|entry| ((entry.fact_id.as_str(), entry.role), entry.state))
+        .collect();
+    let present_facts: BTreeSet<&str> = canonical
+        .entries
+        .iter()
+        .map(|entry| entry.fact_id.as_str())
+        .collect();
+
+    for fact_id in present_facts {
+        for role in SourceHistoryRole::ALL {
+            match role_states.get(&(fact_id, role)).copied() {
+                None | Some(SourceRoleCoverageState::Missing) => {
+                    return Err(Box::new(requires_evidence(
+                        BranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::IncompleteSourceHistory {
+                                fact_id: fact_id.to_owned(),
+                                role,
+                                detail: format!(
+                                    "source history role {role:?} is missing for fact `{fact_id}`"
+                                ),
+                            },
+                        ),
+                        policy,
+                        counts,
+                    )));
+                }
+                Some(SourceRoleCoverageState::Redacted) => {
+                    return Err(Box::new(requires_evidence(
+                        BranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::RedactedSourceHistory {
+                                fact_id: fact_id.to_owned(),
+                                role,
+                                detail: format!(
+                                    "source history role {role:?} for fact `{fact_id}` is redacted and cannot establish absence"
+                                ),
+                            },
+                        ),
+                        policy,
+                        counts,
+                    )));
+                }
+                Some(SourceRoleCoverageState::Complete) => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -483,17 +595,17 @@ fn validate_inventory_and_manifest_integrity(
             counts,
         ))
     })?;
-    if manifest.entries.is_empty() || manifest.digest.trim().is_empty() {
-        return Err(Box::new(rejected(
+    validate_manifest_integrity(manifest).map_err(|err| {
+        Box::new(rejected(
             BranchRefusalReason::ScenarioResolution(
                 ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                    detail: "cut manifest must have non-empty entries and digest".to_owned(),
+                    detail: err.to_string(),
                 },
             ),
             policy,
             counts,
-        )));
-    }
+        ))
+    })?;
     Ok(())
 }
 
@@ -651,6 +763,25 @@ fn verify_token_subject_and_plan(
         )));
     }
 
+    if inputs.admission_token.scope_digest() != inputs.overlay.scope_digest() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "admission token scope_digest disagreed with overlay binding".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+
+    verify_subject_profiles(inputs, subject, policy, counts)
+}
+
+fn verify_subject_profiles(
+    inputs: &CommonBindingInputs<'_>,
+    subject: &ken_compiler::evidence::EvidenceSubject,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
     let profile = parse_numeric_profile(&inputs.ir.numeric_profile, policy, counts)?;
     let computed_profile_digest = profile_digest_hex(profile).map_err(|err| {
         Box::new(rejected(
@@ -854,6 +985,180 @@ fn recompute_receipt_derivation_digest(receipt: &DerivationReceipt) -> Result<St
     Ok(domain_digest_hex(DERIVATION_RECEIPT_DOMAIN, &payload)?)
 }
 
+fn verify_schema_matches_ir_input_fields(
+    ir: &QueryIr,
+    schema: &BranchRelationSchema,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
+    let scan_fields: BTreeMap<&str, SemanticType> = schema
+        .fields
+        .iter()
+        .map(|f| (f.field_id.as_str(), f.semantic_type))
+        .collect();
+    let _ = check_node_field_types(&ir.root, &scan_fields, policy, counts)?;
+    Ok(())
+}
+
+fn check_node_field_types<'a>(
+    node: &'a QueryNode,
+    scan_fields: &BTreeMap<&'a str, SemanticType>,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<BTreeMap<&'a str, SemanticType>, Box<BranchExecutionOutcome>> {
+    match node {
+        QueryNode::Scan { .. } => Ok(scan_fields.clone()),
+        QueryNode::Filter { input, predicate } => {
+            let env = check_node_field_types(input, scan_fields, policy, counts)?;
+            let _ = check_expr_field_types(predicate, &env, policy, counts)?;
+            Ok(env)
+        }
+        QueryNode::Group {
+            input,
+            keys,
+            measures,
+        } => {
+            let env = check_node_field_types(input, scan_fields, policy, counts)?;
+            let mut out_env = BTreeMap::new();
+            for key in keys {
+                let key_ty = check_expr_field_types(&key.expr, &env, policy, counts)?;
+                out_env.insert(key.alias.as_str(), key_ty);
+            }
+            for measure in measures {
+                if let Some(expr) = &measure.expr {
+                    let _ = check_expr_field_types(expr, &env, policy, counts)?;
+                }
+                out_env.insert(measure.alias.as_str(), measure.semantic_type);
+            }
+            Ok(out_env)
+        }
+        QueryNode::Project { input, fields } => {
+            let env = check_node_field_types(input, scan_fields, policy, counts)?;
+            let mut out_env = BTreeMap::new();
+            for field in fields {
+                let _ = check_expr_field_types(&field.expr, &env, policy, counts)?;
+                out_env.insert(field.alias.as_str(), field.semantic_type);
+            }
+            Ok(out_env)
+        }
+        QueryNode::Sort { input, keys } => {
+            let env = check_node_field_types(input, scan_fields, policy, counts)?;
+            for key in keys {
+                let _ = check_expr_field_types(&key.expr, &env, policy, counts)?;
+            }
+            Ok(env)
+        }
+        QueryNode::Limit { input, .. } => {
+            check_node_field_types(input, scan_fields, policy, counts)
+        }
+    }
+}
+
+fn check_expr_field_types(
+    expr: &Expr,
+    env: &BTreeMap<&str, SemanticType>,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<SemanticType, Box<BranchExecutionOutcome>> {
+    match expr {
+        Expr::Field {
+            field_id,
+            semantic_type,
+        } => {
+            let Some(&actual_ty) = env.get(field_id.as_str()) else {
+                return Err(Box::new(rejected(
+                    BranchRefusalReason::ScopeBindingMismatch {
+                        field: "schema",
+                        detail: format!(
+                            "query IR references field `{field_id}` not declared in branch schema"
+                        ),
+                    },
+                    policy,
+                    counts,
+                )));
+            };
+            if actual_ty != *semantic_type {
+                return Err(Box::new(rejected(
+                    BranchRefusalReason::ScopeBindingMismatch {
+                        field: "schema",
+                        detail: format!(
+                            "branch schema field `{field_id}` type {actual_ty:?} disagreed with admitted query IR type {semantic_type:?}"
+                        ),
+                    },
+                    policy,
+                    counts,
+                )));
+            }
+            Ok(*semantic_type)
+        }
+        Expr::AggregateRef {
+            alias,
+            semantic_type,
+            ..
+        } => {
+            let Some(&actual_ty) = env.get(alias.as_str()) else {
+                return Err(Box::new(rejected(
+                    BranchRefusalReason::ScopeBindingMismatch {
+                        field: "schema",
+                        detail: format!(
+                            "query IR references aggregate `{alias}` not produced by input operator"
+                        ),
+                    },
+                    policy,
+                    counts,
+                )));
+            };
+            if actual_ty != *semantic_type {
+                return Err(Box::new(rejected(
+                    BranchRefusalReason::ScopeBindingMismatch {
+                        field: "schema",
+                        detail: format!(
+                            "aggregate `{alias}` type {actual_ty:?} disagreed with admitted query IR type {semantic_type:?}"
+                        ),
+                    },
+                    policy,
+                    counts,
+                )));
+            }
+            Ok(*semantic_type)
+        }
+        Expr::Literal { value } => Ok(literal_semantic_type(value)),
+        Expr::Compare { left, right, .. } => {
+            let _ = check_expr_field_types(left, env, policy, counts)?;
+            let _ = check_expr_field_types(right, env, policy, counts)?;
+            Ok(SemanticType::Bool)
+        }
+        Expr::Boolean { args, .. } => {
+            for arg in args {
+                let _ = check_expr_field_types(arg, env, policy, counts)?;
+            }
+            Ok(SemanticType::Bool)
+        }
+        Expr::IsNull { input, .. } | Expr::Like { input, .. } => {
+            let _ = check_expr_field_types(input, env, policy, counts)?;
+            Ok(SemanticType::Bool)
+        }
+        Expr::In { input, values, .. } => {
+            let _ = check_expr_field_types(input, env, policy, counts)?;
+            for value in values {
+                let _ = check_expr_field_types(value, env, policy, counts)?;
+            }
+            Ok(SemanticType::Bool)
+        }
+    }
+}
+
+const fn literal_semantic_type(value: &LiteralValue) -> SemanticType {
+    match value {
+        LiteralValue::Null => SemanticType::Null,
+        LiteralValue::Bool(_) => SemanticType::Bool,
+        LiteralValue::String(_) => SemanticType::String,
+        LiteralValue::ExactInt(_) => SemanticType::ExactInt,
+        LiteralValue::ExactRational(_) => SemanticType::ExactRational,
+        LiteralValue::Binary64Finite(_) => SemanticType::Binary64Finite,
+    }
+}
+
 fn check_pre_resolved_bindings(
     request: &ResolvedBranchRequest<'_>,
     overlay_digest: &str,
@@ -861,6 +1166,29 @@ fn check_pre_resolved_bindings(
     counts: BranchExecutionCounts,
 ) -> Result<(), Box<BranchExecutionOutcome>> {
     let r = request.resolved;
+    if !r.verify_provenance() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::ResolvedScenarioMismatch {
+                field: "provenance",
+                detail: "pre-resolved scenario failed immutable resolver provenance verification"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+    if r.source_history_digest() != request.admission_token.source_history_digest() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::ResolvedScenarioMismatch {
+                field: "sourceHistoryDigest",
+                detail:
+                    "pre-resolved scenario source_history_digest disagreed with admission token"
+                        .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
     if !r.is_counterfactual {
         return Err(Box::new(rejected(
             BranchRefusalReason::ResolvedScenarioMismatch {
@@ -906,48 +1234,57 @@ fn check_pre_resolved_bindings(
     Ok(())
 }
 
-fn resolve_baseline_prefix_before_targets(
+fn scan_baseline_prefix_cancellable(
     fs: &impl Filesystem,
     root: &str,
     request: &ParleyBranchRequest<'_>,
-    relation: &str,
     policy: DiagnosticDisclosurePolicy,
     counts: BranchExecutionCounts,
-) -> Result<Vec<SilverRow>, Box<BranchExecutionOutcome>> {
-    if request.exec_ctx.is_cancelled() {
-        return Err(Box::new(failed(BranchExecError::Cancelled, policy, counts)));
-    }
-
+) -> Result<ken_history::ScannedCut, Box<BranchExecutionOutcome>> {
     if let Err(err) = verify_cut_against_inventory(request.inventory, request.manifest) {
         return Err(Box::new(classify_coverage_error(err, policy, counts)));
     }
 
-    if let Err(err) = verify_manifest(fs, root, request.manifest) {
-        return Err(Box::new(classify_manifest_error(err, policy, counts)));
-    }
+    let (_verified_cut, scanned) = match verify_and_scan_cut_with_limit_cancellable(
+        fs,
+        root,
+        request.manifest,
+        request.scenario_budget.max_assertions,
+        || request.exec_ctx.is_cancelled(),
+    ) {
+        Ok(pair) => pair,
+        Err(ScanError::Cancelled) => {
+            return Err(Box::new(failed(BranchExecError::Cancelled, policy, counts)));
+        }
+        Err(ScanError::RecordLimitExceeded { observed, max }) => {
+            return Err(Box::new(rejected(
+                BranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
+                    limit: "maxAssertions",
+                    observed,
+                    max,
+                }),
+                policy,
+                counts,
+            )));
+        }
+        Err(ScanError::Manifest(err)) => {
+            return Err(Box::new(classify_manifest_error(err, policy, counts)));
+        }
+        Err(err) => {
+            return Err(Box::new(rejected(
+                BranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::InvalidAuthorityOrManifest {
+                        detail: err.to_string(),
+                    },
+                ),
+                policy,
+                counts,
+            )));
+        }
+    };
 
-    let scanned = scan_verified_cut(fs, root, request.manifest).map_err(|err| {
-        Box::new(rejected(
-            BranchRefusalReason::ScenarioResolution(
-                ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                    detail: err.to_string(),
-                },
-            ),
-            policy,
-            counts,
-        ))
-    })?;
-
-    if scanned.records.len() > request.scenario_budget.max_assertions {
-        return Err(Box::new(rejected(
-            BranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
-                limit: "maxAssertions",
-                observed: scanned.records.len(),
-                max: request.scenario_budget.max_assertions,
-            }),
-            policy,
-            counts,
-        )));
+    if request.exec_ctx.is_cancelled() {
+        return Err(Box::new(failed(BranchExecError::Cancelled, policy, counts)));
     }
 
     if scanned.cut_id != request.overlay.base_cut_digest() {
@@ -960,6 +1297,23 @@ fn resolve_baseline_prefix_before_targets(
             counts,
         )));
     }
+
+    Ok(scanned)
+}
+
+fn resolve_baseline_prefix_before_targets(
+    fs: &impl Filesystem,
+    root: &str,
+    request: &ParleyBranchRequest<'_>,
+    relation: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<Vec<SilverRow>, Box<BranchExecutionOutcome>> {
+    if request.exec_ctx.is_cancelled() {
+        return Err(Box::new(failed(BranchExecError::Cancelled, policy, counts)));
+    }
+
+    let scanned = scan_baseline_prefix_cancellable(fs, root, request, policy, counts)?;
 
     let mut assertions: Vec<Assertion> = Vec::with_capacity(scanned.records.len());
     for record in &scanned.records {
@@ -1036,27 +1390,32 @@ fn resolve_counterfactual_targets_via_t02(
         disclosure_policy: policy,
         budget: request.scenario_budget,
     };
-    let resolved = match resolve_parley_scenario(fs, root, &scenario_req) {
-        ScenarioResolutionOutcome::Resolved(r) => r,
-        ScenarioResolutionOutcome::RequiresEvidence {
+    let resolved = match resolve_parley_scenario_cancellable(fs, root, &scenario_req, || {
+        request.exec_ctx.is_cancelled()
+    }) {
+        Ok(ScenarioResolutionOutcome::Resolved(r)) => r,
+        Ok(ScenarioResolutionOutcome::RequiresEvidence {
             reason,
             disclosure_policy,
-        } => {
+        }) => {
             return Err(Box::new(requires_evidence(
                 BranchRefusalReason::ScenarioResolution(reason),
                 disclosure_policy,
                 counts,
             )));
         }
-        ScenarioResolutionOutcome::Rejected {
+        Ok(ScenarioResolutionOutcome::Rejected {
             reason,
             disclosure_policy,
-        } => {
+        }) => {
             return Err(Box::new(rejected(
                 BranchRefusalReason::ScenarioResolution(reason),
                 disclosure_policy,
                 counts,
             )));
+        }
+        Err(ScenarioCancelled) => {
+            return Err(Box::new(failed(BranchExecError::Cancelled, policy, counts)));
         }
     };
 

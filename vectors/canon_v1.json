@@ -35,6 +35,36 @@
       "domain": "ken.test/v1",
       "input": "{\"z\":-0.0}",
       "canonical": "{\"z\":0}"
+    },
+    {
+      "id": "G07-float-small-positional",
+      "domain": "ken.test/v1",
+      "input": "{\"a\":1e-6,\"b\":-1e-6,\"c\":1.23e-6}",
+      "canonical": "{\"a\":0.000001,\"b\":-0.000001,\"c\":0.00000123}"
+    },
+    {
+      "id": "G08-float-small-scientific",
+      "domain": "ken.test/v1",
+      "input": "{\"a\":1e-7,\"b\":-1e-7,\"c\":5e-324,\"d\":2.2250738585072014e-308}",
+      "canonical": "{\"a\":1e-7,\"b\":-1e-7,\"c\":5e-324,\"d\":2.2250738585072014e-308}"
+    },
+    {
+      "id": "G09-float-large-positional",
+      "domain": "ken.test/v1",
+      "input": "{\"a\":1e16,\"b\":-1e16,\"c\":1e20,\"d\":1.23e20}",
+      "canonical": "{\"a\":10000000000000000,\"b\":-10000000000000000,\"c\":100000000000000000000,\"d\":123000000000000000000}"
+    },
+    {
+      "id": "G10-float-large-scientific",
+      "domain": "ken.test/v1",
+      "input": "{\"a\":1e21,\"b\":1.23e21,\"c\":1.7976931348623157e+308}",
+      "canonical": "{\"a\":1e+21,\"b\":1.23e+21,\"c\":1.7976931348623157e+308}"
+    },
+    {
+      "id": "G11-float-integral-and-tie-even",
+      "domain": "ken.test/v1",
+      "input": "{\"a\":1.0,\"b\":-1.0,\"c\":667082108456853.25}",
+      "canonical": "{\"a\":1,\"b\":-1,\"c\":667082108456853.2}"
     }
   ],
   "reject_inputs": [

@@ -49,19 +49,24 @@ mod ken_t04_contract {
     };
     use ken_delta::{
         BRANCH_DELTA_VERSION, BRANCH_LINEAGE_VERSION, BRANCH_RECEIPT_VERSION, BRANCH_TRACE_VERSION,
-        BranchAttribution, BranchAttributionRequest, BranchDeltaStatus, BranchDeltaStrategy,
-        BranchExpectedBindings, BranchLineageRecord, BranchMeasureAttribution, BranchReceipt,
-        BranchReceiptError, BranchReceiptMetadata, BranchTraceAssertionRef, BranchTraceRecord,
-        BranchTransitionKind, BranchVerificationInputs, CODE_DECOMPOSITION_UNSUPPORTED,
-        CanonicalContributionKind, CanonicalContributionReason, OrderStatKind, SCENARIO_VERSION,
-        ScenarioIdentity, TaggedExactInt, attribute_executed_branch, canonical_branch_delta_jcs,
-        canonical_branch_lineage_jcs, canonical_branch_receipt_jcs, canonical_branch_trace_jcs,
+        BranchAttribution, BranchAttributionRequest, BranchDeltaExplanation, BranchDeltaStatus,
+        BranchDeltaStrategy, BranchExpectedBindings, BranchLineageRecord, BranchMeasureAttribution,
+        BranchReceipt, BranchReceiptError, BranchReceiptMetadata, BranchTraceAssertionRef,
+        BranchTraceDisposition, BranchTraceFactRecord, BranchTraceRecord, BranchTransitionKind,
+        BranchUnsupportedDecomposition, BranchVerificationInputs, CODE_DECOMPOSITION_UNSUPPORTED,
+        CanonicalAdditiveDelta, CanonicalAvgDelta, CanonicalContribution,
+        CanonicalContributionKind, CanonicalContributionReason, CanonicalGroupReconciliation,
+        CanonicalOrderStatDelta, CanonicalOrderStatKind, CanonicalRankBoundaryDelta, OrderStatKind,
+        SCENARIO_VERSION, ScenarioIdentity, TaggedExactInt, TaggedExactRational,
+        attribute_executed_branch, canonical_branch_delta_jcs, canonical_branch_lineage_jcs,
+        canonical_branch_receipt_jcs, canonical_branch_trace_jcs,
         canonical_resolution_profile_digest_hex, canonical_scenario_jcs,
-        compute_branch_lineage_digest_hex, compute_branch_receipt_digest_hex,
-        compute_branch_trace_digest_hex, compute_scenario_digest, decode_branch_delta_json,
-        decode_branch_lineage_json, decode_branch_trace_json, decode_scenario_json,
-        verify_branch_attribution, verify_branch_delta_explanation, verify_branch_lineage,
-        verify_branch_receipt, verify_branch_receipt_against_artifacts, verify_branch_receipt_json,
+        compute_branch_delta_digest_hex, compute_branch_lineage_digest_hex,
+        compute_branch_receipt_digest_hex, compute_branch_trace_digest_hex,
+        compute_scenario_digest, decode_branch_delta_json, decode_branch_lineage_json,
+        decode_branch_trace_json, decode_scenario_json, verify_branch_attribution,
+        verify_branch_delta_explanation, verify_branch_lineage, verify_branch_receipt,
+        verify_branch_receipt_against_artifacts, verify_branch_receipt_json,
         verify_branch_receipt_with_expected_digest, verify_branch_trace, verify_scenario_identity,
     };
     use ken_exec::{
@@ -444,6 +449,29 @@ mod ken_t04_contract {
         OperationAdmissionToken,
         AssertionOverlay,
     ) {
+        build_trust_and_admit_with_subject(
+            ds,
+            ir,
+            overlay,
+            PARLEY_PROVIDER_KIND,
+            &ds.namespace,
+            RESOLVER_VERSION,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_trust_and_admit_with_subject(
+        ds: &MountedDataset,
+        ir: &QueryIr,
+        overlay: &AssertionOverlay,
+        provider_kind: &str,
+        subject_namespace: &str,
+        resolver_version: &str,
+    ) -> (
+        OperationAdmissionToken,
+        OperationAdmissionToken,
+        AssertionOverlay,
+    ) {
         let audience = "audience:t04-analyst".to_owned();
         let catalog_pair = PinnedCatalogPair::new(BASE_CATALOG_DIGEST, EVIDENCE_CATALOG_DIGEST)
             .expect("valid catalog pair");
@@ -474,8 +502,8 @@ mod ken_t04_contract {
                         AuthorityKind::Reconstructed,
                     ],
                     allowed_verifier_profiles: vec![verifier_id.to_owned()],
-                    allowed_providers: vec![PARLEY_PROVIDER_KIND.to_owned()],
-                    allowed_namespaces: vec![ds.namespace.clone()],
+                    allowed_providers: vec![provider_kind.to_owned()],
+                    allowed_namespaces: vec![subject_namespace.to_owned()],
                     allowed_audiences: vec![audience.clone()],
                     allowed_layers: vec![Layer::Silver, Layer::Bronze],
                     allowed_relations: vec![ds.relation.clone()],
@@ -506,10 +534,10 @@ mod ken_t04_contract {
             ScopeBinding::new(&audience, &ds.authorization_scope).expect("scope binding");
         let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("num digest");
         let subject = EvidenceSubject {
-            provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
-            namespace: ds.namespace.clone(),
+            provider_kind: provider_kind.to_owned(),
+            namespace: subject_namespace.to_owned(),
             native_cut_digest: ds.cut_id.clone(),
-            resolver_version: RESOLVER_VERSION.to_owned(),
+            resolver_version: resolver_version.to_owned(),
             catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
             evidence_catalog_digest: Some(EVIDENCE_CATALOG_DIGEST.to_owned()),
             numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
@@ -531,7 +559,7 @@ mod ken_t04_contract {
         let overlay_digest =
             compute_assertion_overlay_digest(&bound_overlay).expect("overlay digest");
 
-        let mut store = CutBoundSegmentStore::new(PARLEY_PROVIDER_KIND, &ds.namespace, &ds.cut_id)
+        let mut store = CutBoundSegmentStore::new(provider_kind, subject_namespace, &ds.cut_id)
             .expect("cut store");
         let sample_rows = vec![SegmentRow {
             values: BTreeMap::from([
@@ -1918,6 +1946,1055 @@ mod ken_t04_contract {
                 })
             ));
         }
+
+        fn tagged_int(value: &str) -> TaggedExactInt {
+            TaggedExactInt {
+                type_tag: ken_canon::EXACT_INT_TAG.to_owned(),
+                value: value.to_owned(),
+            }
+        }
+
+        fn synthetic_explanation(
+            baseline_result_digest: &str,
+            branch_result_digest: &str,
+            measure_attribution: BranchMeasureAttribution,
+        ) -> BranchDeltaExplanation {
+            BranchDeltaExplanation {
+                version: BRANCH_DELTA_VERSION.to_owned(),
+                scenario_digest: "11".repeat(32),
+                baseline_derivation_digest: "22".repeat(32),
+                baseline_result_digest: baseline_result_digest.to_owned(),
+                branch_result_digest: branch_result_digest.to_owned(),
+                branch_lineage_digest: "33".repeat(32),
+                silver_transitions: Vec::new(),
+                measure_attribution,
+            }
+        }
+
+        #[test]
+        fn i1_forged_rank_boundary_and_duplicate_rankings_fail_closed() {
+            // Oracle: Train I pre-audit I-1 — CanonicalRankBoundaryDelta must derive
+            // entered/exited/reordered from (beforeRanking, afterRanking, limit) and
+            // reject duplicate keys so forged explanations cannot hide rank flips as zero_delta.
+            let d1 = "55".repeat(32);
+            let d2 = "cc".repeat(32);
+
+            // 1. Forged RankBoundary hiding a g1 -> g2 rank flip with empty entered/exited/reordered.
+            let hidden_flip = synthetic_explanation(
+                &d1,
+                &d1,
+                BranchMeasureAttribution::RankBoundary {
+                    rank: CanonicalRankBoundaryDelta {
+                        limit: 1,
+                        entered: Vec::new(),
+                        exited: Vec::new(),
+                        reordered: Vec::new(),
+                        before_ranking: vec!["g1".to_owned()],
+                        after_ranking: vec!["g2".to_owned()],
+                    },
+                },
+            );
+            assert!(
+                verify_branch_delta_explanation(&hidden_flip).is_err(),
+                "forged RankBoundary hiding g1 -> g2 flip with empty entered/exited/reordered must fail closed"
+            );
+
+            // 2. Fabricated entered/exited/reordered contradicting unchanged rankings.
+            let fabricated = synthetic_explanation(
+                &d1,
+                &d2,
+                BranchMeasureAttribution::RankBoundary {
+                    rank: CanonicalRankBoundaryDelta {
+                        limit: 2,
+                        entered: vec!["g9".to_owned()],
+                        exited: Vec::new(),
+                        reordered: Vec::new(),
+                        before_ranking: vec!["g1".to_owned()],
+                        after_ranking: vec!["g1".to_owned()],
+                    },
+                },
+            );
+            assert!(
+                verify_branch_delta_explanation(&fabricated).is_err(),
+                "fabricated entered key contradicting unchanged rankings must fail closed"
+            );
+
+            // 3. Duplicate key in beforeRanking.
+            let dup_before = synthetic_explanation(
+                &d1,
+                &d2,
+                BranchMeasureAttribution::RankBoundary {
+                    rank: CanonicalRankBoundaryDelta {
+                        limit: 2,
+                        entered: vec!["g2".to_owned()],
+                        exited: Vec::new(),
+                        reordered: Vec::new(),
+                        before_ranking: vec!["g1".to_owned(), "g1".to_owned()],
+                        after_ranking: vec!["g1".to_owned(), "g2".to_owned()],
+                    },
+                },
+            );
+            assert!(
+                verify_branch_delta_explanation(&dup_before).is_err(),
+                "duplicate key in beforeRanking must fail closed"
+            );
+
+            // 4. Duplicate key in afterRanking.
+            let dup_after = synthetic_explanation(
+                &d1,
+                &d2,
+                BranchMeasureAttribution::RankBoundary {
+                    rank: CanonicalRankBoundaryDelta {
+                        limit: 2,
+                        entered: Vec::new(),
+                        exited: vec!["g2".to_owned()],
+                        reordered: Vec::new(),
+                        before_ranking: vec!["g1".to_owned(), "g2".to_owned()],
+                        after_ranking: vec!["g1".to_owned(), "g1".to_owned()],
+                    },
+                },
+            );
+            assert!(
+                verify_branch_delta_explanation(&dup_after).is_err(),
+                "duplicate key in afterRanking must fail closed"
+            );
+
+            // 5. Legitimate reordered rank boundary passes.
+            let valid_reordered = synthetic_explanation(
+                &d1,
+                &d2,
+                BranchMeasureAttribution::RankBoundary {
+                    rank: CanonicalRankBoundaryDelta {
+                        limit: 2,
+                        entered: Vec::new(),
+                        exited: Vec::new(),
+                        reordered: vec!["g1".to_owned(), "g2".to_owned()],
+                        before_ranking: vec!["g1".to_owned(), "g2".to_owned()],
+                        after_ranking: vec!["g2".to_owned(), "g1".to_owned()],
+                    },
+                },
+            );
+            verify_branch_delta_explanation(&valid_reordered)
+                .expect("consistent reordered rank boundary must pass");
+        }
+
+        #[test]
+        fn i2_zero_delta_with_distinct_result_digests_fails_closed() {
+            // Oracle: Train I pre-audit I-2 — ZeroDelta requires baselineResultDigest == resultDigest
+            // on both BranchReceipt and BranchDeltaExplanation (E19 uses EvidenceOnly, not ZeroDelta).
+            let (_h, attr) = build_ranked_attribution();
+
+            // 1. Receipt claiming zero_delta while baselineResultDigest != resultDigest fails closed.
+            let mut mismatched_receipt = attr.receipt.clone();
+            mismatched_receipt.delta_status = BranchDeltaStatus::ZeroDelta;
+            assert_ne!(
+                mismatched_receipt.baseline_result_digest,
+                mismatched_receipt.result_digest
+            );
+            assert!(
+                verify_branch_receipt(&mismatched_receipt).is_err(),
+                "zero_delta receipt with distinct baselineResultDigest and resultDigest must fail closed"
+            );
+
+            // Positive control: zero_delta receipt with matching result digests passes.
+            let mut matching_receipt = mismatched_receipt;
+            matching_receipt.result_digest = matching_receipt.baseline_result_digest.clone();
+            verify_branch_receipt(&matching_receipt)
+                .expect("zero_delta receipt with identical result digests must pass");
+
+            // 2. Explanation classifying as zero_delta while baselineResultDigest != branchResultDigest fails closed.
+            let mismatched_exp = synthetic_explanation(
+                &"55".repeat(32),
+                &"cc".repeat(32),
+                BranchMeasureAttribution::SilverOnly,
+            );
+            assert!(
+                verify_branch_delta_explanation(&mismatched_exp).is_err(),
+                "zero_delta explanation with distinct baselineResultDigest and branchResultDigest must fail closed"
+            );
+
+            // Positive control: zero_delta explanation with identical result digests passes.
+            let matching_exp = synthetic_explanation(
+                &"55".repeat(32),
+                &"55".repeat(32),
+                BranchMeasureAttribution::SilverOnly,
+            );
+            verify_branch_delta_explanation(&matching_exp)
+                .expect("zero_delta explanation with identical result digests must pass");
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn i3_verify_branch_attribution_rejects_trace_substitution_unsupported_tampering_and_executed_header_mismatch()
+         {
+            // Oracle: Train I pre-audit I-3 — verify_branch_attribution must enforce
+            // executed.resolution_trace equivalence, attribution.unsupported validity, and
+            // ExecutedBranch header invariants; adapter must reject blank/NUL unsupported fields.
+            let (h, attr) = build_ranked_attribution();
+            let bindings = expected_bindings(&h);
+
+            // (a) Trace substitution: mutate a non-excluded fact's winningEvidenceSha256 and
+            //     recompute resolutionTraceDigest + receipt_digest so overlay targets still match.
+            let mut substituted_trace = attr.clone();
+            substituted_trace.trace.facts[1].winning_evidence_sha256 = Some("dd".repeat(32));
+            substituted_trace.receipt.resolution_trace_digest =
+                compute_branch_trace_digest_hex(&substituted_trace.trace).unwrap();
+            substituted_trace.receipt_digest =
+                verify_branch_receipt(&substituted_trace.receipt).unwrap();
+            assert!(
+                verify_branch_attribution(&substituted_trace, &bindings, &h.executed).is_err(),
+                "substituted trace diverging from executed.resolution_trace must fail closed"
+            );
+
+            // (b1) Explained attribution with bogus Some(unsupported) must fail closed.
+            let mut extra_unsup = attr.clone();
+            extra_unsup.unsupported = Some(BranchUnsupportedDecomposition::new(
+                "MEDIAN",
+                &attr.receipt.scenario_digest,
+                &attr.receipt.baseline_derivation_digest,
+                &attr.receipt.baseline_result_digest,
+                &attr.receipt.result_digest,
+                "forged refusal on explained branch",
+            ));
+            assert!(
+                verify_branch_attribution(&extra_unsup, &bindings, &h.executed).is_err(),
+                "explained attribution carrying Some(unsupported) must fail closed"
+            );
+
+            // (b2) UnsupportedDecomposition attribution tampered in every field must fail closed.
+            let meta = default_meta(4);
+            let unsup_attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::Unsupported {
+                    measure: "CORRELATION",
+                    reason: "unsupported decomposition",
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("valid unsupported attribution");
+
+            let mut missing_unsup = unsup_attr.clone();
+            missing_unsup.unsupported = None;
+            assert!(
+                verify_branch_attribution(&missing_unsup, &bindings, &h.executed).is_err(),
+                "unsupported_decomposition with unsupported = None must fail closed"
+            );
+
+            let mut bad_code = unsup_attr.clone();
+            bad_code.unsupported.as_mut().unwrap().code = "WRONG_CODE".to_owned();
+            assert!(verify_branch_attribution(&bad_code, &bindings, &h.executed).is_err());
+
+            let mut blank_measure = unsup_attr.clone();
+            blank_measure.unsupported.as_mut().unwrap().measure = "   ".to_owned();
+            assert!(verify_branch_attribution(&blank_measure, &bindings, &h.executed).is_err());
+
+            let mut nul_reason = unsup_attr.clone();
+            nul_reason.unsupported.as_mut().unwrap().reason = "bad\0reason".to_owned();
+            assert!(verify_branch_attribution(&nul_reason, &bindings, &h.executed).is_err());
+
+            let mut bad_scenario = unsup_attr.clone();
+            bad_scenario.unsupported.as_mut().unwrap().scenario_digest = "aa".repeat(32);
+            assert!(verify_branch_attribution(&bad_scenario, &bindings, &h.executed).is_err());
+
+            let mut bad_base_deriv = unsup_attr.clone();
+            bad_base_deriv
+                .unsupported
+                .as_mut()
+                .unwrap()
+                .baseline_derivation_digest = "bb".repeat(32);
+            assert!(verify_branch_attribution(&bad_base_deriv, &bindings, &h.executed).is_err());
+
+            let mut bad_base_res = unsup_attr.clone();
+            bad_base_res
+                .unsupported
+                .as_mut()
+                .unwrap()
+                .baseline_result_digest = "cc".repeat(32);
+            assert!(verify_branch_attribution(&bad_base_res, &bindings, &h.executed).is_err());
+
+            let mut bad_branch_res = unsup_attr.clone();
+            bad_branch_res
+                .unsupported
+                .as_mut()
+                .unwrap()
+                .branch_result_digest = "dd".repeat(32);
+            assert!(verify_branch_attribution(&bad_branch_res, &bindings, &h.executed).is_err());
+
+            // (b3) Adapter rejects blank/NUL measure or reason for BranchDeltaStrategy::Unsupported.
+            for (measure, reason) in [
+                ("   ", "valid reason"),
+                ("bad\0measure", "valid reason"),
+                ("VALID", "   "),
+                ("VALID", "bad\0reason"),
+            ] {
+                let err = attribute_executed_branch(&BranchAttributionRequest {
+                    executed: &h.executed,
+                    overlay: &h.overlay,
+                    admission_token: &h.source_token,
+                    parent_artifact_digest: &h.parent_artifact_digest,
+                    evidence_catalog_digest: &h.evidence_catalog_digest,
+                    resolution_profile_digest: &h.resolution_profile_digest,
+                    strategy: BranchDeltaStrategy::Unsupported { measure, reason },
+                    budget: ExactBudget::default(),
+                    metadata: &meta,
+                })
+                .expect_err("blank or NUL unsupported measure/reason must fail closed");
+                assert!(matches!(
+                    err,
+                    BranchReceiptError::StructuralViolation { .. }
+                ));
+            }
+
+            // (c) ExecutedBranch header tampering must fail closed.
+            let mut non_cf = h.executed.clone();
+            non_cf.is_counterfactual = false;
+            assert!(verify_branch_attribution(&attr, &bindings, &non_cf).is_err());
+
+            let mut bad_scenario_id = h.executed.clone();
+            bad_scenario_id.scenario_id = "tampered-scenario-id".to_owned();
+            assert!(verify_branch_attribution(&attr, &bindings, &bad_scenario_id).is_err());
+
+            let mut bad_overlay_digest = h.executed.clone();
+            bad_overlay_digest.overlay_digest = "ee".repeat(32);
+            assert!(verify_branch_attribution(&attr, &bindings, &bad_overlay_digest).is_err());
+
+            let mut bad_base_cut = h.executed.clone();
+            bad_base_cut.base_cut_id = "ff".repeat(32);
+            assert!(verify_branch_attribution(&attr, &bindings, &bad_base_cut).is_err());
+
+            let mut bad_result_digest = h.executed.clone();
+            bad_result_digest.branch_result_digest = "12".repeat(32);
+            assert!(verify_branch_attribution(&attr, &bindings, &bad_result_digest).is_err());
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn i4_attribute_executed_branch_rejects_unbound_token_subject_fields() {
+            // Oracle: Train I pre-audit I-4 — validate_token_against_executed must bind
+            // provider_kind, namespace, resolver_version (resolution_profile_digest),
+            // source_history_digest, and required evidence_catalog_digest.
+            let fix = load_pr03_fixture();
+            let ds_cfg = &fix.datasets.ranked151210;
+            let ds = mount_files(
+                "/pr03-i4",
+                &fix.provider,
+                &fix.authority_id,
+                &ds_cfg.namespace,
+                &ds_cfg.relation,
+                &ds_cfg.authorization_scope,
+                &ds_cfg.files,
+            );
+            let h = execute_pr03_dataset(
+                "/pr03-i4-exec",
+                &fix.provider,
+                &fix.authority_id,
+                &ds_cfg.namespace,
+                &ds_cfg.relation,
+                &ds_cfg.authorization_scope,
+                &ds_cfg.files,
+                &ds_cfg.scenario_id,
+                &ds_cfg.targets,
+                None,
+                1,
+            );
+            let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+            let meta = default_meta(7);
+
+            // 1. Mismatched resolution_profile_digest (request uses resolver v2 while token bound v1).
+            let alt_res_profile = canonical_resolution_profile_digest_hex("ken.resolver/v2")
+                .expect("alt resolution profile digest");
+            let err = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &alt_res_profile,
+                strategy: BranchDeltaStrategy::SilverDiffOnly {
+                    grain_fields: &["group"],
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect_err(
+                "mismatched resolutionProfileDigest vs token resolver_version must fail closed",
+            );
+            assert!(matches!(
+                err,
+                BranchReceiptError::BindingMismatch {
+                    field: "resolutionProfileDigest",
+                    ..
+                }
+            ));
+
+            // 2. Mismatched evidence_catalog_digest.
+            let alt_ev_cat = "aa".repeat(32);
+            let err = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &alt_ev_cat,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::SilverDiffOnly {
+                    grain_fields: &["group"],
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect_err("mismatched evidenceCatalogDigest must fail closed");
+            assert!(matches!(
+                err,
+                BranchReceiptError::BindingMismatch {
+                    field: "evidenceCatalogDigest",
+                    ..
+                }
+            ));
+
+            // 3. Token admitted for a different provider_kind targeting the same overlay digest.
+            let (wrong_provider_token, _, _) = build_trust_and_admit_with_subject(
+                &ds,
+                &ir,
+                &h.overlay,
+                "other-provider",
+                &ds.namespace,
+                RESOLVER_VERSION,
+            );
+            let err = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &wrong_provider_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::SilverDiffOnly {
+                    grain_fields: &["group"],
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect_err("token with mismatched provider_kind must fail closed");
+            assert!(matches!(
+                err,
+                BranchReceiptError::BindingMismatch {
+                    field: "providerKind",
+                    ..
+                }
+            ));
+
+            // 4. Token admitted for a different namespace targeting the same overlay digest.
+            let (wrong_ns_token, _, _) = build_trust_and_admit_with_subject(
+                &ds,
+                &ir,
+                &h.overlay,
+                PARLEY_PROVIDER_KIND,
+                "other-namespace",
+                RESOLVER_VERSION,
+            );
+            let err = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &wrong_ns_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::SilverDiffOnly {
+                    grain_fields: &["group"],
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect_err("token with mismatched namespace must fail closed");
+            assert!(matches!(
+                err,
+                BranchReceiptError::BindingMismatch {
+                    field: "namespace",
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn i5_non_canonical_ints_and_additive_avg_order_stat_trace_invariants_fail_closed() {
+            // Oracle: Train I pre-audit I-5 — reject non-canonical ken.int/v1 literals,
+            // negative AVG denominators, inconsistent additive sign/reason pairs,
+            // overlapping order-stat contributor sets, and retraction-free Empty trace facts.
+            let d1 = "55".repeat(32);
+            let d2 = "cc".repeat(32);
+
+            // (a) Non-canonical ken.int/v1 literals ("0015", "-0") rejected.
+            for bad_lit in ["0015", "-0", "00", "-05"] {
+                let bad_add = synthetic_explanation(
+                    &d1,
+                    &d2,
+                    BranchMeasureAttribution::AdditiveSum {
+                        group_field: "group".to_owned(),
+                        measure_field: "value".to_owned(),
+                        report: CanonicalAdditiveDelta {
+                            contributions: vec![CanonicalContribution {
+                                grain_key: "group=g1".to_owned(),
+                                group_key: "g1".to_owned(),
+                                kind: CanonicalContributionKind::Credit,
+                                reason: CanonicalContributionReason::NewArrival,
+                                delta: tagged_int(if bad_lit == "-0" || bad_lit == "00" {
+                                    "15"
+                                } else {
+                                    bad_lit
+                                }),
+                                evidence_refs: vec!["ev-1".to_owned()],
+                            }],
+                            group_reconciliations: vec![CanonicalGroupReconciliation {
+                                group_key: "g1".to_owned(),
+                                before_total: Some(tagged_int(
+                                    if bad_lit == "-0" || bad_lit == "00" {
+                                        bad_lit
+                                    } else {
+                                        "0"
+                                    },
+                                )),
+                                after_total: Some(tagged_int(if bad_lit == "-05" {
+                                    "-5"
+                                } else {
+                                    "15"
+                                })),
+                                expected_delta: tagged_int(if bad_lit == "-05" {
+                                    "-5"
+                                } else {
+                                    "15"
+                                }),
+                                sum_of_contributions: tagged_int(if bad_lit == "-05" {
+                                    "-5"
+                                } else {
+                                    "15"
+                                }),
+                                reconciled: true,
+                            }],
+                            all_reconciled: true,
+                        },
+                    },
+                );
+                assert!(
+                    verify_branch_delta_explanation(&bad_add).is_err(),
+                    "non-canonical ken.int/v1 literal {bad_lit:?} must fail closed"
+                );
+            }
+
+            // (b) Negative AVG denominators rejected.
+            let neg_before_den = synthetic_explanation(
+                &d1,
+                &d2,
+                BranchMeasureAttribution::Avg {
+                    measure_field: "value".to_owned(),
+                    avg: Box::new(CanonicalAvgDelta {
+                        before_numerator: tagged_int("10"),
+                        before_denominator: tagged_int("-2"),
+                        after_numerator: tagged_int("10"),
+                        after_denominator: tagged_int("2"),
+                        numerator_delta: tagged_int("0"),
+                        denominator_delta: tagged_int("4"),
+                        before_avg: Some(TaggedExactRational {
+                            type_tag: ken_canon::EXACT_RATIONAL_TAG.to_owned(),
+                            num: "-5".to_owned(),
+                            den: "1".to_owned(),
+                        }),
+                        after_avg: Some(TaggedExactRational {
+                            type_tag: ken_canon::EXACT_RATIONAL_TAG.to_owned(),
+                            num: "5".to_owned(),
+                            den: "1".to_owned(),
+                        }),
+                        has_unique_per_row_attribution: false,
+                    }),
+                },
+            );
+            assert!(
+                verify_branch_delta_explanation(&neg_before_den).is_err(),
+                "AVG with negative beforeDenominator must fail closed"
+            );
+
+            let neg_after_den = synthetic_explanation(
+                &d1,
+                &d2,
+                BranchMeasureAttribution::Avg {
+                    measure_field: "value".to_owned(),
+                    avg: Box::new(CanonicalAvgDelta {
+                        before_numerator: tagged_int("10"),
+                        before_denominator: tagged_int("2"),
+                        after_numerator: tagged_int("10"),
+                        after_denominator: tagged_int("-2"),
+                        numerator_delta: tagged_int("0"),
+                        denominator_delta: tagged_int("-4"),
+                        before_avg: Some(TaggedExactRational {
+                            type_tag: ken_canon::EXACT_RATIONAL_TAG.to_owned(),
+                            num: "5".to_owned(),
+                            den: "1".to_owned(),
+                        }),
+                        after_avg: Some(TaggedExactRational {
+                            type_tag: ken_canon::EXACT_RATIONAL_TAG.to_owned(),
+                            num: "-5".to_owned(),
+                            den: "1".to_owned(),
+                        }),
+                        has_unique_per_row_attribution: false,
+                    }),
+                },
+            );
+            assert!(
+                verify_branch_delta_explanation(&neg_after_den).is_err(),
+                "AVG with negative afterDenominator must fail closed"
+            );
+
+            // (c) Additive kind/reason compatibility and count unit-delta invariants.
+            let make_single_report =
+                |kind: CanonicalContributionKind,
+                 reason: CanonicalContributionReason,
+                 delta: &str,
+                 before: &str,
+                 after: &str| CanonicalAdditiveDelta {
+                    contributions: vec![CanonicalContribution {
+                        grain_key: "group=g1".to_owned(),
+                        group_key: "g1".to_owned(),
+                        kind,
+                        reason,
+                        delta: tagged_int(delta),
+                        evidence_refs: vec!["ev-1".to_owned()],
+                    }],
+                    group_reconciliations: vec![CanonicalGroupReconciliation {
+                        group_key: "g1".to_owned(),
+                        before_total: Some(tagged_int(before)),
+                        after_total: Some(tagged_int(after)),
+                        expected_delta: tagged_int(delta),
+                        sum_of_contributions: tagged_int(delta),
+                        reconciled: true,
+                    }],
+                    all_reconciled: true,
+                };
+            let make_single_sum_contrib = |kind: CanonicalContributionKind,
+                                           reason: CanonicalContributionReason,
+                                           delta: &str,
+                                           before: &str,
+                                           after: &str| {
+                synthetic_explanation(
+                    &d1,
+                    &d2,
+                    BranchMeasureAttribution::AdditiveSum {
+                        group_field: "group".to_owned(),
+                        measure_field: "value".to_owned(),
+                        report: make_single_report(kind, reason, delta, before, after),
+                    },
+                )
+            };
+            let make_single_count_contrib =
+                |kind: CanonicalContributionKind,
+                 reason: CanonicalContributionReason,
+                 delta: &str,
+                 before: &str,
+                 after: &str| {
+                    synthetic_explanation(
+                        &d1,
+                        &d2,
+                        BranchMeasureAttribution::AdditiveCount {
+                            group_field: "group".to_owned(),
+                            report: make_single_report(kind, reason, delta, before, after),
+                        },
+                    )
+                };
+
+            // Invalid AdditiveSum kind/reason or non-zero EvidenceOnly must fail closed.
+            let invalid_sum_cases = [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::Removed,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::NewArrival,
+                    "-5",
+                    "10",
+                    "5",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::NewArrival,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "1",
+                    "10",
+                    "11",
+                ),
+            ];
+            for (kind, reason, delta, before, after) in invalid_sum_cases {
+                let exp = make_single_sum_contrib(kind, reason, delta, before, after);
+                assert!(
+                    verify_branch_delta_explanation(&exp).is_err(),
+                    "invalid AdditiveSum contribution ({kind:?}, {reason:?}, delta={delta}) must fail closed"
+                );
+            }
+
+            // Invalid AdditiveCount unit-delta or kind/reason combinations must fail closed.
+            let invalid_count_cases = [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "2",
+                    "10",
+                    "12",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::Removed,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "-2",
+                    "10",
+                    "8",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::NewArrival,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::NewArrival,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "1",
+                    "10",
+                    "11",
+                ),
+            ];
+            for (kind, reason, delta, before, after) in invalid_count_cases {
+                let exp = make_single_count_contrib(kind, reason, delta, before, after);
+                assert!(
+                    verify_branch_delta_explanation(&exp).is_err(),
+                    "invalid AdditiveCount contribution ({kind:?}, {reason:?}, delta={delta}) must fail closed"
+                );
+            }
+
+            // All 9 valid AdditiveSum (kind, reason) pairings plus signed/zero measures must pass.
+            let valid_sum_cases = [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "-5",
+                    "10",
+                    "5",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::WhereEntered,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::GroupMoveCredit,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::ValueCorrectedCredit,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::ValueCorrectedCredit,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "-5",
+                    "10",
+                    "5",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "5",
+                    "10",
+                    "15",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::WhereExited,
+                    "-5",
+                    "10",
+                    "5",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::GroupMoveDebit,
+                    "-5",
+                    "10",
+                    "5",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::ValueCorrectedDebit,
+                    "-5",
+                    "10",
+                    "5",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::ValueCorrectedDebit,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "0",
+                    "10",
+                    "10",
+                ),
+            ];
+            for (kind, reason, delta, before, after) in valid_sum_cases {
+                let exp = make_single_sum_contrib(kind, reason, delta, before, after);
+                verify_branch_delta_explanation(&exp).unwrap_or_else(|e| {
+                    panic!(
+                        "valid AdditiveSum contribution ({kind:?}, {reason:?}, delta={delta}) should pass: {e}"
+                    )
+                });
+            }
+
+            // Valid AdditiveCount (+1 Credit, -1 Debit, 0 EvidenceOnly) must pass.
+            let valid_count_cases = [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::WhereEntered,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::GroupMoveCredit,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::WhereExited,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::GroupMoveDebit,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "0",
+                    "10",
+                    "10",
+                ),
+            ];
+            for (kind, reason, delta, before, after) in valid_count_cases {
+                let exp = make_single_count_contrib(kind, reason, delta, before, after);
+                verify_branch_delta_explanation(&exp).unwrap_or_else(|e| {
+                    panic!(
+                        "valid AdditiveCount contribution ({kind:?}, {reason:?}, delta={delta}) should pass: {e}"
+                    )
+                });
+            }
+
+            // (d) Order-stat contributor sets must be pairwise disjoint.
+            for (added, removed, changed) in [
+                (vec!["g1".to_owned()], vec!["g1".to_owned()], Vec::new()),
+                (vec!["g1".to_owned()], Vec::new(), vec!["g1".to_owned()]),
+                (Vec::new(), vec!["g1".to_owned()], vec!["g1".to_owned()]),
+            ] {
+                let exp = synthetic_explanation(
+                    &d1,
+                    &d2,
+                    BranchMeasureAttribution::OrderStat {
+                        measure_field: "value".to_owned(),
+                        order_stat: CanonicalOrderStatDelta {
+                            stat: CanonicalOrderStatKind::Median,
+                            before_value: None,
+                            after_value: None,
+                            added_contributors: added,
+                            removed_contributors: removed,
+                            changed_contributors: changed,
+                            has_unique_per_row_attribution: false,
+                        },
+                    },
+                );
+                assert!(
+                    verify_branch_delta_explanation(&exp).is_err(),
+                    "overlapping order-stat contributor sets must fail closed"
+                );
+            }
+
+            // (e) Empty trace fact with zero native and zero hypothetical retractions fails closed.
+            let bad_empty_trace = BranchTraceRecord {
+                version: BRANCH_TRACE_VERSION.to_owned(),
+                scenario_id: "empty-without-retractions".to_owned(),
+                overlay_digest: "22".repeat(32),
+                base_cut_digest: "11".repeat(32),
+                provider: "parley-vous".to_owned(),
+                namespace: "ns".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest: "99".repeat(32),
+                facts: vec![
+                    BranchTraceFactRecord {
+                        fact_id: "f1".to_owned(),
+                        disposition: BranchTraceDisposition::Empty,
+                        winner: None,
+                        winning_evidence_sha256: None,
+                        considered: Vec::new(),
+                        native_retracted: Vec::new(),
+                        hypothetical_retracted: Vec::new(),
+                    },
+                    BranchTraceFactRecord {
+                        fact_id: "f2".to_owned(),
+                        disposition: BranchTraceDisposition::Asserted,
+                        winner: Some(BranchTraceAssertionRef {
+                            run: "run-a".to_owned(),
+                            seq: "1".to_owned(),
+                        }),
+                        winning_evidence_sha256: Some("aa".repeat(32)),
+                        considered: vec![BranchTraceAssertionRef {
+                            run: "run-a".to_owned(),
+                            seq: "1".to_owned(),
+                        }],
+                        native_retracted: Vec::new(),
+                        hypothetical_retracted: vec![BranchTraceAssertionRef {
+                            run: "run-a".to_owned(),
+                            seq: "2".to_owned(),
+                        }],
+                    },
+                ],
+            };
+            assert!(
+                verify_branch_trace(&bad_empty_trace).is_err(),
+                "Empty trace fact without any nativeRetracted or hypotheticalRetracted must fail closed"
+            );
+
+            // Positive control: Empty trace fact with a native retraction passes.
+            let mut valid_empty_trace = bad_empty_trace;
+            valid_empty_trace.facts[0]
+                .native_retracted
+                .push(BranchTraceAssertionRef {
+                    run: "run-b".to_owned(),
+                    seq: "1".to_owned(),
+                });
+            verify_branch_trace(&valid_empty_trace)
+                .expect("Empty trace fact with native retraction must pass");
+
+            // Keep compute_branch_delta_digest_hex used in this suite for delta digest checks.
+            let _ = compute_branch_delta_digest_hex(&synthetic_explanation(
+                &d1,
+                &d1,
+                BranchMeasureAttribution::SilverOnly,
+            ))
+            .unwrap();
+        }
     }
 
     // =======================================================================
@@ -2252,6 +3329,267 @@ mod ken_t04_contract {
             assert_eq!(enc_a.facts[1].native_retracted[1].seq, "10");
             assert_eq!(enc_a.facts[1].hypothetical_retracted[0].seq, "3");
             assert_eq!(enc_a.facts[1].hypothetical_retracted[1].seq, "20");
+        }
+
+        #[test]
+        fn i13_additive_sum_retraction_of_negative_refund_succeeds_and_verifies() {
+            // Oracle: Baker Street I-13 & additive.rs:217-304 — retracting a negative
+            // refund row (`value = -50`) emits `Debit` + `Removed` with `delta = +50`
+            // (`after - before = 0 - (-50) = +50`) and must pass branch attribution
+            // and receipt verification.
+            let files = vec![FixtureFile {
+                logical_name: "history/01_base.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":-50}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":2,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":100}}"#.to_owned(),
+                ],
+            }];
+            let targets = vec![FixtureTarget {
+                fact_id: "r1".to_owned(),
+                run: "run-a".to_owned(),
+                seq: 1,
+            }];
+            let h = execute_pr03_dataset(
+                "/i13-neg-refund",
+                "parley-vous",
+                "parley-vous.inventory/v1",
+                "i13-neg-refund",
+                "items",
+                "scope:i13:neg-refund",
+                &files,
+                "retract-negative-refund-row",
+                &targets,
+                None,
+                10,
+            );
+            let meta = default_meta(13);
+            let attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::AdditiveSum {
+                    grain_fields: &["group"],
+                    group_field: "group",
+                    measure_field: "value",
+                    predicate: None,
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("retracting negative refund row must succeed under AdditiveSum");
+
+            assert_eq!(attr.receipt.delta_status, BranchDeltaStatus::Explained);
+            let exp = attr.explanation.as_ref().expect("explanation present");
+            match &exp.measure_attribution {
+                BranchMeasureAttribution::AdditiveSum { report, .. } => {
+                    assert!(report.all_reconciled);
+                    assert_eq!(report.contributions.len(), 1);
+                    let c = &report.contributions[0];
+                    assert_eq!(c.group_key, "g1");
+                    assert_eq!(c.kind, CanonicalContributionKind::Debit);
+                    assert_eq!(c.reason, CanonicalContributionReason::Removed);
+                    assert_eq!(c.delta.value, "50");
+
+                    let g1 = report
+                        .group_reconciliations
+                        .iter()
+                        .find(|g| g.group_key == "g1")
+                        .expect("g1 reconciliation present");
+                    assert_eq!(g1.before_total.as_ref().unwrap().value, "-50");
+                    assert!(g1.after_total.is_none());
+                    assert_eq!(g1.expected_delta.value, "50");
+                    assert_eq!(g1.sum_of_contributions.value, "50");
+                    assert!(g1.reconciled);
+                }
+                other => panic!("expected AdditiveSum, got {other:?}"),
+            }
+
+            verify_branch_attribution(&attr, &expected_bindings(&h), &h.executed)
+                .expect("negative refund attribution must verify");
+        }
+
+        #[test]
+        fn i13_additive_sum_correction_to_zero_succeeds_and_verifies() {
+            // Oracle: Baker Street I-13 & additive.rs:217-304 — correcting a row from
+            // `15` back to `0` emits `ValueCorrectedDebit (-15)` and
+            // `ValueCorrectedCredit (0)` and must pass branch attribution and verification.
+            let files = vec![
+                FixtureFile {
+                    logical_name: "history/01_base.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":0}}"#.to_owned(),
+                        r#"{"run":"run-a","seq":3,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":12}}"#.to_owned(),
+                    ],
+                },
+                FixtureFile {
+                    logical_name: "history/02_corrections.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":15}}"#.to_owned(),
+                    ],
+                },
+            ];
+            let targets = vec![FixtureTarget {
+                fact_id: "r1".to_owned(),
+                run: "run-a".to_owned(),
+                seq: 2,
+            }];
+            let h = execute_pr03_dataset(
+                "/i13-zero-corr",
+                "parley-vous",
+                "parley-vous.inventory/v1",
+                "i13-zero-corr",
+                "items",
+                "scope:i13:zero-corr",
+                &files,
+                "retract-r1-restores-zero-value",
+                &targets,
+                None,
+                10,
+            );
+            let meta = default_meta(14);
+            let attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::AdditiveSum {
+                    grain_fields: &["group"],
+                    group_field: "group",
+                    measure_field: "value",
+                    predicate: None,
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("zero-valued correction must succeed under AdditiveSum");
+
+            assert_eq!(attr.receipt.delta_status, BranchDeltaStatus::Explained);
+            let exp = attr.explanation.as_ref().expect("explanation present");
+            match &exp.measure_attribution {
+                BranchMeasureAttribution::AdditiveSum { report, .. } => {
+                    assert!(report.all_reconciled);
+                    assert_eq!(report.contributions.len(), 2);
+                    assert_eq!(
+                        report.contributions[0].kind,
+                        CanonicalContributionKind::Debit
+                    );
+                    assert_eq!(
+                        report.contributions[0].reason,
+                        CanonicalContributionReason::ValueCorrectedDebit
+                    );
+                    assert_eq!(report.contributions[0].delta.value, "-15");
+                    assert_eq!(
+                        report.contributions[1].kind,
+                        CanonicalContributionKind::Credit
+                    );
+                    assert_eq!(
+                        report.contributions[1].reason,
+                        CanonicalContributionReason::ValueCorrectedCredit
+                    );
+                    assert_eq!(report.contributions[1].delta.value, "0");
+
+                    let g1 = report
+                        .group_reconciliations
+                        .iter()
+                        .find(|g| g.group_key == "g1")
+                        .expect("g1 reconciliation present");
+                    assert_eq!(g1.before_total.as_ref().unwrap().value, "15");
+                    assert_eq!(g1.after_total.as_ref().unwrap().value, "0");
+                    assert_eq!(g1.expected_delta.value, "-15");
+                    assert_eq!(g1.sum_of_contributions.value, "-15");
+                    assert!(g1.reconciled);
+                }
+                other => panic!("expected AdditiveSum, got {other:?}"),
+            }
+
+            verify_branch_attribution(&attr, &expected_bindings(&h), &h.executed)
+                .expect("zero-valued correction attribution must verify");
+        }
+
+        #[test]
+        fn i13_additive_with_rank_boundary_correction_to_zero_succeeds_and_verifies() {
+            // Oracle: Baker Street I-13 — `AdditiveWithRankBoundary` uses `AdditiveSum`
+            // semantics (`is_count = false`), so restoring `15 -> 0` under TOP-1 ranking
+            // must succeed and verify cleanly.
+            let files = vec![
+                FixtureFile {
+                    logical_name: "history/01_base.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":0}}"#.to_owned(),
+                        r#"{"run":"run-a","seq":3,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":12}}"#.to_owned(),
+                    ],
+                },
+                FixtureFile {
+                    logical_name: "history/02_corrections.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":15}}"#.to_owned(),
+                    ],
+                },
+            ];
+            let targets = vec![FixtureTarget {
+                fact_id: "r1".to_owned(),
+                run: "run-a".to_owned(),
+                seq: 2,
+            }];
+            let h = execute_pr03_dataset(
+                "/i13-rank-zero",
+                "parley-vous",
+                "parley-vous.inventory/v1",
+                "i13-rank-zero",
+                "items",
+                "scope:i13:rank-zero",
+                &files,
+                "retract-r1-restores-zero-promotes-g2",
+                &targets,
+                None,
+                1,
+            );
+            let meta = default_meta(15);
+            let attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::AdditiveWithRankBoundary {
+                    grain_fields: &["group"],
+                    group_field: "group",
+                    measure_field: "value",
+                    predicate: None,
+                    rank_field: "group",
+                    limit: 1,
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("zero-valued correction must succeed under AdditiveWithRankBoundary");
+
+            assert_eq!(attr.receipt.delta_status, BranchDeltaStatus::Explained);
+            let exp = attr.explanation.as_ref().expect("explanation present");
+            match &exp.measure_attribution {
+                BranchMeasureAttribution::AdditiveWithRankBoundary { additive, rank, .. } => {
+                    assert!(additive.all_reconciled);
+                    assert_eq!(rank.before_ranking, vec!["g1".to_owned()]);
+                    assert_eq!(rank.after_ranking, vec!["g2".to_owned()]);
+                    assert_eq!(rank.entered, vec!["g2".to_owned()]);
+                    assert_eq!(rank.exited, vec!["g1".to_owned()]);
+                }
+                other => panic!("expected AdditiveWithRankBoundary, got {other:?}"),
+            }
+
+            verify_branch_attribution(&attr, &expected_bindings(&h), &h.executed)
+                .expect("zero-valued AdditiveWithRankBoundary attribution must verify");
         }
     }
 }

@@ -35,7 +35,7 @@ pub mod jcs;
 pub use decode::{MAX_SAFE_INT, MIN_SAFE_INT, decode_strict_json};
 pub use error::CanonError;
 pub use exact::{
-    EXACT_INT_TAG, EXACT_RATIONAL_TAG, ExactInt, ExactRational, decode_exact_int,
-    decode_exact_rational, encode_exact_int, encode_exact_rational,
+    EXACT_INT_TAG, EXACT_RATIONAL_TAG, ExactInt, ExactRational, MAX_RATIONAL_BITS,
+    decode_exact_int, decode_exact_rational, encode_exact_int, encode_exact_rational,
 };
 pub use jcs::{canonicalize_value_jcs, domain_digest_hex, domain_framed_bytes};
