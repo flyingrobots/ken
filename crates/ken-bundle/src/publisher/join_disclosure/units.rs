@@ -5,7 +5,7 @@
 //! a relation lacks a declared `privacyUnit` or any contributing row carries a `NULL` or
 //! unresolved unit mapping.
 
-use ken_catalog::CheckedCatalogPair;
+use ken_catalog::{CheckedCatalogPair, EvidenceRole};
 use ken_exec::JoinMatchState;
 
 use super::super::authority::{PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseVerdict};
@@ -85,14 +85,26 @@ pub fn resolve_joined_cell_units(
             },
         ));
     };
-    if catalog_pair
-        .relation_evidence(&spec.right_relation)
-        .is_none()
-    {
+    let Some(right_ev) = catalog_pair.relation_evidence(&spec.right_relation) else {
         return Ok(blocked_review(
             UnitResolutionReason::UnresolvedUnitMapping {
                 detail: format!(
                     "right join relation {:?} not found in bound evidence catalog",
+                    spec.right_relation
+                ),
+            },
+        ));
+    };
+
+    let right_has_non_public_fields = right_ev
+        .fields
+        .values()
+        .any(|f| f.roles.is_empty() || f.roles.iter().any(|r| *r != EvidenceRole::Public));
+    if right_ev.privacy_unit.is_none() && right_has_non_public_fields {
+        return Ok(blocked_review(
+            UnitResolutionReason::UnresolvedUnitMapping {
+                detail: format!(
+                    "non-public right join relation {:?} declares privacyUnit = null; unknown unit mapping requires Review",
                     spec.right_relation
                 ),
             },

@@ -225,6 +225,8 @@ impl JoinDisclosureClassifier {
 struct ColumnState {
     value_deps: BTreeSet<SourceFieldRef>,
     hidden_deps: BTreeMap<SourceFieldRef, BTreeSet<DependencyChannel>>,
+    join_absence_keys: BTreeSet<SourceFieldRef>,
+    filter_predicate_sources: BTreeSet<SourceFieldRef>,
     transformations: BTreeSet<String>,
     extra_roles: BTreeSet<EvidenceRole>,
     extra_domains: BTreeSet<String>,
@@ -259,6 +261,8 @@ enum JoinStageFlag {
 #[derive(Debug, Clone, Default)]
 struct JoinHiddenContext {
     deps: BTreeMap<SourceFieldRef, BTreeSet<DependencyChannel>>,
+    join_absence_keys: BTreeSet<SourceFieldRef>,
+    filter_predicate_sources: BTreeSet<SourceFieldRef>,
     extra_roles: BTreeSet<EvidenceRole>,
     extra_domains: BTreeSet<String>,
     extra_transformations: BTreeSet<String>,
@@ -355,6 +359,7 @@ pub(crate) fn classify_join_internal(
     );
     run_join_linkage_pass(
         catalog_pair,
+        policy,
         &candidate.dataset_id,
         join_node,
         context,
@@ -470,8 +475,13 @@ fn finalize_after_projection_graph(
     graph
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs cross-release linkage detection with policy-aware public domain checks"
+)]
 fn run_join_linkage_pass(
     catalog_pair: &CheckedCatalogPair,
+    policy: Option<&ReleasePolicy>,
     dataset_id: &str,
     join_node: &JoinNode,
     context: &DisclosureContext,
@@ -482,6 +492,7 @@ fn run_join_linkage_pass(
     let mut effective_context = context.clone();
     bind_public_only_join_domain_labels(
         catalog_pair,
+        policy,
         dataset_id,
         join_node,
         &mut effective_context,
@@ -827,6 +838,9 @@ impl V2PropagationRun<'_> {
                 }
                 assoc_class = merge_classification(assoc_class, class);
                 assoc_fields.insert(key_ref.clone());
+                if has_absence_channel {
+                    hidden_ctx.join_absence_keys.insert(key_ref.clone());
+                }
                 hidden_ctx
                     .deps
                     .entry(key_ref)
@@ -898,6 +912,8 @@ impl V2PropagationRun<'_> {
                 ColumnState {
                     value_deps: BTreeSet::from([src]),
                     hidden_deps: BTreeMap::new(),
+                    join_absence_keys: BTreeSet::new(),
+                    filter_predicate_sources: BTreeSet::new(),
                     transformations: BTreeSet::from(["identity".to_owned()]),
                     extra_roles: BTreeSet::new(),
                     extra_domains: BTreeSet::new(),
@@ -1559,16 +1575,7 @@ impl<'a> JoinInventoryBuilder<'a> {
                 .or_default()
                 .extend(dep_channels.iter().copied());
 
-            let non_join_channels: BTreeSet<DependencyChannel> = dep_channels
-                .iter()
-                .copied()
-                .filter(|ch| {
-                    !matches!(
-                        ch,
-                        DependencyChannel::JoinMembership | DependencyChannel::Lineage
-                    )
-                })
-                .collect();
+            let non_join_channels = filter_non_join_hidden_channels(col, hidden_src, dep_channels);
             let is_pure_public = domain.is_none()
                 && class == FieldClassification::Public
                 && roles.iter().all(|r| *r == EvidenceRole::Public);
@@ -2135,6 +2142,27 @@ fn classify_extra_roles(roles: &BTreeSet<EvidenceRole>) -> FieldClassification {
     }
 }
 
+fn filter_non_join_hidden_channels(
+    col: &ColumnState,
+    hidden_src: &SourceFieldRef,
+    dep_channels: &BTreeSet<DependencyChannel>,
+) -> BTreeSet<DependencyChannel> {
+    let is_join_absence_only = col.join_absence_keys.contains(hidden_src)
+        && !col.filter_predicate_sources.contains(hidden_src);
+    dep_channels
+        .iter()
+        .copied()
+        .filter(|ch| {
+            let is_join_governed = matches!(
+                ch,
+                DependencyChannel::JoinMembership | DependencyChannel::Lineage
+            ) || (is_join_absence_only
+                && *ch == DependencyChannel::PredicatePresence);
+            !is_join_governed
+        })
+        .collect()
+}
+
 fn primary_hidden_channel_kind(
     dep_channels: &BTreeSet<DependencyChannel>,
 ) -> (&'static str, AssociationKind) {
@@ -2154,14 +2182,25 @@ fn merge_expr_into_hidden(
     channel: DependencyChannel,
     hidden_ctx: &mut JoinHiddenContext,
 ) {
+    let is_filter_predicate = channel == DependencyChannel::PredicatePresence;
     for src in state.value_deps {
+        if is_filter_predicate {
+            hidden_ctx.filter_predicate_sources.insert(src.clone());
+        }
         hidden_ctx.deps.entry(src).or_default().insert(channel);
     }
     for (src, channels) in state.hidden_deps {
+        if is_filter_predicate {
+            hidden_ctx.filter_predicate_sources.insert(src.clone());
+        }
         let entry = hidden_ctx.deps.entry(src).or_default();
         entry.extend(channels);
         entry.insert(channel);
     }
+    hidden_ctx.join_absence_keys.extend(state.join_absence_keys);
+    hidden_ctx
+        .filter_predicate_sources
+        .extend(state.filter_predicate_sources);
     hidden_ctx.extra_roles.extend(state.extra_roles);
     hidden_ctx.extra_domains.extend(state.extra_domains);
     hidden_ctx
@@ -2174,6 +2213,10 @@ fn merge_col_states(target: &mut ColumnState, other: ColumnState) {
     for (src, channels) in other.hidden_deps {
         target.hidden_deps.entry(src).or_default().extend(channels);
     }
+    target.join_absence_keys.extend(other.join_absence_keys);
+    target
+        .filter_predicate_sources
+        .extend(other.filter_predicate_sources);
     target.transformations.extend(other.transformations);
     target.extra_roles.extend(other.extra_roles);
     target.extra_domains.extend(other.extra_domains);
@@ -2186,6 +2229,10 @@ fn merge_hidden_into_col(col: &mut ColumnState, hidden_ctx: &JoinHiddenContext) 
             .or_default()
             .extend(channels.iter().copied());
     }
+    col.join_absence_keys
+        .extend(hidden_ctx.join_absence_keys.iter().cloned());
+    col.filter_predicate_sources
+        .extend(hidden_ctx.filter_predicate_sources.iter().cloned());
     col.extra_roles
         .extend(hidden_ctx.extra_roles.iter().copied());
     col.extra_domains
@@ -2196,6 +2243,7 @@ fn merge_hidden_into_col(col: &mut ColumnState, hidden_ctx: &JoinHiddenContext) 
 
 pub(crate) fn is_purely_public_join_domain(
     catalog_pair: &CheckedCatalogPair,
+    policy: Option<&ReleasePolicy>,
     relationship: &str,
     domain: &str,
 ) -> bool {
@@ -2206,13 +2254,18 @@ pub(crate) fn is_purely_public_join_domain(
         return false;
     }
     let mut saw_domain = false;
-    for rel in catalog_pair.companion().relations.values() {
-        for field_ev in rel.fields.values() {
+    for (rel_name, rel) in &catalog_pair.companion().relations {
+        for (field_name, field_ev) in &rel.fields {
             if field_ev.domain.as_deref() == Some(domain) {
                 saw_domain = true;
                 if field_ev.roles.is_empty()
                     || !field_ev.roles.iter().all(|r| *r == EvidenceRole::Public)
                 {
+                    return false;
+                }
+                let src = SourceFieldRef::new(rel_name, field_name);
+                let (_, _, effective_class) = classify_source_field(catalog_pair, policy, &src);
+                if effective_class != FieldClassification::Public {
                     return false;
                 }
             }
@@ -2223,6 +2276,7 @@ pub(crate) fn is_purely_public_join_domain(
 
 fn bind_public_only_join_domain_labels(
     catalog_pair: &CheckedCatalogPair,
+    policy: Option<&ReleasePolicy>,
     dataset_id: &str,
     join: &JoinNode,
     context: &mut DisclosureContext,
@@ -2237,7 +2291,7 @@ fn bind_public_only_join_domain_labels(
         ] {
             if let Some(ev) = catalog_pair.field_evidence(rel, field)
                 && let Some(domain) = &ev.domain
-                && is_purely_public_join_domain(catalog_pair, &join.relationship, domain)
+                && is_purely_public_join_domain(catalog_pair, policy, &join.relationship, domain)
             {
                 public_domains.insert(domain.clone());
             }
