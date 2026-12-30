@@ -1,0 +1,131 @@
+{
+  "format": "ken.test-fixture.t02-scenario-resolution/v1",
+  "probe": "PR02",
+  "issue": "flyingrobots/ken#94",
+  "description": "Complete multi-file Parley-vous Bronze history fixture for T02 (PR02): covers retracting correction 15 to restore 10, retracting a winning tombstone to restore its eligible predecessor, withdrawing both tombstone and predecessor(s), keeping a natively retracted predecessor ineligible, incomplete-prefix RequiresEvidence before selection, and cross-fact / RFC 13 target rejections on a complete prefix.",
+  "provider": "parley-vous",
+  "namespace": "pr02",
+  "relation": "items",
+  "authorityId": "parley-vous.inventory/v1",
+  "authorizationScope": "scope:pr02:complete-history",
+  "files": [
+    {
+      "logicalName": "history/01_predecessors.jsonl",
+      "source": "history",
+      "lines": [
+        "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+        "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":20}}",
+        "{\"run\":\"run-a\",\"seq\":10,\"fact_id\":\"f_tomb\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":100}}",
+        "{\"run\":\"run-a\",\"seq\":11,\"fact_id\":\"f_tomb\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g3\",\"value\":200}}",
+        "{\"run\":\"run-a\",\"seq\":20,\"fact_id\":\"f_retracted_pred\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g4\",\"value\":5}}",
+        "{\"run\":\"run-a\",\"seq\":21,\"fact_id\":\"f_retracted_pred\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g4\",\"value\":10}}",
+        "{\"run\":\"run-a\",\"seq\":30,\"fact_id\":\"f_only_retracted_pred\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g5\",\"value\":50}}"
+      ]
+    },
+    {
+      "logicalName": "history/02_corrections.jsonl",
+      "source": "history",
+      "lines": [
+        "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+        "{\"run\":\"run-a\",\"seq\":12,\"fact_id\":\"f_tomb\",\"kind\":\"tombstone\",\"effective_at\":1,\"observed_at\":30}",
+        "{\"run\":\"run-a\",\"seq\":22,\"fact_id\":\"f_retracted_pred\",\"kind\":\"retract\",\"effective_at\":1,\"observed_at\":25,\"target\":{\"run\":\"run-a\",\"seq\":21}}",
+        "{\"run\":\"run-a\",\"seq\":23,\"fact_id\":\"f_retracted_pred\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":30,\"payload\":{\"group\":\"g4\",\"value\":15}}",
+        "{\"run\":\"run-a\",\"seq\":31,\"fact_id\":\"f_only_retracted_pred\",\"kind\":\"retract\",\"effective_at\":1,\"observed_at\":20,\"target\":{\"run\":\"run-a\",\"seq\":30}}",
+        "{\"run\":\"run-a\",\"seq\":32,\"fact_id\":\"f_only_retracted_pred\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":30,\"payload\":{\"group\":\"g5\",\"value\":75}}"
+      ]
+    }
+  ],
+  "expectedBaseline": {
+    "winners": {
+      "f_only_retracted_pred": { "disposition": "asserted", "run": "run-a", "seq": 32, "value": 75 },
+      "f_retracted_pred": { "disposition": "asserted", "run": "run-a", "seq": 23, "value": 15 },
+      "f_tomb": { "disposition": "tombstoned", "run": "run-a", "seq": 12, "value": null },
+      "r1": { "disposition": "asserted", "run": "run-a", "seq": 2, "value": 15 },
+      "r2": { "disposition": "asserted", "run": "run-a", "seq": 3, "value": 20 }
+    }
+  },
+  "scenarios": [
+    {
+      "id": "retract-15-restores-10",
+      "targets": [
+        { "factId": "r1", "run": "run-a", "seq": 2 }
+      ],
+      "expectedFact": "r1",
+      "expectedDisposition": "asserted",
+      "expectedWinner": { "run": "run-a", "seq": 1 },
+      "expectedValue": 10,
+      "expectedNativeRetracted": [],
+      "expectedHypotheticalRetracted": [{ "run": "run-a", "seq": 2 }]
+    },
+    {
+      "id": "retract-winning-tombstone-restores-predecessor",
+      "targets": [
+        { "factId": "f_tomb", "run": "run-a", "seq": 12 }
+      ],
+      "expectedFact": "f_tomb",
+      "expectedDisposition": "asserted",
+      "expectedWinner": { "run": "run-a", "seq": 11 },
+      "expectedValue": 200,
+      "expectedNativeRetracted": [],
+      "expectedHypotheticalRetracted": [{ "run": "run-a", "seq": 12 }]
+    },
+    {
+      "id": "retract-tombstone-and-latest-predecessor",
+      "targets": [
+        { "factId": "f_tomb", "run": "run-a", "seq": 12 },
+        { "factId": "f_tomb", "run": "run-a", "seq": 11 }
+      ],
+      "expectedFact": "f_tomb",
+      "expectedDisposition": "asserted",
+      "expectedWinner": { "run": "run-a", "seq": 10 },
+      "expectedValue": 100,
+      "expectedNativeRetracted": [],
+      "expectedHypotheticalRetracted": [
+        { "run": "run-a", "seq": 11 },
+        { "run": "run-a", "seq": 12 }
+      ]
+    },
+    {
+      "id": "retract-tombstone-and-all-predecessors-empty",
+      "targets": [
+        { "factId": "f_tomb", "run": "run-a", "seq": 12 },
+        { "factId": "f_tomb", "run": "run-a", "seq": 11 },
+        { "factId": "f_tomb", "run": "run-a", "seq": 10 }
+      ],
+      "expectedFact": "f_tomb",
+      "expectedDisposition": "empty",
+      "expectedWinner": null,
+      "expectedValue": null,
+      "expectedNativeRetracted": [],
+      "expectedHypotheticalRetracted": [
+        { "run": "run-a", "seq": 10 },
+        { "run": "run-a", "seq": 11 },
+        { "run": "run-a", "seq": 12 }
+      ]
+    },
+    {
+      "id": "previously-retracted-predecessor-stays-ineligible",
+      "targets": [
+        { "factId": "f_retracted_pred", "run": "run-a", "seq": 23 }
+      ],
+      "expectedFact": "f_retracted_pred",
+      "expectedDisposition": "asserted",
+      "expectedWinner": { "run": "run-a", "seq": 20 },
+      "expectedValue": 5,
+      "expectedNativeRetracted": [{ "run": "run-a", "seq": 21 }],
+      "expectedHypotheticalRetracted": [{ "run": "run-a", "seq": 23 }]
+    },
+    {
+      "id": "only-predecessor-natively-retracted-yields-empty",
+      "targets": [
+        { "factId": "f_only_retracted_pred", "run": "run-a", "seq": 32 }
+      ],
+      "expectedFact": "f_only_retracted_pred",
+      "expectedDisposition": "empty",
+      "expectedWinner": null,
+      "expectedValue": null,
+      "expectedNativeRetracted": [{ "run": "run-a", "seq": 30 }],
+      "expectedHypotheticalRetracted": [{ "run": "run-a", "seq": 32 }]
+    }
+  ]
+}

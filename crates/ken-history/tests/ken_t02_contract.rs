@@ -1,0 +1,1740 @@
+//! Acceptance contract tests for `T02` — Resolve a complete Parley-vous scenario
+//! over immutable history (`RFC 13`, `PR02`, `flyingrobots/ken#94`).
+//!
+//! Structured into `ken_t02_contract::golden` and `ken_t02_contract::boundary` so
+//! `cargo test --test ken_t02_contract`, `cargo test ken_t02_contract::golden`, and
+//! `cargo test ken_t02_contract::boundary` run the exact acceptance probes.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_t02_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ken_canon::domain_digest_hex;
+    use ken_compiler::containment::{
+        ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
+    };
+    use ken_compiler::domain::DomainBudget;
+    use ken_compiler::evidence::{
+        AuthorityKind, AuthorityRef, COVERAGE_MANIFEST_DOMAIN, COVERAGE_WITNESS_DOMAIN,
+        CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, CoverageDecisionStatus,
+        CoverageManifest, CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION, EstablishmentKind,
+        EvidenceLimits, EvidenceSubject, ObservationKind, PopulationDomain, SegmentDescriptor,
+        TypedFieldRef, WitnessCheckResult, manifest_digest_hex, witness_digest_hex,
+    };
+    use ken_compiler::footprint::FootprintLimits;
+    use ken_compiler::operations::{
+        DEFAULT_SOURCE_REHEARSAL_VERSION, OperationAdmissionOutcome, OperationAdmissionRequest,
+        OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
+        SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget,
+        SourceRoleCoverageState, admit_operation,
+    };
+    use ken_compiler::trust::{
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
+        PinnedCatalogPair, ScopeBinding, TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority,
+        TrustedKey, UtcTimestamp, WitnessProof, trust_snapshot_digest_hex,
+    };
+    use ken_compiler::{
+        AudienceGrant, CheckedAuthorization, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy,
+        FieldMeta, Layer, MeasureLaw, RelationMeta, SemanticType, parse_sql_to_ir,
+    };
+    use ken_history::{
+        Assertion, AssertionId, AssertionKind, AssertionOverlay, AssertionOverlayTarget,
+        AuthoritativeInventory, BranchFactTrace, CaptureInput, CutFileSource, CutManifest,
+        OverlayBinding, PARLEY_PROVIDER_KIND, ResolutionDisposition, ScenarioRefusalReason,
+        ScenarioResolutionBudget, ScenarioResolutionRequest,
+        build_source_history_inventory_from_cut, capture_manifest,
+        compute_assertion_overlay_digest, compute_inventory_scope_digest, parse_assertion,
+        pin_authoritative_inventory, resolve_parley_scenario, resolve_verified_cut,
+        scan_verified_cut,
+    };
+    use parley_vous_core::digest::sha256_hex;
+    use parley_vous_core::memory::MemoryFilesystem;
+    use parley_vous_core::port::{Access, ByteWindow, Filesystem, UnixNanos};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    const FIXTURE_JSON: &str =
+        include_str!("../../../fixtures/replay/pr02_scenario_resolution.json");
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureFile {
+        logical_name: String,
+        source: CutFileSource,
+        lines: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureTarget {
+        fact_id: String,
+        run: String,
+        seq: u64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureId {
+        run: String,
+        seq: u64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FixtureScenario {
+        id: String,
+        targets: Vec<FixtureTarget>,
+        expected_fact: String,
+        expected_disposition: String,
+        expected_winner: Option<FixtureId>,
+        expected_value: Option<i64>,
+        expected_native_retracted: Vec<FixtureId>,
+        expected_hypothetical_retracted: Vec<FixtureId>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Pr02Fixture {
+        provider: String,
+        namespace: String,
+        relation: String,
+        authority_id: String,
+        authorization_scope: String,
+        files: Vec<FixtureFile>,
+        scenarios: Vec<FixtureScenario>,
+    }
+
+    struct MountedFixture {
+        fixture: Pr02Fixture,
+        fs: MemoryFilesystem,
+        root: String,
+        inventory: AuthoritativeInventory,
+        manifest: CutManifest,
+        cut_id: String,
+        scope_digest: String,
+        source_digests: BTreeMap<String, (Vec<u8>, String)>,
+    }
+
+    struct ReferenceFactOutcome {
+        disposition: ResolutionDisposition,
+        winner: Option<AssertionId>,
+        payload: Option<Value>,
+        considered: Vec<AssertionId>,
+        native_retracted: Vec<AssertionId>,
+        hypothetical_retracted: Vec<AssertionId>,
+    }
+
+    struct F08TrustHarness {
+        snap: TrustSnapshot,
+        trust_digest: String,
+        verifier: OfflineTrustVerifier,
+        subject: EvidenceSubject,
+        cov_manifest: CoverageManifest,
+        claim_inputs: BTreeMap<String, ClaimVerificationInput>,
+        store: CutBoundSegmentStore,
+        audience: String,
+        base_cat: String,
+        comp_cat: String,
+    }
+
+    fn load_fixture() -> Pr02Fixture {
+        serde_json::from_str(FIXTURE_JSON).expect("parse PR02 fixture JSON")
+    }
+
+    fn snapshot_source_files(
+        fs: &MemoryFilesystem,
+        root: &str,
+        logical_names: &[String],
+    ) -> BTreeMap<String, (Vec<u8>, String)> {
+        let mut out = BTreeMap::new();
+        for name in logical_names {
+            let path = format!("{root}/{name}");
+            let meta = fs.metadata(&path).expect("stat source file");
+            let len = u32::try_from(meta.byte_len()).expect("len fits u32");
+            let bytes = fs
+                .read_at(&path, ByteWindow::new(0, len))
+                .expect("read source file bytes");
+            let digest = sha256_hex(&bytes);
+            out.insert(name.clone(), (bytes, digest));
+        }
+        out
+    }
+
+    fn mount_pr02_fixture(root: &str) -> MountedFixture {
+        let fixture = load_fixture();
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        let mut inputs = Vec::new();
+        let mut names = Vec::new();
+
+        for file in &fixture.files {
+            let path = format!("{root}/{}", file.logical_name);
+            if let Some((parent, _)) = path.rsplit_once('/')
+                && !parent.is_empty()
+            {
+                fs.create_dir_all(parent, Access::Default)
+                    .expect("create parent dir");
+            }
+            let mut bytes = Vec::new();
+            for line in &file.lines {
+                bytes.extend_from_slice(line.as_bytes());
+                bytes.push(b'\n');
+            }
+            fs.create_new(&path, &bytes, Access::Default)
+                .expect("create fixture file");
+            inputs.push(CaptureInput {
+                logical_name: file.logical_name.clone(),
+                path,
+                source: file.source,
+            });
+            names.push(file.logical_name.clone());
+        }
+
+        let inventory =
+            pin_authoritative_inventory(&fs, &fixture.namespace, &fixture.authority_id, &inputs)
+                .expect("pin authoritative inventory");
+        let manifest = capture_manifest(&fs, &fixture.namespace, &inputs).expect("capture cut");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("scan cut");
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, &fixture.authorization_scope)
+                .expect("compute inventory scope digest");
+        let source_digests = snapshot_source_files(&fs, root, &names);
+
+        MountedFixture {
+            fixture,
+            fs,
+            root: root.to_owned(),
+            inventory,
+            manifest,
+            cut_id: scanned.cut_id,
+            scope_digest,
+            source_digests,
+        }
+    }
+
+    fn build_overlay(
+        mounted: &MountedFixture,
+        scenario_id: &str,
+        targets: Vec<AssertionOverlayTarget>,
+    ) -> AssertionOverlay {
+        AssertionOverlay::new(
+            scenario_id,
+            OverlayBinding {
+                base_cut_digest: mounted.cut_id.clone(),
+                provider: mounted.fixture.provider.clone(),
+                namespace: mounted.fixture.namespace.clone(),
+                relation: mounted.fixture.relation.clone(),
+                scope_digest: mounted.scope_digest.clone(),
+            },
+            targets,
+        )
+        .expect("construct valid overlay")
+    }
+
+    fn default_request<'a>(
+        mounted: &'a MountedFixture,
+        overlay: &'a AssertionOverlay,
+        disclosure_policy: DiagnosticDisclosurePolicy,
+    ) -> ScenarioResolutionRequest<'a> {
+        ScenarioResolutionRequest {
+            inventory: &mounted.inventory,
+            manifest: &mounted.manifest,
+            overlay,
+            relation: &mounted.fixture.relation,
+            authorization_scope: &mounted.fixture.authorization_scope,
+            source_history: None,
+            admission_token: None,
+            disclosure_policy,
+            budget: ScenarioResolutionBudget::DEFAULT,
+        }
+    }
+
+    fn parse_disposition(s: &str) -> ResolutionDisposition {
+        match s {
+            "asserted" => ResolutionDisposition::Asserted,
+            "tombstoned" => ResolutionDisposition::Tombstoned,
+            "empty" => ResolutionDisposition::Empty,
+            other => panic!("unexpected fixture disposition {other}"),
+        }
+    }
+
+    /// Independent reference model over raw Bronze assertions + hypothetical target set.
+    fn reference_resolve_model(
+        assertions: &[Assertion],
+        hypothetical_targets: &BTreeSet<AssertionId>,
+    ) -> BTreeMap<String, ReferenceFactOutcome> {
+        let mut by_id: BTreeMap<AssertionId, &Assertion> = BTreeMap::new();
+        for a in assertions {
+            by_id.insert(a.id.clone(), a);
+        }
+
+        let mut native_retracted = BTreeSet::new();
+        for a in by_id.values() {
+            if let AssertionKind::Retract { target } = &a.kind {
+                native_retracted.insert(target.clone());
+            }
+        }
+
+        let mut facts: BTreeMap<String, Vec<&Assertion>> = BTreeMap::new();
+        for a in by_id.values() {
+            let entry = facts.entry(a.fact_id.clone()).or_default();
+            if !matches!(a.kind, AssertionKind::Retract { .. }) {
+                entry.push(a);
+            }
+        }
+
+        let mut result = BTreeMap::new();
+        for (fact_id, group) in facts {
+            let mut eligible: Vec<&Assertion> = Vec::new();
+            let mut nat_ex: Vec<AssertionId> = Vec::new();
+            let mut hyp_ex: Vec<AssertionId> = Vec::new();
+
+            for a in group {
+                let is_nat = native_retracted.contains(&a.id);
+                let is_hyp = hypothetical_targets.contains(&a.id);
+                if is_nat {
+                    nat_ex.push(a.id.clone());
+                }
+                if is_hyp {
+                    hyp_ex.push(a.id.clone());
+                }
+                if !is_nat && !is_hyp {
+                    eligible.push(a);
+                }
+            }
+
+            nat_ex.sort();
+            hyp_ex.sort();
+            eligible.sort_by(|l, r| {
+                (l.observed_at, l.effective_at, l.id.run.as_str(), l.id.seq).cmp(&(
+                    r.observed_at,
+                    r.effective_at,
+                    r.id.run.as_str(),
+                    r.id.seq,
+                ))
+            });
+
+            let considered: Vec<AssertionId> = eligible.iter().map(|a| a.id.clone()).collect();
+            let (disposition, winner, payload) = match eligible.last().copied() {
+                None => (ResolutionDisposition::Empty, None, None),
+                Some(w) => match &w.kind {
+                    AssertionKind::Assert { payload } => (
+                        ResolutionDisposition::Asserted,
+                        Some(w.id.clone()),
+                        Some(payload.clone()),
+                    ),
+                    AssertionKind::Tombstone => {
+                        (ResolutionDisposition::Tombstoned, Some(w.id.clone()), None)
+                    }
+                    AssertionKind::Retract { .. } => (ResolutionDisposition::Empty, None, None),
+                },
+            };
+            result.insert(
+                fact_id,
+                ReferenceFactOutcome {
+                    disposition,
+                    winner,
+                    payload,
+                    considered,
+                    native_retracted: nat_ex,
+                    hypothetical_retracted: hyp_ex,
+                },
+            );
+        }
+
+        result
+    }
+
+    fn assert_matches_reference(
+        assertions: &[Assertion],
+        hypothetical_targets: &BTreeSet<AssertionId>,
+        branch_rows: &[ken_history::SilverRow],
+        trace_facts: &[BranchFactTrace],
+    ) {
+        let expected = reference_resolve_model(assertions, hypothetical_targets);
+        assert_eq!(trace_facts.len(), expected.len(), "fact count mismatch");
+
+        let rows_by_fact: BTreeMap<&str, &ken_history::SilverRow> = branch_rows
+            .iter()
+            .map(|r| (r.fact_id.as_str(), r))
+            .collect();
+
+        for (actual_trace, (exp_fact_id, exp)) in trace_facts.iter().zip(expected.iter()) {
+            assert_eq!(&actual_trace.fact_id, exp_fact_id);
+            assert_eq!(
+                actual_trace.disposition, exp.disposition,
+                "fact {exp_fact_id}"
+            );
+            assert_eq!(actual_trace.winner, exp.winner, "fact {exp_fact_id}");
+            assert_eq!(
+                actual_trace.considered, exp.considered,
+                "fact {exp_fact_id}"
+            );
+            assert_eq!(
+                actual_trace.native_retracted, exp.native_retracted,
+                "fact {exp_fact_id}"
+            );
+            assert_eq!(
+                actual_trace.hypothetical_retracted, exp.hypothetical_retracted,
+                "fact {exp_fact_id}"
+            );
+            match &exp.payload {
+                Some(payload) => {
+                    let row = rows_by_fact
+                        .get(exp_fact_id.as_str())
+                        .unwrap_or_else(|| panic!("expected active SilverRow for {exp_fact_id}"));
+                    assert_eq!(&row.payload, payload, "payload mismatch for {exp_fact_id}");
+                    assert_eq!(
+                        Some(&row.winner),
+                        exp.winner.as_ref(),
+                        "row winner mismatch for {exp_fact_id}"
+                    );
+                }
+                None => {
+                    assert!(
+                        !rows_by_fact.contains_key(exp_fact_id.as_str()),
+                        "did not expect active SilverRow for {exp_fact_id}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn exact_v1_profile_digest() -> String {
+        domain_digest_hex(
+            "ken.numeric-profile/v1",
+            &json!({
+                "profile": "bunny.exact/v1",
+                "kind": "exact",
+                "integer": "ken.int/v1",
+                "rational": "ken.rational/v1",
+                "zeroNormalized": true,
+                "divisionByZero": "error",
+                "avgAndEvenMedian": "rational"
+            }),
+        )
+        .expect("compute bunny.exact/v1 profile digest")
+    }
+
+    fn unrestricted_domain() -> PopulationDomain {
+        PopulationDomain {
+            equalities: vec![],
+            key_sets: vec![],
+            intervals: vec![],
+            null_constraints: vec![],
+            temporal_role: None,
+            unrestricted: true,
+        }
+    }
+
+    fn items_typed_fields() -> Vec<TypedFieldRef> {
+        vec![
+            TypedFieldRef {
+                field_id: "group".to_owned(),
+                semantic_type: SemanticType::String,
+                unit: Some("id".to_owned()),
+                currency: None,
+                temporal_role: None,
+            },
+            TypedFieldRef {
+                field_id: "value".to_owned(),
+                semantic_type: SemanticType::ExactInt,
+                unit: Some("count".to_owned()),
+                currency: None,
+                temporal_role: None,
+            },
+        ]
+    }
+
+    #[derive(Clone, Copy)]
+    struct AttestedSegmentSpec<'a> {
+        id: &'a str,
+        layer: Layer,
+        claim_kind: CompletenessKind,
+        content_digest: &'a str,
+    }
+
+    fn make_attested_claim(
+        subject: &EvidenceSubject,
+        relation: &str,
+        trust_digest: &str,
+        audience: &str,
+        spec: AttestedSegmentSpec<'_>,
+    ) -> (String, ClaimVerificationInput) {
+        let mut w = CoverageWitness {
+            format: COVERAGE_WITNESS_DOMAIN.to_owned(),
+            witness_id: spec.id.to_owned(),
+            subject: subject.clone(),
+            layer: spec.layer,
+            relation: relation.to_owned(),
+            claim_kind: spec.claim_kind,
+            domain: unrestricted_domain(),
+            check_result: WitnessCheckResult::Verified,
+            covered_content_digests: vec![spec.content_digest.to_owned()],
+            check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+            authority_ref: AuthorityRef {
+                authority_kind: AuthorityKind::Attested,
+                issuer_id: "ken.trusted-attester/v1".to_owned(),
+                verifier_profile_id: "ken.verifier/v1".to_owned(),
+                trust_snapshot_digest: Some(trust_digest.to_owned()),
+                valid_from: Some("2026-01-01T00:00:00Z".to_owned()),
+                valid_until: Some("2026-12-31T23:59:59Z".to_owned()),
+            },
+            instantiated_requirement_digest: None,
+            derivation_digest: None,
+            witness_digest: None,
+            signatures: vec![],
+            metadata: None,
+        };
+        let wd = witness_digest_hex(&w).expect("wd");
+        w.witness_digest = Some(wd.clone());
+        let att = OfflineTrustVerifier::sign_attestation(
+            &w,
+            trust_digest,
+            audience,
+            "key-t02-active",
+            KEN_HMAC_SHA256_ALG,
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        )
+        .expect("sign witness");
+        (
+            wd,
+            ClaimVerificationInput {
+                witness: w,
+                proof: WitnessProof::Attestation(att),
+            },
+        )
+    }
+
+    fn build_f08_trust_snapshot(
+        mounted: &MountedFixture,
+        audience: &str,
+    ) -> (TrustSnapshot, String, OfflineTrustVerifier) {
+        let issuer_id = "ken.trusted-attester/v1";
+        let verifier_id = "ken.verifier/v1";
+        let key_id = "key-t02-active";
+        let secret_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+        let mut verifier = OfflineTrustVerifier::new();
+        let key_digest = verifier
+            .register_key(key_id, KEN_HMAC_SHA256_ALG, secret_hex)
+            .expect("register key");
+
+        let mut snap = TrustSnapshot {
+            format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+            snapshot_id: "snap-t02".to_owned(),
+            valid_from: "2026-01-01T00:00:00Z".to_owned(),
+            valid_until: "2026-12-31T23:59:59Z".to_owned(),
+            freshness_policy: FreshnessPolicy::OfflinePinned,
+            require_pinned_snapshot_digest: true,
+            require_witness_expiry: true,
+            authorities: vec![TrustedAuthority {
+                issuer_id: issuer_id.to_owned(),
+                scope: AuthorityScope {
+                    allowed_authority_kinds: vec![
+                        AuthorityKind::Attested,
+                        AuthorityKind::Reconstructed,
+                    ],
+                    allowed_verifier_profiles: vec![verifier_id.to_owned()],
+                    allowed_providers: vec![PARLEY_PROVIDER_KIND.to_owned()],
+                    allowed_namespaces: vec![mounted.fixture.namespace.clone()],
+                    allowed_audiences: vec![audience.to_owned()],
+                    allowed_layers: vec![Layer::Silver, Layer::Bronze],
+                    allowed_relations: vec![mounted.fixture.relation.clone()],
+                    allowed_claim_kinds: vec![
+                        CompletenessKind::CompleteRelation,
+                        CompletenessKind::ResolutionHistory,
+                    ],
+                    allowed_scope_digests: Vec::new(),
+                },
+                pinned_keys: vec![TrustedKey {
+                    key_id: key_id.to_owned(),
+                    algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                    key_digest,
+                    status: KeyStatus::Active,
+                }],
+                valid_from: Some("2026-01-01T00:00:00Z".to_owned()),
+                valid_until: Some("2026-12-31T23:59:59Z".to_owned()),
+                revoked: false,
+            }],
+            revoked_issuers: vec![],
+            revoked_key_ids: vec![],
+            snapshot_digest: None,
+        };
+        let trust_digest = trust_snapshot_digest_hex(&snap).expect("snap digest");
+        snap.snapshot_digest = Some(trust_digest.clone());
+        (snap, trust_digest, verifier)
+    }
+
+    fn sample_segment_rows() -> Vec<SegmentRow> {
+        vec![SegmentRow {
+            values: BTreeMap::from([
+                ("group".to_owned(), CanonicalValue::String("g1".to_owned())),
+                (
+                    "value".to_owned(),
+                    CanonicalValue::ExactInt(ken_canon::ExactInt::parse("15").expect("15")),
+                ),
+            ]),
+        }]
+    }
+
+    fn build_f08_coverage_manifest(
+        mounted: &MountedFixture,
+        subject: &EvidenceSubject,
+        trust_digest: &str,
+        audience: &str,
+    ) -> (
+        CoverageManifest,
+        BTreeMap<String, ClaimVerificationInput>,
+        CutBoundSegmentStore,
+    ) {
+        let mut store = CutBoundSegmentStore::new(
+            PARLEY_PROVIDER_KIND,
+            &mounted.fixture.namespace,
+            &mounted.cut_id,
+        )
+        .expect("cut store");
+        let rows = sample_segment_rows();
+        let (silver_digest, silver_len) = store
+            .register_segment_rows("seg-silver", rows.clone())
+            .expect("register silver");
+        let (bronze_digest, bronze_len) = store
+            .register_segment_rows("seg-bronze", rows)
+            .expect("register bronze");
+
+        let (silver_wd, silver_claim) = make_attested_claim(
+            subject,
+            &mounted.fixture.relation,
+            trust_digest,
+            audience,
+            AttestedSegmentSpec {
+                id: "w-silver",
+                layer: Layer::Silver,
+                claim_kind: CompletenessKind::CompleteRelation,
+                content_digest: &silver_digest,
+            },
+        );
+        let (bronze_wd, bronze_claim) = make_attested_claim(
+            subject,
+            &mounted.fixture.relation,
+            trust_digest,
+            audience,
+            AttestedSegmentSpec {
+                id: "w-bronze",
+                layer: Layer::Bronze,
+                claim_kind: CompletenessKind::ResolutionHistory,
+                content_digest: &bronze_digest,
+            },
+        );
+
+        let fields = items_typed_fields();
+        let make_seg = |id: &str, layer: Layer, kind: CompletenessKind, d: String, len: u64| {
+            SegmentDescriptor {
+                segment_id: id.to_owned(),
+                layer,
+                relation: mounted.fixture.relation.clone(),
+                grain: vec!["group".to_owned()],
+                fields: fields.clone(),
+                domain: unrestricted_domain(),
+                temporal_axis: None,
+                completeness_kind: kind,
+                content_ref: ContentRef::Local {
+                    content_digest: d,
+                    byte_length: len,
+                },
+            }
+        };
+        let make_claim = |cid: &str, sid: &str, wd: String| CoverageClaim {
+            claim_id: cid.to_owned(),
+            segment_id: sid.to_owned(),
+            witness_digest: Some(wd),
+            establishment_kind: EstablishmentKind::Attested,
+        };
+        let mut cov_manifest = CoverageManifest {
+            format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
+            subject: subject.clone(),
+            segments: vec![
+                make_seg(
+                    "seg-bronze",
+                    Layer::Bronze,
+                    CompletenessKind::ResolutionHistory,
+                    bronze_digest,
+                    bronze_len,
+                ),
+                make_seg(
+                    "seg-silver",
+                    Layer::Silver,
+                    CompletenessKind::CompleteRelation,
+                    silver_digest,
+                    silver_len,
+                ),
+            ],
+            coverage_claims: vec![
+                make_claim("claim:bronze", "seg-bronze", bronze_wd),
+                make_claim("claim:silver", "seg-silver", silver_wd),
+            ],
+            issuer_id: "ken.trusted-attester/v1".to_owned(),
+            verifier_profile_id: "ken.verifier/v1".to_owned(),
+            manifest_digest: None,
+            signatures: vec![],
+            metadata: None,
+        };
+        cov_manifest.manifest_digest = Some(manifest_digest_hex(&cov_manifest).expect("md"));
+        let claims = BTreeMap::from([
+            ("claim:bronze".to_owned(), bronze_claim),
+            ("claim:silver".to_owned(), silver_claim),
+        ]);
+        (cov_manifest, claims, store)
+    }
+
+    fn build_f08_trust_harness(mounted: &MountedFixture) -> F08TrustHarness {
+        let base_cat = "3".repeat(64);
+        let comp_cat = "4".repeat(64);
+        let audience = "audience:t02-test".to_owned();
+        let (snap, trust_digest, verifier) = build_f08_trust_snapshot(mounted, &audience);
+        let scope_binding = ScopeBinding::new(&audience, &mounted.fixture.authorization_scope)
+            .expect("scope binding");
+        let subject = EvidenceSubject {
+            provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
+            namespace: mounted.fixture.namespace.clone(),
+            native_cut_digest: mounted.cut_id.clone(),
+            resolver_version: "ken.resolver/v1".to_owned(),
+            catalog_digest: base_cat.clone(),
+            evidence_catalog_digest: Some(comp_cat.clone()),
+            numeric_profile_id: "bunny.exact/v1".to_owned(),
+            numeric_profile_digest: exact_v1_profile_digest(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            scope_digest: scope_binding.scope_digest().to_owned(),
+        };
+        let (cov_manifest, claim_inputs, store) =
+            build_f08_coverage_manifest(mounted, &subject, &trust_digest, &audience);
+
+        F08TrustHarness {
+            snap,
+            trust_digest,
+            verifier,
+            subject,
+            cov_manifest,
+            claim_inputs,
+            store,
+            audience,
+            base_cat,
+            comp_cat,
+        }
+    }
+
+    fn items_catalog(relation: &str) -> BTreeMap<String, RelationMeta> {
+        BTreeMap::from([(
+            relation.to_owned(),
+            RelationMeta {
+                name: relation.to_owned(),
+                grain: vec!["group".to_owned()],
+                fields: BTreeMap::from([
+                    (
+                        "group".to_owned(),
+                        FieldMeta {
+                            field_id: "group".to_owned(),
+                            quantity_kind: "dimension".to_owned(),
+                            unit: "id".to_owned(),
+                            currency: None,
+                            temporal_role: None,
+                            law: MeasureLaw::NonAdditive,
+                            additive_across: BTreeSet::new(),
+                        },
+                    ),
+                    (
+                        "value".to_owned(),
+                        FieldMeta {
+                            field_id: "value".to_owned(),
+                            quantity_kind: "count".to_owned(),
+                            unit: "count".to_owned(),
+                            currency: None,
+                            temporal_role: None,
+                            law: MeasureLaw::Sum,
+                            additive_across: BTreeSet::from(["group".to_owned()]),
+                        },
+                    ),
+                ]),
+            },
+        )])
+    }
+
+    fn admit_single_op(
+        harness: &F08TrustHarness,
+        mounted: &MountedFixture,
+        variant: &OperationFootprintVariant,
+        source_history: Option<&SourceHistoryInventory>,
+    ) -> OperationAdmissionToken {
+        let catalog = items_catalog(&mounted.fixture.relation);
+        let catalog_pair =
+            PinnedCatalogPair::new(harness.base_cat.clone(), harness.comp_cat.clone())
+                .expect("catalog pair");
+        let ir = parse_sql_to_ir("SELECT group, SUM(value) AS total FROM items GROUP BY group")
+            .expect("parse SQL");
+        let field_types = BTreeMap::new();
+        let disjoint = BTreeSet::new();
+        let auth = CheckedAuthorization {
+            audience: harness.audience.clone(),
+            grant: AudienceGrant::Entitled,
+            population_scope: mounted.fixture.authorization_scope.clone(),
+            authorized_relations: BTreeSet::from([mounted.fixture.relation.clone()]),
+            permitted_observations: BTreeSet::from([
+                ObservationKind::Values,
+                ObservationKind::RowMultiplicity,
+                ObservationKind::RowOrder,
+                ObservationKind::Lineage,
+                ObservationKind::ResolutionHistory,
+            ]),
+            disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+        };
+        let config = CoverageSolverConfig {
+            admission_policy_digest: "6".repeat(64),
+            trust_profile_digest: harness.trust_digest.clone(),
+            proof_budget: ProofBudget::DEFAULT,
+            evidence_limits: EvidenceLimits::DEFAULT,
+        };
+        let eval_time = UtcTimestamp::parse("2026-06-15T12:00:00Z").expect("eval time");
+        let req = OperationAdmissionRequest {
+            ir: &ir,
+            variant,
+            catalog: &catalog,
+            catalog_pair: &catalog_pair,
+            field_types: &field_types,
+            evidence: OperationEvidenceBundle::SingleSubject {
+                manifest: &harness.cov_manifest,
+                claim_inputs: &harness.claim_inputs,
+                content_adapter: &harness.store,
+                source_history,
+            },
+            trust_snapshot: &harness.snap,
+            authorization: &auth,
+            evaluation_time: eval_time,
+            live_revocation_verified: false,
+            disjointness_evidence: &[],
+            required_disjointness_fields: &disjoint,
+            footprint_limits: FootprintLimits::DEFAULT,
+            domain_budget: DomainBudget::DEFAULT,
+            solver_config: &config,
+        };
+        match admit_operation(&req, &harness.verifier) {
+            OperationAdmissionOutcome::Admitted(tok) => *tok,
+            other => panic!("expected admitted token, got {other:?}"),
+        }
+    }
+
+    fn mint_f08_tokens(
+        mounted: &MountedFixture,
+        source_history: &SourceHistoryInventory,
+        scenario_id: &str,
+        targets: Vec<AssertionOverlayTarget>,
+    ) -> (
+        AssertionOverlay,
+        OperationAdmissionToken,
+        OperationAdmissionToken,
+    ) {
+        let harness = build_f08_trust_harness(mounted);
+        let overlay = AssertionOverlay::new(
+            scenario_id,
+            OverlayBinding {
+                base_cut_digest: mounted.cut_id.clone(),
+                provider: mounted.fixture.provider.clone(),
+                namespace: mounted.fixture.namespace.clone(),
+                relation: mounted.fixture.relation.clone(),
+                scope_digest: harness.subject.scope_digest.clone(),
+            },
+            targets,
+        )
+        .expect("construct F08-bound overlay");
+
+        let value_variant = OperationFootprintVariant::ValueQuery {
+            subject: harness.subject.clone(),
+            requested_observations: vec![ObservationKind::Values],
+        };
+        let value_tok = admit_single_op(&harness, mounted, &value_variant, None);
+
+        let overlay_digest = compute_assertion_overlay_digest(&overlay).expect("overlay digest");
+        let rehearsal_variant = OperationFootprintVariant::SourceRehearsal {
+            spec: SourceRehearsalSpec {
+                baseline_subject: harness.subject.clone(),
+                scenario_id: overlay.scenario_id().to_owned(),
+                scenario_digest: overlay_digest,
+                explanation_version: DEFAULT_SOURCE_REHEARSAL_VERSION.to_owned(),
+                targets: overlay
+                    .targets()
+                    .iter()
+                    .map(|t| SourceRetractionTarget {
+                        fact_id: t.fact_id().to_owned(),
+                        run: t.run().to_owned(),
+                        seq: t.seq(),
+                    })
+                    .collect(),
+                competing_fact_ids: vec!["r2".to_owned()],
+            },
+        };
+        let rehearsal_tok =
+            admit_single_op(&harness, mounted, &rehearsal_variant, Some(source_history));
+
+        (overlay, value_tok, rehearsal_tok)
+    }
+
+    fn verify_single_fixture_scenario(
+        mounted: &MountedFixture,
+        all_assertions: &[Assertion],
+        baseline_direct: &ken_history::ResolvedCut,
+        source_history: &SourceHistoryInventory,
+        scenario: &FixtureScenario,
+    ) {
+        let targets: Vec<AssertionOverlayTarget> = scenario
+            .targets
+            .iter()
+            .map(|t| {
+                AssertionOverlayTarget::new(&t.fact_id, &t.run, t.seq)
+                    .expect("valid fixture target")
+            })
+            .collect();
+        let overlay = build_overlay(mounted, &scenario.id, targets);
+        let overlay_digest = compute_assertion_overlay_digest(&overlay).expect("overlay digest");
+
+        let mut req = default_request(mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        req.source_history = Some(source_history);
+
+        let outcome = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        assert_eq!(
+            outcome.status(),
+            CoverageDecisionStatus::Established,
+            "scenario {} should resolve, got {outcome:?}",
+            scenario.id
+        );
+        let resolved = outcome.as_resolved().expect("resolved scenario");
+
+        assert!(resolved.is_counterfactual);
+        assert_eq!(resolved.scenario_id, scenario.id);
+        assert_eq!(resolved.overlay_digest, overlay_digest);
+        assert_eq!(resolved.base_cut_id, mounted.cut_id);
+        assert_eq!(resolved.trace.base_cut_id, mounted.cut_id);
+        assert_eq!(resolved.baseline_rows, baseline_direct.rows);
+        assert_eq!(resolved.baseline_evidence, baseline_direct.evidence);
+
+        let target_ids: BTreeSet<AssertionId> = scenario
+            .targets
+            .iter()
+            .map(|t| AssertionId::new(&t.run, t.seq))
+            .collect();
+        assert_matches_reference(
+            all_assertions,
+            &target_ids,
+            &resolved.branch_rows,
+            &resolved.trace.facts,
+        );
+
+        let fact_trace = resolved
+            .trace
+            .fact(&scenario.expected_fact)
+            .unwrap_or_else(|| panic!("missing trace for {}", scenario.expected_fact));
+        assert_eq!(
+            fact_trace.disposition,
+            parse_disposition(&scenario.expected_disposition),
+            "scenario {}",
+            scenario.id
+        );
+        let exp_winner = scenario
+            .expected_winner
+            .as_ref()
+            .map(|w| AssertionId::new(&w.run, w.seq));
+        assert_eq!(fact_trace.winner, exp_winner, "scenario {}", scenario.id);
+
+        let exp_nat: Vec<AssertionId> = scenario
+            .expected_native_retracted
+            .iter()
+            .map(|id| AssertionId::new(&id.run, id.seq))
+            .collect();
+        let exp_hyp: Vec<AssertionId> = scenario
+            .expected_hypothetical_retracted
+            .iter()
+            .map(|id| AssertionId::new(&id.run, id.seq))
+            .collect();
+        assert_eq!(fact_trace.native_retracted, exp_nat);
+        assert_eq!(fact_trace.hypothetical_retracted, exp_hyp);
+
+        match scenario.expected_value {
+            Some(exp_val) => {
+                let row = resolved
+                    .branch_rows
+                    .iter()
+                    .find(|r| r.fact_id == scenario.expected_fact)
+                    .unwrap_or_else(|| {
+                        panic!("expected active row for {}", scenario.expected_fact)
+                    });
+                assert_eq!(row.payload["value"], json!(exp_val));
+            }
+            None => {
+                assert!(
+                    !resolved
+                        .branch_rows
+                        .iter()
+                        .any(|r| r.fact_id == scenario.expected_fact)
+                );
+            }
+        }
+    }
+
+    /// Oracle: RFC 13 §2 (PR02) + Issue #94 `ken_t02_contract::golden` + independent reference model.
+    #[test]
+    fn golden() {
+        let mounted = mount_pr02_fixture("/pr02-cut");
+        let scanned = scan_verified_cut(&mounted.fs, &mounted.root, &mounted.manifest)
+            .expect("scan complete fixture");
+        let all_assertions: Vec<Assertion> = scanned
+            .records
+            .iter()
+            .map(|r| parse_assertion(r).expect("parse assertion"))
+            .collect();
+        let baseline_direct = resolve_verified_cut(&mounted.fs, &mounted.root, &mounted.manifest)
+            .expect("baseline resolve_verified_cut");
+        let source_history = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("extract source history inventory");
+        assert!(source_history.contains_complete_assertion("f_tomb", "run-a", 12));
+        assert!(!source_history.contains_complete_assertion("f_retracted_pred", "run-a", 21));
+
+        let r1_base = baseline_direct
+            .rows
+            .iter()
+            .find(|r| r.fact_id == "r1")
+            .expect("baseline r1");
+        assert_eq!(r1_base.winner, AssertionId::new("run-a", 2));
+        assert_eq!(r1_base.payload["value"], json!(15));
+        let tomb_base = baseline_direct
+            .evidence
+            .iter()
+            .find(|e| e.fact_id == "f_tomb")
+            .expect("baseline f_tomb");
+        assert_eq!(tomb_base.disposition, ResolutionDisposition::Tombstoned);
+        assert_eq!(tomb_base.winner, Some(AssertionId::new("run-a", 12)));
+
+        assert!(mounted.fixture.scenarios.len() >= 6);
+        for scenario in &mounted.fixture.scenarios {
+            verify_single_fixture_scenario(
+                &mounted,
+                &all_assertions,
+                &baseline_direct,
+                &source_history,
+                scenario,
+            );
+        }
+
+        // Verify F08 admitted SourceRehearsal token succeeds end-to-end.
+        let (r1_overlay, _value_tok, rehearsal_tok) = mint_f08_tokens(
+            &mounted,
+            &source_history,
+            "admitted-retract-15",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+        let mut admitted_req = default_request(
+            &mounted,
+            &r1_overlay,
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        admitted_req.source_history = Some(&source_history);
+        admitted_req.admission_token = Some(&rehearsal_tok);
+        let admitted_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &admitted_req);
+        assert_eq!(admitted_out.status(), CoverageDecisionStatus::Established);
+        let admitted_r1 = admitted_out
+            .as_resolved()
+            .expect("resolved with F08 token")
+            .branch_rows
+            .iter()
+            .find(|r| r.fact_id == "r1")
+            .expect("r1 row");
+        assert_eq!(admitted_r1.winner, AssertionId::new("run-a", 1));
+        assert_eq!(admitted_r1.payload["value"], json!(10));
+
+        // Verify source bytes and SHA-256 digests stay strictly identical before and after.
+        let names: Vec<String> = mounted
+            .fixture
+            .files
+            .iter()
+            .map(|f| f.logical_name.clone())
+            .collect();
+        let after_digests = snapshot_source_files(&mounted.fs, &mounted.root, &names);
+        assert_eq!(
+            after_digests, mounted.source_digests,
+            "source bytes and SHA-256 digests must remain strictly identical"
+        );
+    }
+
+    fn assert_retracted_predecessors_stay_ineligible(mounted: &MountedFixture) {
+        let skip_overlay = build_overlay(
+            mounted,
+            "skip-natively-retracted",
+            vec![AssertionOverlayTarget::new("f_retracted_pred", "run-a", 23).expect("t23")],
+        );
+        let skip_res = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &skip_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        )
+        .as_resolved()
+        .expect("resolved")
+        .clone();
+        let skip_trace = skip_res
+            .trace
+            .fact("f_retracted_pred")
+            .expect("f_retracted_pred trace");
+        assert_eq!(skip_trace.disposition, ResolutionDisposition::Asserted);
+        assert_eq!(skip_trace.winner, Some(AssertionId::new("run-a", 20)));
+        assert_eq!(
+            skip_trace.native_retracted,
+            vec![AssertionId::new("run-a", 21)]
+        );
+        assert_eq!(
+            skip_trace.hypothetical_retracted,
+            vec![AssertionId::new("run-a", 23)]
+        );
+        assert!(
+            !skip_trace
+                .considered
+                .contains(&AssertionId::new("run-a", 21))
+        );
+
+        let empty_overlay = build_overlay(
+            mounted,
+            "empty-when-only-predecessor-natively-retracted",
+            vec![AssertionOverlayTarget::new("f_only_retracted_pred", "run-a", 32).expect("t32")],
+        );
+        let empty_res = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &empty_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        )
+        .as_resolved()
+        .expect("resolved empty")
+        .clone();
+        let empty_trace = empty_res
+            .trace
+            .fact("f_only_retracted_pred")
+            .expect("trace");
+        assert_eq!(empty_trace.disposition, ResolutionDisposition::Empty);
+        assert_eq!(empty_trace.winner, None);
+        assert_eq!(
+            empty_trace.native_retracted,
+            vec![AssertionId::new("run-a", 30)]
+        );
+        assert_eq!(
+            empty_trace.hypothetical_retracted,
+            vec![AssertionId::new("run-a", 32)]
+        );
+    }
+
+    fn assert_omitted_prefix_requires_evidence(mounted: &MountedFixture) {
+        let partial_manifest = capture_manifest(
+            &mounted.fs,
+            &mounted.fixture.namespace,
+            &[CaptureInput {
+                logical_name: "history/02_corrections.jsonl".to_owned(),
+                path: format!("{}/history/02_corrections.jsonl", mounted.root),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture incomplete manifest");
+        let r1_overlay = build_overlay(
+            mounted,
+            "incomplete-omitted-predecessor",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        );
+        let mut omitted_req = default_request(
+            mounted,
+            &r1_overlay,
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        omitted_req.manifest = &partial_manifest;
+        let inc_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &omitted_req);
+        assert_eq!(inc_out.status(), CoverageDecisionStatus::RequiresEvidence);
+        assert!(matches!(
+            inc_out.reason(),
+            Some(ScenarioRefusalReason::IncompletePrefix { logical_name, .. })
+                if logical_name == "history/01_predecessors.jsonl"
+        ));
+
+        // Incomplete prefix paired with cross-fact target STILL yields RequiresEvidence first.
+        let cross_overlay = build_overlay(
+            mounted,
+            "cross-fact-on-incomplete",
+            vec![AssertionOverlayTarget::new("r2", "run-a", 2).expect("wrong fact")],
+        );
+        let mut cross_inc_req = default_request(
+            mounted,
+            &cross_overlay,
+            DiagnosticDisclosurePolicy::RedactedGeneric,
+        );
+        cross_inc_req.manifest = &partial_manifest;
+        let inc_before_target = resolve_parley_scenario(&mounted.fs, &mounted.root, &cross_inc_req);
+        assert_eq!(
+            inc_before_target.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        let redacted_diag = inc_before_target.consumer_diagnostic();
+        assert!(!redacted_diag.message.contains("01_predecessors"));
+        assert!(!redacted_diag.message.contains("r2"));
+        assert!(!redacted_diag.message.contains("run-a"));
+    }
+
+    fn assert_truncated_and_missing_prefix_require_evidence(mounted: &MountedFixture) {
+        let r1_overlay = build_overlay(
+            mounted,
+            "incomplete-truncated-or-missing",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        );
+        let mut file2_bytes = Vec::new();
+        for line in &mounted.fixture.files[1].lines {
+            file2_bytes.extend_from_slice(line.as_bytes());
+            file2_bytes.push(b'\n');
+        }
+        let mut trunc_fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        trunc_fs
+            .create_dir_all("/trunc/history", Access::Default)
+            .expect("mkdir");
+        let first_line = format!("{}\n", mounted.fixture.files[0].lines[0]);
+        trunc_fs
+            .create_new(
+                "/trunc/history/01_predecessors.jsonl",
+                first_line.as_bytes(),
+                Access::Default,
+            )
+            .expect("write partial 01");
+        trunc_fs
+            .create_new(
+                "/trunc/history/02_corrections.jsonl",
+                &file2_bytes,
+                Access::Default,
+            )
+            .expect("write 02");
+        let trunc_manifest = capture_manifest(
+            &trunc_fs,
+            &mounted.fixture.namespace,
+            &[
+                CaptureInput {
+                    logical_name: "history/01_predecessors.jsonl".to_owned(),
+                    path: "/trunc/history/01_predecessors.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                },
+                CaptureInput {
+                    logical_name: "history/02_corrections.jsonl".to_owned(),
+                    path: "/trunc/history/02_corrections.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                },
+            ],
+        )
+        .expect("capture truncated manifest");
+        let mut trunc_req = default_request(
+            mounted,
+            &r1_overlay,
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        trunc_req.manifest = &trunc_manifest;
+        let partial_out = resolve_parley_scenario(&trunc_fs, "/trunc", &trunc_req);
+        assert_eq!(
+            partial_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            partial_out.reason(),
+            Some(ScenarioRefusalReason::IncompletePrefix { logical_name, .. })
+                if logical_name == "history/01_predecessors.jsonl"
+        ));
+
+        let mut missing_fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        missing_fs
+            .create_dir_all("/missing/history", Access::Default)
+            .expect("mkdir");
+        missing_fs
+            .create_new(
+                "/missing/history/02_corrections.jsonl",
+                &file2_bytes,
+                Access::Default,
+            )
+            .expect("write 02");
+        let missing_out = resolve_parley_scenario(
+            &missing_fs,
+            "/missing",
+            &default_request(
+                mounted,
+                &r1_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(
+            missing_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            missing_out.reason(),
+            Some(ScenarioRefusalReason::IncompletePrefix { logical_name, .. })
+                if logical_name == "history/01_predecessors.jsonl"
+        ));
+    }
+
+    fn assert_source_history_role_boundaries(mounted: &MountedFixture) {
+        let r1_overlay = build_overlay(
+            mounted,
+            "source-history-role-check",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        );
+        let mut hist = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build source history");
+
+        for entry in &mut hist.entries {
+            if entry.fact_id == "r1" && entry.role == SourceHistoryRole::Excluded {
+                entry.state = SourceRoleCoverageState::Missing;
+            }
+        }
+        let mut missing_req = default_request(
+            mounted,
+            &r1_overlay,
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        missing_req.source_history = Some(&hist);
+        let missing_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &missing_req);
+        assert_eq!(
+            missing_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            missing_out.reason(),
+            Some(ScenarioRefusalReason::IncompleteSourceHistory { fact_id, role, .. })
+                if fact_id == "r1" && *role == SourceHistoryRole::Excluded
+        ));
+
+        for entry in &mut hist.entries {
+            if entry.fact_id == "r1" && entry.role == SourceHistoryRole::Excluded {
+                entry.state = SourceRoleCoverageState::Redacted;
+            }
+        }
+        let mut redacted_req = default_request(
+            mounted,
+            &r1_overlay,
+            DiagnosticDisclosurePolicy::RedactedGeneric,
+        );
+        redacted_req.source_history = Some(&hist);
+        let redacted_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &redacted_req);
+        assert_eq!(
+            redacted_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            redacted_out.reason(),
+            Some(ScenarioRefusalReason::RedactedSourceHistory { fact_id, role, .. })
+                if fact_id == "r1" && *role == SourceHistoryRole::Excluded
+        ));
+        assert!(!redacted_out.consumer_diagnostic().message.contains("r1"));
+    }
+
+    fn assert_cross_fact_target_rejections(mounted: &MountedFixture) {
+        let cross_overlay = build_overlay(
+            mounted,
+            "cross-fact-complete",
+            vec![AssertionOverlayTarget::new("r2", "run-a", 2).expect("wrong fact")],
+        );
+        let cross_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &cross_overlay,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            ),
+        );
+        assert_eq!(cross_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            cross_out.reason(),
+            Some(ScenarioRefusalReason::CrossFactTarget {
+                target_fact_id,
+                actual_fact_id,
+                assertion_id,
+            }) if target_fact_id == "r2"
+                && actual_fact_id == "r1"
+                && *assertion_id == AssertionId::new("run-a", 2)
+        ));
+        let cross_diag = cross_out.consumer_diagnostic();
+        assert!(!cross_diag.message.contains("r1"));
+        assert!(!cross_diag.message.contains("r2"));
+        assert!(!cross_diag.message.contains("run-a"));
+
+        let mixed_overlay = build_overlay(
+            mounted,
+            "mixed-valid-and-cross-fact",
+            vec![
+                AssertionOverlayTarget::new("r1", "run-a", 2).expect("valid"),
+                AssertionOverlayTarget::new("r2", "run-a", 12).expect("cross-fact"),
+            ],
+        );
+        let mixed_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &mixed_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(mixed_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            mixed_out.reason(),
+            Some(ScenarioRefusalReason::CrossFactTarget {
+                target_fact_id,
+                actual_fact_id,
+                ..
+            }) if target_fact_id == "r2" && actual_fact_id == "f_tomb"
+        ));
+    }
+
+    fn assert_rfc13_invalid_target_rejections(mounted: &MountedFixture) {
+        let missing_target_overlay = build_overlay(
+            mounted,
+            "nonexistent-target",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 999).expect("t999")],
+        );
+        let nonexistent_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &missing_target_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(nonexistent_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            nonexistent_out.reason(),
+            Some(ScenarioRefusalReason::NonexistentTarget { assertion_id, .. })
+                if *assertion_id == AssertionId::new("run-a", 999)
+        ));
+
+        let retract_of_retract = build_overlay(
+            mounted,
+            "retract-native-retract",
+            vec![AssertionOverlayTarget::new("f_retracted_pred", "run-a", 22).expect("t22")],
+        );
+        let ror_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &retract_of_retract,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(ror_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            ror_out.reason(),
+            Some(ScenarioRefusalReason::RetractionOfRetraction { assertion_id, .. })
+                if *assertion_id == AssertionId::new("run-a", 22)
+        ));
+
+        let already_retracted = build_overlay(
+            mounted,
+            "already-natively-retracted",
+            vec![AssertionOverlayTarget::new("f_retracted_pred", "run-a", 21).expect("t21")],
+        );
+        let already_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &already_retracted,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(already_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            already_out.reason(),
+            Some(ScenarioRefusalReason::TargetAlreadyRetracted { assertion_id, .. })
+                if *assertion_id == AssertionId::new("run-a", 21)
+        ));
+    }
+
+    fn assert_binding_rejections(mounted: &MountedFixture) {
+        let wrong_cut_overlay = AssertionOverlay::new(
+            "wrong-cut",
+            OverlayBinding {
+                base_cut_digest: "0".repeat(64),
+                provider: mounted.fixture.provider.clone(),
+                namespace: mounted.fixture.namespace.clone(),
+                relation: mounted.fixture.relation.clone(),
+                scope_digest: mounted.scope_digest.clone(),
+            },
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        )
+        .expect("wrong cut overlay");
+        let wrong_cut_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &wrong_cut_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(wrong_cut_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            wrong_cut_out.reason(),
+            Some(ScenarioRefusalReason::CutDigestMismatch { .. })
+        ));
+
+        let wrong_scope_overlay = AssertionOverlay::new(
+            "wrong-scope",
+            OverlayBinding {
+                base_cut_digest: mounted.cut_id.clone(),
+                provider: mounted.fixture.provider.clone(),
+                namespace: mounted.fixture.namespace.clone(),
+                relation: mounted.fixture.relation.clone(),
+                scope_digest: "f".repeat(64),
+            },
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        )
+        .expect("wrong scope overlay");
+        let wrong_scope_out = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &default_request(
+                mounted,
+                &wrong_scope_overlay,
+                DiagnosticDisclosurePolicy::FullInternal,
+            ),
+        );
+        assert_eq!(wrong_scope_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            wrong_scope_out.reason(),
+            Some(ScenarioRefusalReason::ScopeBindingMismatch { field, .. })
+                if *field == "scopeDigest"
+        ));
+    }
+
+    fn assert_token_and_budget_rejections(mounted: &MountedFixture) {
+        let full_hist = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("full source history");
+        let (f08_overlay, value_tok, _rehearsal_tok) = mint_f08_tokens(
+            mounted,
+            &full_hist,
+            "value-token-rejected",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        );
+        let mut value_tok_req = default_request(
+            mounted,
+            &f08_overlay,
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        value_tok_req.source_history = Some(&full_hist);
+        value_tok_req.admission_token = Some(&value_tok);
+        let value_tok_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &value_tok_req);
+        assert_eq!(value_tok_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            value_tok_out.reason(),
+            Some(ScenarioRefusalReason::OperationTokenRejected { .. })
+        ));
+
+        let r1_overlay = build_overlay(
+            mounted,
+            "budget-check",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("t2")],
+        );
+        let mut budget_req = default_request(
+            mounted,
+            &r1_overlay,
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        budget_req.budget = ScenarioResolutionBudget {
+            max_targets: 1,
+            max_assertions: 2,
+            max_facts: 100,
+        };
+        let budget_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &budget_req);
+        assert_eq!(budget_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            budget_out.reason(),
+            Some(ScenarioRefusalReason::BudgetExceeded { limit, .. })
+                if *limit == "maxAssertions"
+        ));
+    }
+
+    fn run_single_shuffle_seed(
+        base_lines: &[&str],
+        seed: u64,
+    ) -> (Vec<ken_history::SilverRow>, Vec<BranchFactTrace>) {
+        let mut shuffled = base_lines.to_vec();
+        let mut state = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        for i in (1..shuffled.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = usize::try_from((state >> 33) % u64::try_from(i + 1).unwrap()).unwrap();
+            shuffled.swap(i, j);
+        }
+
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        fs.create_dir_all("/stress/h", Access::Default)
+            .expect("mkdir");
+        let mut body = Vec::new();
+        for line in &shuffled {
+            body.extend_from_slice(line.as_bytes());
+            body.push(b'\n');
+        }
+        fs.create_new("/stress/h/events.jsonl", &body, Access::Default)
+            .expect("write");
+
+        let inputs = vec![CaptureInput {
+            logical_name: "h/events.jsonl".to_owned(),
+            path: "/stress/h/events.jsonl".to_owned(),
+            source: CutFileSource::History,
+        }];
+        let inventory =
+            pin_authoritative_inventory(&fs, "stress", "auth/v1", &inputs).expect("pin stress inv");
+        let manifest = capture_manifest(&fs, "stress", &inputs).expect("capture");
+        let scanned = scan_verified_cut(&fs, "/stress", &manifest).expect("scan");
+        let assertions: Vec<Assertion> = scanned
+            .records
+            .iter()
+            .map(|r| parse_assertion(r).expect("parse"))
+            .collect();
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:stress").expect("scope");
+
+        let targets = vec![
+            AssertionOverlayTarget::new("tie", "run-a", 4).expect("t1"),
+            AssertionOverlayTarget::new("tie", "run-a", 3).expect("t2"),
+            AssertionOverlayTarget::new("all_gone", "run-c", 3).expect("t3"),
+            AssertionOverlayTarget::new("tomb_mix", "run-d", 4).expect("t4"),
+        ];
+        let overlay = AssertionOverlay::new(
+            "stress-scenario",
+            OverlayBinding {
+                base_cut_digest: scanned.cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "stress".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            targets,
+        )
+        .expect("stress overlay");
+
+        let out = resolve_parley_scenario(
+            &fs,
+            "/stress",
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:stress",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        let res = out
+            .as_resolved()
+            .unwrap_or_else(|| panic!("seed {seed}: expected resolved, got {out:?}"));
+
+        let hyp_set = BTreeSet::from([
+            AssertionId::new("run-a", 4),
+            AssertionId::new("run-a", 3),
+            AssertionId::new("run-c", 3),
+            AssertionId::new("run-d", 4),
+        ]);
+        assert_matches_reference(&assertions, &hyp_set, &res.branch_rows, &res.trace.facts);
+
+        assert_eq!(
+            res.trace.fact("tie").expect("tie").winner,
+            Some(AssertionId::new("run-b", 1)),
+            "seed {seed}: tie winner should be (run-b, 1) over (run-a, 2)"
+        );
+        assert_eq!(
+            res.trace.fact("all_gone").expect("all_gone").disposition,
+            ResolutionDisposition::Empty
+        );
+        assert_eq!(
+            res.trace.fact("tomb_mix").expect("tomb_mix").winner,
+            Some(AssertionId::new("run-d", 1)),
+            "seed {seed}: tomb_mix must skip natively retracted (run-d, 2) and restore (run-d, 1)"
+        );
+
+        (res.branch_rows.clone(), res.trace.facts.clone())
+    }
+
+    fn run_shuffled_record_stress_oracle() {
+        let base_lines = [
+            r#"{"run":"run-a","seq":1,"fact_id":"tie","kind":"assert","effective_at":10,"observed_at":50,"payload":{"v":"a1"}}"#,
+            r#"{"run":"run-a","seq":2,"fact_id":"tie","kind":"assert","effective_at":10,"observed_at":50,"payload":{"v":"a2"}}"#,
+            r#"{"run":"run-b","seq":1,"fact_id":"tie","kind":"assert","effective_at":10,"observed_at":50,"payload":{"v":"b1"}}"#,
+            r#"{"run":"run-a","seq":3,"fact_id":"tie","kind":"assert","effective_at":20,"observed_at":50,"payload":{"v":"eff20"}}"#,
+            r#"{"run":"run-a","seq":4,"fact_id":"tie","kind":"assert","effective_at":5,"observed_at":60,"payload":{"v":"obs60"}}"#,
+            r#"{"run":"run-c","seq":1,"fact_id":"all_gone","kind":"assert","effective_at":1,"observed_at":10,"payload":{"v":1}}"#,
+            r#"{"run":"run-c","seq":2,"fact_id":"all_gone","kind":"retract","effective_at":1,"observed_at":15,"target":{"run":"run-c","seq":1}}"#,
+            r#"{"run":"run-c","seq":3,"fact_id":"all_gone","kind":"assert","effective_at":1,"observed_at":20,"payload":{"v":2}}"#,
+            r#"{"run":"run-d","seq":1,"fact_id":"tomb_mix","kind":"assert","effective_at":1,"observed_at":10,"payload":{"v":100}}"#,
+            r#"{"run":"run-d","seq":2,"fact_id":"tomb_mix","kind":"assert","effective_at":1,"observed_at":20,"payload":{"v":200}}"#,
+            r#"{"run":"run-d","seq":3,"fact_id":"tomb_mix","kind":"retract","effective_at":1,"observed_at":25,"target":{"run":"run-d","seq":2}}"#,
+            r#"{"run":"run-d","seq":4,"fact_id":"tomb_mix","kind":"tombstone","effective_at":1,"observed_at":30}"#,
+            r#"{"run":"run-z","seq":1,"fact_id":"steady","kind":"assert","effective_at":1,"observed_at":10,"payload":{"v":999}}"#,
+        ];
+
+        let mut canonical_resolved = None;
+        for seed in 0u64..32 {
+            let current = run_single_shuffle_seed(&base_lines, seed);
+            match &canonical_resolved {
+                None => canonical_resolved = Some(current),
+                Some(expected) => {
+                    assert_eq!(&current, expected, "seed {seed}: shuffled output diverged");
+                }
+            }
+        }
+    }
+
+    /// Oracle: RFC 13 §2.1–§2.5 + Issue #94 `ken_t02_contract::boundary` + shuffled stress oracle.
+    #[test]
+    fn boundary() {
+        let mounted = mount_pr02_fixture("/pr02-boundary");
+        assert_retracted_predecessors_stay_ineligible(&mounted);
+        assert_omitted_prefix_requires_evidence(&mounted);
+        assert_truncated_and_missing_prefix_require_evidence(&mounted);
+        assert_source_history_role_boundaries(&mounted);
+        assert_cross_fact_target_rejections(&mounted);
+        assert_rfc13_invalid_target_rejections(&mounted);
+        assert_binding_rejections(&mounted);
+        assert_token_and_budget_rejections(&mounted);
+        run_shuffled_record_stress_oracle();
+    }
+}
