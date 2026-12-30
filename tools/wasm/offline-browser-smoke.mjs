@@ -46,11 +46,13 @@ function findChromeBinary() {
   );
 }
 
-function isAllowedOfflineUrl(url) {
+function isAllowedOfflineUrl(url, expectedFileUrl) {
   if (typeof url !== "string") return false;
   return (
+    (typeof expectedFileUrl === "string" &&
+      expectedFileUrl.length > 0 &&
+      url === expectedFileUrl) ||
     url === "about:blank" ||
-    url.startsWith("file://") ||
     url.startsWith("blob:null/") ||
     url.startsWith("blob:file://")
   );
@@ -214,20 +216,27 @@ async function openColdOfflineBrowser({
     cdp.onEvent((msg) => {
       if (msg.method === "Target.attachedToTarget") {
         const sid = msg.params.sessionId;
-        cdp.send("Network.enable", {}, sid).catch(() => {});
-        cdp
-          .send(
-            "Network.emulateNetworkConditions",
-            {
-              offline: true,
-              latency: 0,
-              downloadThroughput: 0,
-              uploadThroughput: 0,
-            },
-            sid
-          )
-          .catch(() => {});
-        cdp.send("Runtime.runIfWaitingForDebugger", {}, sid).catch(() => {});
+        (async () => {
+          try {
+            await cdp.send("Network.enable", {}, sid);
+            await cdp.send(
+              "Network.emulateNetworkConditions",
+              {
+                offline: true,
+                latency: 0,
+                downloadThroughput: 0,
+                uploadThroughput: 0,
+              },
+              sid
+            );
+          } catch {
+            // Best-effort worker network instrumentation; always resume debugger below.
+          } finally {
+            await cdp
+              .send("Runtime.runIfWaitingForDebugger", {}, sid)
+              .catch(() => {});
+          }
+        })();
       } else if (msg.method === "Network.requestWillBeSent") {
         const req = msg.params.request || {};
         networkRequests.push({
@@ -274,7 +283,7 @@ async function openColdOfflineBrowser({
     await cdp.send("Runtime.enable");
     await cdp.send("Target.setAutoAttach", {
       autoAttach: true,
-      waitForDebuggerOnStart: false,
+      waitForDebuggerOnStart: true,
       flatten: true,
     });
     await cdp.send("Network.emulateNetworkConditions", {
@@ -296,7 +305,7 @@ async function openColdOfflineBrowser({
     const fileUrl = pathToFileURL(resolve(htmlPath)).href;
     await cdp.send("Page.navigate", { url: fileUrl });
 
-    return { cdp, networkRequests, cdpCspLogs, consoleErrors, cleanup };
+    return { cdp, fileUrl, networkRequests, cdpCspLogs, consoleErrors, cleanup };
   } catch (err) {
     cleanup();
     throw err;
@@ -375,7 +384,7 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
   });
 
   try {
-    const { cdp, networkRequests, cdpCspLogs, consoleErrors } = session;
+    const { cdp, fileUrl, networkRequests, cdpCspLogs, consoleErrors } = session;
     let beforeCancelStatus = null;
     let afterCancelStatus = null;
 
@@ -439,7 +448,7 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
     }
 
     const externalNetworkRequests = networkRequests.filter(
-      (r) => !isAllowedOfflineUrl(r.url)
+      (r) => !isAllowedOfflineUrl(r.url, fileUrl)
     );
     const cspViolations = [...snap.readerCspViolations, ...cdpCspLogs];
 

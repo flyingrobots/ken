@@ -187,6 +187,7 @@
   }
 
   function enterUnavailable(reason) {
+    activeRunId += 1;
     cleanupActiveWorker();
     lastError = String(reason || "WASM engine unavailable");
     lastTelemetry = null;
@@ -212,7 +213,6 @@
   }
 
   function simulateWorkerTermination() {
-    activeRunId += 1;
     enterUnavailable("worker terminated unexpectedly");
   }
 
@@ -291,7 +291,6 @@
         if (myRunId !== activeRunId) {
           return;
         }
-        activeRunId += 1;
         enterUnavailable("bounded worker exceeded timeout (" + timeoutMs + "ms)");
       }, timeoutMs);
 
@@ -356,7 +355,6 @@
               "Recomputed " + res.rows.length + " row(s) offline; no expected commitment was embedded."
             );
           } else {
-            lastResult = res;
             setStatus(
               "mismatch",
               "Replay mismatch detected",
