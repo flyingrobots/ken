@@ -65,6 +65,7 @@
 
 pub mod authority;
 pub mod classifier;
+pub mod decision;
 pub mod history;
 pub mod inventory;
 mod linkage;
@@ -84,6 +85,17 @@ pub use classifier::{
     AuxiliaryAssociation, CandidateQuerySpec, DisclosureClassifier, DisclosureContext,
     DisclosureDecision, DisclosurePreStagingOutcome, DisclosureReason, HiddenJoinDependency,
     PriorReleaseSummary, SurfaceAttachment, evaluate_disclosure_before_staging,
+};
+pub use decision::{
+    AuthorizationSnapshotBinding, BranchValueBasis, CandidateCellComponent, CandidateCellPayload,
+    CandidateCellRole, CrossCutEquivalenceProof, CrossPolicyComparisonContext,
+    DISCLOSURE_RULE_VERSION, DecisionPhase, DecisionReason, DeliveryAuthorityState,
+    EXPOSURE_WITNESS_DOMAIN, PriorExposureModeling, PriorExposureWitness,
+    ProjectedIdentitiesBinding, ProtectedWitnessStore, RELEASE_DECISION_DOMAIN,
+    RELEASE_DECISION_SUBJECT_DOMAIN, RELEASE_DECISION_VERSION, ReleaseCoverageBinding,
+    ReleaseDecision, ReleaseEvaluationError, ReleaseEvaluationOutcome, ReleaseEvaluationRequest,
+    RestrictedCompositionInput, SourceIdentitiesBinding, StagedCandidateInput,
+    StagedSubjectBinding, evaluate_release,
 };
 pub use history::{
     AudienceRecord, DOMAIN_HEAD_DOMAIN, DomainHeadBinding, DomainWatermark, EXPOSURE_RECORD_DOMAIN,

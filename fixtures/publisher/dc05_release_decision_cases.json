@@ -1,0 +1,123 @@
+{
+  "description": "Synthetic DC05 / U08 release decision and multi-branch/comparison composition cases using invented identifiers only (RFC 12 §4-§5, flyingrobots/ken#113).",
+  "workedTraceAbc": {
+    "description": "RFC 12 §4 worked trace: 11 synthetic units, k=5, bounds [0, 50]. Units 1-5 = 20, units 6-10 = 30, unit 11 = 17. A=267 (1-11), B=100 (1-5), C=150 (6-10). Every pair passes; the third fails in all 6 orderings and a single combined carrier fails immediately.",
+    "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "measureName": "bonus_minor_units",
+    "timeBasis": "EVENT_TIME",
+    "unitDomain": "domain.employee.synthetic",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "50",
+    "units": [
+      { "unit": "emp.syn-01", "contribution": "20" },
+      { "unit": "emp.syn-02", "contribution": "20" },
+      { "unit": "emp.syn-03", "contribution": "20" },
+      { "unit": "emp.syn-04", "contribution": "20" },
+      { "unit": "emp.syn-05", "contribution": "20" },
+      { "unit": "emp.syn-06", "contribution": "30" },
+      { "unit": "emp.syn-07", "contribution": "30" },
+      { "unit": "emp.syn-08", "contribution": "30" },
+      { "unit": "emp.syn-09", "contribution": "30" },
+      { "unit": "emp.syn-10", "contribution": "30" },
+      { "unit": "emp.syn-11", "contribution": "17" }
+    ],
+    "candidates": {
+      "A": {
+        "cellId": "cell.dc05.a_all11",
+        "expectedSum": "267",
+        "unitIndices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      },
+      "B": {
+        "cellId": "cell.dc05.b_first5",
+        "expectedSum": "100",
+        "unitIndices": [0, 1, 2, 3, 4]
+      },
+      "C": {
+        "cellId": "cell.dc05.c_next5",
+        "expectedSum": "150",
+        "unitIndices": [5, 6, 7, 8, 9]
+      }
+    },
+    "sixOrderings": [
+      ["A", "B", "C"],
+      ["A", "C", "B"],
+      ["B", "A", "C"],
+      ["B", "C", "A"],
+      ["C", "A", "B"],
+      ["C", "B", "A"]
+    ],
+    "expectedSequentialVerdicts": ["allow", "allow", "deny"],
+    "expectedCombinedVerdict": "deny"
+  },
+  "payrollSubtraction": {
+    "description": "RFC 12 opening example and §4: 100 employees total $12,450,000 (1_245_000_000 cents). Rehearsal removing 1 employee totals $12,265,000 (1_226_500_000 cents), disclosing $185,000 (18_500_000 cents).",
+    "cutDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "measureName": "payroll_cents",
+    "timeBasis": "EVENT_TIME",
+    "unitDomain": "domain.employee.synthetic",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "50000000",
+    "employeeCount": 100,
+    "baselineTotalCents": "1245000000",
+    "rehearsalTotalCents": "1226500000",
+    "removedEmployeeCents": "18500000",
+    "remainingBaseCents": "12388888",
+    "remainingRemainderCents": "88",
+    "expectedBaselineVerdict": "allow",
+    "expectedBranchVerdict": "deny",
+    "expectedCombinedVerdict": "deny"
+  },
+  "restoredWinnerValueBasis": {
+    "description": "RFC 12 §4 & issue #113 boundary: counterfactual branch restores an earlier assertion winner with a changed value basis while keeping full cohort membership >= k and strictly interior sums; must require Review.",
+    "cutDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "measureName": "bonus_minor_units",
+    "timeBasis": "EVENT_TIME",
+    "unitDomain": "domain.employee.synthetic",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "50",
+    "baselineUnits": [
+      { "unit": "emp.rw-01", "contribution": "25" },
+      { "unit": "emp.rw-02", "contribution": "20" },
+      { "unit": "emp.rw-03", "contribution": "20" },
+      { "unit": "emp.rw-04", "contribution": "20" },
+      { "unit": "emp.rw-05", "contribution": "20" },
+      { "unit": "emp.rw-06", "contribution": "25" },
+      { "unit": "emp.rw-07", "contribution": "25" },
+      { "unit": "emp.rw-08", "contribution": "25" },
+      { "unit": "emp.rw-09", "contribution": "25" },
+      { "unit": "emp.rw-10", "contribution": "25" }
+    ],
+    "restoredWinnerUnits": [
+      { "unit": "emp.rw-01", "contribution": "15" },
+      { "unit": "emp.rw-02", "contribution": "20" },
+      { "unit": "emp.rw-03", "contribution": "20" },
+      { "unit": "emp.rw-04", "contribution": "20" },
+      { "unit": "emp.rw-05", "contribution": "20" },
+      { "unit": "emp.rw-06", "contribution": "25" },
+      { "unit": "emp.rw-07", "contribution": "25" },
+      { "unit": "emp.rw-08", "contribution": "25" },
+      { "unit": "emp.rw-09", "contribution": "25" },
+      { "unit": "emp.rw-10", "contribution": "25" }
+    ],
+    "expectedVerdict": "review"
+  },
+  "privateDecisionVector": {
+    "description": "Synthetic private ken.release-decision/v1 inputs for canonical framing, subject binding, and byte-alteration verification.",
+    "requestId": "req.dc05.synthetic.001",
+    "principal": "analyst.alice",
+    "destination": "dest.partner-sftp",
+    "audience": "audience.partner-summary",
+    "purpose": "purpose.partner-aggregate",
+    "policyId": "policy.dc05.synthetic",
+    "policyRevision": 1,
+    "evaluatedAtEpochSecs": 1775000000,
+    "ruleVersion": "ken.disclosure-rules/v1",
+    "decisionVersion": "ken.release-decision/v1"
+  }
+}
