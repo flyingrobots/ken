@@ -21,7 +21,7 @@ use crate::evidence::{
     TemporalAxis,
 };
 use crate::ir::{Layer, SemanticType};
-use crate::typecheck::{FieldMeta, RelationMeta, TemporalRole};
+use crate::typecheck::{FieldMeta, MeasureLaw, RelationMeta, TemporalRole};
 
 /// Default maximum top-level conjuncts analyzed before widening remaining conjuncts.
 pub const DEFAULT_MAX_CONJUNCTS: usize = 256;
@@ -579,11 +579,16 @@ pub fn check_slice_discharge(
         });
     };
 
-    let field_types: BTreeMap<&str, SemanticType> = demand
+    let mut field_types: BTreeMap<&str, SemanticType> = demand
         .fields
         .iter()
         .map(|f| (f.field_id.as_str(), f.semantic_type))
         .collect();
+    for (field_id, axis) in &demand.axes {
+        field_types
+            .entry(field_id.as_str())
+            .or_insert(axis.spec.semantic_type);
+    }
     let (slice_axes, slice_role) = parse_slice_axes(slice, rel_meta, &field_types)?;
 
     if let (Some(d_role), Some(s_role)) = (demand.domain.temporal_role, slice_role)
@@ -653,17 +658,37 @@ fn parse_slice_axes(
     rel_meta: &RelationMeta,
     field_types: &BTreeMap<&str, SemanticType>,
 ) -> Result<(BTreeMap<String, AxisDomain>, Option<TemporalRole>), DomainError> {
-    if slice.domain.unrestricted
-        && (!slice.domain.equalities.is_empty()
-            || !slice.domain.key_sets.is_empty()
-            || !slice.domain.intervals.is_empty()
-            || !slice.domain.null_constraints.is_empty())
-    {
+    let has_constraints = !slice.domain.equalities.is_empty()
+        || !slice.domain.key_sets.is_empty()
+        || !slice.domain.intervals.is_empty()
+        || !slice.domain.null_constraints.is_empty();
+    if slice.domain.unrestricted && has_constraints {
         return Err(DomainError::InvalidSlice {
             reason: "unrestricted slice must not declare predicate constraints".to_owned(),
         });
     }
+    if !slice.domain.unrestricted && !has_constraints {
+        return Err(DomainError::InvalidSlice {
+            reason: "non-unrestricted slice must declare at least one predicate constraint"
+                .to_owned(),
+        });
+    }
 
+    let mut inferred_role = resolve_slice_temporal_axis(slice, rel_meta)?;
+    let mut axes: BTreeMap<String, AxisDomain> = BTreeMap::new();
+
+    parse_slice_equalities(slice, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_slice_key_sets(slice, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_slice_intervals(slice, rel_meta, field_types, &mut axes, &mut inferred_role)?;
+    parse_slice_null_constraints(slice, rel_meta, field_types, &mut axes)?;
+
+    Ok((axes, inferred_role))
+}
+
+fn resolve_slice_temporal_axis(
+    slice: &SliceSpec,
+    rel_meta: &RelationMeta,
+) -> Result<Option<TemporalRole>, DomainError> {
     let mut inferred_role = slice.domain.temporal_role;
     if let Some(axis) = &slice.temporal_axis {
         let meta = lookup_field_meta(rel_meta, &axis.field_id)?;
@@ -687,33 +712,81 @@ fn parse_slice_axes(
         }
         inferred_role = Some(axis.temporal_role);
     }
+    Ok(inferred_role)
+}
 
-    let mut axes: BTreeMap<String, AxisDomain> = BTreeMap::new();
+fn parse_slice_equalities(
+    slice: &SliceSpec,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<&str, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+    inferred_role: &mut Option<TemporalRole>,
+) -> Result<(), DomainError> {
     for eq in &slice.domain.equalities {
-        let spec = slice_axis_spec(rel_meta, &eq.field_id, field_types, &eq.value)?;
-        record_slice_role(&mut inferred_role, &spec)?;
+        let spec = slice_axis_spec(rel_meta, &eq.field_id, field_types)?;
+        validate_slice_value(&eq.field_id, spec.semantic_type, &eq.value, "equality")?;
+        record_slice_role(inferred_role, &spec)?;
         let dom = AxisDomain::equality(spec, eq.value.clone());
-        merge_axis(&mut axes, dom)?;
+        merge_axis(axes, dom)?;
     }
+    Ok(())
+}
+
+fn parse_slice_key_sets(
+    slice: &SliceSpec,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<&str, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+    inferred_role: &mut Option<TemporalRole>,
+) -> Result<(), DomainError> {
     for ks in &slice.domain.key_sets {
-        let sample = ks.values.first().ok_or_else(|| DomainError::InvalidSlice {
-            reason: format!("empty key_set for field `{}`", ks.field_id),
-        })?;
-        let spec = slice_axis_spec(rel_meta, &ks.field_id, field_types, sample)?;
-        record_slice_role(&mut inferred_role, &spec)?;
+        if ks.values.is_empty() {
+            return Err(DomainError::InvalidSlice {
+                reason: format!("empty key_set for field `{}`", ks.field_id),
+            });
+        }
+        let spec = slice_axis_spec(rel_meta, &ks.field_id, field_types)?;
+        for val in &ks.values {
+            validate_slice_value(&ks.field_id, spec.semantic_type, val, "key_set member")?;
+        }
+        record_slice_role(inferred_role, &spec)?;
         let dom = AxisDomain::key_set(spec, ks.values.clone());
-        merge_axis(&mut axes, dom)?;
+        merge_axis(axes, dom)?;
     }
+    Ok(())
+}
+
+fn parse_slice_intervals(
+    slice: &SliceSpec,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<&str, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+    inferred_role: &mut Option<TemporalRole>,
+) -> Result<(), DomainError> {
     for iv in &slice.domain.intervals {
-        let sample = iv
-            .lower_inclusive
-            .as_ref()
-            .or(iv.upper_exclusive.as_ref())
-            .ok_or_else(|| DomainError::InvalidSlice {
+        if iv.lower_inclusive.is_none() && iv.upper_exclusive.is_none() {
+            return Err(DomainError::InvalidSlice {
                 reason: format!("interval for `{}` must declare a bound", iv.field_id),
-            })?;
-        let spec = slice_axis_spec(rel_meta, &iv.field_id, field_types, sample)?;
-        record_slice_role(&mut inferred_role, &spec)?;
+            });
+        }
+        let spec = slice_axis_spec(rel_meta, &iv.field_id, field_types)?;
+        if let Some(lo) = &iv.lower_inclusive {
+            validate_slice_value(&iv.field_id, spec.semantic_type, lo, "interval lower bound")?;
+        }
+        if let Some(hi) = &iv.upper_exclusive {
+            validate_slice_value(&iv.field_id, spec.semantic_type, hi, "interval upper bound")?;
+        }
+        if let (Some(lo), Some(hi)) = (&iv.lower_inclusive, &iv.upper_exclusive)
+            && compare_canonical_values(lo, hi) != Some(Ordering::Less)
+        {
+            return Err(DomainError::InvalidSlice {
+                reason: format!(
+                    "interval for field `{}` must satisfy lowerInclusive < upperExclusive",
+                    iv.field_id
+                ),
+            });
+        }
+        record_slice_role(inferred_role, &spec)?;
         let lower = iv.lower_inclusive.clone().map(|v| IntervalBound {
             value: v,
             inclusive: true,
@@ -723,23 +796,49 @@ fn parse_slice_axes(
             inclusive: false,
         });
         let dom = AxisDomain::interval(spec, lower, upper);
-        merge_axis(&mut axes, dom)?;
+        merge_axis(axes, dom)?;
     }
+    Ok(())
+}
+
+fn parse_slice_null_constraints(
+    slice: &SliceSpec,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<&str, SemanticType>,
+    axes: &mut BTreeMap<String, AxisDomain>,
+) -> Result<(), DomainError> {
     for nc in &slice.domain.null_constraints {
-        let meta = lookup_field_meta(rel_meta, &nc.field_id)?;
-        let ty = field_types
-            .get(nc.field_id.as_str())
-            .copied()
-            .unwrap_or_else(|| default_semantic_type(meta));
-        let spec = AxisSpec::from_field_meta(meta, ty);
+        let spec = slice_axis_spec(rel_meta, &nc.field_id, field_types)?;
         let dom = match nc.constraint {
             NullConstraintKind::IsNull => AxisDomain::only_null(spec),
             NullConstraintKind::IsNotNull => AxisDomain::not_null(spec),
         };
-        merge_axis(&mut axes, dom)?;
+        merge_axis(axes, dom)?;
     }
+    Ok(())
+}
 
-    Ok((axes, inferred_role))
+fn validate_slice_value(
+    field_id: &str,
+    semantic_type: SemanticType,
+    value: &CanonicalValue,
+    context: &str,
+) -> Result<(), DomainError> {
+    if matches!(value, CanonicalValue::Null) {
+        return Err(DomainError::InvalidSlice {
+            reason: format!(
+                "{context} for field `{field_id}` must not be NULL; use nullConstraints"
+            ),
+        });
+    }
+    value
+        .validate_against_schema(semantic_type, false, context)
+        .map_err(|err| DomainError::InvalidSlice {
+            reason: format!(
+                "{context} for field `{field_id}` does not match semantic type \
+                 {semantic_type:?}: {err}"
+            ),
+        })
 }
 
 fn record_slice_role(slot: &mut Option<TemporalRole>, spec: &AxisSpec) -> Result<(), DomainError> {
@@ -763,13 +862,12 @@ fn slice_axis_spec(
     rel_meta: &RelationMeta,
     field_id: &str,
     field_types: &BTreeMap<&str, SemanticType>,
-    sample: &CanonicalValue,
 ) -> Result<AxisSpec, DomainError> {
     let meta = lookup_field_meta(rel_meta, field_id)?;
     let ty = field_types
         .get(field_id)
         .copied()
-        .unwrap_or_else(|| infer_type_from_meta_or_value(meta, sample));
+        .unwrap_or_else(|| default_semantic_type(meta));
     Ok(AxisSpec::from_field_meta(meta, ty))
 }
 
@@ -786,24 +884,13 @@ fn lookup_field_meta<'a>(
         })
 }
 
-fn infer_type_from_meta_or_value(meta: &FieldMeta, sample: &CanonicalValue) -> SemanticType {
-    match sample {
-        CanonicalValue::Bool(_) => SemanticType::Bool,
-        CanonicalValue::ExactInt(_) => SemanticType::ExactInt,
-        CanonicalValue::ExactRational(_) => SemanticType::ExactRational,
-        CanonicalValue::Binary64Finite(_) => SemanticType::Binary64Finite,
-        CanonicalValue::String(_) if meta.unit == "timestamp" => SemanticType::Timestamp,
-        CanonicalValue::String(_) | CanonicalValue::Null => default_semantic_type(meta),
-    }
-}
-
 fn default_semantic_type(meta: &FieldMeta) -> SemanticType {
-    if meta.unit == "timestamp" {
-        SemanticType::Timestamp
-    } else if meta.unit == "count" {
-        SemanticType::ExactInt
-    } else if meta.unit == "ratio" {
+    if meta.law == MeasureLaw::Ratio || meta.unit == "ratio" {
         SemanticType::ExactRational
+    } else if meta.unit == "timestamp" {
+        SemanticType::Timestamp
+    } else if meta.law == MeasureLaw::Sum || meta.unit == "count" {
+        SemanticType::ExactInt
     } else {
         SemanticType::String
     }

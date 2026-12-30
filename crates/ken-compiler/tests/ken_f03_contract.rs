@@ -25,8 +25,9 @@ mod ken_f03_contract {
     };
     use ken_compiler::evidence::{
         CanonicalValue, CompletenessKind, EvidenceLimits, EvidenceSubject, FieldEquality,
-        FieldInterval, FieldNullConstraint, NullConstraintKind, ObservationKind, PlanStrategy,
-        PopulationDomain, TemporalAxis, footprint_digest_hex, validate_evidence_footprint,
+        FieldInterval, FieldKeySet, FieldNullConstraint, NullConstraintKind, ObservationKind,
+        PlanStrategy, PopulationDomain, TemporalAxis, footprint_digest_hex,
+        validate_evidence_footprint,
     };
     use ken_compiler::footprint::{FootprintError, FootprintRequest};
     use ken_compiler::{
@@ -1753,6 +1754,151 @@ mod ken_f03_contract {
             let from_ir = solve_query_demand(&ir, &req, &DomainBudget::DEFAULT).expect("from ir");
             assert_eq!(from_json.footprint_digest, from_ir.footprint_digest);
             assert_eq!(from_json.scan_demand.domain, from_ir.scan_demand.domain);
+        }
+
+        #[test]
+        fn c5_rejects_empty_non_unrestricted_slice_and_null_or_type_mismatched_slice_predicates() {
+            // Oracle: Baker Street C-5 (F03) — `parse_slice_axes` must reject malformed
+            // non-unrestricted slices with empty constraints, NULL values in value predicates,
+            // mismatched or heterogeneous value types, empty key sets, and inverted intervals.
+            let catalog = gh_profile_catalog();
+            let norm = solve_sql(RFC10_TWO_DAY_KEN_SQL);
+            let demand = &norm.scan_demand;
+
+            for (label, domain) in c5_malformed_slice_domains() {
+                let slice = SliceSpec {
+                    relation: "gh_profile_repo_daily".to_owned(),
+                    layer: Layer::Silver,
+                    domain,
+                    temporal_axis: None,
+                };
+                let result = check_slice_discharge(demand, &slice, &catalog);
+                assert!(
+                    matches!(result, Err(DomainError::InvalidSlice { .. })),
+                    "malformed slice `{label}` must return Err(DomainError::InvalidSlice), got {result:?}"
+                );
+            }
+
+            // Positive control: valid constrained and unrestricted slices continue to discharge.
+            assert_eq!(
+                check_slice_discharge(demand, &two_day_ken_event_time_slice(), &catalog)
+                    .expect("valid constrained slice"),
+                DischargeVerdict::Discharged
+            );
+            assert_eq!(
+                check_slice_discharge(demand, &full_relation_slice(), &catalog)
+                    .expect("valid unrestricted slice"),
+                DischargeVerdict::Discharged
+            );
+        }
+
+        fn empty_domain(temporal_role: Option<TemporalRole>) -> PopulationDomain {
+            PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role,
+                unrestricted: false,
+            }
+        }
+
+        fn eq_domain(field_id: &str, value: CanonicalValue) -> PopulationDomain {
+            PopulationDomain {
+                equalities: vec![FieldEquality {
+                    field_id: field_id.to_owned(),
+                    value,
+                }],
+                ..empty_domain(None)
+            }
+        }
+
+        fn ks_domain(field_id: &str, values: Vec<CanonicalValue>) -> PopulationDomain {
+            PopulationDomain {
+                key_sets: vec![FieldKeySet {
+                    field_id: field_id.to_owned(),
+                    values,
+                }],
+                ..empty_domain(None)
+            }
+        }
+
+        fn iv_domain(
+            field_id: &str,
+            lower_inclusive: Option<CanonicalValue>,
+            upper_exclusive: Option<CanonicalValue>,
+        ) -> PopulationDomain {
+            PopulationDomain {
+                intervals: vec![FieldInterval {
+                    field_id: field_id.to_owned(),
+                    lower_inclusive,
+                    upper_exclusive,
+                }],
+                ..empty_domain(None)
+            }
+        }
+
+        fn c5_malformed_slice_domains() -> Vec<(&'static str, PopulationDomain)> {
+            let int = |v: &str| CanonicalValue::ExactInt(ExactInt::parse(v).unwrap());
+            let s = |v: &str| CanonicalValue::String(v.to_owned());
+
+            vec![
+                ("empty non-unrestricted slice", empty_domain(None)),
+                (
+                    "empty non-unrestricted slice with temporal_role only",
+                    empty_domain(Some(TemporalRole::EventTime)),
+                ),
+                ("null equality", eq_domain("repo", CanonicalValue::Null)),
+                (
+                    "null member in key_set",
+                    ks_domain("repo", vec![s("flyingrobots/ken"), CanonicalValue::Null]),
+                ),
+                ("empty key_set values", ks_domain("repo", vec![])),
+                (
+                    "null lower interval bound",
+                    iv_domain("day", Some(CanonicalValue::Null), Some(s("2026-01-03"))),
+                ),
+                (
+                    "null upper interval bound",
+                    iv_domain("day", Some(s("2026-01-01")), Some(CanonicalValue::Null)),
+                ),
+                (
+                    "type mismatch in equality on demand field (int for string)",
+                    eq_domain("repo", int("42")),
+                ),
+                (
+                    "type mismatch in equality on demand measure field (string for int)",
+                    eq_domain("views", s("42")),
+                ),
+                (
+                    "type mismatch in equality on non-demand catalog field (bool for int)",
+                    eq_domain("clones", CanonicalValue::Bool(true)),
+                ),
+                (
+                    "heterogeneous key_set (string and int)",
+                    ks_domain("repo", vec![s("flyingrobots/ken"), int("1")]),
+                ),
+                (
+                    "type mismatch in key_set (strings for int field)",
+                    ks_domain("views", vec![s("1"), s("2")]),
+                ),
+                (
+                    "heterogeneous interval bounds (string lower, int upper)",
+                    iv_domain("day", Some(s("2026-01-01")), Some(int("20260103"))),
+                ),
+                (
+                    "type mismatch in interval (strings for int field)",
+                    iv_domain("views", Some(s("1")), Some(s("10"))),
+                ),
+                (
+                    "inverted interval (lower > upper)",
+                    iv_domain("day", Some(s("2026-01-03")), Some(s("2026-01-01"))),
+                ),
+                (
+                    "empty degenerate half-open interval (lower == upper)",
+                    iv_domain("day", Some(s("2026-01-01")), Some(s("2026-01-01"))),
+                ),
+            ]
         }
 
         fn field(name: &str, ty: SemanticType) -> Expr {
