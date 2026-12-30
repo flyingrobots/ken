@@ -37,7 +37,10 @@ mod ken_u12_contract {
         ExamFinding, RestartMatrixRow, RestartPhaseCounts, audit_restart_row,
         format_restart_matrix_markdown,
     };
-    use crate::u12_harness::sink::{PrivateRecordingSink, PrivateSinkMode, PrivateSinkSnapshot};
+    use crate::u12_harness::sink::{
+        PrivateRecordingSink, PrivateSinkMode, PrivateSinkSnapshot,
+        assert_private_sink_log_permissions,
+    };
     use crate::u12_harness::worker_proc::{
         CommitFaultSpec, SpawnResult, WORKER_JOB_ENV, WatermarkCheckSpec, WorkerAction, WorkerJob,
         WorkerOutcome, execute_worker_job_from_env, run_worker_subprocess,
@@ -476,6 +479,7 @@ mod ken_u12_contract {
 
                 let sink_after_retry =
                     PrivateSinkSnapshot::load(&dir.sink_log_path()).expect("load final sink");
+                assert_private_sink_log_permissions(&dir.sink_log_path());
                 let accepted_bytes = sink_after_retry
                     .accepted_bytes_for_request(&request_id)
                     .expect("accepted payload recorded in private sink");
@@ -719,7 +723,7 @@ mod ken_u12_contract {
             assert_eq!(sink_after_c.total_bytes_written(), sink_bytes_before_c);
             assert_eq!(sink_after_c.bytes_written_for_request("req.u12.c"), 0);
 
-            // Process 6 & 7: Retry B and P to completion; exposure count stays 7 and all 3 are Delivered.
+            // Process 6 & 7: Retry B and P to completion; exposure count stays 10 and all 3 are Delivered.
             let retry_b = run_job(
                 &dir,
                 "06_retry_b",
@@ -790,6 +794,7 @@ mod ken_u12_contract {
             assert_eq!(final_report.total_exposure_count, 10);
             assert_eq!(final_report.delivered_intents().len(), 3);
             assert_eq!(final_report.recoverable_intents().len(), 0);
+            assert_private_sink_log_permissions(&dir.sink_log_path());
         }
 
         /// Negative control (`evidence-exam.md` §1.4 & `#117` Outcome / Known failure modes):
@@ -908,7 +913,7 @@ mod ken_u12_contract {
             );
 
             // 5. Missing completed/pending delivery from combined audit MUST be detected.
-            let mut missing_audit = clean_post_commit;
+            let mut missing_audit = clean_post_commit.clone();
             missing_audit.scenario_id = "buggy_dropped_intent_audit".to_owned();
             missing_audit.after_recovery.pending_intents = 0;
             assert!(
@@ -920,6 +925,73 @@ mod ken_u12_contract {
                     }
                 )),
                 "oracle must flag incomplete pending+completed audit"
+            );
+
+            // 6. Premature sink bytes on a post-commit pre-handoff crash (`after_publish_head`,
+            //    expected_committed_before_recovery == true, expected_sink_bytes_after_interrupt == 0)
+            //    MUST be detected.
+            let mut post_commit_premature = clean_post_commit.clone();
+            post_commit_premature.scenario_id = "buggy_post_commit_premature_bytes".to_owned();
+            post_commit_premature.before_recovery.sink_calls = 1;
+            post_commit_premature.before_recovery.sink_bytes_written = 12;
+            post_commit_premature.after_recovery.sink_calls = 1;
+            post_commit_premature.after_recovery.sink_bytes_written = 12;
+            assert!(
+                audit_restart_row(&post_commit_premature)
+                    .iter()
+                    .any(|f| matches!(
+                        f,
+                        ExamFinding::PrematureBytesDetected {
+                            observed_sink_bytes: 12,
+                            ..
+                        }
+                    )),
+                "oracle must flag premature bytes on post-commit pre-handoff crash"
+            );
+
+            // 7. Post-retry intent still pending instead of delivered MUST be detected even when
+            //    total_classified_intents() equals expected_total_intents_after_retry.
+            let mut pending_after_retry = clean_post_commit.clone();
+            pending_after_retry.scenario_id = "buggy_pending_after_retry".to_owned();
+            pending_after_retry.after_retry.pending_intents = 1;
+            pending_after_retry.after_retry.delivered_intents = 0;
+            assert!(
+                audit_restart_row(&pending_after_retry)
+                    .iter()
+                    .any(|f| matches!(
+                        f,
+                        ExamFinding::UndeliveredIntentsAfterRetry {
+                            expected_delivered_intents: 1,
+                            observed_delivered_intents: 0,
+                            pending_intents: 1,
+                            ..
+                        }
+                    )),
+                "oracle must flag undelivered pending intent after retry"
+            );
+
+            // 8. Observed interrupt sink bytes below expected_sink_bytes_after_interrupt MUST be detected.
+            let mut underwritten_interrupt = clean_post_commit;
+            underwritten_interrupt.scenario_id = "buggy_underwritten_interrupt_bytes".to_owned();
+            underwritten_interrupt.interruption_point = "mid_write_partial_reported".to_owned();
+            underwritten_interrupt.expected_sink_bytes_after_interrupt = 64;
+            underwritten_interrupt.before_recovery.sink_calls = 1;
+            underwritten_interrupt.before_recovery.sink_bytes_written = 32;
+            underwritten_interrupt.after_recovery.sink_calls = 1;
+            underwritten_interrupt.after_recovery.sink_bytes_written = 32;
+            assert!(
+                audit_restart_row(&underwritten_interrupt)
+                    .iter()
+                    .any(|f| matches!(
+                        f,
+                        ExamFinding::UnexpectedInterruptSinkBytes {
+                            phase: "before_recovery",
+                            expected_sink_bytes: 64,
+                            observed_sink_bytes: 32,
+                            ..
+                        }
+                    )),
+                "oracle must flag underwritten interrupt sink bytes"
             );
         }
     }
@@ -1175,6 +1247,7 @@ mod ken_u12_contract {
                 }
             ));
             let final_sink = PrivateSinkSnapshot::load(&dir.sink_log_path()).expect("final sink");
+            assert_private_sink_log_permissions(&dir.sink_log_path());
             assert_eq!(final_sink.call_count(), 1);
             assert!(final_sink.accepted_bytes_for_request(req_id).is_some());
         }
@@ -1912,6 +1985,11 @@ mod ken_u12_contract {
                 );
             }
 
+            assert!(
+                !seen_pids.contains(&std::process::id()),
+                "stress suite worker PIDs must exclude parent test process PID {}",
+                std::process::id()
+            );
             assert!(
                 seen_pids.len() >= fixture.stress_config.replay_cycles,
                 "stress suite must execute across distinct OS processes"

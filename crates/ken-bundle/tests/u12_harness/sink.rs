@@ -294,3 +294,30 @@ impl DeliverySink for PrivateRecordingSink {
         outcome
     }
 }
+
+/// Asserts that an existing private recording sink log file is not a symlink and,
+/// on Unix platforms, has restricted `0o600` owner-only permissions.
+pub fn assert_private_sink_log_permissions(log_path: &Path) {
+    let meta = fs::symlink_metadata(log_path).unwrap_or_else(|err| {
+        panic!(
+            "read symlink metadata for private sink log {}: {err}",
+            log_path.display()
+        )
+    });
+    assert!(
+        !meta.file_type().is_symlink(),
+        "private sink log {} must not be a symlink",
+        log_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "private sink log {} must have 0o600 permissions, observed {mode:#o}",
+            log_path.display()
+        );
+    }
+}
