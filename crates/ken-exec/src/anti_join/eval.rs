@@ -128,8 +128,9 @@ struct PreparedLeftRow {
 /// # Errors
 ///
 /// Returns [`AntiJoinError`] on any pre-scan dispatch refusal, tampered/missing absence
-/// witness, withheld key column, forward `MANY_TO_ONE` multiplicity violation, runtime bag
-/// divergence, right-field access, cooperative cancellation, or resource budget overrun.
+/// witness, withheld key column, invalid left or forward right target grain, forward
+/// `MANY_TO_ONE` multiplicity violation, runtime bag divergence, right-field access,
+/// cooperative cancellation, or resource budget overrun.
 pub fn execute_anti_join(
     request: &AntiJoinDispatchRequest<'_>,
     provider: &dyn CutProvider,
@@ -745,8 +746,19 @@ fn scan_and_verify_right(
             plan.right_relation(),
             row_index,
         )?;
-        let LeftRowKeyState::NonNull(key) = key_state else {
-            continue;
+        let key = match key_state {
+            LeftRowKeyState::NonNull(key) => key,
+            LeftRowKeyState::NullKey { null_key_fields } => {
+                if is_forward_many_to_one {
+                    return Err(AntiJoinError::InvalidRightGrain {
+                        relation: plan.right_relation().to_owned(),
+                        field_id: null_key_fields.join(","),
+                        row_index,
+                        reason: "right target key/grain component must not be SQL NULL",
+                    });
+                }
+                continue;
+            }
         };
 
         charge_comparison(comparisons_used, request.budget.max_comparisons)?;
