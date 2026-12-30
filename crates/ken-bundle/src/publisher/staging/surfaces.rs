@@ -16,7 +16,9 @@ use super::inventory::{
     RendererApproval, StagedByteRegion, StagedCarrierKind, StagingBlockReason, StagingLimits,
     SurfaceCategory, SurfaceViolationKind,
 };
-use super::reparser::reparse_ken_bytes_recursive;
+use super::reparser::{
+    inspect_nested_html_bytes, looks_like_html_carrier, reparse_ken_bytes_recursive,
+};
 
 /// Base64 prefix of the 8-byte `.ken` carrier magic `b"KENBUND\0"` (`"S0VOQlVORA"`).
 const KEN_MAGIC_BASE64_PREFIX: &str = "S0VOQlVORA";
@@ -475,6 +477,21 @@ pub(crate) fn inspect_json_entry_bytes(
         return;
     }
     let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        if looks_like_html_carrier(bytes) {
+            inspect_nested_html_bytes(
+                bytes,
+                entry_path,
+                entry_path,
+                carrier_nesting_depth,
+                inventory_depth,
+                renderer,
+                matcher,
+                limits,
+                budget,
+                regions,
+            );
+            return;
+        }
         let text = String::from_utf8_lossy(bytes);
         let surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
             SurfaceCategory::NestedFile
@@ -482,6 +499,17 @@ pub(crate) fn inspect_json_entry_bytes(
             SurfaceCategory::BundlePayload
         };
         inspect_text_surface(&text, surface, entry_path, matcher, budget);
+        inspect_possible_base64_nested_carrier(
+            &text,
+            entry_path,
+            carrier_nesting_depth,
+            inventory_depth,
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
         return;
     };
     let base_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
@@ -535,20 +563,14 @@ fn walk_json_value(
     }
     match value {
         JsonValue::String(s) => {
-            let effective_surface =
-                if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
-                    SurfaceCategory::NestedFile
-                } else if in_query_literal {
-                    SurfaceCategory::QueryLiteral
-                } else {
-                    surface
-                };
-            inspect_text_surface(s, effective_surface, location, matcher, budget);
-            inspect_possible_base64_nested_carrier(
+            inspect_json_string_leaf(
                 s,
+                role,
                 location,
+                surface,
                 carrier_nesting_depth,
                 inventory_depth,
+                in_query_literal,
                 renderer,
                 matcher,
                 limits,
@@ -623,6 +645,56 @@ fn walk_json_value(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn inspect_json_string_leaf(
+    s: &str,
+    role: BundleRoleV2,
+    location: &str,
+    surface: SurfaceCategory,
+    carrier_nesting_depth: usize,
+    inventory_depth: usize,
+    in_query_literal: bool,
+    renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
+) {
+    let effective_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
+        SurfaceCategory::NestedFile
+    } else if in_query_literal {
+        SurfaceCategory::QueryLiteral
+    } else {
+        surface
+    };
+    inspect_text_surface(s, effective_surface, location, matcher, budget);
+    inspect_possible_base64_nested_carrier(
+        s,
+        location,
+        carrier_nesting_depth,
+        inventory_depth,
+        renderer,
+        matcher,
+        limits,
+        budget,
+        regions,
+    );
+    if looks_like_html_carrier(s.as_bytes()) {
+        inspect_nested_html_bytes(
+            s.as_bytes(),
+            location,
+            location,
+            carrier_nesting_depth,
+            inventory_depth,
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
+    }
+}
+
 fn classify_json_key_surface(
     key: &str,
     role: BundleRoleV2,
@@ -683,8 +755,20 @@ fn classify_json_key_surface(
     inherited
 }
 
+fn starts_with_ken_magic_base64(text: &str) -> bool {
+    let mut non_ws = text
+        .bytes()
+        .filter(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' '));
+    for expected in KEN_MAGIC_BASE64_PREFIX.bytes() {
+        if non_ws.next() != Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
-fn inspect_possible_base64_nested_carrier(
+pub(crate) fn inspect_possible_base64_nested_carrier(
     text: &str,
     location: &str,
     carrier_nesting_depth: usize,
@@ -696,7 +780,7 @@ fn inspect_possible_base64_nested_carrier(
     regions: &mut Vec<StagedByteRegion>,
 ) {
     let trimmed = text.trim();
-    if !trimmed.starts_with(KEN_MAGIC_BASE64_PREFIX) {
+    if !starts_with_ken_magic_base64(trimmed) {
         return;
     }
     if !renderer.allow_nested_carriers {

@@ -29,7 +29,8 @@ use super::inventory::{
 };
 use super::surfaces::{
     HtmlSurfaceScope, MarkerMatcher, StagingBudget, find_close_tag_ci,
-    inspect_html_document_surfaces, inspect_json_entry_bytes, inspect_text_surface,
+    inspect_html_document_surfaces, inspect_json_entry_bytes,
+    inspect_possible_base64_nested_carrier, inspect_text_surface,
 };
 
 /// WebAssembly binary v1 magic header (`\0asm\x01\0\0\0`).
@@ -405,6 +406,18 @@ fn verify_offline_reader_wasm_asset(
         limits.offline_reader.max_wasm_bytes,
     ) {
         Ok(b) => b,
+        Err(HtmlCarrierError::LimitExceeded {
+            kind,
+            limit,
+            actual,
+        }) => {
+            budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
+                limit_kind: kind,
+                limit,
+                actual,
+            });
+            return None;
+        }
         Err(err) => {
             budget.push_deny(StagingBlockReason::ChangedOrUnapprovedReader {
                 detail: format!("embedded WASM base64 decode failed: {err}"),
@@ -1321,10 +1334,15 @@ fn inspect_embedded_entry_payload(
         );
         return;
     }
-    if looks_like_html_carrier(data_slice) {
-        inspect_nested_html_entry(
-            entry,
+
+    let trimmed_start = data_slice
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    if matches!(trimmed_start, Some(b'{' | b'[' | b'"')) {
+        inspect_json_entry_bytes(
             data_slice,
+            entry.role,
             region_loc,
             carrier_nesting_depth,
             inventory_depth,
@@ -1334,17 +1352,10 @@ fn inspect_embedded_entry_payload(
             budget,
             regions,
         );
-        return;
-    }
-
-    let trimmed_start = data_slice
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace());
-    if matches!(trimmed_start, Some(b'{' | b'[')) {
-        inspect_json_entry_bytes(
+    } else if looks_like_html_carrier(data_slice) {
+        inspect_nested_html_entry(
+            entry,
             data_slice,
-            entry.role,
             region_loc,
             carrier_nesting_depth,
             inventory_depth,
@@ -1362,6 +1373,17 @@ fn inspect_embedded_entry_payload(
             SurfaceCategory::BundlePayload
         };
         inspect_text_surface(&text, surface, region_loc, matcher, budget);
+        inspect_possible_base64_nested_carrier(
+            &text,
+            region_loc,
+            carrier_nesting_depth,
+            inventory_depth,
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
     }
 }
 
@@ -1422,9 +1444,36 @@ fn inspect_nested_html_entry(
     budget: &mut StagingBudget,
     regions: &mut Vec<StagedByteRegion>,
 ) {
+    inspect_nested_html_bytes(
+        data_slice,
+        &entry.path,
+        region_loc,
+        carrier_nesting_depth,
+        inventory_depth,
+        renderer,
+        matcher,
+        limits,
+        budget,
+        regions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_nested_html_bytes(
+    data_slice: &[u8],
+    disallow_path: &str,
+    region_loc: &str,
+    carrier_nesting_depth: usize,
+    inventory_depth: usize,
+    renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
+) {
     if !renderer.allow_nested_carriers {
         budget.push_deny(StagingBlockReason::DisallowedNestedCarrier {
-            path: entry.path.clone(),
+            path: disallow_path.to_owned(),
         });
         return;
     }
@@ -1519,7 +1568,7 @@ fn inspect_nested_html_entry(
     }
 }
 
-fn looks_like_html_carrier(bytes: &[u8]) -> bool {
+pub(crate) fn looks_like_html_carrier(bytes: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(bytes) else {
         return false;
     };

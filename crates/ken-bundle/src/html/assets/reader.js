@@ -677,6 +677,11 @@
               [reqUtf8Copy.buffer]
             );
           } catch (postErr) {
+            if (myRunId !== activeRunId) {
+              staleResponsesDropped += 1;
+              terminateWorkerHandle(worker, blobUrl);
+              return;
+            }
             enterUnavailable(
               "failed to dispatch WASM module to worker: " +
                 (postErr && postErr.message ? postErr.message : String(postErr))

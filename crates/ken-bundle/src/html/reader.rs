@@ -1231,6 +1231,51 @@ mod tests {
     }
 
     #[test]
+    fn html_f3_on_compiled_catch_guards_stale_run_id_before_enter_unavailable() {
+        let compiled_start = READER_JS
+            .find("function onCompiled(wasmModule) {")
+            .unwrap_or_else(|| panic!("onCompiled callback missing from reader.js"));
+        let compile_err_offset = READER_JS[compiled_start..]
+            .find("function onCompileError(")
+            .unwrap_or_else(|| panic!("onCompileError callback missing from reader.js"));
+        let on_compiled_body = &READER_JS[compiled_start..compiled_start + compile_err_offset];
+
+        let catch_pos = on_compiled_body
+            .find("} catch (postErr) {")
+            .unwrap_or_else(|| panic!("onCompiled must catch synchronous postMessage errors"));
+        let catch_body = &on_compiled_body[catch_pos..];
+
+        let stale_guard_pos = catch_body
+            .find("if (myRunId !== activeRunId)")
+            .unwrap_or_else(|| {
+                panic!(
+                    "onCompiled catch (postErr) must guard stale runs with myRunId !== activeRunId"
+                )
+            });
+        let unavailable_pos = catch_body
+            .find("enterUnavailable(")
+            .unwrap_or_else(|| panic!("onCompiled catch (postErr) must call enterUnavailable"));
+
+        assert!(
+            stale_guard_pos < unavailable_pos,
+            "myRunId !== activeRunId guard must precede enterUnavailable in catch (postErr)"
+        );
+        let guard_block = &catch_body[stale_guard_pos..unavailable_pos];
+        assert!(
+            guard_block.contains("staleResponsesDropped += 1;"),
+            "stale postErr branch must increment staleResponsesDropped"
+        );
+        assert!(
+            guard_block.contains("terminateWorkerHandle(worker, blobUrl);"),
+            "stale postErr branch must terminate the stale worker handle"
+        );
+        assert!(
+            guard_block.contains("return;"),
+            "stale postErr branch must return before enterUnavailable"
+        );
+    }
+
+    #[test]
     fn html_f4_cr1_effective_max_document_bytes_componentwise_min_semantics() {
         let default_limits = OfflineReaderLimits::default();
         assert_eq!(
