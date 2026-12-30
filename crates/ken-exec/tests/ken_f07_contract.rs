@@ -16,7 +16,7 @@ mod ken_f07_contract {
     use std::fs;
     use std::path::PathBuf;
 
-    use ken_canon::ExactInt;
+    use ken_canon::{ExactInt, domain_digest_hex};
     use ken_compiler::containment::{
         ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget,
         SegmentRow, VerifiedSegmentClaim,
@@ -35,7 +35,8 @@ mod ken_f07_contract {
         AuthorityScope, ExpectedWitnessBinding, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus,
         ManifestVerificationRequest, OfflineTrustVerifier, PinnedCatalogPair, ScopeBinding,
         TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
-        VerificationRequest, WitnessProof, trust_snapshot_digest_hex, verify_manifest_witness,
+        VerificationRequest, WitnessProof, trust_snapshot_digest_hex, verify_coverage_witness,
+        verify_manifest_witness,
     };
     use ken_compiler::{
         AccessDenialKind, AudienceGrant, CheckedAdmissionOutcome, CheckedAdmissionRequest,
@@ -46,15 +47,17 @@ mod ken_f07_contract {
         admit_checked_query_with_claims, parse_sql_to_ir, run_if_checked_admitted,
     };
     use ken_exec::{
-        CHECKED_EXECUTION_RECEIPT_VERSION, CheckedDispatchContracts, CheckedDispatchRequest,
-        CheckedExecError, ExecContext, ExecutionMetadata, InMemoryCutProvider, Row, ScanSpyFault,
-        ScanSpyOutcome, ScanSpyProvider, Value, execute_checked, verify_checked_execution_receipt,
+        CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION,
+        CheckedDispatchContracts, CheckedDispatchRequest, CheckedExecError,
+        CheckedExecutionReceipt, ExecContext, ExecError, ExecutionMetadata, InMemoryCutProvider,
+        Row, ScanSpyFault, ScanSpyOutcome, ScanSpyProvider, Value, execute_checked,
+        verify_checked_execution_receipt,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID,
         NumericProfile, profile_digest_hex,
     };
-    use serde_json::Value as JsonValue;
+    use serde_json::{Value as JsonValue, json};
 
     const RFC10_TWO_DAY_KEN_SQL: &str = "\
         SELECT repo, SUM(views) AS views \
@@ -1635,6 +1638,561 @@ mod ken_f07_contract {
             let outcome = harness.admit();
             assert_eq!(outcome.status(), CoverageDecisionStatus::RequiresEvidence);
             assert!(outcome.as_admitted().is_none());
+            assert_eq!(harness.provider.scan_count(), 0);
+        }
+
+        fn resign_checked_receipt(receipt: &mut CheckedExecutionReceipt) {
+            let payload = json!({
+                "acceptedWitnessDigests": receipt.accepted_witness_digests,
+                "admissionPolicyDigest": receipt.admission_policy_digest,
+                "admittedAt": receipt.admitted_at.to_canonical_string(),
+                "audience": receipt.audience,
+                "contextBindingDigest": receipt.context_binding_digest,
+                "decisionDigest": receipt.decision_digest,
+                "derivationDigest": receipt.derivation_receipt.derivation_digest,
+                "dispatchedAt": receipt.dispatched_at.to_canonical_string(),
+                "footprintDigest": receipt.footprint_digest,
+                "manifestDigest": receipt.manifest_digest,
+                "providerScanCount": receipt.provider_scan_count,
+                "requestedObservations": receipt.requested_observations,
+                "resultDigest": receipt.derivation_receipt.result_digest,
+                "scopeDigest": receipt.scope_digest,
+                "selectedAlternativeId": receipt.selected_alternative_id,
+                "selectedSegmentIds": receipt.selected_segment_ids,
+                "trustSnapshotDigest": receipt.trust_snapshot_digest,
+                "version": receipt.version,
+            });
+            receipt.checked_receipt_digest =
+                domain_digest_hex(CHECKED_EXECUTION_RECEIPT_DOMAIN, &payload)
+                    .expect("compute checked receipt digest");
+        }
+
+        fn admit_single_prechecked_claim(
+            harness: &TwoDayHarness,
+            verification: ken_compiler::trust::WitnessVerificationOutcome,
+        ) -> CheckedAdmissionOutcome {
+            let verified_claims = vec![VerifiedSegmentClaim {
+                claim_id: "claim-two-day".to_owned(),
+                segment_id: "seg-ken-days-01-02".to_owned(),
+                verification,
+            }];
+            let req = CheckedAdmissionWithClaimsRequest {
+                ir: &harness.ir,
+                operation: OperationKind::Query,
+                requested_observations: &[ObservationKind::Values, ObservationKind::Lineage],
+                subject: &harness.subject,
+                catalog: &harness.catalog,
+                catalog_pair: &harness.catalog_pair,
+                field_types: &harness.field_types,
+                manifest: &harness.manifest,
+                verified_claims: &verified_claims,
+                trust_snapshot: &harness.trust_snapshot,
+                authorization: &harness.authorization,
+                evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                live_revocation_verified: false,
+                disjointness_evidence: &[],
+                required_disjointness_fields: &BTreeSet::new(),
+                footprint_limits: FootprintLimits::DEFAULT,
+                domain_budget: DomainBudget::DEFAULT,
+                solver_config: &harness.solver_config,
+            };
+            admit_checked_query_with_claims(&req, &harness.store)
+        }
+
+        fn expected_binding_for_segment(
+            harness: &TwoDayHarness,
+            temporal_axis: Option<TemporalAxis>,
+            verifier_profile_id: &str,
+        ) -> ExpectedWitnessBinding {
+            let seg = &harness.manifest.segments[0];
+            let content_digest = match &seg.content_ref {
+                ContentRef::Local { content_digest, .. } => content_digest.clone(),
+                ContentRef::ExternalUnresolved { .. } => panic!("expected local content ref"),
+            };
+            ExpectedWitnessBinding {
+                subject: harness.subject.clone(),
+                catalog_pair: harness.catalog_pair.clone(),
+                layer: seg.layer,
+                relation: seg.relation.clone(),
+                claim_kind: seg.completeness_kind,
+                temporal_axis,
+                verifier_profile_id: verifier_profile_id.to_owned(),
+                audience: AUDIENCE_INTERNAL.to_owned(),
+                scope_binding: Some(harness.authorization.scope_binding().unwrap()),
+                domain: Some(seg.domain.clone()),
+                covered_content_digests: vec![content_digest],
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+            }
+        }
+
+        fn assert_e1_verifier_profile_mismatch() {
+            let mut harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let alt_verifier_profile = "ken.verifier/v2";
+            harness.trust_snapshot.authorities[0]
+                .scope
+                .allowed_verifier_profiles
+                .push(alt_verifier_profile.to_owned());
+            harness.trust_snapshot.snapshot_digest = None;
+            let new_td = trust_snapshot_digest_hex(&harness.trust_snapshot).unwrap();
+            harness.trust_snapshot.snapshot_digest = Some(new_td.clone());
+            harness
+                .solver_config
+                .trust_profile_digest
+                .clone_from(&new_td);
+
+            let mut witness = harness.claim_inputs["claim-two-day"].witness.clone();
+            alt_verifier_profile.clone_into(&mut witness.authority_ref.verifier_profile_id);
+            witness.authority_ref.trust_snapshot_digest = Some(new_td.clone());
+            witness.witness_digest = None;
+            let wd = witness_digest_hex(&witness).unwrap();
+            witness.witness_digest = Some(wd.clone());
+            let proof = WitnessProof::Attestation(
+                OfflineTrustVerifier::sign_attestation(
+                    &witness,
+                    &new_td,
+                    AUDIENCE_INTERNAL,
+                    ACTIVE_KEY_ID,
+                    KEN_HMAC_SHA256_ALG,
+                    ACTIVE_SECRET_HEX,
+                )
+                .unwrap(),
+            );
+
+            harness.manifest.coverage_claims[0].witness_digest = Some(wd);
+            harness.manifest.manifest_digest = None;
+            let md = manifest_digest_hex(&harness.manifest).unwrap();
+            harness.manifest.manifest_digest = Some(md);
+
+            let expected = expected_binding_for_segment(
+                &harness,
+                harness.manifest.segments[0].temporal_axis.clone(),
+                alt_verifier_profile,
+            );
+            let verification = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &witness,
+                    expected: &expected,
+                    proof: &proof,
+                    trust_snapshot: &harness.trust_snapshot,
+                    evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &harness.verifier,
+            );
+            assert!(verification.as_established().is_some());
+
+            let outcome = admit_single_prechecked_claim(&harness, verification);
+            assert_eq!(outcome.status(), CoverageDecisionStatus::Rejected);
+            assert!(matches!(
+                outcome.reason(),
+                Some(CheckedRefusalReason::ContractBindingMismatch {
+                    field: "verifierProfileId",
+                    ..
+                })
+            ));
+            assert_eq!(harness.provider.scan_count(), 0);
+        }
+
+        fn assert_e1_establishment_kind_mismatch() {
+            let mut harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let claim_input = &harness.claim_inputs["claim-two-day"];
+            let expected = expected_binding_for_segment(
+                &harness,
+                harness.manifest.segments[0].temporal_axis.clone(),
+                VERIFIER_PROFILE_ID,
+            );
+            let verification = verify_coverage_witness(
+                &VerificationRequest {
+                    witness: &claim_input.witness,
+                    expected: &expected,
+                    proof: &claim_input.proof,
+                    trust_snapshot: &harness.trust_snapshot,
+                    evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                &harness.verifier,
+            );
+            assert!(verification.as_established().is_some());
+
+            harness.manifest.coverage_claims[0].establishment_kind =
+                EstablishmentKind::Reconstructed;
+            harness.manifest.manifest_digest = None;
+            let md = manifest_digest_hex(&harness.manifest).unwrap();
+            harness.manifest.manifest_digest = Some(md);
+
+            let outcome = admit_single_prechecked_claim(&harness, verification);
+            assert_eq!(outcome.status(), CoverageDecisionStatus::Rejected);
+            assert!(matches!(
+                outcome.reason(),
+                Some(CheckedRefusalReason::ContractBindingMismatch {
+                    field: "establishmentKind",
+                    ..
+                })
+            ));
+            assert_eq!(harness.provider.scan_count(), 0);
+        }
+
+        fn assert_e1_temporal_axis_mismatches() {
+            // Segment has None, CheckedWitness has Some(EventTime).
+            {
+                let mut harness = TwoDayHarness::new(
+                    AUDIENCE_INTERNAL,
+                    AudienceGrant::Entitled,
+                    DiagnosticDisclosurePolicy::FullInternal,
+                );
+                let claim_input = &harness.claim_inputs["claim-two-day"];
+                let expected = expected_binding_for_segment(
+                    &harness,
+                    harness.manifest.segments[0].temporal_axis.clone(),
+                    VERIFIER_PROFILE_ID,
+                );
+                let verification = verify_coverage_witness(
+                    &VerificationRequest {
+                        witness: &claim_input.witness,
+                        expected: &expected,
+                        proof: &claim_input.proof,
+                        trust_snapshot: &harness.trust_snapshot,
+                        evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                    &harness.verifier,
+                );
+                assert!(verification.as_established().is_some());
+
+                harness.manifest.segments[0].temporal_axis = None;
+                harness.manifest.manifest_digest = None;
+                let md = manifest_digest_hex(&harness.manifest).unwrap();
+                harness.manifest.manifest_digest = Some(md);
+
+                let outcome = admit_single_prechecked_claim(&harness, verification);
+                assert_eq!(outcome.status(), CoverageDecisionStatus::Rejected);
+                assert!(matches!(
+                    outcome.reason(),
+                    Some(CheckedRefusalReason::ContractBindingMismatch {
+                        field: "temporalAxis",
+                        ..
+                    })
+                ));
+                assert_eq!(harness.provider.scan_count(), 0);
+            }
+
+            // Segment has Some(EventTime), CheckedWitness has None.
+            {
+                let mut harness = TwoDayHarness::new(
+                    AUDIENCE_INTERNAL,
+                    AudienceGrant::Entitled,
+                    DiagnosticDisclosurePolicy::FullInternal,
+                );
+                let mut witness = harness.claim_inputs["claim-two-day"].witness.clone();
+                witness.domain.temporal_role = None;
+                witness.witness_digest = None;
+                let wd = witness_digest_hex(&witness).unwrap();
+                witness.witness_digest = Some(wd.clone());
+                let proof = WitnessProof::Attestation(
+                    OfflineTrustVerifier::sign_attestation(
+                        &witness,
+                        &harness.trust_snapshot_digest,
+                        AUDIENCE_INTERNAL,
+                        ACTIVE_KEY_ID,
+                        KEN_HMAC_SHA256_ALG,
+                        ACTIVE_SECRET_HEX,
+                    )
+                    .unwrap(),
+                );
+
+                harness.manifest.segments[0].domain.temporal_role = None;
+                harness.manifest.coverage_claims[0].witness_digest = Some(wd);
+                harness.manifest.manifest_digest = None;
+                let md = manifest_digest_hex(&harness.manifest).unwrap();
+                harness.manifest.manifest_digest = Some(md);
+
+                let expected = expected_binding_for_segment(&harness, None, VERIFIER_PROFILE_ID);
+                let verification = verify_coverage_witness(
+                    &VerificationRequest {
+                        witness: &witness,
+                        expected: &expected,
+                        proof: &proof,
+                        trust_snapshot: &harness.trust_snapshot,
+                        evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                    &harness.verifier,
+                );
+                assert!(verification.as_established().is_some());
+
+                let outcome = admit_single_prechecked_claim(&harness, verification);
+                assert_eq!(outcome.status(), CoverageDecisionStatus::Rejected);
+                assert!(matches!(
+                    outcome.reason(),
+                    Some(CheckedRefusalReason::ContractBindingMismatch {
+                        field: "temporalAxis",
+                        ..
+                    })
+                ));
+                assert_eq!(harness.provider.scan_count(), 0);
+            }
+        }
+
+        /// Baker Street `E-1`: pre-verified `CheckedWitness` bindings must be rejected with
+        /// `ContractBindingMismatch` whenever `verifierProfileId`, `establishmentKind`, or
+        /// exact `temporalAxis` / `temporalRole` disagrees with the manifest.
+        #[test]
+        fn e1_prechecked_claims_reject_verifier_profile_establishment_kind_and_temporal_axis_mismatch()
+         {
+            assert_e1_verifier_profile_mismatch();
+            assert_e1_establishment_kind_mismatch();
+            assert_e1_temporal_axis_mismatches();
+        }
+
+        /// Baker Street `E-2`: `disclosurePolicy` is bound into the checked execution context
+        /// digest and revalidated fail-closed at dispatch with zero provider scans.
+        #[test]
+        fn e2_disclosure_policy_bound_into_context_digest_and_revalidated_at_dispatch() {
+            let full_harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let redacted_harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+
+            let full_ctx = full_harness.admit().into_admitted().expect("admit full");
+            let redacted_ctx = redacted_harness
+                .admit()
+                .into_admitted()
+                .expect("admit redacted");
+
+            assert_ne!(
+                full_ctx.binding_digest(),
+                redacted_ctx.binding_digest(),
+                "RedactedGeneric and FullInternal must produce distinct context binding digests"
+            );
+
+            // Escalating a RedactedGeneric context to FullInternal at dispatch fails closed (0 scans).
+            let escalate_contracts = CheckedDispatchContracts {
+                authorization: &full_harness.authorization,
+                ..redacted_harness.default_contracts()
+            };
+            let escalate_req = CheckedDispatchRequest::with_default_budget(
+                &redacted_ctx,
+                &redacted_harness.ir,
+                &escalate_contracts,
+                &redacted_harness.exec_ctx,
+                TwoDayHarness::sample_metadata("e2-escalate"),
+            );
+            let escalate_err = execute_checked(&escalate_req, &redacted_harness.provider)
+                .expect_err("escalating disclosure policy at dispatch must fail");
+            assert_eq!(escalate_err.error_code(), "ACCESS_DENIED");
+            assert_eq!(redacted_harness.provider.scan_count(), 0);
+
+            // Mismatching a FullInternal context with RedactedGeneric at dispatch fails closed (0 scans).
+            let downgrade_contracts = CheckedDispatchContracts {
+                authorization: &redacted_harness.authorization,
+                ..full_harness.default_contracts()
+            };
+            let downgrade_req = CheckedDispatchRequest::with_default_budget(
+                &full_ctx,
+                &full_harness.ir,
+                &downgrade_contracts,
+                &full_harness.exec_ctx,
+                TwoDayHarness::sample_metadata("e2-downgrade"),
+            );
+            let downgrade_err = execute_checked(&downgrade_req, &full_harness.provider)
+                .expect_err("mismatched disclosure policy at dispatch must fail");
+            assert_eq!(downgrade_err.error_code(), "ACCESS_DENIED");
+            assert_eq!(full_harness.provider.scan_count(), 0);
+
+            // Matching disclosure policy succeeds with exactly 1 provider scan.
+            let ok_contracts = redacted_harness.default_contracts();
+            let ok_req = CheckedDispatchRequest::with_default_budget(
+                &redacted_ctx,
+                &redacted_harness.ir,
+                &ok_contracts,
+                &redacted_harness.exec_ctx,
+                TwoDayHarness::sample_metadata("e2-match"),
+            );
+            let ok_output = execute_checked(&ok_req, &redacted_harness.provider)
+                .expect("matching disclosure policy must succeed");
+            assert_eq!(redacted_harness.provider.scan_count(), 1);
+            assert_eq!(extract_views_i64(&ok_output.rows), 330);
+        }
+
+        /// Baker Street `E-3`: `verify_checked_execution_receipt` rejects structurally invalid
+        /// receipts even when their `checked_receipt_digest` is freshly self-signed.
+        #[test]
+        fn e3_verify_checked_execution_receipt_rejects_structurally_invalid_self_signed_receipts() {
+            type ReceiptMutator = fn(&mut CheckedExecutionReceipt);
+
+            let harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let checked = harness.admit().into_admitted().expect("admit");
+            let contracts = harness.default_contracts();
+            let req = CheckedDispatchRequest::with_default_budget(
+                &checked,
+                &harness.ir,
+                &contracts,
+                &harness.exec_ctx,
+                TwoDayHarness::sample_metadata("e3-base"),
+            );
+            let result = execute_checked(&req, &harness.provider).expect("exec");
+
+            // Sanity: re-signing the valid receipt preserves its exact digest and passes.
+            let mut baseline = result.receipt.clone();
+            resign_checked_receipt(&mut baseline);
+            assert_eq!(
+                baseline.checked_receipt_digest,
+                result.receipt.checked_receipt_digest
+            );
+            verify_checked_execution_receipt(&baseline, &result.rows)
+                .expect("valid receipt must pass");
+
+            let cases: &[(&str, ReceiptMutator)] = &[
+                ("provider_scan_count == 0", |r| r.provider_scan_count = 0),
+                ("provider_scan_count > 1", |r| r.provider_scan_count = 2),
+                ("empty accepted_witness_digests", |r| {
+                    r.accepted_witness_digests.clear();
+                }),
+                ("empty selected_segment_ids", |r| {
+                    r.selected_segment_ids.clear();
+                }),
+                ("empty requested_observations", |r| {
+                    r.requested_observations.clear();
+                }),
+                ("empty selected_alternative_id", |r| {
+                    r.selected_alternative_id.clear();
+                }),
+                ("empty audience", |r| r.audience.clear()),
+                ("non-hex context_binding_digest", |r| {
+                    r.context_binding_digest = "not-a-sha256".to_owned();
+                }),
+                ("uppercase footprint_digest", |r| {
+                    r.footprint_digest = "A".repeat(64);
+                }),
+                ("short manifest_digest", |r| {
+                    r.manifest_digest = "a".repeat(63);
+                }),
+                ("long decision_digest", |r| {
+                    r.decision_digest = "b".repeat(65);
+                }),
+                ("invalid char trust_snapshot_digest", |r| {
+                    r.trust_snapshot_digest = "g".repeat(64);
+                }),
+                ("uppercase admission_policy_digest", |r| {
+                    r.admission_policy_digest = "F".repeat(64);
+                }),
+                ("empty scope_digest", |r| r.scope_digest = String::new()),
+                ("invalid accepted_witness_digests entry", |r| {
+                    r.accepted_witness_digests = vec!["Z".repeat(64)];
+                }),
+            ];
+
+            for (label, mutate) in cases {
+                let mut forged = result.receipt.clone();
+                mutate(&mut forged);
+                resign_checked_receipt(&mut forged);
+                let err = verify_checked_execution_receipt(&forged, &result.rows).expect_err(
+                    &format!("self-signed invalid receipt ({label}) must be rejected"),
+                );
+                assert!(
+                    matches!(
+                        err,
+                        CheckedExecError::Exec(ExecError::ReceiptMismatch { .. })
+                    ),
+                    "{label}: expected ReceiptMismatch, got {err:?}"
+                );
+            }
+        }
+
+        /// Baker Street `E-4`: static operation or footprint-limit rejections (`Rejected`) must
+        /// strictly prevail over `OpenDisjointnessObligations` (`RequiresEvidence`).
+        #[test]
+        fn e4_static_operation_rejection_prevails_over_open_disjointness_obligations() {
+            let harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let required_disjointness = BTreeSet::from(["views".to_owned()]);
+
+            // 1. Unsupported static operation (Join) + open disjointness obligation -> Rejected.
+            let join_req = CheckedAdmissionRequest {
+                ir: &harness.ir,
+                operation: OperationKind::Join,
+                requested_observations: &[ObservationKind::Values, ObservationKind::Lineage],
+                subject: &harness.subject,
+                catalog: &harness.catalog,
+                catalog_pair: &harness.catalog_pair,
+                field_types: &harness.field_types,
+                manifest: &harness.manifest,
+                claim_inputs: &harness.claim_inputs,
+                trust_snapshot: &harness.trust_snapshot,
+                authorization: &harness.authorization,
+                evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                live_revocation_verified: false,
+                disjointness_evidence: &[],
+                required_disjointness_fields: &required_disjointness,
+                footprint_limits: FootprintLimits::DEFAULT,
+                domain_budget: DomainBudget::DEFAULT,
+                solver_config: &harness.solver_config,
+            };
+            let join_outcome = admit_checked_query(&join_req, &harness.verifier, &harness.store);
+            assert_eq!(join_outcome.status(), CoverageDecisionStatus::Rejected);
+            assert!(matches!(
+                join_outcome.reason(),
+                Some(CheckedRefusalReason::DomainError { .. })
+            ));
+            assert_eq!(harness.provider.scan_count(), 0);
+
+            // 2. FootprintLimits violation + open disjointness obligation -> Rejected.
+            let limit_req = CheckedAdmissionRequest {
+                footprint_limits: FootprintLimits {
+                    max_expr_nodes: 1,
+                    ..FootprintLimits::DEFAULT
+                },
+                operation: OperationKind::Query,
+                ..join_req
+            };
+            let limit_outcome = admit_checked_query(&limit_req, &harness.verifier, &harness.store);
+            assert_eq!(limit_outcome.status(), CoverageDecisionStatus::Rejected);
+            assert!(matches!(
+                limit_outcome.reason(),
+                Some(CheckedRefusalReason::DomainError { .. })
+            ));
+            assert_eq!(harness.provider.scan_count(), 0);
+
+            // Control: valid Query + default limits + open disjointness -> RequiresEvidence.
+            let open_req = CheckedAdmissionRequest {
+                operation: OperationKind::Query,
+                ..join_req
+            };
+            let open_outcome = admit_checked_query(&open_req, &harness.verifier, &harness.store);
+            assert_eq!(
+                open_outcome.status(),
+                CoverageDecisionStatus::RequiresEvidence
+            );
+            assert!(matches!(
+                open_outcome.reason(),
+                Some(CheckedRefusalReason::OpenDisjointnessObligations { .. })
+            ));
             assert_eq!(harness.provider.scan_count(), 0);
         }
     }

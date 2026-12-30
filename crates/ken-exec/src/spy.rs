@@ -169,7 +169,7 @@ impl<P: CutProvider> CutProvider for ScanSpyProvider<P> {
         cut_digest: &str,
         ctx: &ExecContext,
     ) -> Result<Vec<Row>, ExecError> {
-        let sequence = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+        let sequence = self.scans.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         let cancelled_before_scan = ctx.is_cancelled();
         let authorized_scopes: Vec<String> = ctx.authorized_scopes.iter().cloned().collect();
         let fault = ScanSpyFault::from_u8(self.fault.load(Ordering::SeqCst));
