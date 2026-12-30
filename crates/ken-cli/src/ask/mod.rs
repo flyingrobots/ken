@@ -22,8 +22,9 @@ use ken_bundle::{CARRIER_MAGIC, HtmlCarrierProfile, extract_carrier_bytes_from_h
 use ken_canon::decode_strict_json;
 use ken_compiler::LiteralValue;
 use ken_wasm_core::{
-    EvaluateReaderOperationRequest, ReaderActionRequest, ReaderCoverageStatus, WasmAdapterError,
-    WasmLimits, WireRowOutput, encode_base64, evaluate_reader_operation_from_carrier,
+    EvaluateReaderOperationRequest, ReaderActionRequest, ReaderCoverageStatus, ReplayMatchStatus,
+    WasmAdapterError, WasmLimits, WireRowOutput, encode_base64,
+    evaluate_reader_operation_from_carrier,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -77,6 +78,11 @@ pub enum AskError {
     /// In-memory carrier verification or question evaluation failed.
     #[error("offline question evaluation failed: {0}")]
     Eval(#[from] WasmAdapterError),
+    /// Embedded baseline commitment disagreed with replayed carrier baseline execution.
+    #[error(
+        "baseline replay mismatch: carrier expected commitments disagreed with replayed output"
+    )]
+    BaselineReplayMismatch,
     /// Typed parameter JSON failed strict parsing or validation.
     #[error("invalid typed parameters JSON: {0}")]
     InvalidParameters(String),
@@ -89,6 +95,9 @@ pub enum AskError {
     /// Parent carrier identity unexpectedly disagreed across evaluations.
     #[error("parent carrier identity invariant violated")]
     ParentIdentityMismatch,
+    /// Derived question commitment digest was unexpectedly absent from evaluation output.
+    #[error("derived question commitment digest missing from evaluation result")]
+    MissingDerivedQuestionDigest,
 }
 
 /// Opt-in offline follow-up question submitted against a portable carrier (`Z01`).
@@ -281,6 +290,9 @@ impl OfflineQuestionSession {
             &limits.wasm,
             &AtomicBool::new(false),
         )?;
+        if baseline.replay_match == ReplayMatchStatus::Mismatch {
+            return Err(AskError::BaselineReplayMismatch);
+        }
 
         let source_query_ir_digest = baseline.query_ir_digest.unwrap_or_default();
         Ok(Self {
@@ -361,9 +373,8 @@ impl OfflineQuestionSession {
         }
 
         let sequence = u64::try_from(self.history.len().saturating_add(1)).unwrap_or(u64::MAX);
-        let derived_question_digest = eval
-            .derived_question_digest
-            .unwrap_or_else(|| self.parent_artifact_digest.clone());
+        let derived_question_digest =
+            require_derived_question_digest(eval.derived_question_digest)?;
 
         let record = OfflineQuestionRecord {
             version: OFFLINE_QUESTION_REPORT_VERSION.to_owned(),
@@ -493,4 +504,33 @@ pub fn ask_carrier_path(
 ) -> Result<OfflineQuestionRecord, AskError> {
     let mut session = OfflineQuestionSession::from_carrier_path(path, format, limits)?;
     session.ask(request)
+}
+
+fn require_derived_question_digest(
+    derived_question_digest: Option<String>,
+) -> Result<String, AskError> {
+    derived_question_digest
+        .filter(|digest| !digest.is_empty())
+        .ok_or(AskError::MissingDerivedQuestionDigest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AskError, require_derived_question_digest};
+
+    #[test]
+    fn missing_derived_question_digest_returns_error_instead_of_parent_digest() {
+        let missing = require_derived_question_digest(None);
+        assert!(matches!(
+            missing,
+            Err(AskError::MissingDerivedQuestionDigest)
+        ));
+
+        let empty = require_derived_question_digest(Some(String::new()));
+        assert!(matches!(empty, Err(AskError::MissingDerivedQuestionDigest)));
+
+        let digest = "a".repeat(64);
+        let present = require_derived_question_digest(Some(digest.clone()));
+        assert!(matches!(present, Ok(ref found) if found == &digest));
+    }
 }

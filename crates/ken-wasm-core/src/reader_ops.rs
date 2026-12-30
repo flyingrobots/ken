@@ -308,7 +308,7 @@ fn load_reader_carrier_context(
         unestablished_segment_ids,
         coverage_manifest_valid,
         coverage_manifest_scope_digest,
-    ) = validate_reader_coverage_manifest(manifest_view.as_ref(), &loaded, &resolved.cut_id);
+    ) = validate_reader_coverage_manifest(&manifest_view, &loaded, &resolved.cut_id);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
@@ -403,20 +403,40 @@ fn collect_pinned_entries<'a>(
         .collect()
 }
 
+enum ParsedCoverageManifest {
+    Absent,
+    Present(Box<ReaderCoverageManifestView>),
+    Corrupt,
+}
+
 fn parse_coverage_manifest_view(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
-) -> Option<ReaderCoverageManifestView> {
-    parse_singleton_role_json::<ReaderCoverageManifestView>(
+) -> ParsedCoverageManifest {
+    let manifest_entries = bundle
+        .manifest
+        .entries
+        .iter()
+        .filter(|e| e.role == BundleRoleV2::CoverageManifest)
+        .count();
+    if manifest_entries == 0 {
+        return ParsedCoverageManifest::Absent;
+    }
+    if manifest_entries > 1 {
+        return ParsedCoverageManifest::Corrupt;
+    }
+    match parse_singleton_role_json::<ReaderCoverageManifestView>(
         bundle,
         files_by_path,
         BundleRoleV2::CoverageManifest,
-    )
-    .ok()
+    ) {
+        Ok(view) => ParsedCoverageManifest::Present(Box::new(view)),
+        Err(_) => ParsedCoverageManifest::Corrupt,
+    }
 }
 
 fn validate_reader_coverage_manifest(
-    view: Option<&ReaderCoverageManifestView>,
+    parsed: &ParsedCoverageManifest,
     loaded: &LoadedInvestigationInputs,
     cut_id: &str,
 ) -> (
@@ -425,8 +445,10 @@ fn validate_reader_coverage_manifest(
     bool,
     Option<String>,
 ) {
-    let Some(view) = view else {
-        return (Vec::new(), BTreeSet::new(), true, None);
+    let view = match parsed {
+        ParsedCoverageManifest::Absent => return (Vec::new(), BTreeSet::new(), true, None),
+        ParsedCoverageManifest::Corrupt => return (Vec::new(), BTreeSet::new(), false, None),
+        ParsedCoverageManifest::Present(view) => view.as_ref(),
     };
     if let Some(ns) = &view.namespace
         && ns != &loaded.cut_manifest.namespace
@@ -2263,4 +2285,361 @@ fn compute_exact_group_deltas(
         }
     }
     deltas
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_bundle::{BundleEntryV2, BundleManifestV2, EntryAvailabilityV2, RoleMapV2};
+    use ken_compiler::evidence::TypedFieldRef;
+    use ken_compiler::{TemporalRole, parse_sql_to_ir, query_ir_digest_hex};
+    use ken_exec::{
+        BranchCutProvider, BranchRelationSchema, ExecContext, canonical_result_digest_hex,
+        decode_silver_rows, emit_derivation_receipt, execute_with_budget,
+    };
+    use ken_history::{
+        CaptureInput, CutFileSource, capture_manifest, resolve_verified_cut, serialize_manifest_jcs,
+    };
+    use ken_numeric::{EXACT_PROFILE_ID, ExactBudget, NumericProfile, profile_digest_hex};
+    use parley_vous_core::memory::MemoryFilesystem;
+    use parley_vous_core::port::{Access, Filesystem, UnixNanos};
+
+    use crate::carrier_replay::{
+        BaselineCarrierInputs, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
+        CarrierResolutionProfileDoc, build_baseline_investigation_carrier_v2_base64,
+    };
+
+    fn minimal_bundle_with_coverage_entries(entries: Vec<(String, Vec<u8>)>) -> PortableBundleV2 {
+        let mut manifest_entries = Vec::new();
+        let mut files = Vec::new();
+        for (path, bytes) in entries {
+            manifest_entries.push(BundleEntryV2 {
+                path: path.clone(),
+                role: BundleRoleV2::CoverageManifest,
+                sha256: "a".repeat(64),
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
+                availability: EntryAvailabilityV2::Embedded,
+            });
+            files.push((path, bytes));
+        }
+        PortableBundleV2 {
+            manifest: BundleManifestV2 {
+                version: "ken.investigation-bundle/v2".to_owned(),
+                kind: BundleKindV2::Baseline,
+                artifact_digest: "b".repeat(64),
+                parent: None,
+                offline_complete: true,
+                role_map: RoleMapV2 {
+                    query: "query/query.ir.json".to_owned(),
+                    base_catalog: "catalog/base.catalog.json".to_owned(),
+                    evidence_catalog: "catalog/evidence.catalog.json".to_owned(),
+                    numeric_profile: "profiles/numeric.json".to_owned(),
+                    execution_profile: "profiles/execution.json".to_owned(),
+                    coverage_manifest: "evidence/coverage.manifest.json".to_owned(),
+                    pinned_inputs: vec!["inputs/cut.manifest.json".to_owned()],
+                    expected_result: "expected/result.json".to_owned(),
+                    expected_lineage: "expected/lineage.json".to_owned(),
+                    resolution_profile: None,
+                    coverage_decision: None,
+                    trust_snapshot: None,
+                    expected_explanation: None,
+                    assertion_overlay: None,
+                    baseline_receipt: None,
+                    branch_receipt: None,
+                    parent_manifest: None,
+                    baseline_inputs: Vec::new(),
+                },
+                entries: manifest_entries,
+            },
+            files,
+        }
+    }
+
+    #[test]
+    fn parse_coverage_manifest_view_distinguishes_absent_present_and_corrupt() {
+        let absent_bundle = minimal_bundle_with_coverage_entries(Vec::new());
+        let absent_files: BTreeMap<&str, &[u8]> = BTreeMap::new();
+        assert!(matches!(
+            parse_coverage_manifest_view(&absent_bundle, &absent_files),
+            ParsedCoverageManifest::Absent
+        ));
+
+        let valid_bundle = minimal_bundle_with_coverage_entries(vec![(
+            "evidence/coverage.manifest.json".to_owned(),
+            br#"{"format":"ken.coverage-manifest/v1","segments":[]}"#.to_vec(),
+        )]);
+        let valid_files: BTreeMap<&str, &[u8]> = valid_bundle
+            .files
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        assert!(matches!(
+            parse_coverage_manifest_view(&valid_bundle, &valid_files),
+            ParsedCoverageManifest::Present(_)
+        ));
+
+        for corrupt_bytes in [
+            b"{invalid json".to_vec(),
+            br#"{"segments":"not-an-array"}"#.to_vec(),
+            br#"{"cutDigest":"a","cutDigest":"b"}"#.to_vec(),
+        ] {
+            let corrupt_bundle = minimal_bundle_with_coverage_entries(vec![(
+                "evidence/coverage.manifest.json".to_owned(),
+                corrupt_bytes,
+            )]);
+            let corrupt_files: BTreeMap<&str, &[u8]> = corrupt_bundle
+                .files
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+            assert!(matches!(
+                parse_coverage_manifest_view(&corrupt_bundle, &corrupt_files),
+                ParsedCoverageManifest::Corrupt
+            ));
+        }
+
+        let dup_bundle = minimal_bundle_with_coverage_entries(vec![
+            (
+                "evidence/coverage.manifest.1.json".to_owned(),
+                br#"{"segments":[]}"#.to_vec(),
+            ),
+            (
+                "evidence/coverage.manifest.2.json".to_owned(),
+                br#"{"segments":[]}"#.to_vec(),
+            ),
+        ]);
+        let dup_files: BTreeMap<&str, &[u8]> = dup_bundle
+            .files
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        assert!(matches!(
+            parse_coverage_manifest_view(&dup_bundle, &dup_files),
+            ParsedCoverageManifest::Corrupt
+        ));
+    }
+
+    fn minimal_test_catalog_bytes() -> (Vec<u8>, Vec<u8>, String) {
+        let base_catalog_val = json!({
+            "format": "wesley-data-catalog/v2",
+            "semanticProfile": "ken.semantic/v1",
+            "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+            "lawIds": ["D01", "D02"],
+            "relations": [
+                {
+                    "name": "metrics",
+                    "layer": "silver",
+                    "grain": ["day"],
+                    "fields": [
+                        {
+                            "id": "day",
+                            "physicalType": "String",
+                            "semanticType": {
+                                "quantityKind": "Day",
+                                "unit": "day",
+                                "currency": null,
+                                "temporalRole": "EVENT_TIME",
+                                "law": "NON_ADDITIVE",
+                                "additiveAcross": [],
+                                "zeroDenominator": null
+                            }
+                        },
+                        {
+                            "id": "views",
+                            "physicalType": "ExactInt",
+                            "semanticType": {
+                                "quantityKind": "Count",
+                                "unit": "count",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "SUM",
+                                "additiveAcross": ["day"],
+                                "zeroDenominator": null
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let base_catalog_json = serde_json::to_vec(&base_catalog_val).expect("base catalog json");
+        let base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog_val)
+            .expect("base catalog digest");
+        let evidence_catalog_json = serde_json::to_vec(&json!({
+            "format": "ken.evidence-catalog/v1",
+            "baseCatalogDigest": base_digest,
+            "relations": {
+                "metrics": {
+                    "privacyUnit": null,
+                    "fields": {
+                        "day": { "nullable": false, "domain": null, "roles": ["public"] },
+                        "views": { "nullable": false, "domain": null, "roles": ["public"] }
+                    }
+                }
+            },
+            "relationships": {}
+        }))
+        .expect("evidence catalog json");
+        (base_catalog_json, evidence_catalog_json, base_digest)
+    }
+
+    fn execute_minimal_baseline(
+        resolved: &ResolvedCut,
+        ir: &QueryIr,
+        base_digest: &str,
+    ) -> (String, String, Vec<String>) {
+        let ir_digest = query_ir_digest_hex(ir).expect("ir digest");
+        let schema = BranchRelationSchema {
+            relation: "metrics".to_owned(),
+            fact_id_field: None,
+            fields: vec![
+                TypedFieldRef {
+                    field_id: "day".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: Some("day".to_owned()),
+                    currency: None,
+                    temporal_role: Some(TemporalRole::EventTime),
+                },
+                TypedFieldRef {
+                    field_id: "views".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                    unit: Some("count".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+            ],
+        };
+        let exec_ctx = ExecContext::with_scopes(["metrics".to_owned()]);
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let silver_rows = decode_silver_rows(&resolved.rows, &schema, &mut tracker, &exec_ctx)
+            .expect("decode silver rows");
+        let plan = AdmittedPlan {
+            query_ir_digest: ir_digest,
+            cut_digest: resolved.cut_id.clone(),
+            catalog_digest: base_digest.to_owned(),
+            obligations: Vec::new(),
+        };
+        let provider = BranchCutProvider::for_baseline(&resolved.cut_id, "metrics", silver_rows);
+        let rows = execute_with_budget(&plan, ir, &provider, &exec_ctx, ExactBudget::default())
+            .expect("execute baseline");
+        let result_digest = canonical_result_digest_hex(&rows).expect("result digest");
+        let receipt = emit_derivation_receipt(
+            &plan,
+            ir,
+            &exec_ctx,
+            &rows,
+            ExecutionMetadata {
+                invocation_id: "unit".to_owned(),
+                physical_plan_id: "mem".to_owned(),
+                elapsed_ms: 0,
+                cache_hit: false,
+            },
+        )
+        .expect("emit derivation receipt");
+        let lineage_refs: Vec<String> = rows
+            .iter()
+            .flat_map(|r| r.evidence_refs.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (result_digest, receipt.derivation_digest, lineage_refs)
+    }
+
+    fn build_minimal_carrier_with_coverage_manifest(coverage_manifest_json: Vec<u8>) -> String {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+        fs.create_dir_all("/cut", Access::Default)
+            .expect("mkdir /cut");
+        let line = r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"day":"2026-01-01","views":10}}"#;
+        let content = format!("{line}\n");
+        fs.create_new("/cut/events.jsonl", content.as_bytes(), Access::Default)
+            .expect("write events.jsonl");
+        let cut_manifest = capture_manifest(
+            &fs,
+            "ns/test",
+            &[CaptureInput {
+                logical_name: "events.jsonl".to_owned(),
+                path: "/cut/events.jsonl".to_owned(),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture manifest");
+        let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
+        let (base_catalog_json, evidence_catalog_json, base_digest) = minimal_test_catalog_bytes();
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let ir = parse_sql_to_ir(sql).expect("parse baseline sql");
+        let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("numeric digest");
+        let (result_digest, derivation_digest, lineage_refs) =
+            execute_minimal_baseline(&resolved, &ir, &base_digest);
+
+        let inputs = BaselineCarrierInputs {
+            query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+            base_catalog_json,
+            evidence_catalog_json,
+            numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                profile: EXACT_PROFILE_ID.to_owned(),
+                digest: Some(num_digest),
+            })
+            .expect("numeric profile json"),
+            execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            })
+            .expect("execution profile json"),
+            resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                resolver_version: "ken.resolver/v1".to_owned(),
+            })
+            .expect("resolution profile json"),
+            coverage_manifest_json,
+            cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                .expect("cut manifest jcs")
+                .into_bytes(),
+            cut_files: BTreeMap::from([("events.jsonl".to_owned(), content.into_bytes())]),
+            expected_result_json: serde_json::to_vec(&json!({
+                "resultDigest": result_digest,
+                "derivationDigest": derivation_digest,
+            }))
+            .expect("expected result json"),
+            expected_lineage_json: serde_json::to_vec(&json!({
+                "lineageRefs": lineage_refs,
+            }))
+            .expect("expected lineage json"),
+        };
+        let (_, _, carrier_b64) =
+            build_baseline_investigation_carrier_v2_base64(inputs, &WasmLimits::default())
+                .expect("build carrier");
+        carrier_b64
+    }
+
+    #[test]
+    fn corrupt_coverage_manifest_fails_closed_for_preview_and_normal_questions() {
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        for corrupt_bytes in [
+            b"{not valid json".to_vec(),
+            br#"{"segments":"not-an-array"}"#.to_vec(),
+        ] {
+            let carrier_b64 = build_minimal_carrier_with_coverage_manifest(corrupt_bytes);
+            for preview in [false, true] {
+                let out = evaluate_reader_operation_from_carrier(
+                    &EvaluateReaderOperationRequest {
+                        carrier_base64: carrier_b64.clone(),
+                        request: ReaderActionRequest::AskPortableQuestion {
+                            sql: sql.to_owned(),
+                            parameters: BTreeMap::new(),
+                            preview,
+                            fact_selector: Vec::new(),
+                        },
+                    },
+                    &WasmLimits::default(),
+                    &AtomicBool::new(false),
+                )
+                .expect("reader operation must return structured refusal");
+                assert_eq!(out.evidence_coverage_status, ReaderCoverageStatus::Rejected);
+                assert_eq!(
+                    out.safe_reason.as_deref(),
+                    Some(SAFE_MSG_QUESTION_COVERAGE_CONFLICT)
+                );
+                assert_eq!(out.rows.len(), 0);
+                assert!(out.result_digest.is_none());
+                assert_eq!(out.lineage_refs.len(), 0);
+            }
+        }
+    }
 }
