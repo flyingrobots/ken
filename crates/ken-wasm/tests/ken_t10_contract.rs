@@ -2235,5 +2235,532 @@ run();
                 MissingWasmTargetResolution::Fail(_)
             ));
         }
+
+        fn build_grouped_avg_ir(relation: &str) -> QueryIr {
+            let grouped = QueryNode::Group {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: relation.to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                keys: vec![GroupKey {
+                    alias: "group".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![Measure {
+                    alias: "total".to_owned(),
+                    op: AggregateOp::Avg,
+                    expr: Some(Expr::Field {
+                        field_id: "value".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactRational,
+                }],
+            };
+            let projected = QueryNode::Project {
+                input: Box::new(grouped),
+                fields: vec![
+                    ProjectedField {
+                        alias: "group".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedField {
+                        alias: "total".to_owned(),
+                        expr: Expr::AggregateRef {
+                            alias: "total".to_owned(),
+                            agg: AggregateOp::Avg,
+                            semantic_type: SemanticType::ExactRational,
+                        },
+                        semantic_type: SemanticType::ExactRational,
+                    },
+                ],
+            };
+            QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Sort {
+                    input: Box::new(projected),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+            }
+        }
+
+        fn build_custom_pr01_carrier(
+            namespace: &str,
+            relation: &str,
+            files: &[FixtureFile],
+            ir: &QueryIr,
+        ) -> BuiltPr01Carrier {
+            let (fs, capture_inputs, cut_files) = mount_pr01_cut(files);
+            let cut_manifest = capture_manifest(&fs, namespace, &capture_inputs).expect("capture");
+            let mut resolved =
+                resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
+            resolved.rows.retain(|row| {
+                row.payload
+                    .as_object()
+                    .and_then(|o| o.get("relation"))
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|rel| rel == relation)
+            });
+            let (base_json, evidence_json, base_digest, branch_schema) =
+                build_pr01_catalog(relation);
+            let (expected_result_digest, expected_lineage_refs, derivation_digest) =
+                execute_pr01_baseline(&resolved, relation, ir, &base_digest, &branch_schema);
+
+            let (segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+                namespace,
+                relation,
+                branch_schema: &branch_schema,
+                cut_manifest: &cut_manifest,
+                fs: &fs,
+                cut_id: &resolved.cut_id,
+                expected_result_digest: &expected_result_digest,
+                complete_history: true,
+                restricted_canaries: &[],
+            });
+            let coverage_manifest_val = json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": segments,
+            });
+            let profile_digest =
+                profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
+            let inputs = BaselineCarrierInputs {
+                query_ir_json: serde_json::to_vec(ir).expect("ir json"),
+                base_catalog_json: base_json,
+                evidence_catalog_json: evidence_json,
+                numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                    profile: EXACT_PROFILE_ID.to_owned(),
+                    digest: Some(profile_digest),
+                })
+                .expect("numeric profile json"),
+                execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                    profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                })
+                .expect("exec profile json"),
+                resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                    resolver_version: RESOLVER_VERSION.to_owned(),
+                })
+                .expect("res profile json"),
+                coverage_manifest_json: serde_json::to_vec(&coverage_manifest_val)
+                    .expect("coverage manifest json"),
+                cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                    .expect("cut manifest jcs")
+                    .into_bytes(),
+                cut_files,
+                expected_result_json: serde_json::to_vec(&json!({
+                    "resultDigest": expected_result_digest,
+                    "derivationDigest": derivation_digest,
+                }))
+                .expect("expected result json"),
+                expected_lineage_json: serde_json::to_vec(&json!({
+                    "lineageRefs": expected_lineage_refs,
+                }))
+                .expect("expected lineage json"),
+            };
+
+            let (artifact_digest, carrier_bytes, carrier_b64) =
+                build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                    inputs,
+                    extra_pinned,
+                    &WasmLimits::default(),
+                )
+                .expect("build custom PR01 carrier");
+            let bundle = decode_carrier_v2(&carrier_bytes, BundleLimitsV2::default())
+                .expect("decode custom PR01 carrier");
+            BuiltPr01Carrier {
+                artifact_digest,
+                carrier_bytes,
+                carrier_b64,
+                bundle,
+            }
+        }
+
+        fn invoke_reader_op_raw(
+            carrier_b64: &str,
+            action: ReaderActionRequest,
+            limits: Option<ken_wasm::WasmRequestBudgetOverrides>,
+        ) -> WasmResponse {
+            let req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits,
+                operation: WasmOperation::EvaluateReaderOperation(Box::new(
+                    EvaluateReaderOperationRequest {
+                        carrier_base64: carrier_b64.to_owned(),
+                        request: action,
+                    },
+                )),
+            };
+            let req_bytes = serde_json::to_vec(&req).expect("encode request");
+            let resp_bytes = execute_request_bytes(&req_bytes, &AtomicBool::new(false));
+            serde_json::from_slice(&resp_bytes).expect("parse WasmResponse")
+        }
+
+        /// Regression (`CR-8`): A mixed-relation cut containing a schema-compatible foreign
+        /// relation payload must NOT pollute the offline baseline, retractable targets,
+        /// ad-hoc questions, or retraction deltas.
+        #[test]
+        fn cr8_mixed_relation_cut_keeps_baseline_and_retraction_consistent() {
+            let fx = load_fixture().complete_history_pr01;
+            let mut mixed_files: Vec<FixtureFile> = fx
+                .files
+                .iter()
+                .map(|f| FixtureFile {
+                    logical_name: f.logical_name.clone(),
+                    source: f.source,
+                    lines: f.lines.clone(),
+                })
+                .collect();
+            mixed_files.push(FixtureFile {
+                logical_name: "foreign.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-foreign","seq":1,"fact_id":"foreign-r1","kind":"assert","effective_at":1,"observed_at":1,"payload":{"relation":"other_items","group":"g1","value":999}}"#.to_owned(),
+                ],
+            });
+            let ir = build_grouped_sum_ir(&fx.relation);
+            let built = build_custom_pr01_carrier(&fx.namespace, &fx.relation, &mixed_files, &ir);
+
+            let (_, baseline) = invoke_reader_op(&built.carrier_b64, ReaderActionRequest::Baseline);
+            assert_eq!(baseline.replay_match, ReplayMatchStatus::Matched);
+            assert_eq!(
+                extract_group_totals(&baseline.rows),
+                fx.expected_baseline_totals,
+                "foreign relation payload must not contaminate baseline totals"
+            );
+            assert!(
+                baseline
+                    .retractable_targets
+                    .iter()
+                    .all(|t| t.fact_id != "foreign-r1"),
+                "foreign relation fact must not appear in retractable targets"
+            );
+
+            let (_, retracted) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "cr8-retract".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: fx.retract_correction_target.fact_id.clone(),
+                        run: fx.retract_correction_target.run.clone(),
+                        seq: fx.retract_correction_target.seq.clone(),
+                    }],
+                },
+            );
+            assert_eq!(
+                retracted.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(
+                extract_group_totals(&retracted.rows),
+                fx.expected_retracted_correction_totals
+            );
+            let g1_delta = retracted
+                .delta_summary
+                .iter()
+                .find(|d| d.group == "g1")
+                .expect("g1 delta");
+            assert_eq!(g1_delta.baseline.as_deref(), Some("15"));
+            assert_eq!(g1_delta.current.as_deref(), Some("10"));
+            assert_eq!(
+                g1_delta.delta.as_deref(),
+                Some(fx.expected_retracted_correction_delta_g1.as_str())
+            );
+
+            let (_, question) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::AskQuestion {
+                    sql: fx.supported_question_sql.clone(),
+                },
+            );
+            assert_eq!(
+                question.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(
+                extract_group_totals(&question.rows),
+                fx.expected_supported_question_totals
+            );
+        }
+
+        /// Regression (`CR-8`): Conflicting `relation` discriminators on the same `fact_id`
+        /// must fail closed with `MalformedCarrier`.
+        #[test]
+        fn cr8_conflicting_relation_discriminator_fails_closed() {
+            let ir = build_grouped_sum_ir("items");
+            let conflicting_files = vec![FixtureFile {
+                logical_name: "conflict.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":1,"payload":{"relation":"items","group":"g1","value":10}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":2,"payload":{"relation":"other_items","group":"g1","value":15}}"#.to_owned(),
+                ],
+            }];
+            let (fs, capture_inputs, cut_files) = mount_pr01_cut(&conflicting_files);
+            let cut_manifest =
+                capture_manifest(&fs, "cr8-conflict", &capture_inputs).expect("capture");
+            let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve");
+            let (base_json, evidence_json, base_digest, branch_schema) =
+                build_pr01_catalog("items");
+            let (expected_result_digest, expected_lineage_refs, derivation_digest) =
+                execute_pr01_baseline(&resolved, "items", &ir, &base_digest, &branch_schema);
+            let (segments, extra_pinned) = build_pr01_coverage_and_pinned(&Pr01CoverageArgs {
+                namespace: "cr8-conflict",
+                relation: "items",
+                branch_schema: &branch_schema,
+                cut_manifest: &cut_manifest,
+                fs: &fs,
+                cut_id: &resolved.cut_id,
+                expected_result_digest: &expected_result_digest,
+                complete_history: false,
+                restricted_canaries: &[],
+            });
+            let profile_digest =
+                profile_digest_hex(NumericProfile::ExactV1).expect("exact profile digest");
+            let (_, _, conflict_b64) =
+                build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                    BaselineCarrierInputs {
+                        query_ir_json: serde_json::to_vec(&ir).expect("ir"),
+                        base_catalog_json: base_json,
+                        evidence_catalog_json: evidence_json,
+                        numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                            profile: EXACT_PROFILE_ID.to_owned(),
+                            digest: Some(profile_digest),
+                        })
+                        .expect("numeric"),
+                        execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                            profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                        })
+                        .expect("exec"),
+                        resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                            resolver_version: RESOLVER_VERSION.to_owned(),
+                        })
+                        .expect("res"),
+                        coverage_manifest_json: serde_json::to_vec(&json!({
+                            "format": "ken.coverage-manifest/v1",
+                            "namespace": "cr8-conflict",
+                            "cutDigest": resolved.cut_id,
+                            "segments": segments,
+                        }))
+                        .expect("cov"),
+                        cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                            .expect("manifest")
+                            .into_bytes(),
+                        cut_files,
+                        expected_result_json: serde_json::to_vec(&json!({
+                            "resultDigest": expected_result_digest,
+                            "derivationDigest": derivation_digest,
+                        }))
+                        .expect("expected result"),
+                        expected_lineage_json: serde_json::to_vec(&json!({
+                            "lineageRefs": expected_lineage_refs,
+                        }))
+                        .expect("expected lineage"),
+                    },
+                    extra_pinned,
+                    &WasmLimits::default(),
+                )
+                .expect("build conflicting-relation carrier");
+            match invoke_reader_op_raw(&conflict_b64, ReaderActionRequest::Baseline, None) {
+                WasmResponse::Error { error, .. } => {
+                    assert_eq!(error.code, ken_wasm::WasmErrorCode::MalformedCarrier);
+                }
+                other @ WasmResponse::Ok { .. } => {
+                    panic!(
+                        "expected MalformedCarrier on conflicting relation discriminators, got {other:?}"
+                    );
+                }
+            }
+        }
+
+        /// Regression (`CR-9`): Delta arithmetic budget exhaustion must propagate
+        /// `BudgetExhausted` instead of being discarded via `.ok()`.
+        #[test]
+        fn cr9_delta_arithmetic_budget_overflow_returns_budget_exhausted() {
+            let files = vec![FixtureFile {
+                logical_name: "events.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":1,"payload":{"group":"g1","value":8}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":2,"payload":{"group":"g1","value":-8}}"#.to_owned(),
+                ],
+            }];
+            let ir = build_grouped_sum_ir("items");
+            let built = build_custom_pr01_carrier("cr9-budget", "items", &files, &ir);
+
+            let overrides = ken_wasm::WasmRequestBudgetOverrides {
+                max_exact_bits: Some(4),
+                ..Default::default()
+            };
+            // Baseline (-8) fits within 4-bit magnitude budget.
+            let base_resp = invoke_reader_op_raw(
+                &built.carrier_b64,
+                ReaderActionRequest::Baseline,
+                Some(overrides.clone()),
+            );
+            assert!(
+                matches!(base_resp, WasmResponse::Ok { .. }),
+                "baseline -8 must fit in 4-bit exact budget, got {base_resp:?}"
+            );
+
+            // Retracting correction (-8) restores predecessor 8 (also 4 bits),
+            // but delta 8 - (-8) = 16 requires 5 bits -> MUST fail with BudgetExhausted.
+            let retract_resp = invoke_reader_op_raw(
+                &built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "cr9-overflow".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: "r1".to_owned(),
+                        run: "run-a".to_owned(),
+                        seq: "2".to_owned(),
+                    }],
+                },
+                Some(overrides),
+            );
+            match retract_resp {
+                WasmResponse::Error { error, .. } => {
+                    assert_eq!(
+                        error.code,
+                        ken_wasm::WasmErrorCode::BudgetExhausted,
+                        "expected BudgetExhausted on 5-bit delta under 4-bit budget, got {error:?}"
+                    );
+                }
+                other @ WasmResponse::Ok { .. } => {
+                    panic!("expected WasmResponse::Error(BudgetExhausted), got {other:?}")
+                }
+            }
+        }
+
+        /// Regression (`CR-10`): Exact rational totals (`AVG(value)`) must compute budgeted
+        /// exact rational deltas and enforce budget limits on rational subtraction.
+        #[test]
+        fn cr10_exact_rational_avg_deltas_and_budget_enforcement() {
+            let fx = load_fixture().complete_history_pr01;
+            let avg_ir = build_grouped_avg_ir(&fx.relation);
+            let built = build_custom_pr01_carrier(&fx.namespace, &fx.relation, &fx.files, &avg_ir);
+
+            let (_, retracted) = invoke_reader_op(
+                &built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "cr10-avg-retract".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: fx.retract_correction_target.fact_id.clone(),
+                        run: fx.retract_correction_target.run.clone(),
+                        seq: fx.retract_correction_target.seq.clone(),
+                    }],
+                },
+            );
+            assert_eq!(
+                retracted.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            let g1_delta = retracted
+                .delta_summary
+                .iter()
+                .find(|d| d.group == "g1")
+                .expect("g1 rational delta");
+            assert_eq!(g1_delta.baseline.as_deref(), Some("15/1"));
+            assert_eq!(g1_delta.current.as_deref(), Some("10/1"));
+            assert_eq!(g1_delta.delta.as_deref(), Some("-5/1"));
+            assert_eq!(g1_delta.status, "changed");
+
+            let g2_delta = retracted
+                .delta_summary
+                .iter()
+                .find(|d| d.group == "g2")
+                .expect("g2 rational delta");
+            assert_eq!(g2_delta.baseline.as_deref(), Some("20/1"));
+            assert_eq!(g2_delta.current.as_deref(), Some("20/1"));
+            assert_eq!(g2_delta.delta.as_deref(), Some("0/1"));
+            assert_eq!(g2_delta.status, "unchanged");
+
+            // Non-integer rational AVG delta: baseline (15 + 10)/2 = 25/2,
+            // retracted (10 + 10)/2 = 10/1 -> exact delta -5/2.
+            let frac_files = vec![FixtureFile {
+                logical_name: "events.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":1,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":2,"payload":{"group":"g1","value":15}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":3,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":1,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                ],
+            }];
+            let frac_built = build_custom_pr01_carrier("cr10-frac", "items", &frac_files, &avg_ir);
+            let (_, frac_retracted) = invoke_reader_op(
+                &frac_built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "cr10-frac-retract".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: "r1".to_owned(),
+                        run: "run-a".to_owned(),
+                        seq: "2".to_owned(),
+                    }],
+                },
+            );
+            let frac_delta = frac_retracted
+                .delta_summary
+                .iter()
+                .find(|d| d.group == "g1")
+                .expect("fractional g1 delta");
+            assert_eq!(frac_delta.baseline.as_deref(), Some("25/2"));
+            assert_eq!(frac_delta.current.as_deref(), Some("10/1"));
+            assert_eq!(frac_delta.delta.as_deref(), Some("-5/2"));
+            assert_eq!(frac_delta.status, "changed");
+
+            // Rational budget overflow: predecessor 8/1, correction -8/1 under 4-bit budget ->
+            // delta 16/1 overflows 4-bit rational budget and must propagate BudgetExhausted.
+            let budget_files = vec![FixtureFile {
+                logical_name: "events.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":1,"payload":{"group":"g1","value":8}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":2,"payload":{"group":"g1","value":-8}}"#.to_owned(),
+                ],
+            }];
+            let budget_built =
+                build_custom_pr01_carrier("cr10-budget", "items", &budget_files, &avg_ir);
+            let resp = invoke_reader_op_raw(
+                &budget_built.carrier_b64,
+                ReaderActionRequest::RetractSourceAssertion {
+                    scenario_id: "cr10-budget-overflow".to_owned(),
+                    targets: vec![ReaderRetractionTarget {
+                        fact_id: "r1".to_owned(),
+                        run: "run-a".to_owned(),
+                        seq: "2".to_owned(),
+                    }],
+                },
+                Some(ken_wasm::WasmRequestBudgetOverrides {
+                    max_exact_bits: Some(4),
+                    ..Default::default()
+                }),
+            );
+            match resp {
+                WasmResponse::Error { error, .. } => {
+                    assert_eq!(error.code, ken_wasm::WasmErrorCode::BudgetExhausted);
+                }
+                other @ WasmResponse::Ok { .. } => {
+                    panic!("expected BudgetExhausted on rational delta overflow, got {other:?}")
+                }
+            }
+        }
     }
 }
