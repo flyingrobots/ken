@@ -85,27 +85,65 @@ function isAllowedOfflineUrl(url, expectedFileUrl) {
 async function waitForDevToolsWs(chromeProc, timeoutMs) {
   return new Promise((resolvePromise, rejectPromise) => {
     let stderrBuf = "";
+    let settled = false;
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      if (chromeProc.stderr) {
+        chromeProc.stderr.off("data", onStderrData);
+      }
+      chromeProc.off("exit", onExit);
+      chromeProc.off("error", onError);
+    };
+
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      fn(value);
+    };
+
     const timer = setTimeout(() => {
-      rejectPromise(
+      settle(
+        rejectPromise,
         new Error(`timed out waiting for Chrome DevTools endpoint:\n${stderrBuf}`)
       );
     }, timeoutMs);
 
-    chromeProc.stderr.on("data", (chunk) => {
+    const onStderrData = (chunk) => {
       stderrBuf += chunk.toString();
       const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
       if (match) {
-        clearTimeout(timer);
-        resolvePromise(match[1]);
+        settle(resolvePromise, match[1]);
+        if (chromeProc.stderr) {
+          chromeProc.stderr.resume();
+        }
       }
-    });
+    };
 
-    chromeProc.on("exit", (code) => {
-      clearTimeout(timer);
-      rejectPromise(
-        new Error(`Chrome exited early with code ${code}:\n${stderrBuf}`)
+    const onExit = (code, signal) => {
+      settle(
+        rejectPromise,
+        new Error(
+          `Chrome exited early with code ${code}${signal ? ` (signal ${signal})` : ""}:\n${stderrBuf}`
+        )
       );
-    });
+    };
+
+    const onError = (err) => {
+      settle(
+        rejectPromise,
+        new Error(
+          `failed to spawn Chrome: ${err && err.message ? err.message : String(err)}${stderrBuf ? `\n${stderrBuf}` : ""}`
+        )
+      );
+    };
+
+    if (chromeProc.stderr) {
+      chromeProc.stderr.on("data", onStderrData);
+    }
+    chromeProc.on("exit", onExit);
+    chromeProc.on("error", onError);
   });
 }
 
