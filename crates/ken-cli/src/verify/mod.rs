@@ -558,6 +558,47 @@ pub fn verify_bundle_v2_native(
     policy: &RecipientVerifyPolicy,
     limits: VerifyLimits,
 ) -> Result<VerificationReport, VerifyError> {
+    let (report, _) =
+        verify_bundle_v2_native_with_output(bundle, envelope, carrier_sha256, policy, limits)?;
+    Ok(report)
+}
+
+/// Internal helper exposing both the canonical [`VerificationReport`] and the
+/// verified [`evaluator::IsolatedEvaluationOutput`] plus extracted [`PortableBundleV2`]
+/// for the separately launched trusted connected reader (`PR08`, `T13`).
+///
+/// Performs strictly offline, data-only carrier extraction with zero script or WASM
+/// execution and zero live source access.
+///
+/// # Errors
+///
+/// Returns [`VerifyError`] on limit overrun, invalid policy, or transport/isolation failure.
+pub(crate) fn verify_carrier_bytes_with_output(
+    bytes: &[u8],
+    format: CarrierFormat,
+    policy: &RecipientVerifyPolicy,
+    limits: VerifyLimits,
+) -> Result<
+    (
+        VerificationReport,
+        evaluator::IsolatedEvaluationOutput,
+        PortableBundleV2,
+    ),
+    VerifyError,
+> {
+    let (bundle, envelope, carrier_sha256) = io::extract_carrier_bytes(bytes, format, limits)?;
+    let (report, eval) =
+        verify_bundle_v2_native_with_output(&bundle, envelope, carrier_sha256, policy, limits)?;
+    Ok((report, eval, bundle))
+}
+
+fn verify_bundle_v2_native_with_output(
+    bundle: &PortableBundleV2,
+    envelope: CarrierEnvelope,
+    carrier_sha256: String,
+    policy: &RecipientVerifyPolicy,
+    limits: VerifyLimits,
+) -> Result<(VerificationReport, evaluator::IsolatedEvaluationOutput), VerifyError> {
     let caps = verify_bundle_v2(bundle, limits.bundle)?;
     let byte_integrity = ByteIntegrityFacts {
         status: SectionStatus::Verified,
@@ -599,18 +640,19 @@ pub fn verify_bundle_v2_native(
         historical_trust.status,
     );
 
-    Ok(VerificationReport {
+    let report = VerificationReport {
         version: VERIFICATION_REPORT_VERSION.to_owned(),
         carrier_envelope: envelope,
         facts: VerificationFacts {
             byte_integrity,
-            coverage: eval.coverage_facts,
+            coverage: eval.coverage_facts.clone(),
             replay,
             historical_trust,
             overall_status,
         },
         evaluator_access_trace,
-    })
+    };
+    Ok((report, eval))
 }
 
 const fn compute_overall_status(

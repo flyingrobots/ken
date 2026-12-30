@@ -43,6 +43,7 @@ Start with integration rules in Table 1 before moving to domain-specific RFCs, v
 | [adr/rfc-11-wesley-joins.md](adr/rfc-11-wesley-joins.md) | Specification (draft) | Wesley metadata transport and bounded joins (`J01`–`J08`) |
 | [adr/rfc-12-disclosure.md](adr/rfc-12-disclosure.md) | Specification (draft) | Whole-carrier disclosure and release composition (`DC01`–`DC08`) |
 | [adr/rfc-13-portable-replay.md](adr/rfc-13-portable-replay.md) | Specification (draft) | Hypothetical source retractions and portable replay (`PR01`–`PR08`) |
+| [topics/connected-reader/README.md](topics/connected-reader/README.md) | Reference | Opt-in local Parley-vous provider configuration and `ken reader` usage (`PR08`, `T13`), separate from offline HTML distribution |
 | [topics/delivery/README.md](topics/delivery/README.md) | Topic index | Delivery planning and task graph overview |
 | [topics/delivery/build-plan.md](topics/delivery/build-plan.md) | Reference | Gate DAG and implementation tickets |
 | [tasks.json](tasks.json) | Data | Portable proposed task DAG, not a Taskalisk import schema |
