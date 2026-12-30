@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ken_canon::domain_digest_hex;
+use ken_canon::{decode_strict_json, domain_digest_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -56,6 +56,20 @@ pub enum ChecklistError {
         /// Stored digest in the checklist.
         found: String,
     },
+    /// A version pin entry failed structural validation (key mismatch or blank field).
+    #[error("invalid version pin {component:?}: {detail}")]
+    InvalidVersionPin {
+        /// Map key of the offending version pin entry.
+        component: String,
+        /// Actionable validation failure detail.
+        detail: String,
+    },
+    /// Strict JSON decoding or wire schema deserialization failed.
+    #[error("invalid rollout json: {detail}")]
+    InvalidJson {
+        /// Underlying decode or schema validation failure detail.
+        detail: String,
+    },
     /// Canonical JCS framing failed.
     #[error("canonical checklist framing failed: {detail}")]
     CanonicalFramingFailed {
@@ -66,7 +80,7 @@ pub enum ChecklistError {
 
 /// Requested rollout posture for a single [`CapabilityProfile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapabilityProfileRequest {
     /// Capability profile being configured.
     pub profile: CapabilityProfile,
@@ -104,13 +118,33 @@ impl CapabilityProfileRequest {
 /// Defaults to [`Self::all_disabled`]: every new capability stays off unless explicitly
 /// opted in with owner signoff and complete verified evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReleaseRolloutProfile {
     /// Per-capability rollout requests keyed by [`CapabilityProfile`].
     pub profiles: BTreeMap<CapabilityProfile, CapabilityProfileRequest>,
 }
 
 impl ReleaseRolloutProfile {
+    /// Strictly decodes a [`ReleaseRolloutProfile`] from a JSON string.
+    ///
+    /// Uses [`ken_canon::decode_strict_json`] to reject duplicate JSON object keys,
+    /// invalid UTF-8, NUL characters, and unsafe integers before deserializing with
+    /// `deny_unknown_fields`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChecklistError::InvalidJson`] if strict JSON decoding or schema
+    /// deserialization fails.
+    pub fn from_json_str(raw: &str) -> Result<Self, ChecklistError> {
+        let value =
+            decode_strict_json(raw.as_bytes()).map_err(|err| ChecklistError::InvalidJson {
+                detail: err.to_string(),
+            })?;
+        serde_json::from_value(value).map_err(|err| ChecklistError::InvalidJson {
+            detail: err.to_string(),
+        })
+    }
+
     /// Safe default rollout posture keeping every new capability profile disabled.
     #[must_use]
     pub fn all_disabled() -> Self {
@@ -208,6 +242,13 @@ pub enum GateBlockReason {
         /// Capability profile missing release/data-owner signoff.
         profile: CapabilityProfile,
     },
+    /// Rollout profile entry declared a `profile` field disagreeing with its map key.
+    RolloutProfileKeyMismatch {
+        /// Map key under `profiles`.
+        map_key: CapabilityProfile,
+        /// Declared `profile` field inside the request value.
+        declared_profile: CapabilityProfile,
+    },
 }
 
 /// Resulting status for one [`CapabilityProfile`] in a rollout rehearsal evaluation.
@@ -226,7 +267,7 @@ pub enum CapabilityGateStatus {
 
 /// Per-capability evaluation record inside [`RolloutGateEvaluation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapabilityEvaluation {
     /// Evaluated capability profile.
     pub profile: CapabilityProfile,
@@ -252,7 +293,7 @@ pub enum RolloutRehearsalVerdict {
 
 /// Complete auditable evaluation result of a rollout rehearsal (`Z03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RolloutGateEvaluation {
     /// Overall rehearsal verdict (`Passed` or `Blocked`).
     pub overall_verdict: RolloutRehearsalVerdict,
@@ -293,7 +334,7 @@ impl RolloutGateEvaluation {
 /// legacy v1 receipt preservation, ratified ADRs, pinned schema versions, retained probe runs,
 /// and independently checked negative controls (`Z03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReleaseChecklist {
     /// Wire checklist version (must equal [`RELEASE_CHECKLIST_VERSION`]).
     pub version: String,
@@ -312,6 +353,26 @@ pub struct ReleaseChecklist {
 }
 
 impl ReleaseChecklist {
+    /// Strictly decodes a [`ReleaseChecklist`] from a JSON string.
+    ///
+    /// Uses [`ken_canon::decode_strict_json`] to reject duplicate JSON object keys,
+    /// invalid UTF-8, NUL characters, and unsafe integers before deserializing with
+    /// `deny_unknown_fields`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChecklistError::InvalidJson`] if strict JSON decoding or schema
+    /// deserialization fails.
+    pub fn from_json_str(raw: &str) -> Result<Self, ChecklistError> {
+        let value =
+            decode_strict_json(raw.as_bytes()).map_err(|err| ChecklistError::InvalidJson {
+                detail: err.to_string(),
+            })?;
+        serde_json::from_value(value).map_err(|err| ChecklistError::InvalidJson {
+            detail: err.to_string(),
+        })
+    }
+
     /// Seals a new [`ReleaseChecklist`] by computing its canonical `checklist_index_digest`.
     ///
     /// `seal` permits sealing partial checklists for disabled-rollout staging or negative
@@ -382,6 +443,7 @@ impl ReleaseChecklist {
             });
         }
         verify_legacy_anchor(&self.legacy_v1_anchor)?;
+        verify_version_pins(&self.version_pins)?;
         let expected_index = self.compute_index_digest()?;
         if self.checklist_index_digest != expected_index {
             return Err(ChecklistError::TamperedChecklistIndex {
@@ -458,6 +520,8 @@ impl ReleaseChecklist {
         let integrity_result = self.verify_integrity(expected_candidate_digest);
         let integrity_ok = integrity_result.is_ok();
         let legacy_v1_preserved = verify_legacy_anchor(&self.legacy_v1_anchor).is_ok();
+        let profile_key_mismatches = collect_profile_key_mismatches(requested);
+        let rollout_profile_ok = profile_key_mismatches.is_empty();
 
         let mut capability_statuses = BTreeMap::new();
         let mut enabled_capabilities = BTreeSet::new();
@@ -477,6 +541,13 @@ impl ReleaseChecklist {
             };
             let evidence_eligible = reasons.is_empty();
 
+            for &(map_key, declared_profile) in &profile_key_mismatches {
+                reasons.push(GateBlockReason::RolloutProfileKeyMismatch {
+                    map_key,
+                    declared_profile,
+                });
+            }
+
             if requested_enabled {
                 let signoff_missing = requested
                     .owner_signoff_ref(profile)
@@ -484,6 +555,18 @@ impl ReleaseChecklist {
                 if signoff_missing {
                     reasons.push(GateBlockReason::MissingOwnerSignoff { profile });
                 }
+                for &prereq in profile.prerequisite_profiles() {
+                    if !enabled_capabilities.contains(&prereq) {
+                        reasons.push(GateBlockReason::PrerequisiteCapabilityClosed {
+                            prerequisite: prereq,
+                        });
+                    }
+                }
+            }
+
+            if !rollout_profile_ok || requested_enabled {
+                reasons.sort();
+                reasons.dedup();
             }
 
             let status = if requested_enabled {
@@ -512,12 +595,15 @@ impl ReleaseChecklist {
             );
         }
 
-        let overall_verdict =
-            if integrity_ok && legacy_v1_preserved && blocked_enablement_requests.is_empty() {
-                RolloutRehearsalVerdict::Passed
-            } else {
-                RolloutRehearsalVerdict::Blocked
-            };
+        let overall_verdict = if integrity_ok
+            && rollout_profile_ok
+            && legacy_v1_preserved
+            && blocked_enablement_requests.is_empty()
+        {
+            RolloutRehearsalVerdict::Passed
+        } else {
+            RolloutRehearsalVerdict::Blocked
+        };
 
         RolloutGateEvaluation {
             overall_verdict,
@@ -529,6 +615,50 @@ impl ReleaseChecklist {
             capability_statuses,
         }
     }
+}
+
+fn collect_profile_key_mismatches(
+    requested: &ReleaseRolloutProfile,
+) -> Vec<(CapabilityProfile, CapabilityProfile)> {
+    requested
+        .profiles
+        .iter()
+        .filter(|&(&map_key, request)| request.profile != map_key)
+        .map(|(&map_key, request)| (map_key, request.profile))
+        .collect()
+}
+
+fn verify_version_pins(version_pins: &BTreeMap<String, VersionPin>) -> Result<(), ChecklistError> {
+    for (key, pin) in version_pins {
+        if key.trim().is_empty() {
+            return Err(ChecklistError::InvalidVersionPin {
+                component: key.clone(),
+                detail: "version pin map key must be non-empty".to_owned(),
+            });
+        }
+        if pin.component != *key {
+            return Err(ChecklistError::InvalidVersionPin {
+                component: key.clone(),
+                detail: format!(
+                    "version pin component mismatch: map key {key:?}, declared {:?}",
+                    pin.component
+                ),
+            });
+        }
+        if pin.schema_version.trim().is_empty() {
+            return Err(ChecklistError::InvalidVersionPin {
+                component: key.clone(),
+                detail: "version pin schemaVersion must be non-empty".to_owned(),
+            });
+        }
+        if pin.expected_digest_or_tag.trim().is_empty() {
+            return Err(ChecklistError::InvalidVersionPin {
+                component: key.clone(),
+                detail: "version pin expectedDigestOrTag must be non-empty".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn verify_legacy_anchor(anchor: &LegacyV1ReceiptAnchor) -> Result<(), ChecklistError> {
@@ -627,10 +757,20 @@ fn check_probe_run(
             detail: "probe candidate digest does not match checklist candidate".to_owned(),
         });
     }
-    if run.contract_suite.trim().is_empty() || run.fixture_paths.is_empty() {
+    if run.contract_suite.trim().is_empty()
+        || run.fixture_paths.is_empty()
+        || run.fixture_paths.iter().any(|path| path.trim().is_empty())
+    {
         reasons.push(GateBlockReason::ProbeRunNotVerified {
             probe,
-            detail: "probe run must name both contractSuite and fixturePaths".to_owned(),
+            detail: "probe run must name non-empty contractSuite and non-empty fixturePaths"
+                .to_owned(),
+        });
+    }
+    if run.summary.trim().is_empty() {
+        reasons.push(GateBlockReason::ProbeRunNotVerified {
+            probe,
+            detail: "probe run summary must be non-empty".to_owned(),
         });
     }
     if run.cases_executed == 0
@@ -652,22 +792,55 @@ fn check_probe_run(
             detail: "probe proofDigest must be lowercase 64-hex SHA-256".to_owned(),
         });
     }
-    for (component, observed_version) in &run.version_pins {
-        if let Some(expected) = expected_pins.get(component)
-            && expected.schema_version != *observed_version
-        {
-            reasons.push(GateBlockReason::VersionPinMismatch {
-                component: component.clone(),
-                expected: expected.schema_version.clone(),
-                found: observed_version.clone(),
-            });
-        }
-    }
+    check_probe_version_pins(probe, run, expected_pins, reasons);
     if run.negative_controls.is_empty() {
         reasons.push(GateBlockReason::MissingNegativeControl { probe });
     } else {
+        let mut seen_control_ids = BTreeSet::new();
         for control in &run.negative_controls {
+            let trimmed_id = control.control_id.trim();
+            if !trimmed_id.is_empty() && !seen_control_ids.insert(trimmed_id) {
+                reasons.push(GateBlockReason::NegativeControlNotVerified {
+                    probe,
+                    control_id: control.control_id.clone(),
+                    detail: format!("duplicate negative control id {:?}", control.control_id),
+                });
+            }
             check_negative_control(probe, control, reasons);
+        }
+    }
+}
+
+fn check_probe_version_pins(
+    probe: EvidenceProbeId,
+    run: &RetainedProbeRun,
+    expected_pins: &BTreeMap<String, VersionPin>,
+    reasons: &mut Vec<GateBlockReason>,
+) {
+    if run.version_pins.is_empty() {
+        reasons.push(GateBlockReason::ProbeRunNotVerified {
+            probe,
+            detail: "probe run must declare at least one version pin".to_owned(),
+        });
+        return;
+    }
+    for (component, observed_version) in &run.version_pins {
+        match expected_pins.get(component) {
+            Some(expected) if expected.schema_version == *observed_version => {}
+            Some(expected) => {
+                reasons.push(GateBlockReason::VersionPinMismatch {
+                    component: component.clone(),
+                    expected: expected.schema_version.clone(),
+                    found: observed_version.clone(),
+                });
+            }
+            None => {
+                reasons.push(GateBlockReason::VersionPinMismatch {
+                    component: component.clone(),
+                    expected: "known canonical pin".to_owned(),
+                    found: observed_version.clone(),
+                });
+            }
         }
     }
 }
@@ -755,6 +928,22 @@ mod tests {
         }
         for probe in EvidenceProbeId::ALL {
             assert_eq!(EvidenceProbeId::parse(probe.as_str()), Some(probe));
+        }
+    }
+
+    #[test]
+    fn capability_profile_all_is_topologically_ordered() {
+        let mut seen = BTreeSet::new();
+        for profile in CapabilityProfile::ALL {
+            for &prereq in profile.prerequisite_profiles() {
+                assert!(
+                    seen.contains(&prereq),
+                    "prerequisite {} must precede {} in CapabilityProfile::ALL",
+                    prereq.as_str(),
+                    profile.as_str()
+                );
+            }
+            seen.insert(profile);
         }
     }
 
