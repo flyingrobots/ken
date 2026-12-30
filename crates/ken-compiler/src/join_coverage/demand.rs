@@ -62,6 +62,22 @@ pub fn reconstruct_left_key_demand(
     }
 
     let (left_raw_content_digest, _) = canonical_segment_rows_digest_hex(left_rows)?;
+    reconstruct_left_key_demand_with_digest(
+        ir,
+        typed_plan,
+        left_rows,
+        left_raw_content_digest,
+        budget,
+    )
+}
+
+pub(crate) fn reconstruct_left_key_demand_with_digest(
+    ir: &QueryIrV2,
+    typed_plan: &TypedJoinPlan,
+    left_rows: &[SegmentRow],
+    left_raw_content_digest: String,
+    budget: &JoinCoverageBudget,
+) -> Result<ReconstructedLeftDemand, JoinCoverageError> {
     let join = ir.join_node();
     let left_filters = join.left.local_filters();
     let left_predicates_digest =
@@ -152,16 +168,18 @@ pub fn extract_key_tuple(
     row_index: usize,
 ) -> Result<Option<JoinKeyTuple>, JoinCoverageError> {
     let mut components = Vec::with_capacity(key_specs.len());
+    let mut saw_null = false;
+    let mut first_withheld: Option<String> = None;
     for (field_id, expected_ty) in key_specs {
         let Some(val) = row.values.get(field_id) else {
-            return Err(JoinCoverageError::WithheldKeyField {
-                relation: relation.to_owned(),
-                field_id: field_id.clone(),
-                row_index,
-            });
+            if first_withheld.is_none() {
+                first_withheld = Some(field_id.clone());
+            }
+            continue;
         };
         if matches!(val, CanonicalValue::Null) {
-            return Ok(None);
+            saw_null = true;
+            continue;
         }
         val.validate_against_schema(
             *expected_ty,
@@ -172,7 +190,19 @@ pub fn extract_key_tuple(
             val,
             &format!("{side}.{relation}.{field_id}[{row_index}]"),
         )?;
-        components.push(scalar);
+        if !saw_null && first_withheld.is_none() {
+            components.push(scalar);
+        }
+    }
+    if let Some(field_id) = first_withheld {
+        return Err(JoinCoverageError::WithheldKeyField {
+            relation: relation.to_owned(),
+            field_id,
+            row_index,
+        });
+    }
+    if saw_null {
+        return Ok(None);
     }
     Ok(Some(JoinKeyTuple::new(components)?))
 }

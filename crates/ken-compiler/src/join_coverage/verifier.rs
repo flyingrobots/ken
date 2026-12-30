@@ -7,13 +7,19 @@ use ken_canon::domain_digest_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::containment::canonical_segment_rows_digest_hex;
 use crate::evidence::limits::{EvidenceLimits, SortWorkBudget};
-use crate::evidence::subject::{canonicalize_digest_set, validate_digest_hex, validate_identifier};
+use crate::evidence::subject::{
+    canonicalize_digest_set, validate_digest_hex, validate_identifier,
+    validate_optional_digest_hex, validate_safe_u64,
+};
 use crate::evidence::{AuthorityKind, CompletenessKind, WitnessCheckResult};
 use crate::ir::Layer;
 use crate::join_coverage::error::JoinCoverageError;
 use crate::join_coverage::record::{
-    JoinCoverageBudget, JoinMatchCoverageMode, JoinMatchWitness, join_match_witness_digest_hex,
+    DEFAULT_MAX_DISTINCT_KEYS, JoinCoverageBudget, JoinKeyMultiplicity, JoinKeyTuple,
+    JoinMatchCoverageMode, JoinMatchWitness, join_match_witness_digest_hex,
+    validate_join_match_witness,
 };
 use crate::trust::{
     AdapterVerdict, AttestationContext, AttestationProof, AuthoritativeInventoryRecord,
@@ -44,7 +50,8 @@ pub struct JoinMatchReconstructionProof {
     pub resolved_right_digests: Vec<String>,
     /// Audience explicitly bound to this reconstruction.
     pub bound_audience: String,
-    /// Lowercase 64-hex canonical receipt digest binding witness, inventory, prefixes,
+    /// Lowercase 64-hex canonical receipt digest binding witness, inventory, coverage mode,
+    /// right predicates, optional full right content/count, key multiplicities, prefixes,
     /// right bags, audience, and trust snapshot.
     pub reconstruction_receipt_digest: String,
 }
@@ -126,6 +133,18 @@ pub struct JoinMatchInventoryRecord {
     pub branch_id: String,
     /// Right Silver relation covered by this inventory.
     pub right_relation: String,
+    /// Coverage mode committed by this authoritative inventory.
+    pub coverage_mode: JoinMatchCoverageMode,
+    /// Canonical `ken.join-predicate-binding/v1` digest for right local operand filters.
+    pub right_predicates_digest: String,
+    /// Canonical `ken.segment-rows/v1` digest of the complete right relation
+    /// (required iff [`JoinMatchCoverageMode::FullRightRelation`]).
+    pub right_full_content_digest: Option<String>,
+    /// Total row count of the complete right relation
+    /// (required iff [`JoinMatchCoverageMode::FullRightRelation`]).
+    pub right_total_row_count: Option<u64>,
+    /// Canonical sorted authoritative per-key observed multiplicities covering every attested key.
+    pub key_multiplicities: Vec<JoinKeyMultiplicity>,
     /// Canonical set of committed prefix digests.
     pub verified_prefix_digests: Vec<String>,
     /// Canonical set of resolved right-side bag digests.
@@ -227,6 +246,24 @@ impl OfflineJoinWitnessVerifier {
             "matchInventory.rightRelation",
             limits,
         )?;
+        validate_digest_hex(
+            &record.right_predicates_digest,
+            "matchInventory.rightPredicatesDigest",
+        )?;
+        validate_optional_digest_hex(
+            record.right_full_content_digest.as_deref(),
+            "matchInventory.rightFullContentDigest",
+        )?;
+        if let Some(count) = record.right_total_row_count {
+            validate_safe_u64(count, "matchInventory.rightTotalRowCount")?;
+        }
+        let key_multiplicities = canonicalize_inventory_multiplicities(&record.key_multiplicities)?;
+        validate_inventory_coverage_mode(
+            record.coverage_mode,
+            record.right_full_content_digest.as_deref(),
+            record.right_total_row_count,
+            &key_multiplicities,
+        )?;
         let verified_prefix_digests = canonicalize_digest_set(
             &record.verified_prefix_digests,
             "prefixDigest",
@@ -243,6 +280,18 @@ impl OfflineJoinWitnessVerifier {
             limits.max_segments,
             &mut budget,
         )?;
+        let expected_right_digests = expected_right_digests_for_parts(
+            record.coverage_mode,
+            record.right_full_content_digest.as_deref(),
+            &key_multiplicities,
+        )
+        .map_err(|msg| JoinCoverageError::InvalidShape(msg.to_owned()))?;
+        if resolved_right_digests != expected_right_digests {
+            return Err(JoinCoverageError::InvalidShape(
+                "matchInventory.resolvedRightDigests disagrees with committed coverageMode, rightFullContentDigest, and keyMultiplicities"
+                    .to_owned(),
+            ));
+        }
 
         let key = (
             record.provider_kind.clone(),
@@ -251,6 +300,7 @@ impl OfflineJoinWitnessVerifier {
             record.branch_id.clone(),
         );
         let normalized = JoinMatchInventoryRecord {
+            key_multiplicities,
             verified_prefix_digests,
             resolved_right_digests,
             ..record
@@ -318,7 +368,8 @@ impl OfflineJoinWitnessVerifier {
     ) -> Result<JoinMatchReconstructionProof, JoinCoverageError> {
         let limits = &EvidenceLimits::DEFAULT;
         let mut sort_budget = SortWorkBudget::new(limits.max_sort_work);
-        let witness_digest = join_match_witness_digest_hex(witness, budget)?;
+        let normalized = validate_join_match_witness(witness, budget)?;
+        let witness_digest = join_match_witness_digest_hex(&normalized, budget)?;
         let authoritative_inventory_digest = authoritative_inventory_digest.into();
         validate_digest_hex(trust_snapshot_digest, "trustSnapshotDigest")?;
         validate_identifier(audience, "audience", limits)?;
@@ -343,6 +394,7 @@ impl OfflineJoinWitnessVerifier {
             &mut sort_budget,
         )?;
         let reconstruction_receipt_digest = match_reconstruction_receipt_digest(
+            &normalized,
             &witness_digest,
             trust_snapshot_digest,
             audience,
@@ -479,6 +531,11 @@ impl JoinWitnessVerifier for OfflineJoinWitnessVerifier {
         let matched = records.iter().any(|inv| {
             inv.inventory_digest == proof.authoritative_inventory_digest
                 && inv.right_relation == right_subj.relation
+                && inv.coverage_mode == ctx.witness.coverage_mode
+                && inv.right_predicates_digest == ctx.witness.right_predicates_digest
+                && inv.right_full_content_digest == ctx.witness.right_full_content_digest
+                && inv.right_total_row_count == ctx.witness.right_total_row_count
+                && inv.key_multiplicities == ctx.witness.key_multiplicities
                 && inv.verified_prefix_digests == prefixes
                 && inv.resolved_right_digests == resolved_right
         });
@@ -988,6 +1045,7 @@ fn validate_match_reconstruction_proof(
     }
 
     let expected_receipt = match_reconstruction_receipt_digest(
+        ctx.witness,
         ctx.witness_digest,
         ctx.trust_snapshot_digest,
         ctx.expected_audience,
@@ -1007,11 +1065,115 @@ fn validate_match_reconstruction_proof(
     Ok((prefixes, resolved_right, expected_receipt))
 }
 
-fn expected_witness_right_digests(witness: &JoinMatchWitness) -> Result<Vec<String>, &'static str> {
-    match witness.coverage_mode {
+fn canonicalize_inventory_multiplicities(
+    multiplicities: &[JoinKeyMultiplicity],
+) -> Result<Vec<JoinKeyMultiplicity>, JoinCoverageError> {
+    if multiplicities.len() > DEFAULT_MAX_DISTINCT_KEYS {
+        return Err(JoinCoverageError::LimitExceeded {
+            limit: "maxDistinctKeys",
+            context: "matchInventory.keyMultiplicities".to_owned(),
+            observed: multiplicities.len(),
+            max: DEFAULT_MAX_DISTINCT_KEYS,
+        });
+    }
+    let (empty_bag_digest, _) = canonical_segment_rows_digest_hex(&[])?;
+    let mut expected_arity: Option<usize> = None;
+    let mut seen: BTreeSet<JoinKeyTuple> = BTreeSet::new();
+    let mut out = Vec::with_capacity(multiplicities.len());
+
+    for (idx, entry) in multiplicities.iter().enumerate() {
+        let path = format!("matchInventory.keyMultiplicities[{idx}]");
+        let _ = JoinKeyTuple::new(entry.key.components.clone())?;
+        let arity = entry.key.components.len();
+        if let Some(exp) = expected_arity {
+            if arity != exp {
+                return Err(JoinCoverageError::InvalidKeyScalar {
+                    context: format!("{path}.key"),
+                    reason: format!("expected {exp} key components, found {arity}"),
+                });
+            }
+        } else {
+            expected_arity = Some(arity);
+        }
+        validate_safe_u64(entry.right_match_count, &format!("{path}.rightMatchCount"))?;
+        validate_digest_hex(&entry.right_bag_digest, &format!("{path}.rightBagDigest"))?;
+        if entry.right_match_count == 0 && entry.right_bag_digest != empty_bag_digest {
+            return Err(JoinCoverageError::InvalidShape(format!(
+                "{path}.rightBagDigest must equal canonical empty-bag digest when rightMatchCount == 0"
+            )));
+        }
+        if entry.right_match_count > 0 && entry.right_bag_digest == empty_bag_digest {
+            return Err(JoinCoverageError::InvalidShape(format!(
+                "{path}.rightBagDigest cannot be empty-bag digest when rightMatchCount > 0"
+            )));
+        }
+        if !seen.insert(entry.key.clone()) {
+            return Err(JoinCoverageError::DuplicateKey {
+                context: "matchInventory.keyMultiplicities".to_owned(),
+                key: format!("{:?}", entry.key),
+            });
+        }
+        out.push(entry.clone());
+    }
+
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(out)
+}
+
+fn validate_inventory_coverage_mode(
+    coverage_mode: JoinMatchCoverageMode,
+    right_full_content_digest: Option<&str>,
+    right_total_row_count: Option<u64>,
+    key_multiplicities: &[JoinKeyMultiplicity],
+) -> Result<(), JoinCoverageError> {
+    match coverage_mode {
+        JoinMatchCoverageMode::FullRightRelation => {
+            if right_full_content_digest.is_none() || right_total_row_count.is_none() {
+                return Err(JoinCoverageError::InvalidShape(
+                    "full_right_relation inventory must declare rightFullContentDigest and rightTotalRowCount"
+                        .to_owned(),
+                ));
+            }
+        }
+        JoinMatchCoverageMode::KeyScopedMultiplicities => {
+            if right_full_content_digest.is_some() || right_total_row_count.is_some() {
+                return Err(JoinCoverageError::InvalidShape(
+                    "key_scoped_multiplicities inventory must not declare full-relation digest or row count"
+                        .to_owned(),
+                ));
+            }
+        }
         JoinMatchCoverageMode::EmptyLeftNoScan => {
-            if !witness.key_multiplicities.is_empty() || witness.right_full_content_digest.is_some()
+            if !key_multiplicities.is_empty()
+                || right_full_content_digest.is_some()
+                || right_total_row_count.is_some()
             {
+                return Err(JoinCoverageError::InvalidShape(
+                    "empty_left_no_scan inventory must have empty multiplicities and no right scan metadata"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expected_witness_right_digests(witness: &JoinMatchWitness) -> Result<Vec<String>, &'static str> {
+    expected_right_digests_for_parts(
+        witness.coverage_mode,
+        witness.right_full_content_digest.as_deref(),
+        &witness.key_multiplicities,
+    )
+}
+
+fn expected_right_digests_for_parts(
+    coverage_mode: JoinMatchCoverageMode,
+    right_full_content_digest: Option<&str>,
+    key_multiplicities: &[JoinKeyMultiplicity],
+) -> Result<Vec<String>, &'static str> {
+    match coverage_mode {
+        JoinMatchCoverageMode::EmptyLeftNoScan => {
+            if !key_multiplicities.is_empty() || right_full_content_digest.is_some() {
                 return Err(
                     "empty_left_no_scan witness must not carry right multiplicities or full content digest",
                 );
@@ -1019,28 +1181,26 @@ fn expected_witness_right_digests(witness: &JoinMatchWitness) -> Result<Vec<Stri
             Ok(Vec::new())
         }
         JoinMatchCoverageMode::KeyScopedMultiplicities => {
-            if witness.right_full_content_digest.is_some() {
+            if right_full_content_digest.is_some() {
                 return Err(
                     "key_scoped_multiplicities witness must not carry rightFullContentDigest",
                 );
             }
-            let digests: BTreeSet<String> = witness
-                .key_multiplicities
+            let digests: BTreeSet<String> = key_multiplicities
                 .iter()
                 .map(|m| m.right_bag_digest.clone())
                 .collect();
             Ok(digests.into_iter().collect())
         }
         JoinMatchCoverageMode::FullRightRelation => {
-            let Some(full_digest) = witness.right_full_content_digest.as_ref() else {
+            let Some(full_digest) = right_full_content_digest else {
                 return Err("full_right_relation witness missing rightFullContentDigest");
             };
-            let mut digests: BTreeSet<String> = witness
-                .key_multiplicities
+            let mut digests: BTreeSet<String> = key_multiplicities
                 .iter()
                 .map(|m| m.right_bag_digest.clone())
                 .collect();
-            digests.insert(full_digest.clone());
+            digests.insert(full_digest.to_owned());
             Ok(digests.into_iter().collect())
         }
     }
@@ -1086,7 +1246,26 @@ fn match_attestation_tag_digest(
     )?)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchReconstructionReceiptPayload<'a> {
+    audience: &'a str,
+    authoritative_inventory_digest: &'a str,
+    coverage_mode: JoinMatchCoverageMode,
+    key_multiplicities: &'a [JoinKeyMultiplicity],
+    resolved_right_digests: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right_full_content_digest: Option<&'a str>,
+    right_predicates_digest: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right_total_row_count: Option<u64>,
+    trust_snapshot_digest: &'a str,
+    verified_prefix_digests: &'a [String],
+    witness_digest: &'a str,
+}
+
 fn match_reconstruction_receipt_digest(
+    witness: &JoinMatchWitness,
     witness_digest: &str,
     trust_snapshot_digest: &str,
     audience: &str,
@@ -1094,18 +1273,22 @@ fn match_reconstruction_receipt_digest(
     verified_prefix_digests: &[String],
     resolved_right_digests: &[String],
 ) -> Result<String, JoinCoverageError> {
-    let payload = json!({
-        "audience": audience,
-        "authoritativeInventoryDigest": authoritative_inventory_digest,
-        "resolvedRightDigests": resolved_right_digests,
-        "trustSnapshotDigest": trust_snapshot_digest,
-        "verifiedPrefixDigests": verified_prefix_digests,
-        "witnessDigest": witness_digest,
-    });
-    Ok(domain_digest_hex(
-        JOIN_WITNESS_RECONSTRUCTION_DOMAIN,
-        &payload,
-    )?)
+    let payload = MatchReconstructionReceiptPayload {
+        audience,
+        authoritative_inventory_digest,
+        coverage_mode: witness.coverage_mode,
+        key_multiplicities: &witness.key_multiplicities,
+        resolved_right_digests,
+        right_full_content_digest: witness.right_full_content_digest.as_deref(),
+        right_predicates_digest: &witness.right_predicates_digest,
+        right_total_row_count: witness.right_total_row_count,
+        trust_snapshot_digest,
+        verified_prefix_digests,
+        witness_digest,
+    };
+    let val = serde_json::to_value(&payload)
+        .map_err(|err| JoinCoverageError::InvalidShape(err.to_string()))?;
+    Ok(domain_digest_hex(JOIN_WITNESS_RECONSTRUCTION_DOMAIN, &val)?)
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {

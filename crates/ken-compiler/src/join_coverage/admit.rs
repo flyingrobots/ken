@@ -19,14 +19,16 @@ use crate::admit::{
     AccessDenialKind, AudienceGrant, CheckedAuthorization, ConsumerDiagnostic,
     DiagnosticDisclosurePolicy, ObligationStatus,
 };
-use crate::containment::SegmentRow;
+use crate::containment::{SegmentRow, canonical_segment_rows_digest_hex};
 use crate::evidence::subject::validate_digest_hex;
 use crate::evidence::{
     CompletenessKind, CoverageDecisionStatus, CoverageWitness, EvidenceSubject, PopulationDomain,
 };
 use crate::ir::Layer;
 use crate::ir_v2::{JOIN_EXECUTION_PROFILE_V2, JoinDirection, JoinSide, QueryIrV2};
-use crate::join_coverage::demand::{ReconstructedLeftDemand, reconstruct_left_key_demand};
+use crate::join_coverage::demand::{
+    ReconstructedLeftDemand, reconstruct_left_key_demand_with_digest,
+};
 use crate::join_coverage::error::{
     JoinCoverageError, JoinCoverageGapReason, JoinCoverageRejectionReason,
 };
@@ -766,7 +768,26 @@ fn verify_left_input(
         gaps.push(JoinCoverageGapReason::MissingLeftWitness);
         return None;
     };
-    let demand = reconstruct_left_demand_or_record(request, prep, left_ev.rows, rejections, gaps)?;
+    if left_ev.rows.len() > request.budget.max_left_rows {
+        rejections.push(JoinCoverageRejectionReason::LimitExceeded {
+            limit: "maxLeftRows",
+            observed: left_ev.rows.len(),
+            max: request.budget.max_left_rows,
+        });
+        return None;
+    }
+    let (left_raw_content_digest, _) = match canonical_segment_rows_digest_hex(left_ev.rows) {
+        Ok(pair) => pair,
+        Err(err) => {
+            rejections.push(JoinCoverageRejectionReason::MalformedInput {
+                detail: err.to_string(),
+            });
+            return None;
+        }
+    };
+
+    // Always verify the left CoverageWitness even when left_ev.rows has withheld key/filter
+    // columns so Rejected (forged/revoked/tampered witness) prevails over RequiresEvidence.
     let expected_binding = build_relation_expected_binding(
         request.left_subject,
         prep,
@@ -774,7 +795,7 @@ fn verify_left_input(
         prep.typed_plan.left_relation(),
         &left_ev.witness.authority_ref.verifier_profile_id,
         &request.checked_authorization.audience,
-        &demand.left_raw_content_digest,
+        &left_raw_content_digest,
     );
     let ver_req = VerificationRequest {
         witness: left_ev.witness,
@@ -786,19 +807,17 @@ fn verify_left_input(
         limits: &request.budget.evidence_limits,
     };
 
-    match verify_coverage_witness(&ver_req, evidence_verifier) {
+    let checked_witness = match verify_coverage_witness(&ver_req, evidence_verifier) {
         WitnessVerificationOutcome::Established(checked) => {
-            if checked.covered_content_digests() != [demand.left_raw_content_digest.as_str()] {
+            if checked.covered_content_digests() == [left_raw_content_digest.as_str()] {
+                Some(*checked)
+            } else {
                 rejections.push(JoinCoverageRejectionReason::LeftContentDigestMismatch {
                     expected: checked.covered_content_digests().join(","),
-                    observed: demand.left_raw_content_digest,
+                    observed: left_raw_content_digest.clone(),
                 });
-                return None;
+                None
             }
-            Some(VerifiedLeftArtifacts {
-                checked_witness: *checked,
-                demand,
-            })
         }
         WitnessVerificationOutcome::RequiresEvidence { reasons } => {
             gaps.push(JoinCoverageGapReason::LeftWitnessRequiresEvidence { reasons });
@@ -808,17 +827,38 @@ fn verify_left_input(
             rejections.push(JoinCoverageRejectionReason::LeftWitnessRejected { reasons });
             None
         }
-    }
+    };
+
+    let demand = reconstruct_left_demand_or_record(
+        request,
+        prep,
+        left_ev.rows,
+        left_raw_content_digest,
+        rejections,
+        gaps,
+    );
+
+    Some(VerifiedLeftArtifacts {
+        checked_witness: checked_witness?,
+        demand: demand?,
+    })
 }
 
 fn reconstruct_left_demand_or_record(
     request: &CheckedJoinAdmissionRequest<'_>,
     prep: &PreparedAdmission,
     rows: &[SegmentRow],
+    left_raw_content_digest: String,
     rejections: &mut Vec<JoinCoverageRejectionReason>,
     gaps: &mut Vec<JoinCoverageGapReason>,
 ) -> Option<ReconstructedLeftDemand> {
-    match reconstruct_left_key_demand(request.ir, &prep.typed_plan, rows, &request.budget) {
+    match reconstruct_left_key_demand_with_digest(
+        request.ir,
+        &prep.typed_plan,
+        rows,
+        left_raw_content_digest,
+        &request.budget,
+    ) {
         Ok(d) => Some(d),
         Err(JoinCoverageError::LimitExceeded {
             limit,

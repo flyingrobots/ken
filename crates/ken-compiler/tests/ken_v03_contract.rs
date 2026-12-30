@@ -31,8 +31,9 @@ mod ken_v03_contract {
         JoinProducerRequest, JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence,
         OfflineJoinWitnessVerifier, ProducedJoinEvidence, RightMatchEvidence, admit_join_checked,
         canonical_join_match_witness_bytes, compute_demanded_keys_digest,
-        decode_join_match_witness_json, dispatch_checked_join, join_match_witness_digest_hex,
-        produce_join_evidence, revalidate_join_dispatch, run_if_join_checked_admitted,
+        decode_join_match_witness_json, dispatch_checked_join, extract_key_tuple,
+        join_match_witness_digest_hex, produce_join_evidence, revalidate_join_dispatch,
+        run_if_join_checked_admitted,
     };
     use ken_compiler::trust::{
         AuthoritativeInventoryRecord, AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG,
@@ -43,8 +44,8 @@ mod ken_v03_contract {
     use ken_compiler::{
         AccessDenialKind, AudienceGrant, CheckedAuthorization, CompareOp, DATA_QUERY_IR_V2_VERSION,
         DiagnosticDisclosurePolicy, Expr, JOIN_EXECUTION_PROFILE_V2, JoinAuthorizationPolicy,
-        JoinDirection, JoinEqualityPair, JoinKind, JoinNode, JoinOperand, Layer, LiteralValue,
-        ObligationStatus, QueryIrV2, QueryNodeV2, RelationRef, SemanticType,
+        JoinDirection, JoinEqualityPair, JoinKind, JoinNode, JoinOperand, JoinSide, Layer,
+        LiteralValue, ObligationStatus, QueryIrV2, QueryNodeV2, RelationRef, SemanticType,
     };
     use ken_numeric::EXACT_PROFILE_ID;
     use serde_json::Value as JsonValue;
@@ -1819,6 +1820,14 @@ mod ken_v03_contract {
                     native_cut_digest: CUT_A.to_owned(),
                     branch_id: BRANCH_MAIN.to_owned(),
                     right_relation: "Order".to_owned(),
+                    coverage_mode: produced.match_witness.coverage_mode,
+                    right_predicates_digest: produced.match_witness.right_predicates_digest.clone(),
+                    right_full_content_digest: produced
+                        .match_witness
+                        .right_full_content_digest
+                        .clone(),
+                    right_total_row_count: produced.match_witness.right_total_row_count,
+                    key_multiplicities: produced.match_witness.key_multiplicities.clone(),
                     verified_prefix_digests: vec![prefix_digest],
                     resolved_right_digests: right_digests,
                 })
@@ -1844,9 +1853,21 @@ mod ken_v03_contract {
             let produced =
                 h.produce_reverse_anti(&ir, &spy, JoinMatchCoverageMode::KeyScopedMultiplicities);
 
-            // Withheld/redacted left key field (absent from map, NOT SQL NULL) => RequiresEvidence.
+            // Withheld/redacted left key field (absent from map, NOT SQL NULL) with a
+            // legitimately attested left witness over the withheld rows => RequiresEvidence.
             let mut withheld_rows = produced.left_rows.clone();
             withheld_rows[1].values.remove("id");
+            let (withheld_digest, _) =
+                canonical_segment_rows_digest_hex(&withheld_rows).expect("withheld digest");
+            let mut withheld_left_wit = produced.left_witness.clone();
+            withheld_left_wit.witness_digest = None;
+            withheld_left_wit.covered_content_digests = vec![withheld_digest];
+            let withheld_left_proof = sign_coverage_attestation(
+                &withheld_left_wit,
+                &h.snapshot_digest,
+                KEY_ID,
+                SECRET_HEX,
+            );
             let withheld_out = admit_join_checked(
                 &CheckedJoinAdmissionRequest {
                     ir: &ir,
@@ -1860,8 +1881,8 @@ mod ken_v03_contract {
                     evaluation_time: ts(EVAL_TIME),
                     live_revocation_verified: false,
                     left_evidence: Some(LeftInputEvidence {
-                        witness: &produced.left_witness,
-                        proof: &produced.left_proof,
+                        witness: &withheld_left_wit,
+                        proof: &withheld_left_proof,
                         rows: &withheld_rows,
                     }),
                     right_evidence: RightMatchEvidence::Witnessed {
@@ -1957,20 +1978,26 @@ mod ken_v03_contract {
                 .expect("register coverage inventory");
         }
 
-        fn register_order_match_inventory(
+        fn register_match_inventory_from_witness(
             verifier: &mut OfflineJoinWitnessVerifier,
             inv_digest: &str,
             prefix_digest: &str,
+            witness: &JoinMatchWitness,
             resolved_right_digests: Vec<String>,
         ) {
             verifier
                 .register_match_inventory(JoinMatchInventoryRecord {
                     inventory_digest: inv_digest.to_owned(),
-                    provider_kind: PROVIDER_KIND.to_owned(),
-                    namespace: NAMESPACE.to_owned(),
-                    native_cut_digest: CUT_A.to_owned(),
-                    branch_id: BRANCH_MAIN.to_owned(),
-                    right_relation: "Order".to_owned(),
+                    provider_kind: witness.ordered_subjects[1].provider_kind.clone(),
+                    namespace: witness.ordered_subjects[1].namespace.clone(),
+                    native_cut_digest: witness.ordered_subjects[1].native_cut_digest.clone(),
+                    branch_id: witness.ordered_subjects[1].branch_id.clone(),
+                    right_relation: witness.ordered_subjects[1].relation.clone(),
+                    coverage_mode: witness.coverage_mode,
+                    right_predicates_digest: witness.right_predicates_digest.clone(),
+                    right_full_content_digest: witness.right_full_content_digest.clone(),
+                    right_total_row_count: witness.right_total_row_count,
+                    key_multiplicities: witness.key_multiplicities.clone(),
                     verified_prefix_digests: vec![prefix_digest.to_owned()],
                     resolved_right_digests,
                 })
@@ -2139,10 +2166,11 @@ mod ken_v03_contract {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            register_order_match_inventory(
+            register_match_inventory_from_witness(
                 &mut h.verifier,
                 &inv_digest,
                 &prefix_digest,
+                &produced.match_witness,
                 real_right_digests.clone(),
             );
             assert_eq!(
@@ -2237,10 +2265,11 @@ mod ken_v03_contract {
                 .collect();
             let bag_only: Vec<String> = full_expected.iter().cloned().collect();
             full_expected.insert(full_right_digest);
-            register_order_match_inventory(
+            register_match_inventory_from_witness(
                 &mut h.verifier,
                 &inv_digest,
                 &prefix_digest,
+                &produced.match_witness,
                 full_expected.into_iter().collect(),
             );
             assert_eq!(
@@ -2250,12 +2279,23 @@ mod ken_v03_contract {
             );
 
             let inv_missing_full = "e".repeat(64);
-            register_order_match_inventory(
-                &mut h.verifier,
-                &inv_missing_full,
-                &prefix_digest,
-                bag_only.clone(),
-            );
+            h.verifier
+                .register_match_inventory(JoinMatchInventoryRecord {
+                    inventory_digest: inv_missing_full.clone(),
+                    provider_kind: PROVIDER_KIND.to_owned(),
+                    namespace: NAMESPACE.to_owned(),
+                    native_cut_digest: CUT_A.to_owned(),
+                    branch_id: BRANCH_MAIN.to_owned(),
+                    right_relation: "Order".to_owned(),
+                    coverage_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    right_predicates_digest: produced.match_witness.right_predicates_digest.clone(),
+                    right_full_content_digest: None,
+                    right_total_row_count: None,
+                    key_multiplicities: produced.match_witness.key_multiplicities.clone(),
+                    verified_prefix_digests: vec![prefix_digest.clone()],
+                    resolved_right_digests: bag_only.clone(),
+                })
+                .expect("register key-scoped inventory missing full digest");
             let proof_missing_full = JoinMatchWitnessProof::LocalReconstruction(
                 OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
                     &produced.match_witness,
@@ -2306,10 +2346,11 @@ mod ken_v03_contract {
                 "Customer",
                 empty_left_digest.clone(),
             );
-            register_order_match_inventory(
+            register_match_inventory_from_witness(
                 &mut h.verifier,
                 &inv_digest,
                 &prefix_digest,
+                &produced_empty.match_witness,
                 Vec::new(),
             );
             assert_eq!(
@@ -2319,12 +2360,30 @@ mod ken_v03_contract {
             );
 
             let inv_nonempty = "f".repeat(64);
-            register_order_match_inventory(
-                &mut h.verifier,
-                &inv_nonempty,
-                &prefix_digest,
-                vec![empty_left_digest.clone()],
-            );
+            h.verifier
+                .register_match_inventory(JoinMatchInventoryRecord {
+                    inventory_digest: inv_nonempty.clone(),
+                    provider_kind: PROVIDER_KIND.to_owned(),
+                    namespace: NAMESPACE.to_owned(),
+                    native_cut_digest: CUT_A.to_owned(),
+                    branch_id: BRANCH_MAIN.to_owned(),
+                    right_relation: "Order".to_owned(),
+                    coverage_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    right_predicates_digest: produced_empty
+                        .match_witness
+                        .right_predicates_digest
+                        .clone(),
+                    right_full_content_digest: None,
+                    right_total_row_count: None,
+                    key_multiplicities: vec![JoinKeyMultiplicity {
+                        key: str_key("A"),
+                        right_match_count: 0,
+                        right_bag_digest: empty_left_digest.clone(),
+                    }],
+                    verified_prefix_digests: vec![prefix_digest.clone()],
+                    resolved_right_digests: vec![empty_left_digest.clone()],
+                })
+                .expect("register nonempty inventory");
             let bad_empty_proof = JoinMatchWitnessProof::LocalReconstruction(
                 OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
                     &produced_empty.match_witness,
@@ -2886,6 +2945,836 @@ mod ken_v03_contract {
                     ..
                 })
             ));
+        }
+
+        fn assert_left_witness_rejected(outcome: &CheckedJoinAdmissionOutcome, context: &str) {
+            assert!(
+                matches!(
+                    outcome,
+                    CheckedJoinAdmissionOutcome::Rejected { reasons, .. }
+                        if reasons.iter().any(|r| matches!(
+                            r,
+                            JoinCoverageRejectionReason::LeftWitnessRejected { .. }
+                        ))
+                ),
+                "{context}: expected Rejected(LeftWitnessRejected), got {outcome:?}"
+            );
+        }
+
+        fn produce_reconstructed_forward_left(
+            h: &Harness,
+            ir: &QueryIrV2,
+            customers: Vec<SegmentRow>,
+            orders: Vec<SegmentRow>,
+            inv_digest: &str,
+            prefix_digest: &str,
+        ) -> ProducedJoinEvidence {
+            let left = subject_binding("Order", CUT_A);
+            let right = subject_binding("Customer", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let raw = build_provider(CUT_A, customers, orders);
+            let spy = CountingJoinProvider::new(&raw);
+            let rec_auth =
+                reconstructed_producer_auth(&h.snapshot_digest, inv_digest, prefix_digest);
+            let cancelled = AtomicBool::new(false);
+            produce_join_evidence(
+                &JoinProducerRequest {
+                    ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    desired_mode: JoinMatchCoverageMode::KeyScopedMultiplicities,
+                    budget: JoinCoverageBudget::DEFAULT,
+                    producer_auth: &rec_auth,
+                    cancelled: &cancelled,
+                },
+                &spy,
+            )
+            .expect("produce forward reconstructed evidence")
+        }
+
+        #[test]
+        fn reconstructed_match_witness_rejects_forged_multiplicity_count_hiding_many_to_one() {
+            // Oracle: RFC-11 §J04 (FB-1) — authoritative reconstruction inventory must commit
+            // per-key (key, right_match_count, right_bag_digest) tuples so an attacker cannot
+            // downgrade right_match_count (2 -> 1) to hide a MANY_TO_ONE violation.
+            let mut h = Harness::new();
+            let ir = forward_join_ir(&h.pair, JoinKind::Left);
+            let left = subject_binding("Order", CUT_A);
+            let right = subject_binding("Customer", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let inv_digest = "1".repeat(64);
+            let prefix_digest = "2".repeat(64);
+            let produced = produce_reconstructed_forward_left(
+                &h,
+                &ir,
+                duplicate_target_customers(),
+                rfc11_orders(),
+                &inv_digest,
+                &prefix_digest,
+            );
+            let (left_digest, _) =
+                canonical_segment_rows_digest_hex(&produced.left_rows).expect("left digest");
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                &inv_digest,
+                &prefix_digest,
+                "Order",
+                left_digest,
+            );
+            let right_digests: Vec<String> = produced
+                .match_witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            register_match_inventory_from_witness(
+                &mut h.verifier,
+                &inv_digest,
+                &prefix_digest,
+                &produced.match_witness,
+                right_digests.clone(),
+            );
+
+            // Attacker forges A -> (1, D_dup) hiding the real right_match_count = 2 violation.
+            let mut forged_witness = produced.match_witness.clone();
+            forged_witness.witness_digest = None;
+            let entry_a = forged_witness
+                .key_multiplicities
+                .iter_mut()
+                .find(|m| m.key == str_key("A"))
+                .expect("entry A");
+            assert_eq!(entry_a.right_match_count, 2);
+            entry_a.right_match_count = 1;
+
+            let forged_proof = JoinMatchWitnessProof::LocalReconstruction(
+                OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
+                    &forged_witness,
+                    &h.snapshot_digest,
+                    AUDIENCE,
+                    inv_digest,
+                    std::slice::from_ref(&prefix_digest),
+                    &right_digests,
+                    &JoinCoverageBudget::DEFAULT,
+                )
+                .expect("build forged proof"),
+            );
+            let out = admit_join_checked(
+                &CheckedJoinAdmissionRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    trust_snapshot: &h.snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    evaluation_time: ts(EVAL_TIME),
+                    live_revocation_verified: false,
+                    left_evidence: Some(LeftInputEvidence {
+                        witness: &produced.left_witness,
+                        proof: &produced.left_proof,
+                        rows: &produced.left_rows,
+                    }),
+                    right_evidence: RightMatchEvidence::Witnessed {
+                        witness: &forged_witness,
+                        proof: &forged_proof,
+                        full_right_coverage: None,
+                    },
+                    budget: JoinCoverageBudget::DEFAULT,
+                },
+                &h.verifier,
+                &h.verifier,
+            );
+            assert_reconstruction_rejected(&out);
+        }
+
+        #[test]
+        fn reconstructed_match_witness_rejects_swapped_keys() {
+            // Oracle: RFC-11 §J04 (FB-1) — swapping key multiplicities (k1 <-> k2) while keeping
+            // resolved_right_digests unchanged must fail closed with Rejected.
+            let mut h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let inv_digest = "3".repeat(64);
+            let prefix_digest = "4".repeat(64);
+            let produced = produce_reconstructed_reverse_anti(
+                &h,
+                &ir,
+                rfc11_customers(),
+                rfc11_orders(),
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+                &inv_digest,
+                &prefix_digest,
+            );
+            let (left_digest, _) =
+                canonical_segment_rows_digest_hex(&produced.left_rows).expect("left digest");
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                &inv_digest,
+                &prefix_digest,
+                "Customer",
+                left_digest,
+            );
+            let real_right_digests: Vec<String> = produced
+                .match_witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            register_match_inventory_from_witness(
+                &mut h.verifier,
+                &inv_digest,
+                &prefix_digest,
+                &produced.match_witness,
+                real_right_digests.clone(),
+            );
+
+            let mut swapped = produced.match_witness.clone();
+            swapped.witness_digest = None;
+            let orig_a = swapped.key_multiplicities[0].clone();
+            let orig_b = swapped.key_multiplicities[1].clone();
+            swapped.key_multiplicities[0].right_match_count = orig_b.right_match_count;
+            swapped.key_multiplicities[0].right_bag_digest = orig_b.right_bag_digest;
+            swapped.key_multiplicities[1].right_match_count = orig_a.right_match_count;
+            swapped.key_multiplicities[1].right_bag_digest = orig_a.right_bag_digest;
+            let swapped_proof = JoinMatchWitnessProof::LocalReconstruction(
+                OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
+                    &swapped,
+                    &h.snapshot_digest,
+                    AUDIENCE,
+                    inv_digest,
+                    std::slice::from_ref(&prefix_digest),
+                    &real_right_digests,
+                    &JoinCoverageBudget::DEFAULT,
+                )
+                .expect("build swapped proof"),
+            );
+            let out_swapped = h.admit_custom_match(
+                &ir,
+                &produced,
+                RightMatchEvidence::Witnessed {
+                    witness: &swapped,
+                    proof: &swapped_proof,
+                    full_right_coverage: None,
+                },
+                ts(EVAL_TIME),
+            );
+            assert_reconstruction_rejected(&out_swapped);
+        }
+
+        fn build_reconstructed_left_for_rows(
+            h: &mut Harness,
+            base_witness: &ken_compiler::evidence::CoverageWitness,
+            rows: &[SegmentRow],
+            inv_digest: &str,
+            prefix_digest: &str,
+        ) -> (
+            ken_compiler::evidence::CoverageWitness,
+            WitnessProof,
+            String,
+        ) {
+            let (left_digest, _) =
+                canonical_segment_rows_digest_hex(rows).expect("extra left digest");
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                inv_digest,
+                prefix_digest,
+                &base_witness.relation,
+                left_digest.clone(),
+            );
+            let mut left_wit = base_witness.clone();
+            left_wit.witness_digest = None;
+            left_wit.covered_content_digests = vec![left_digest.clone()];
+            let left_proof = WitnessProof::LocalReconstruction(
+                OfflineTrustVerifier::build_reconstruction_proof(
+                    &left_wit,
+                    &h.snapshot_digest,
+                    AUDIENCE,
+                    inv_digest.to_owned(),
+                    std::slice::from_ref(&prefix_digest.to_owned()),
+                    std::slice::from_ref(&left_digest),
+                )
+                .expect("build extra left proof"),
+            );
+            (left_wit, left_proof, left_digest)
+        }
+
+        fn forged_witness_with_extra_empty_key(
+            base: &JoinMatchWitness,
+            left_digest: String,
+            left_count: u64,
+            extra_key: JoinKeyTuple,
+        ) -> JoinMatchWitness {
+            let (empty_bag_digest, _) =
+                canonical_segment_rows_digest_hex(&[]).expect("empty bag digest");
+            let mut witness = base.clone();
+            witness.witness_digest = None;
+            witness.left_input_content_digest = left_digest;
+            witness.left_filtered_row_count = left_count;
+            witness.key_multiplicities.push(JoinKeyMultiplicity {
+                key: extra_key,
+                right_match_count: 0,
+                right_bag_digest: empty_bag_digest,
+            });
+            let all_keys: Vec<JoinKeyTuple> = witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.key.clone())
+                .collect();
+            witness.demanded_keys_digest = compute_demanded_keys_digest(
+                "Customer",
+                "Order",
+                &witness.key_domains,
+                &witness.left_predicates_digest,
+                &all_keys,
+            )
+            .expect("extra demanded keys digest");
+            witness
+        }
+
+        #[test]
+        fn reconstructed_match_witness_rejects_fabricated_empty_extra_key() {
+            // Oracle: RFC-11 §J04 (FB-1) — fabricating an extra (0, EMPTY) key to forge an ANTI
+            // join match while keeping resolved_right_digests unchanged must fail closed.
+            let mut h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let inv_digest = "3".repeat(64);
+            let prefix_digest = "4".repeat(64);
+            let produced = produce_reconstructed_reverse_anti(
+                &h,
+                &ir,
+                rfc11_customers(),
+                rfc11_orders(),
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+                &inv_digest,
+                &prefix_digest,
+            );
+            let real_right_digests: Vec<String> = produced
+                .match_witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            register_match_inventory_from_witness(
+                &mut h.verifier,
+                &inv_digest,
+                &prefix_digest,
+                &produced.match_witness,
+                real_right_digests.clone(),
+            );
+
+            let mut extra_customers = rfc11_customers();
+            extra_customers.push(customer_row("D", "ap-south"));
+            let extra_left_inv = "5".repeat(64);
+            let (extra_left_wit, extra_left_proof, extra_left_digest) =
+                build_reconstructed_left_for_rows(
+                    &mut h,
+                    &produced.left_witness,
+                    &extra_customers,
+                    &extra_left_inv,
+                    &prefix_digest,
+                );
+            let extra_match = forged_witness_with_extra_empty_key(
+                &produced.match_witness,
+                extra_left_digest,
+                4,
+                str_key("D"),
+            );
+            let extra_match_proof = JoinMatchWitnessProof::LocalReconstruction(
+                OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
+                    &extra_match,
+                    &h.snapshot_digest,
+                    AUDIENCE,
+                    inv_digest,
+                    std::slice::from_ref(&prefix_digest),
+                    &real_right_digests,
+                    &JoinCoverageBudget::DEFAULT,
+                )
+                .expect("build extra key proof"),
+            );
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let out_extra = admit_join_checked(
+                &CheckedJoinAdmissionRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    trust_snapshot: &h.snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    evaluation_time: ts(EVAL_TIME),
+                    live_revocation_verified: false,
+                    left_evidence: Some(LeftInputEvidence {
+                        witness: &extra_left_wit,
+                        proof: &extra_left_proof,
+                        rows: &extra_customers,
+                    }),
+                    right_evidence: RightMatchEvidence::Witnessed {
+                        witness: &extra_match,
+                        proof: &extra_match_proof,
+                        full_right_coverage: None,
+                    },
+                    budget: JoinCoverageBudget::DEFAULT,
+                },
+                &h.verifier,
+                &h.verifier,
+            );
+            assert_reconstruction_rejected(&out_extra);
+        }
+
+        #[test]
+        fn reconstructed_match_witness_rejects_mismatched_coverage_mode() {
+            // Oracle: RFC-11 §J04 (FB-1) — authoritative inventory must commit coverage_mode
+            // (EmptyLeftNoScan vs KeyScopedMultiplicities over all-NULL left keys).
+            let mut h = Harness::new();
+            let prefix_digest = "4".repeat(64);
+            let ir_fwd = forward_join_ir(&h.pair, JoinKind::Left);
+            let left_fwd = subject_binding("Order", CUT_A);
+            let right_fwd = subject_binding("Customer", CUT_A);
+            let join_auth_fwd =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let inv_mode = "6".repeat(64);
+            let produced_null = produce_reconstructed_forward_left(
+                &h,
+                &ir_fwd,
+                rfc11_customers(),
+                vec![order_row("3", None, 300)],
+                &inv_mode,
+                &prefix_digest,
+            );
+            assert_eq!(
+                produced_null.match_witness.coverage_mode,
+                JoinMatchCoverageMode::KeyScopedMultiplicities
+            );
+            let (null_left_digest, _) =
+                canonical_segment_rows_digest_hex(&produced_null.left_rows).expect("left digest");
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                &inv_mode,
+                &prefix_digest,
+                "Order",
+                null_left_digest,
+            );
+            h.verifier
+                .register_match_inventory(JoinMatchInventoryRecord {
+                    inventory_digest: inv_mode,
+                    provider_kind: PROVIDER_KIND.to_owned(),
+                    namespace: NAMESPACE.to_owned(),
+                    native_cut_digest: CUT_A.to_owned(),
+                    branch_id: BRANCH_MAIN.to_owned(),
+                    right_relation: "Customer".to_owned(),
+                    coverage_mode: JoinMatchCoverageMode::EmptyLeftNoScan,
+                    right_predicates_digest: produced_null
+                        .match_witness
+                        .right_predicates_digest
+                        .clone(),
+                    right_full_content_digest: None,
+                    right_total_row_count: None,
+                    key_multiplicities: Vec::new(),
+                    verified_prefix_digests: vec![prefix_digest],
+                    resolved_right_digests: Vec::new(),
+                })
+                .expect("register mode-mismatch inventory");
+            let out_mode = h.admit_with(
+                &ir_fwd,
+                &left_fwd,
+                &right_fwd,
+                &join_auth_fwd,
+                &h.auth,
+                &produced_null,
+                JoinCoverageBudget::DEFAULT,
+            );
+            assert_reconstruction_rejected(&out_mode);
+        }
+
+        #[test]
+        fn reconstructed_match_witness_rejects_mismatched_right_predicates() {
+            // Oracle: RFC-11 §J04 (FB-1) — authoritative inventory must commit
+            // right_predicates_digest so filtered right evidence cannot be replayed unfiltered.
+            let mut h = Harness::new();
+            let prefix_digest = "4".repeat(64);
+            let ir_filtered_right = reverse_anti_filtered_right_ir(&h.pair, 150);
+            let ir_unfiltered = reverse_anti_ir(&h.pair);
+            let inv_pred = "7".repeat(64);
+            let produced_filtered = produce_reconstructed_reverse_anti(
+                &h,
+                &ir_filtered_right,
+                rfc11_customers(),
+                rfc11_orders(),
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+                &inv_pred,
+                &prefix_digest,
+            );
+            let produced_unfiltered = produce_reconstructed_reverse_anti(
+                &h,
+                &ir_unfiltered,
+                rfc11_customers(),
+                rfc11_orders(),
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+                &inv_pred,
+                &prefix_digest,
+            );
+            let (cust_digest, _) = canonical_segment_rows_digest_hex(&produced_filtered.left_rows)
+                .expect("cust digest");
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                &inv_pred,
+                &prefix_digest,
+                "Customer",
+                cust_digest,
+            );
+            let filtered_right_digests: Vec<String> = produced_filtered
+                .match_witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            register_match_inventory_from_witness(
+                &mut h.verifier,
+                &inv_pred,
+                &prefix_digest,
+                &produced_filtered.match_witness,
+                filtered_right_digests.clone(),
+            );
+            let mut forged_pred_witness = produced_filtered.match_witness.clone();
+            forged_pred_witness.witness_digest = None;
+            forged_pred_witness.query_ir_digest =
+                produced_unfiltered.match_witness.query_ir_digest.clone();
+            forged_pred_witness.right_predicates_digest = produced_unfiltered
+                .match_witness
+                .right_predicates_digest
+                .clone();
+            let forged_pred_proof = JoinMatchWitnessProof::LocalReconstruction(
+                OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
+                    &forged_pred_witness,
+                    &h.snapshot_digest,
+                    AUDIENCE,
+                    inv_pred,
+                    std::slice::from_ref(&prefix_digest),
+                    &filtered_right_digests,
+                    &JoinCoverageBudget::DEFAULT,
+                )
+                .expect("build forged predicate proof"),
+            );
+            let out_pred = h.admit_custom_match(
+                &ir_unfiltered,
+                &produced_unfiltered,
+                RightMatchEvidence::Witnessed {
+                    witness: &forged_pred_witness,
+                    proof: &forged_pred_proof,
+                    full_right_coverage: None,
+                },
+                ts(EVAL_TIME),
+            );
+            assert_reconstruction_rejected(&out_pred);
+        }
+
+        #[test]
+        fn reconstructed_match_witness_rejects_forged_right_total_row_count() {
+            // Oracle: RFC-11 §J04 (FB-1) — authoritative FullRightRelation inventory must bind
+            // right_total_row_count so tampering it fails closed.
+            let mut h = Harness::new();
+            let ir = reverse_anti_ir(&h.pair);
+            let inv_full = "8".repeat(64);
+            let prefix_digest = "4".repeat(64);
+            let produced = produce_reconstructed_reverse_anti(
+                &h,
+                &ir,
+                rfc11_customers(),
+                rfc11_orders(),
+                JoinMatchCoverageMode::FullRightRelation,
+                &inv_full,
+                &prefix_digest,
+            );
+            let (cust_digest, _) =
+                canonical_segment_rows_digest_hex(&produced.left_rows).expect("cust digest");
+            let full_right_digest = produced
+                .match_witness
+                .right_full_content_digest
+                .clone()
+                .expect("full right digest");
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                &inv_full,
+                &prefix_digest,
+                "Customer",
+                cust_digest,
+            );
+            register_unrestricted_inventory(
+                &mut h.verifier,
+                &inv_full,
+                &prefix_digest,
+                "Order",
+                full_right_digest.clone(),
+            );
+            let mut full_right_digests: BTreeSet<String> = produced
+                .match_witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect();
+            full_right_digests.insert(full_right_digest);
+            let full_right_digests: Vec<String> = full_right_digests.into_iter().collect();
+            register_match_inventory_from_witness(
+                &mut h.verifier,
+                &inv_full,
+                &prefix_digest,
+                &produced.match_witness,
+                full_right_digests.clone(),
+            );
+            let mut forged_count_witness = produced.match_witness.clone();
+            forged_count_witness.witness_digest = None;
+            forged_count_witness.right_total_row_count = Some(999);
+            let forged_count_proof = JoinMatchWitnessProof::LocalReconstruction(
+                OfflineJoinWitnessVerifier::build_match_reconstruction_proof(
+                    &forged_count_witness,
+                    &h.snapshot_digest,
+                    AUDIENCE,
+                    inv_full,
+                    std::slice::from_ref(&prefix_digest),
+                    &full_right_digests,
+                    &JoinCoverageBudget::DEFAULT,
+                )
+                .expect("build forged right_total_row_count proof"),
+            );
+            let right_full = produced.right_full_witness.as_ref().map(|(w, p)| (w, p));
+            let out_forged_count = h.admit_custom_match(
+                &ir,
+                &produced,
+                RightMatchEvidence::Witnessed {
+                    witness: &forged_count_witness,
+                    proof: &forged_count_proof,
+                    full_right_coverage: right_full,
+                },
+                ts(EVAL_TIME),
+            );
+            assert_reconstruction_rejected(&out_forged_count);
+        }
+
+        #[test]
+        fn withheld_left_key_still_rejects_forged_or_tampered_left_witness() {
+            // Oracle: RFC-11 §J04 (FB-4) — withheld left key columns must NOT skip left
+            // CoverageWitness verification; forged signatures or tampered rows must Reject.
+            let h = Harness::new();
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let ir = reverse_anti_ir(&h.pair);
+            let raw = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy = CountingJoinProvider::new(&raw);
+            let produced =
+                h.produce_reverse_anti(&ir, &spy, JoinMatchCoverageMode::KeyScopedMultiplicities);
+            let mut withheld_rows = produced.left_rows.clone();
+            withheld_rows[1].values.remove("id");
+            let (withheld_digest, _) =
+                canonical_segment_rows_digest_hex(&withheld_rows).expect("withheld key digest");
+
+            // Subcase 1: Forged left attestation signature over withheld rows => Rejected.
+            let mut left_wit_forged = produced.left_witness.clone();
+            left_wit_forged.witness_digest = None;
+            left_wit_forged.covered_content_digests = vec![withheld_digest];
+            let WitnessProof::Attestation(mut bad_sig) =
+                sign_coverage_attestation(&left_wit_forged, &h.snapshot_digest, KEY_ID, SECRET_HEX)
+            else {
+                panic!("expected attestation");
+            };
+            bad_sig.signature = "0".repeat(64);
+            let out_forged = admit_join_checked(
+                &CheckedJoinAdmissionRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    trust_snapshot: &h.snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    evaluation_time: ts(EVAL_TIME),
+                    live_revocation_verified: false,
+                    left_evidence: Some(LeftInputEvidence {
+                        witness: &left_wit_forged,
+                        proof: &WitnessProof::Attestation(bad_sig),
+                        rows: &withheld_rows,
+                    }),
+                    right_evidence: RightMatchEvidence::Witnessed {
+                        witness: &produced.match_witness,
+                        proof: &produced.match_proof,
+                        full_right_coverage: None,
+                    },
+                    budget: JoinCoverageBudget::DEFAULT,
+                },
+                &h.verifier,
+                &h.verifier,
+            );
+            assert_left_witness_rejected(&out_forged, "forged left witness with withheld key");
+
+            // Subcase 2: Tampered rows (key column stripped without matching witness digest).
+            let out_tampered = admit_join_checked(
+                &CheckedJoinAdmissionRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    trust_snapshot: &h.snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    evaluation_time: ts(EVAL_TIME),
+                    live_revocation_verified: false,
+                    left_evidence: Some(LeftInputEvidence {
+                        witness: &produced.left_witness,
+                        proof: &produced.left_proof,
+                        rows: &withheld_rows,
+                    }),
+                    right_evidence: RightMatchEvidence::Witnessed {
+                        witness: &produced.match_witness,
+                        proof: &produced.match_proof,
+                        full_right_coverage: None,
+                    },
+                    budget: JoinCoverageBudget::DEFAULT,
+                },
+                &h.verifier,
+                &h.verifier,
+            );
+            assert_left_witness_rejected(&out_tampered, "tampered left rows with withheld key");
+        }
+
+        #[test]
+        fn withheld_left_filter_still_rejects_revoked_left_witness() {
+            // Oracle: RFC-11 §J04 (FB-4) — withheld left filter columns must NOT mask a
+            // revoked left witness issuer/key behind RequiresEvidence.
+            let h = Harness::new();
+            let left = subject_binding("Customer", CUT_A);
+            let right = subject_binding("Order", CUT_A);
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let ir = reverse_anti_filtered_left_ir(&h.pair, "us-east");
+            let raw = build_provider(CUT_A, rfc11_customers(), rfc11_orders());
+            let spy = CountingJoinProvider::new(&raw);
+            let produced =
+                h.produce_reverse_anti(&ir, &spy, JoinMatchCoverageMode::KeyScopedMultiplicities);
+            let mut withheld_rows = produced.left_rows.clone();
+            withheld_rows[0].values.remove("region");
+            let (withheld_digest, _) =
+                canonical_segment_rows_digest_hex(&withheld_rows).expect("withheld filter digest");
+            let mut left_wit_revoked = produced.left_witness.clone();
+            left_wit_revoked.witness_digest = None;
+            left_wit_revoked.covered_content_digests = vec![withheld_digest];
+            left_wit_revoked.authority_ref.issuer_id = REVOKED_ISSUER_ID.to_owned();
+            let revoked_proof = sign_coverage_attestation(
+                &left_wit_revoked,
+                &h.snapshot_digest,
+                REVOKED_KEY_ID,
+                REVOKED_SECRET_HEX,
+            );
+            let out_revoked = admit_join_checked(
+                &CheckedJoinAdmissionRequest {
+                    ir: &ir,
+                    catalog_pair: &h.pair,
+                    left_subject: &left,
+                    right_subject: &right,
+                    join_authorization: &join_auth,
+                    checked_authorization: &h.auth,
+                    trust_snapshot: &h.snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    evaluation_time: ts(EVAL_TIME),
+                    live_revocation_verified: false,
+                    left_evidence: Some(LeftInputEvidence {
+                        witness: &left_wit_revoked,
+                        proof: &revoked_proof,
+                        rows: &withheld_rows,
+                    }),
+                    right_evidence: RightMatchEvidence::Witnessed {
+                        witness: &produced.match_witness,
+                        proof: &produced.match_proof,
+                        full_right_coverage: None,
+                    },
+                    budget: JoinCoverageBudget::DEFAULT,
+                },
+                &h.verifier,
+                &h.verifier,
+            );
+            assert_left_witness_rejected(&out_revoked, "revoked left witness with withheld filter");
+        }
+
+        #[test]
+        fn extract_key_tuple_validates_trailing_composite_key_components_after_null() {
+            // Oracle: RFC-11 §J04 (FB-9) — NULL on an earlier composite key component must not
+            // skip WithheldKeyField or type checks on trailing key columns regardless of order.
+            let specs_12 = vec![
+                ("k1".to_owned(), SemanticType::String),
+                ("k2".to_owned(), SemanticType::ExactInt),
+            ];
+            let specs_21 = vec![
+                ("k2".to_owned(), SemanticType::ExactInt),
+                ("k1".to_owned(), SemanticType::String),
+            ];
+
+            // {k1: Null} missing k2 => WithheldKeyField("k2") in BOTH orders.
+            let missing_k2 = SegmentRow {
+                values: BTreeMap::from([("k1".to_owned(), CanonicalValue::Null)]),
+            };
+            for specs in [&specs_12, &specs_21] {
+                let res = extract_key_tuple(&missing_k2, specs, JoinSide::Left, "CompositeRel", 0);
+                assert!(
+                    matches!(
+                        res,
+                        Err(JoinCoverageError::WithheldKeyField {
+                            ref relation,
+                            ref field_id,
+                            row_index: 0,
+                        }) if relation == "CompositeRel" && field_id == "k2"
+                    ),
+                    "expected WithheldKeyField for missing k2 with specs {specs:?}, got {res:?}"
+                );
+            }
+
+            // {k1: Null, k2: Bool(true)} invalid trailing scalar type => Err in BOTH orders.
+            let invalid_k2 = SegmentRow {
+                values: BTreeMap::from([
+                    ("k1".to_owned(), CanonicalValue::Null),
+                    ("k2".to_owned(), CanonicalValue::Bool(true)),
+                ]),
+            };
+            for specs in [&specs_12, &specs_21] {
+                let res = extract_key_tuple(&invalid_k2, specs, JoinSide::Left, "CompositeRel", 0);
+                assert!(
+                    res.is_err(),
+                    "expected invalid scalar error for k2 with specs {specs:?}, got {res:?}"
+                );
+            }
+
+            // {k1: Null, k2: ExactInt(42)} valid trailing scalar => Ok(None) in BOTH orders.
+            let valid_null = SegmentRow {
+                values: BTreeMap::from([
+                    ("k1".to_owned(), CanonicalValue::Null),
+                    (
+                        "k2".to_owned(),
+                        CanonicalValue::ExactInt(ExactInt::parse("42").expect("exact int")),
+                    ),
+                ]),
+            };
+            for specs in [&specs_12, &specs_21] {
+                let res = extract_key_tuple(&valid_null, specs, JoinSide::Left, "CompositeRel", 0);
+                assert_eq!(res, Ok(None));
+            }
         }
     }
 }
