@@ -2380,6 +2380,7 @@ mod ken_t13_contract {
         }
 
         #[test]
+        #[allow(clippy::too_many_lines)]
         fn imported_viewer_script_never_runs_and_offline_csp_remains_strict() {
             let fx = load_fixture();
             let ds = &fx.datasets.ranked_advance;
@@ -2419,12 +2420,24 @@ mod ken_t13_contract {
                 ken_bundle::HtmlCarrierLimits::default(),
             )
             .expect("render hostile html carrier");
+            let sentinel_js_path = serde_json::to_string(&sentinel_file.to_string_lossy())
+                .expect("serialize sentinel path as js string");
+            let evil_url_js = serde_json::to_string(&fx.hostile_redirect_markers.evil_endpoint_url)
+                .expect("serialize evil url as js string");
+            let probe_script = format!(
+                "/* {} */ require(\"fs\").writeFileSync({}, \"EXECUTED\"); fetch({}); throw new Error(\"must never execute\");",
+                fx.hostile_redirect_markers.script_sentinel, sentinel_js_path, evil_url_js
+            );
+            assert!(
+                matches!(
+                    (probe_script.find("writeFileSync"), probe_script.find("throw")),
+                    (Some(w), Some(t)) if w < t
+                ),
+                "sentinel side effect must precede unconditional throw"
+            );
             let hostile_injection = format!(
-                "<meta name=\"ken-source-endpoint\" content=\"{}\"><script>/* {} */ throw new Error('must never execute'); fetch('{}'); require('fs').writeFileSync('{}', 'EXECUTED');</script></head>",
-                fx.hostile_redirect_markers.evil_endpoint_url,
-                fx.hostile_redirect_markers.script_sentinel,
-                fx.hostile_redirect_markers.evil_endpoint_url,
-                sentinel_file.display()
+                "<meta name=\"ken-source-endpoint\" content=\"{}\"><script>{probe_script}</script></head>",
+                fx.hostile_redirect_markers.evil_endpoint_url
             );
             let hostile_html_str = String::from_utf8(base_html.html_bytes)
                 .expect("utf8 html")
@@ -3427,6 +3440,188 @@ mod ken_t13_contract {
             assert!(report.source_comparison.fresh_investigation.is_none());
             assert!(session.last_fresh_carrier_bytes().is_none());
             assert!(!report.passed(true));
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn export_fresh_refuses_configured_inputs_and_hardlinks_but_allows_unrelated_export() {
+            let fx = load_fixture();
+            let ds = &fx.datasets.ranked_advance;
+            let built = build_pr08_artifacts(
+                &fx,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                1,
+                None,
+                false,
+            );
+            let dir = scratch_dir("boundary-export-protected-inputs");
+            let carrier_path = dir.join("pinned.ken");
+            let policy_path = dir.join("policy.json");
+            let cfg_path = dir.join("provider.json");
+            let store_root = dir.join(&fx.private_markers.root_segment);
+
+            fs::write(&carrier_path, &built.baseline_ken_bytes).expect("write carrier");
+            fs::write(&policy_path, &built.policy_json).expect("write policy");
+            write_parley_store(&store_root, &ds.pinned_files);
+            append_lines_to_store_file(
+                &store_root,
+                "history/02_corrections.jsonl",
+                &ds.appended_lines_on_second_file,
+            );
+
+            let cfg = build_local_provider_config(
+                &fx,
+                store_root.clone(),
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                true,
+            );
+            fs::write(&cfg_path, provider_config_to_json(&cfg)).expect("write provider cfg");
+
+            let history_file_path = store_root.join("history/02_corrections.jsonl");
+            let unrelated_export_path = dir.join("earlier-export.ken");
+            fs::write(&unrelated_export_path, b"earlier-unrelated-export-bytes")
+                .expect("write earlier export");
+
+            let carrier_sha = sha256_file_hex(&carrier_path);
+            let policy_sha = sha256_file_hex(&policy_path);
+            let cfg_sha = sha256_file_hex(&cfg_path);
+            let history_sha = sha256_file_hex(&history_file_path);
+
+            let root_str = store_root.display().to_string();
+            let forbidden = [
+                root_str.as_str(),
+                fx.private_markers.root_segment.as_str(),
+                fx.private_markers.provider_id.as_str(),
+                fx.private_markers.principal.as_str(),
+                fx.private_markers.credential.as_str(),
+            ];
+
+            let mut refused_targets: Vec<(&str, PathBuf)> = vec![
+                ("carrier", carrier_path.clone()),
+                ("policy", policy_path.clone()),
+                ("provider-config", cfg_path.clone()),
+                ("history-source", history_file_path.clone()),
+            ];
+
+            #[cfg(unix)]
+            {
+                let history_hardlink = dir.join("history-hardlink.jsonl");
+                fs::hard_link(&history_file_path, &history_hardlink)
+                    .expect("create hardlink to history file");
+                refused_targets.push(("history-hardlink", history_hardlink));
+            }
+
+            for (label, target) in &refused_targets {
+                let out = Command::new(env!("CARGO_BIN_EXE_ken"))
+                    .args([
+                        "reader",
+                        "--carrier",
+                        carrier_path.to_str().expect("utf8"),
+                        "--policy",
+                        policy_path.to_str().expect("utf8"),
+                        "--provider-config",
+                        cfg_path.to_str().expect("utf8"),
+                        "--export-fresh",
+                        target.to_str().expect("utf8"),
+                    ])
+                    .output()
+                    .expect("spawn ken reader with protected export target");
+
+                assert!(
+                    !out.status.success(),
+                    "exporting onto protected input {label} MUST fail closed"
+                );
+                assert_eq!(
+                    sha256_file_hex(&carrier_path),
+                    carrier_sha,
+                    "carrier bytes must remain intact after refused {label} export"
+                );
+                assert_eq!(
+                    sha256_file_hex(&policy_path),
+                    policy_sha,
+                    "policy bytes must remain intact after refused {label} export"
+                );
+                assert_eq!(
+                    sha256_file_hex(&cfg_path),
+                    cfg_sha,
+                    "provider config bytes must remain intact after refused {label} export"
+                );
+                assert_eq!(
+                    sha256_file_hex(&history_file_path),
+                    history_sha,
+                    "history file bytes must remain intact after refused {label} export"
+                );
+                assert_no_forbidden_markers(
+                    &format!("refused-export-{label}-stdout"),
+                    &out.stdout,
+                    &forbidden,
+                );
+                assert_no_forbidden_markers(
+                    &format!("refused-export-{label}-stderr"),
+                    &out.stderr,
+                    &forbidden,
+                );
+            }
+
+            // Overwriting an unrelated earlier export file MUST still succeed.
+            let ok_out = Command::new(env!("CARGO_BIN_EXE_ken"))
+                .args([
+                    "reader",
+                    "--carrier",
+                    carrier_path.to_str().expect("utf8"),
+                    "--policy",
+                    policy_path.to_str().expect("utf8"),
+                    "--provider-config",
+                    cfg_path.to_str().expect("utf8"),
+                    "--export-fresh",
+                    unrelated_export_path.to_str().expect("utf8"),
+                ])
+                .output()
+                .expect("spawn ken reader with unrelated export target");
+            assert!(
+                ok_out.status.success(),
+                "overwriting an unrelated earlier export must succeed: stderr={}",
+                String::from_utf8_lossy(&ok_out.stderr)
+            );
+            let exported_bytes = fs::read(&unrelated_export_path).expect("read overwritten export");
+            assert_ne!(
+                exported_bytes.as_slice(),
+                b"earlier-unrelated-export-bytes",
+                "unrelated export file must be replaced with fresh carrier bytes"
+            );
+            assert!(
+                decode_carrier_v2(&exported_bytes, ken_bundle::BundleLimitsV2::default()).is_ok(),
+                "overwritten export file must decode as a valid .ken v2 carrier"
+            );
+            assert_eq!(sha256_file_hex(&carrier_path), carrier_sha);
+            assert_eq!(sha256_file_hex(&policy_path), policy_sha);
+            assert_eq!(sha256_file_hex(&cfg_path), cfg_sha);
+            assert_eq!(sha256_file_hex(&history_file_path), history_sha);
+
+            // Direct Rust API must also refuse configured source/history files (and hardlinks).
+            let api_history_err = read_and_compare_carrier_path(
+                &carrier_path,
+                CarrierFormat::Ken,
+                &built.policy,
+                Some(&cfg),
+                true,
+                Some(&history_file_path),
+                ConnectedReadLimits::default(),
+            );
+            assert!(
+                matches!(
+                    api_history_err,
+                    Err(ReaderError::ExportWouldMutateProtectedInput)
+                ),
+                "Rust API must refuse configured source file export, got {api_history_err:?}"
+            );
+            assert_eq!(sha256_file_hex(&history_file_path), history_sha);
         }
     }
 }

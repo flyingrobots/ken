@@ -22,7 +22,7 @@ Offline investigation carriers (`ken.shell-offline-reader/v1` in `crates/ken-bun
 | --- | --- | --- |
 | Offline HTML reader (`ken.shell-offline-reader/v1`) | Fixed `default-src 'none'; connect-src 'none'`; zero live source access and zero embedded credentials | Read-only offline replay over embedded carrier bytes |
 | Offline native verifier (`ken verify`) | Strictly offline; zero live source access and zero viewer script or WASM execution | Read-only verification under recipient `ken.verify-policy/v1` |
-| Connected trusted reader (`ken reader`) | Opt-in local Parley-vous access via `--provider-config`; ignores any endpoints embedded in the imported carrier | Strictly read-only on original carrier and source; `--export-fresh` refuses to overwrite `--carrier` |
+| Connected trusted reader (`ken reader`) | Opt-in local Parley-vous access via `--provider-config`; ignores any endpoints embedded in the imported carrier | Strictly read-only on original carrier and source; `--export-fresh` refuses to overwrite `--carrier` or any configured input file (`--policy`, `--provider-config`, or configured source files) |
 
 _Table 1. Authority and mutation boundaries separating the offline distribution, native verifier, and connected trusted reader. Connected source access is never enabled by an imported carrier._
 
@@ -82,7 +82,7 @@ Running `ken reader` verifies the imported carrier offline first (`UncheckedCarr
 | `offline_only` | `--provider-config` was omitted; offline verification ran with zero live source reads | None | `0` when offline verification passes |
 | `matched` | Local authorized source matched the pinned cut prefix and manifest digest exactly | None | `0` |
 | `advanced` | Local authorized source verified the pinned prefix intact and carried appended events or new files | Populated with distinct `cutId` and `artifactDigest`; original `artifactDigest` unchanged | `0` |
-| `denied` | Local authority refused access; zero provider reads executed and zero private source coordinates disclosed | None | `1` |
+| `denied` | Initial local-authorization check refused access (executing zero provider reads), or fresh-cut admission was refused under current trust policy after source inspection (for example, missing `localReconstructor`); zero private source coordinates disclosed in either case | None | `1` |
 | `disconnected` | Configured local source root was unreachable or unavailable | None | `1` |
 | `diverged` | Live source contradicted the pinned prefix (missing, truncated, tampered, namespace mismatch, or conflicting `(run, seq)` record) | None | `1` |
 

@@ -93,6 +93,26 @@ pub struct LocalProviderConfig {
     pub authority: LocalSourceAuthority,
 }
 
+impl LocalProviderConfig {
+    /// Returns the resolved filesystem paths of all explicitly configured source files
+    /// under [`Self::root_path`].
+    #[must_use]
+    pub fn configured_file_paths(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .map(|spec| {
+                let mut path = self.root_path.clone();
+                for seg in spec.logical_name.split('/') {
+                    if !seg.is_empty() {
+                        path.push(seg);
+                    }
+                }
+                path
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireLocalSourceAuthority {
