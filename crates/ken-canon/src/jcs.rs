@@ -130,6 +130,23 @@ fn write_jcs_number(
         path: path.to_owned(),
         detail: "number cannot be represented as finite IEEE-754".to_owned(),
     })?;
+    write_jcs_f64(num, f, out, path)
+}
+
+/// Formats a finite `f64` according to RFC 8785 §3.2.2.3 / ECMAScript ES6 §7.1.12.1
+/// (`Number::toString` radix 10).
+///
+/// Uses `serde_json::Number`'s shortest round-trip decimal representation (which uses
+/// IEEE-754 round-to-even tie-breaking matching ES6 §7.1.12.1, unlike Rust's `{:e}`
+/// half-away-from-zero tie-breaking), then applies RFC 8785 positional vs scientific
+/// notation rules: positional for `1e-6 <= |x| < 1e21`, `-0.0` normalized to `0`,
+/// no trailing `.0`, and `e+` / `e-` scientific notation outside that range.
+fn write_jcs_f64(
+    num: &serde_json::Number,
+    f: f64,
+    out: &mut String,
+    path: &str,
+) -> Result<(), CanonError> {
     if !f.is_finite() {
         return Err(CanonError::InvalidNumber {
             path: path.to_owned(),
@@ -140,9 +157,94 @@ fn write_jcs_number(
         out.push('0');
         return Ok(());
     }
-    // serde_json uses ryu for shortest round-trip formatting; normalize exponent syntax to match JCS.
-    let s = num.to_string();
-    out.push_str(&s);
+    if f.is_sign_negative() {
+        out.push('-');
+    }
+
+    let raw = num.to_string();
+    let unsigned = raw.strip_prefix('-').unwrap_or(&raw);
+    let (mantissa, base_exp) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => {
+            let parsed: i32 = e.parse().map_err(|_| CanonError::InvalidNumber {
+                path: path.to_owned(),
+                detail: format!("unexpected float exponent {e:?}"),
+            })?;
+            (m, parsed)
+        }
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+
+    let mut all_digits = String::with_capacity(int_part.len() + frac_part.len());
+    all_digits.push_str(int_part);
+    all_digits.push_str(frac_part);
+
+    let lead_zeros = all_digits.bytes().take_while(|&b| b == b'0').count();
+    let significant = all_digits
+        .get(lead_zeros..)
+        .unwrap_or("")
+        .trim_end_matches('0');
+    if significant.is_empty() {
+        out.push('0');
+        return Ok(());
+    }
+
+    // Per ES6 §7.1.12.1: k = significant.len(), n = int_len - lead_zeros + base_exp
+    // such that 10^(n - 1) <= |f| < 10^n.
+    let int_len = i32::try_from(int_part.len()).map_err(|_| CanonError::InvalidNumber {
+        path: path.to_owned(),
+        detail: "float integer length overflow".to_owned(),
+    })?;
+    let lead_i32 = i32::try_from(lead_zeros).map_err(|_| CanonError::InvalidNumber {
+        path: path.to_owned(),
+        detail: "float leading-zero length overflow".to_owned(),
+    })?;
+    let k = i32::try_from(significant.len()).map_err(|_| CanonError::InvalidNumber {
+        path: path.to_owned(),
+        detail: "float digit length overflow".to_owned(),
+    })?;
+    let n = int_len.saturating_sub(lead_i32).saturating_add(base_exp);
+    let exp10 = n.saturating_sub(1);
+
+    if k <= n && n <= 21 {
+        // Case 1: integer positional form (`digits` followed by `n - k` trailing zeros).
+        out.push_str(significant);
+        let zeros = usize::try_from(n - k).unwrap_or(0);
+        for _ in 0..zeros {
+            out.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        // Case 2: positional decimal with `n` digits before the decimal point.
+        let split = usize::try_from(n).unwrap_or(0);
+        if let (Some(head), Some(tail)) = (significant.get(..split), significant.get(split..)) {
+            out.push_str(head);
+            out.push('.');
+            out.push_str(tail);
+        }
+    } else if -6 < n && n <= 0 {
+        // Case 3: positional fraction `0.` followed by `-n` leading zeros and `digits`.
+        out.push_str("0.");
+        let zeros = usize::try_from(-n).unwrap_or(0);
+        for _ in 0..zeros {
+            out.push('0');
+        }
+        out.push_str(significant);
+    } else {
+        // Cases 4 & 5: scientific notation with explicit `+` / `-` exponent sign.
+        if let (Some(first), Some(rest)) = (significant.get(..1), significant.get(1..)) {
+            out.push_str(first);
+            if !rest.is_empty() {
+                out.push('.');
+                out.push_str(rest);
+            }
+        }
+        out.push('e');
+        if exp10 >= 0 {
+            let _ = write!(out, "+{exp10}");
+        } else {
+            let _ = write!(out, "{exp10}");
+        }
+    }
     Ok(())
 }
 
