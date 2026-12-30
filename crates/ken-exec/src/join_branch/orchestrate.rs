@@ -1814,6 +1814,8 @@ fn dispatch_and_seal_observed(
             let result = execute_forward_join(
                 &ForwardJoinDispatchRequest {
                     checked,
+                    match_witness,
+                    catalog_pair: policy_inputs.catalog_pair,
                     ir: policy_inputs.ir,
                     contracts: &contracts,
                     exec_ctx,
@@ -1895,6 +1897,11 @@ fn dispatch_and_seal_hypothetical(
     branch_provider: &JoinBranchProvider,
     counts: &mut JoinBranchExecutionCounts,
 ) -> Result<(JoinBranchExecutionOutput, JoinReceipt), JoinBranchExecError> {
+    let expected_subject_kind = JoinReceiptSubjectKind::Hypothetical {
+        scenario_id: request.parley.overlay.scenario_id().to_owned(),
+        scenario_digest: prep.scenario_digest.clone(),
+        baseline_receipt_digest: request.baseline_receipt.receipt_digest.clone(),
+    };
     let binding = HypotheticalJoinReceiptBinding {
         scenario_id: request.parley.overlay.scenario_id(),
         scenario_digest: &prep.scenario_digest,
@@ -1907,6 +1914,8 @@ fn dispatch_and_seal_hypothetical(
             let result = execute_forward_join(
                 &ForwardJoinDispatchRequest {
                     checked,
+                    match_witness,
+                    catalog_pair: request.policy.catalog_pair,
                     ir: request.policy.ir,
                     contracts,
                     exec_ctx: request.exec_ctx,
@@ -1931,7 +1940,13 @@ fn dispatch_and_seal_hypothetical(
                 binding,
                 request.metadata.clone(),
             )?;
-            verify_join_receipt_against_forward_result(&receipt, checked, match_witness, &result)?;
+            crate::join_receipt::verify::verify_hypothetical_join_receipt_against_forward_result(
+                &receipt,
+                checked,
+                match_witness,
+                &result,
+                &expected_subject_kind,
+            )?;
             Ok((
                 JoinBranchExecutionOutput::Forward(Box::new(result)),
                 receipt,
@@ -1966,7 +1981,13 @@ fn dispatch_and_seal_hypothetical(
                 binding,
                 request.metadata.clone(),
             )?;
-            verify_join_receipt_against_anti_outcome(&receipt, checked, match_witness, &outcome)?;
+            crate::join_receipt::verify::verify_hypothetical_join_receipt_against_anti_outcome(
+                &receipt,
+                checked,
+                match_witness,
+                &outcome,
+                &expected_subject_kind,
+            )?;
             Ok((JoinBranchExecutionOutput::Anti(Box::new(outcome)), receipt))
         }
     }

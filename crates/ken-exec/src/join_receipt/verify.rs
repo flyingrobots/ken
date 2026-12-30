@@ -250,8 +250,49 @@ pub fn verify_join_receipt_against_forward_result(
     match_witness: &JoinMatchWitness,
     result: &ForwardJoinResult,
 ) -> Result<(), JoinReceiptError> {
+    verify_join_receipt_against_forward_result_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        result,
+        &JoinReceiptSubjectKind::Observed,
+    )
+}
+
+pub(crate) fn verify_hypothetical_join_receipt_against_forward_result(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    result: &ForwardJoinResult,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
+    if !matches!(
+        expected_subject_kind,
+        JoinReceiptSubjectKind::Hypothetical { .. }
+    ) {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "subjectKind".to_owned(),
+            reason: "hypothetical join verifier requires Hypothetical subjectKind".to_owned(),
+        });
+    }
+    verify_join_receipt_against_forward_result_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        result,
+        expected_subject_kind,
+    )
+}
+
+fn verify_join_receipt_against_forward_result_with_subject(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    result: &ForwardJoinResult,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
     verify_join_receipt_against_match_witness(receipt, match_witness)?;
-    verify_receipt_against_checked_context(receipt, checked)?;
+    verify_receipt_against_checked_context(receipt, checked, expected_subject_kind)?;
     check_eq(
         "queryIrDigest",
         &receipt.query_ir_digest,
@@ -296,8 +337,49 @@ pub fn verify_join_receipt_against_anti_outcome(
     match_witness: &JoinMatchWitness,
     outcome: &AntiJoinOutcome,
 ) -> Result<(), JoinReceiptError> {
+    verify_join_receipt_against_anti_outcome_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        outcome,
+        &JoinReceiptSubjectKind::Observed,
+    )
+}
+
+pub(crate) fn verify_hypothetical_join_receipt_against_anti_outcome(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    outcome: &AntiJoinOutcome,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
+    if !matches!(
+        expected_subject_kind,
+        JoinReceiptSubjectKind::Hypothetical { .. }
+    ) {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "subjectKind".to_owned(),
+            reason: "hypothetical join verifier requires Hypothetical subjectKind".to_owned(),
+        });
+    }
+    verify_join_receipt_against_anti_outcome_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        outcome,
+        expected_subject_kind,
+    )
+}
+
+fn verify_join_receipt_against_anti_outcome_with_subject(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    outcome: &AntiJoinOutcome,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
     verify_join_receipt_against_match_witness(receipt, match_witness)?;
-    verify_receipt_against_checked_context(receipt, checked)?;
+    verify_receipt_against_checked_context(receipt, checked, expected_subject_kind)?;
     check_eq("joinKind", &receipt.join_kind, &JoinKind::Anti)?;
     check_eq(
         "queryIrDigest",
@@ -327,11 +409,12 @@ pub fn verify_join_receipt_against_anti_outcome(
 fn verify_receipt_against_checked_context(
     receipt: &JoinReceipt,
     checked: &CheckedJoinExecutionContext,
+    expected_subject_kind: &JoinReceiptSubjectKind,
 ) -> Result<(), JoinReceiptError> {
-    if receipt.subject_kind != JoinReceiptSubjectKind::Observed {
+    if receipt.subject_kind != *expected_subject_kind {
         return Err(JoinReceiptError::EvidenceMismatch {
             field: "subjectKind".to_owned(),
-            reason: "verified observed join execution requires Observed subjectKind".to_owned(),
+            reason: "join receipt subjectKind did not match expected execution subject".to_owned(),
         });
     }
     check_eq(
