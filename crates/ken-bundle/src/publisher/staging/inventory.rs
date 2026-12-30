@@ -791,6 +791,7 @@ pub struct StagedPublicationCandidate {
     policy_digest: String,
     authority_subject_digest: String,
     disclosure_inventory_digest: String,
+    query_ir_digest: String,
     private_derivation_mapping_digest: Option<String>,
 }
 
@@ -802,6 +803,7 @@ pub(crate) struct StagedCandidateParts {
     pub policy_digest: String,
     pub authority_subject_digest: String,
     pub disclosure_inventory_digest: String,
+    pub query_ir_digest: String,
     pub private_derivation_mapping_digest: Option<String>,
 }
 
@@ -821,6 +823,7 @@ impl StagedPublicationCandidate {
             "policyId": parts.policy_id,
             "policyRevision": parts.policy_revision,
             "privateDerivationMappingDigest": parts.private_derivation_mapping_digest,
+            "queryIrDigest": parts.query_ir_digest,
             "rendererBindingDigest": parts.inventory.renderer_binding_digest(),
             "version": STAGED_CANDIDATE_DOMAIN,
         });
@@ -834,6 +837,7 @@ impl StagedPublicationCandidate {
             policy_digest: parts.policy_digest,
             authority_subject_digest: parts.authority_subject_digest,
             disclosure_inventory_digest: parts.disclosure_inventory_digest,
+            query_ir_digest: parts.query_ir_digest,
             private_derivation_mapping_digest: parts.private_derivation_mapping_digest,
         })
     }
@@ -902,6 +906,12 @@ impl StagedPublicationCandidate {
     #[must_use]
     pub fn disclosure_inventory_digest(&self) -> &str {
         &self.disclosure_inventory_digest
+    }
+
+    /// Bound `U02` canonical query IR digest (or multi-query batch digest).
+    #[must_use]
+    pub fn query_ir_digest(&self) -> &str {
+        &self.query_ir_digest
     }
 
     /// Optional bound `U06` trusted-side private derivation mapping digest.
