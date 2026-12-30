@@ -26,6 +26,9 @@ pub const DEFAULT_MAX_ANTI_JOIN_COMPARISONS: usize = 100_000;
 /// Default maximum output rows emitted by one bounded anti-join execution.
 pub const DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS: usize = 10_000;
 
+/// Default maximum estimated working memory in bytes retained during anti-join execution (64 MiB).
+pub const DEFAULT_MAX_ANTI_JOIN_WORKING_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Explicit resource bounds enforced during bounded v2 anti-join execution (`RFC-11` §J08).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AntiJoinBudget {
@@ -37,10 +40,12 @@ pub struct AntiJoinBudget {
     pub max_distinct_keys: usize,
     /// Maximum canonical UTF-8 byte length of the bound [`ken_compiler::JoinMatchWitness`].
     pub max_witness_bytes: usize,
-    /// Maximum key comparison steps permitted during right-index construction and lookup.
+    /// Maximum key comparison steps permitted during right-index construction, lookup, and post-join ops.
     pub max_comparisons: usize,
     /// Maximum qualifying rows permitted to be emitted.
     pub max_emitted_rows: usize,
+    /// Maximum estimated working memory in bytes retained across scans, bags, and post-join rows.
+    pub max_working_memory_bytes: usize,
     /// Exact arithmetic and memory budget for post-join expressions and aggregations.
     pub exact_budget: ExactBudget,
 }
@@ -54,6 +59,7 @@ impl AntiJoinBudget {
         max_witness_bytes: DEFAULT_MAX_WITNESS_BYTES,
         max_comparisons: DEFAULT_MAX_ANTI_JOIN_COMPARISONS,
         max_emitted_rows: DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS,
+        max_working_memory_bytes: DEFAULT_MAX_ANTI_JOIN_WORKING_MEMORY_BYTES,
         exact_budget: ExactBudget {
             max_int_bits: 4_096,
             max_rational_bits: 4_096,
