@@ -16,7 +16,7 @@ use crate::verify::{CarrierEnvelope, CarrierFormat, CarrierKind, VerifyError, Ve
 
 /// Platform `O_NOFOLLOW` open flag for symlink-safe file opens on Unix without `libc`.
 #[cfg(unix)]
-const UNIX_O_NOFOLLOW: i32 = {
+pub(crate) const UNIX_O_NOFOLLOW: i32 = {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -81,7 +81,7 @@ const UNIX_O_NOFOLLOW: i32 = {
 
 /// Platform `O_NONBLOCK` open flag for nonblocking file opens on Unix without `libc`.
 #[cfg(unix)]
-const UNIX_O_NONBLOCK: i32 = {
+pub(crate) const UNIX_O_NONBLOCK: i32 = {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

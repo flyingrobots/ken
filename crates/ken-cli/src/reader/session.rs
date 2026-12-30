@@ -7,7 +7,7 @@
 //! maintains an append-only, redacted source status transcript.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -68,6 +68,8 @@ use crate::verify::evaluator::{
     relation_schema_from_catalog, rows_to_segment_rows,
 };
 use crate::verify::io::read_regular_file_bounded;
+#[cfg(unix)]
+use crate::verify::io::{UNIX_O_NOFOLLOW, UNIX_O_NONBLOCK};
 use crate::verify::wire::{
     COVERAGE_CLAIM_PROOFS_FORMAT, CoverageClaimProofEntry, CoverageClaimProofsEntry,
     PINNED_PARLEY_CUT_FORMAT, PinnedParleyCutEntry, WireWitnessProof,
@@ -83,71 +85,6 @@ const VIRTUAL_FRESH_ROOT: &str = "/fresh";
 
 /// Authority identifier recorded on locally reconstructed fresh-cut inventories.
 const FRESH_LOCAL_INVENTORY_AUTHORITY: &str = "parley-vous.local-reader/v1";
-
-/// Platform `O_NOFOLLOW` open flag for symlink-safe export writes on Unix without `libc`.
-#[cfg(unix)]
-const UNIX_O_NOFOLLOW: i32 = {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100_000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400_000
-    }
-    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    {
-        0x2_0000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "solaris",
-        target_os = "illumos"
-    )))]
-    {
-        0
-    }
-};
 
 /// Semantic input blobs preserved from the verified pinned bundle to assemble a clean,
 /// credential-free separate fresh-cut `.ken` v2 bundle on source advances.
@@ -1181,8 +1118,50 @@ pub(crate) fn paths_alias_original_carrier(original_carrier_path: &Path, dest_pa
     false
 }
 
+/// Opens `dest_path` for writing with `O_NOFOLLOW | O_NONBLOCK` on Unix and validates
+/// the opened file descriptor before truncating.
+fn open_regular_export_file(
+    original_carrier_path: Option<&Path>,
+    dest_path: &Path,
+) -> Result<File, ReaderError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+
+    let file = opts
+        .open(dest_path)
+        .map_err(|e| ReaderError::ExportFailed {
+            detail: e.to_string(),
+        })?;
+    let opened_meta = file.metadata().map_err(|e| ReaderError::ExportFailed {
+        detail: e.to_string(),
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(ReaderError::ExportFailed {
+            detail: "opened export destination must be a regular file".to_owned(),
+        });
+    }
+    #[cfg(unix)]
+    if let Some(orig) = original_carrier_path
+        && let Ok(orig_meta) = fs::symlink_metadata(orig)
+        && orig_meta.dev() == opened_meta.dev()
+        && orig_meta.ino() == opened_meta.ino()
+    {
+        return Err(ReaderError::ExportWouldMutateOriginalCarrier);
+    }
+    #[cfg(not(unix))]
+    let _ = original_carrier_path;
+
+    file.set_len(0).map_err(|e| ReaderError::ExportFailed {
+        detail: e.to_string(),
+    })?;
+    Ok(file)
+}
+
 /// Writes exported fresh `.ken` carrier bytes to `dest_path`, refusing BEFORE writing
-/// if `dest_path` aliases `original_carrier_path` or targets a symlink (`PR08`).
+/// if `dest_path` aliases `original_carrier_path`, targets a symlink, or resolves to a
+/// non-regular file (`O_NOFOLLOW | O_NONBLOCK` + post-open `is_file()` guard, `PR08`).
 ///
 /// # Errors
 ///
@@ -1219,16 +1198,7 @@ pub fn export_fresh_carrier_to_path(
         })?;
     }
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.custom_flags(UNIX_O_NOFOLLOW);
-
-    let mut file = opts
-        .open(dest_path)
-        .map_err(|e| ReaderError::ExportFailed {
-            detail: e.to_string(),
-        })?;
+    let mut file = open_regular_export_file(original_carrier_path, dest_path)?;
     file.write_all(fresh_carrier_bytes)
         .map_err(|e| ReaderError::ExportFailed {
             detail: e.to_string(),
@@ -1237,4 +1207,160 @@ pub fn export_fresh_carrier_to_path(
         detail: e.to_string(),
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static EXPORT_SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let seq = EXPORT_SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ken-reader-session-{}-{label}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn export_fresh_carrier_writes_new_and_truncates_existing_regular_file() {
+        let dir = scratch_dir("regular-file");
+        let orig = dir.join("orig.ken");
+        let dest = dir.join("nested").join("fresh.ken");
+        fs::write(&orig, b"original-bytes").expect("write orig");
+
+        export_fresh_carrier_to_path(Some(&orig), &dest, b"longer-initial-fresh-carrier-bytes")
+            .expect("export to new regular file");
+        assert_eq!(
+            fs::read(&dest).expect("read dest"),
+            b"longer-initial-fresh-carrier-bytes"
+        );
+
+        export_fresh_carrier_to_path(Some(&orig), &dest, b"short")
+            .expect("overwrite existing regular file with shorter payload");
+        assert_eq!(fs::read(&dest).expect("read truncated dest"), b"short");
+        assert_eq!(fs::read(&orig).expect("orig untouched"), b"original-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_fresh_carrier_rejects_fifo_symlink_and_hardlink_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = scratch_dir("unix-specials");
+        let orig = dir.join("orig.ken");
+        let decoy = dir.join("decoy.ken");
+        let link = dir.join("dest-link.ken");
+        let hardlink = dir.join("dest-hardlink.ken");
+        let fifo = dir.join("dest.fifo");
+
+        fs::write(&orig, b"original-carrier").expect("write orig");
+        fs::write(&decoy, b"decoy-target").expect("write decoy");
+        symlink(&decoy, &link).expect("create symlink");
+        fs::hard_link(&orig, &hardlink).expect("create hardlink");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let fifo_err = export_fresh_carrier_to_path(Some(&orig), &fifo, b"fresh-bytes");
+        assert!(
+            matches!(fifo_err, Err(ReaderError::ExportFailed { .. })),
+            "FIFO export destination must fail closed without blocking, got {fifo_err:?}"
+        );
+
+        let link_err = export_fresh_carrier_to_path(Some(&orig), &link, b"fresh-bytes");
+        assert!(
+            matches!(link_err, Err(ReaderError::ExportFailed { .. })),
+            "symlink export destination must fail closed, got {link_err:?}"
+        );
+        assert_eq!(fs::read(&decoy).expect("decoy untouched"), b"decoy-target");
+
+        let hardlink_err = export_fresh_carrier_to_path(Some(&orig), &hardlink, b"mutated");
+        assert!(
+            matches!(
+                hardlink_err,
+                Err(ReaderError::ExportWouldMutateOriginalCarrier)
+            ),
+            "hardlink aliasing original carrier must fail closed, got {hardlink_err:?}"
+        );
+        assert_eq!(
+            fs::read(&orig).expect("orig untouched"),
+            b"original-carrier"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_export_file_enforces_nonblock_and_post_open_is_file_guard() {
+        use std::process::Command;
+
+        let dir = scratch_dir("unix-post-open");
+        let fifo_no_reader = dir.join("no-reader.fifo");
+        let fifo_with_reader = dir.join("with-reader.fifo");
+
+        for p in [&fifo_no_reader, &fifo_with_reader] {
+            let status = Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo must succeed");
+        }
+
+        // 1. FIFO with no reader: O_NONBLOCK ensures open(2) fails immediately (ENXIO)
+        //    rather than blocking indefinitely.
+        let no_reader_err = open_regular_export_file(None, &fifo_no_reader);
+        assert!(
+            matches!(no_reader_err, Err(ReaderError::ExportFailed { .. })),
+            "FIFO without reader must fail immediately under O_NONBLOCK, got {no_reader_err:?}"
+        );
+
+        // 2. FIFO with an open reader (simulating a TOCTOU swap after symlink_metadata):
+        //    open(2) succeeds without blocking, and post-open file.metadata()?.is_file()
+        //    MUST reject the non-regular descriptor before truncating or writing.
+        let _reader_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(UNIX_O_NONBLOCK)
+            .open(&fifo_with_reader)
+            .expect("open nonblocking FIFO reader");
+        let with_reader_err = open_regular_export_file(None, &fifo_with_reader);
+        assert!(
+            matches!(
+                with_reader_err,
+                Err(ReaderError::ExportFailed { ref detail })
+                    if detail.contains("regular file")
+            ),
+            "FIFO with reader must be rejected by post-open is_file() check, got {with_reader_err:?}"
+        );
+
+        // 3. Character device (/dev/null): open(2) succeeds, post-open is_file() MUST reject.
+        let dev_null_err = open_regular_export_file(None, Path::new("/dev/null"));
+        assert!(
+            matches!(
+                dev_null_err,
+                Err(ReaderError::ExportFailed { ref detail })
+                    if detail.contains("regular file")
+            ),
+            "/dev/null must be rejected by post-open is_file() check, got {dev_null_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -250,27 +250,38 @@ mod ken_t10_contract {
                         return Some(p);
                     }
                 }
+                for name in ["google-chrome", "chromium", "chromium-browser"] {
+                    if let Ok(out) = Command::new("which").arg(name).output()
+                        && out.status.success()
+                    {
+                        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        if !s.is_empty() {
+                            return Some(PathBuf::from(s));
+                        }
+                    }
+                }
                 None
             })
             .as_ref()
     }
 
-    fn find_wasm_toolchain_bin() -> Option<PathBuf> {
-        let has_wasm_std = |rustc_bin: &Path| -> bool {
-            let Ok(out) = Command::new(rustc_bin)
-                .args(["--print", "sysroot"])
-                .output()
-            else {
-                return false;
-            };
-            if !out.status.success() {
-                return false;
-            }
-            let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            Path::new(&sysroot)
-                .join("lib/rustlib/wasm32-unknown-unknown/lib")
-                .is_dir()
+    fn has_wasm_std(rustc_bin: &Path) -> bool {
+        let Ok(out) = Command::new(rustc_bin)
+            .args(["--print", "sysroot"])
+            .output()
+        else {
+            return false;
         };
+        if !out.status.success() {
+            return false;
+        }
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Path::new(&sysroot)
+            .join("lib/rustlib/wasm32-unknown-unknown/lib")
+            .is_dir()
+    }
+
+    fn find_wasm_toolchain_bin() -> Option<PathBuf> {
         if let Ok(out) = Command::new("rustup").args(["which", "rustc"]).output()
             && out.status.success()
         {
@@ -282,18 +293,99 @@ mod ken_t10_contract {
         None
     }
 
+    fn allow_prebuilt_wasm() -> bool {
+        matches!(
+            std::env::var("KEN_ALLOW_PREBUILT_WASM").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    }
+
+    fn explicit_prebuilt_wasm_path() -> Option<PathBuf> {
+        std::env::var("KEN_PREBUILT_WASM_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MissingWasmTargetResolution {
+        UsePrebuilt(PathBuf),
+        Skip,
+        Fail(String),
+    }
+
+    /// Resolves what to do when `wasm32-unknown-unknown` is absent so tests NEVER
+    /// silently validate against a stale prebuilt `.wasm` artifact (`CR-14`).
+    fn resolve_missing_wasm_target(
+        require_runtime: bool,
+        allow_prebuilt: bool,
+        explicit_prebuilt: Option<&Path>,
+        default_prebuilt: &Path,
+        path_exists: impl Fn(&Path) -> bool,
+    ) -> MissingWasmTargetResolution {
+        if let Some(explicit) = explicit_prebuilt {
+            return if path_exists(explicit) {
+                MissingWasmTargetResolution::UsePrebuilt(explicit.to_path_buf())
+            } else {
+                MissingWasmTargetResolution::Fail(format!(
+                    "KEN_PREBUILT_WASM_PATH={} was set, but no .wasm artifact exists at that path",
+                    explicit.display()
+                ))
+            };
+        }
+        if allow_prebuilt {
+            return if path_exists(default_prebuilt) {
+                MissingWasmTargetResolution::UsePrebuilt(default_prebuilt.to_path_buf())
+            } else {
+                MissingWasmTargetResolution::Fail(format!(
+                    "KEN_ALLOW_PREBUILT_WASM=1 was set, but no prebuilt .wasm artifact exists at {}",
+                    default_prebuilt.display()
+                ))
+            };
+        }
+        if require_runtime {
+            MissingWasmTargetResolution::Fail(
+                "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but optional wasm32-unknown-unknown target is not installed (refusing to silently use a stale prebuilt .wasm; set KEN_ALLOW_PREBUILT_WASM=1 or KEN_PREBUILT_WASM_PATH to opt in explicitly)".to_owned(),
+            )
+        } else {
+            MissingWasmTargetResolution::Skip
+        }
+    }
+
     fn ensure_compiled_wasm() -> Option<&'static PathBuf> {
         COMPILED_WASM
             .get_or_init(|| {
                 let root = repo_root();
+                let default_prebuilt =
+                    root.join("target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+
                 if !node_available() {
                     assert!(
                         !require_browser_runtime(),
-                        "KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
                     );
                     return None;
                 }
+
                 let toolchain_bin = find_wasm_toolchain_bin();
+                let current_has_wasm = has_wasm_std(Path::new("rustc"));
+
+                if toolchain_bin.is_none() && !current_has_wasm {
+                    let explicit_prebuilt = explicit_prebuilt_wasm_path();
+                    return match resolve_missing_wasm_target(
+                        require_browser_runtime(),
+                        allow_prebuilt_wasm(),
+                        explicit_prebuilt.as_deref(),
+                        &default_prebuilt,
+                        Path::is_file,
+                    ) {
+                        MissingWasmTargetResolution::UsePrebuilt(path) => Some(path),
+                        MissingWasmTargetResolution::Skip => None,
+                        MissingWasmTargetResolution::Fail(msg) => panic!("{msg}"),
+                    };
+                }
+
                 let wasm_target_dir = root.join("target/t10-wasm-contract");
                 let mut cmd = Command::new(
                     toolchain_bin
@@ -2086,6 +2178,62 @@ run();
                 filter_items.iter().all(|s| !s.contains("(retracted)")),
                 "filterResultRows must not label absent groups as (retracted), got {filter_items:?}"
             );
+        }
+
+        /// Regression (`CR-14` / PR #148 Linux CI): When `wasm32-unknown-unknown` is
+        /// absent, `ken_t10_contract` must NEVER silently fall back to a stale prebuilt
+        /// `.wasm` artifact. Without explicit opt-in (`KEN_ALLOW_PREBUILT_WASM=1` or
+        /// `KEN_PREBUILT_WASM_PATH`), it must fail loudly when
+        /// `KEN_REQUIRE_WASM_RUNTIME=1` or `KEN_REQUIRE_BROWSER_RUNTIME=1` is set and
+        /// skip only the WASM/browser portion cleanly otherwise.
+        #[test]
+        fn cr14_missing_wasm_target_never_silently_uses_stale_prebuilt_artifact() {
+            let default_prebuilt =
+                Path::new("/fake/target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+            let explicit_prebuilt = Path::new("/fake/explicit/ken_wasm.wasm");
+
+            // 1. Runtime required without explicit opt-in -> Fail (even if stale file exists).
+            assert!(matches!(
+                resolve_missing_wasm_target(true, false, None, default_prebuilt, |_| true),
+                MissingWasmTargetResolution::Fail(_)
+            ));
+            // 2. Runtime not required without explicit opt-in -> Skip (never UsePrebuilt).
+            assert_eq!(
+                resolve_missing_wasm_target(false, false, None, default_prebuilt, |_| true),
+                MissingWasmTargetResolution::Skip
+            );
+            // 3. Explicit KEN_ALLOW_PREBUILT_WASM=1 with existing file -> UsePrebuilt(default).
+            assert_eq!(
+                resolve_missing_wasm_target(true, true, None, default_prebuilt, |_| true),
+                MissingWasmTargetResolution::UsePrebuilt(default_prebuilt.to_path_buf())
+            );
+            // 4. Explicit KEN_ALLOW_PREBUILT_WASM=1 with missing file -> Fail.
+            assert!(matches!(
+                resolve_missing_wasm_target(false, true, None, default_prebuilt, |_| false),
+                MissingWasmTargetResolution::Fail(_)
+            ));
+            // 5. Explicit KEN_PREBUILT_WASM_PATH with existing file -> UsePrebuilt(explicit).
+            assert_eq!(
+                resolve_missing_wasm_target(
+                    true,
+                    false,
+                    Some(explicit_prebuilt),
+                    default_prebuilt,
+                    |p| p == explicit_prebuilt
+                ),
+                MissingWasmTargetResolution::UsePrebuilt(explicit_prebuilt.to_path_buf())
+            );
+            // 6. Explicit KEN_PREBUILT_WASM_PATH with missing file -> Fail.
+            assert!(matches!(
+                resolve_missing_wasm_target(
+                    false,
+                    false,
+                    Some(explicit_prebuilt),
+                    default_prebuilt,
+                    |_| false
+                ),
+                MissingWasmTargetResolution::Fail(_)
+            ));
         }
     }
 }
