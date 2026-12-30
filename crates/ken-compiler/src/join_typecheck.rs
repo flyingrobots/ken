@@ -293,18 +293,64 @@ pub enum JoinObligationKind {
 ///
 /// Remains [`ObligationStatus::RequiresEvidence`] throughout `V02` so a typed
 /// join cannot execute provider scans before `V03` discharges aligned coverage.
+///
+/// External crates cannot construct or mutate a `JoinPendingObligation`:
+///
+/// ```compile_fail
+/// use ken_compiler::{JoinObligationKind, JoinPendingObligation, ObligationStatus};
+///
+/// let _forged = JoinPendingObligation {
+///     id: "forged".to_owned(),
+///     kind: JoinObligationKind::LeftPopulationCoverage,
+///     relation: "Order".to_owned(),
+///     status: ObligationStatus::Established,
+///     reason: "forged".to_owned(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinPendingObligation {
     /// Stable obligation identifier bound by downstream coverage verification.
-    pub id: String,
+    id: String,
     /// Kind of coverage obligation.
-    pub kind: JoinObligationKind,
+    kind: JoinObligationKind,
     /// Silver relation whose coverage must be established.
-    pub relation: String,
+    relation: String,
     /// Current status (always [`ObligationStatus::RequiresEvidence`] in `V02`).
-    pub status: ObligationStatus,
+    status: ObligationStatus,
     /// Human-readable explanation of what must be discharged before scanning.
-    pub reason: String,
+    reason: String,
+}
+
+impl JoinPendingObligation {
+    /// Returns the stable obligation identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the kind of coverage obligation.
+    #[must_use]
+    pub const fn kind(&self) -> &JoinObligationKind {
+        &self.kind
+    }
+
+    /// Returns the Silver relation whose coverage must be established.
+    #[must_use]
+    pub fn relation(&self) -> &str {
+        &self.relation
+    }
+
+    /// Returns the current obligation status (always [`ObligationStatus::RequiresEvidence`] in `V02`).
+    #[must_use]
+    pub const fn status(&self) -> ObligationStatus {
+        self.status
+    }
+
+    /// Returns the human-readable explanation of what must be discharged before scanning.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// Statically verified `data-query-ir/v2` join plan ready for coverage analysis (`V03`).
@@ -313,51 +359,217 @@ pub struct JoinPendingObligation {
 /// key-tuple, domain, alias, and measure-law soundness, but carries undischarged
 /// coverage obligations ([`ObligationStatus::RequiresEvidence`]) so it remains
 /// blocked from provider execution until `V03` verifies aligned match coverage.
+///
+/// External crates cannot forge a `TypedJoinPlan` via struct literal:
+///
+/// ```compile_fail
+/// use ken_catalog::{RelationshipAlignment, RelationshipCardinality};
+/// use ken_compiler::{JoinDirection, JoinInputSubject, JoinKind, TypedJoinPlan};
+///
+/// let subject = JoinInputSubject {
+///     provider_kind: "parley-vous".to_owned(),
+///     namespace: "storeA".to_owned(),
+///     native_cut_digest: "1".repeat(64),
+///     resolver_version: "ken.resolver/v1".to_owned(),
+/// };
+/// let _forged = TypedJoinPlan {
+///     query_ir_digest: "0".repeat(64),
+///     base_catalog_digest: "0".repeat(64),
+///     companion_digest: "0".repeat(64),
+///     relationship: "purchase".to_owned(),
+///     kind: JoinKind::Left,
+///     direction: JoinDirection::Forward,
+///     cardinality: RelationshipCardinality::ManyToOne,
+///     alignment: RelationshipAlignment::SameCut,
+///     relationship_roles: Vec::new(),
+///     left_subject: subject.clone(),
+///     right_subject: subject,
+///     left_relation: "Order".to_owned(),
+///     right_relation: "Customer".to_owned(),
+///     left_grain: vec!["id".to_owned()],
+///     right_grain: vec!["id".to_owned()],
+///     resolved_key_pairs: Vec::new(),
+///     left_local_filter_count: 0,
+///     right_local_filter_count: 0,
+///     has_post_join_filter: false,
+///     pending_obligations: Vec::new(),
+/// };
+/// ```
+///
+/// Nor can external crates mutate pending obligations to [`ObligationStatus::Established`]:
+///
+/// ```compile_fail
+/// use ken_compiler::{ObligationStatus, TypedJoinPlan};
+///
+/// fn forge_discharged(plan: &mut TypedJoinPlan) {
+///     plan.pending_obligations[0].status = ObligationStatus::Established;
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedJoinPlan {
     /// Canonical `data-query-ir/v2` SHA-256 hex digest.
-    pub query_ir_digest: String,
+    query_ir_digest: String,
     /// Canonical `wesley-data-catalog/v2` SHA-256 hex digest.
-    pub base_catalog_digest: String,
+    base_catalog_digest: String,
     /// Canonical `ken.evidence-catalog/v1` SHA-256 hex digest.
-    pub companion_digest: String,
+    companion_digest: String,
     /// Declared relationship name verified against the companion and policy.
-    pub relationship: String,
+    relationship: String,
     /// Join kind (`inner`, `left`, or `anti`).
-    pub kind: JoinKind,
+    kind: JoinKind,
     /// Verified traversal direction (`forward` or `reverse`).
-    pub direction: JoinDirection,
+    direction: JoinDirection,
     /// Declared relationship cardinality.
-    pub cardinality: RelationshipCardinality,
+    cardinality: RelationshipCardinality,
     /// Declared relationship cut alignment.
-    pub alignment: RelationshipAlignment,
+    alignment: RelationshipAlignment,
     /// Canonical UTF-8 sorted classification roles of the declared relationship.
-    pub relationship_roles: Vec<EvidenceRole>,
+    relationship_roles: Vec<EvidenceRole>,
     /// Verified provider/namespace/cut binding for the left operand.
-    pub left_subject: JoinInputSubject,
+    left_subject: JoinInputSubject,
     /// Verified provider/namespace/cut binding for the right operand.
-    pub right_subject: JoinInputSubject,
+    right_subject: JoinInputSubject,
     /// Resolved Silver relation name on the left operand.
-    pub left_relation: String,
+    left_relation: String,
     /// Resolved Silver relation name on the right operand.
-    pub right_relation: String,
+    right_relation: String,
     /// Ordered non-null grain of the left relation (preserved as output grain).
-    pub left_grain: Vec<String>,
+    left_grain: Vec<String>,
     /// Ordered non-null grain of the right relation.
-    pub right_grain: Vec<String>,
+    right_grain: Vec<String>,
     /// Ordered, component-verified equality key pairs in traversal direction.
-    pub resolved_key_pairs: Vec<ResolvedJoinKeyPair>,
+    resolved_key_pairs: Vec<ResolvedJoinKeyPair>,
     /// Number of local filter stages on the left operand (before the join).
-    pub left_local_filter_count: usize,
+    left_local_filter_count: usize,
     /// Number of local filter stages on the right operand (before the join).
-    pub right_local_filter_count: usize,
+    right_local_filter_count: usize,
     /// Whether any post-join `Filter` node exists above the join.
-    pub has_post_join_filter: bool,
+    has_post_join_filter: bool,
     /// Pending input/match coverage obligations blocking execution until `V03`.
-    pub pending_obligations: Vec<JoinPendingObligation>,
+    pending_obligations: Vec<JoinPendingObligation>,
 }
 
 impl TypedJoinPlan {
+    /// Returns the canonical `data-query-ir/v2` SHA-256 hex digest.
+    #[must_use]
+    pub fn query_ir_digest(&self) -> &str {
+        &self.query_ir_digest
+    }
+
+    /// Returns the canonical `wesley-data-catalog/v2` SHA-256 hex digest.
+    #[must_use]
+    pub fn base_catalog_digest(&self) -> &str {
+        &self.base_catalog_digest
+    }
+
+    /// Returns the canonical `ken.evidence-catalog/v1` SHA-256 hex digest.
+    #[must_use]
+    pub fn companion_digest(&self) -> &str {
+        &self.companion_digest
+    }
+
+    /// Returns the declared relationship name verified against the companion and policy.
+    #[must_use]
+    pub fn relationship(&self) -> &str {
+        &self.relationship
+    }
+
+    /// Returns the join kind (`inner`, `left`, or `anti`).
+    #[must_use]
+    pub const fn kind(&self) -> JoinKind {
+        self.kind
+    }
+
+    /// Returns the verified traversal direction (`forward` or `reverse`).
+    #[must_use]
+    pub const fn direction(&self) -> JoinDirection {
+        self.direction
+    }
+
+    /// Returns the declared relationship cardinality.
+    #[must_use]
+    pub const fn cardinality(&self) -> RelationshipCardinality {
+        self.cardinality
+    }
+
+    /// Returns the declared relationship cut alignment.
+    #[must_use]
+    pub const fn alignment(&self) -> RelationshipAlignment {
+        self.alignment
+    }
+
+    /// Returns the canonical UTF-8 sorted classification roles of the declared relationship.
+    #[must_use]
+    pub fn relationship_roles(&self) -> &[EvidenceRole] {
+        &self.relationship_roles
+    }
+
+    /// Returns the verified provider/namespace/cut binding for the left operand.
+    #[must_use]
+    pub const fn left_subject(&self) -> &JoinInputSubject {
+        &self.left_subject
+    }
+
+    /// Returns the verified provider/namespace/cut binding for the right operand.
+    #[must_use]
+    pub const fn right_subject(&self) -> &JoinInputSubject {
+        &self.right_subject
+    }
+
+    /// Returns the resolved Silver relation name on the left operand.
+    #[must_use]
+    pub fn left_relation(&self) -> &str {
+        &self.left_relation
+    }
+
+    /// Returns the resolved Silver relation name on the right operand.
+    #[must_use]
+    pub fn right_relation(&self) -> &str {
+        &self.right_relation
+    }
+
+    /// Returns the ordered non-null grain of the left relation.
+    #[must_use]
+    pub fn left_grain(&self) -> &[String] {
+        &self.left_grain
+    }
+
+    /// Returns the ordered non-null grain of the right relation.
+    #[must_use]
+    pub fn right_grain(&self) -> &[String] {
+        &self.right_grain
+    }
+
+    /// Returns the ordered, component-verified equality key pairs in traversal direction.
+    #[must_use]
+    pub fn resolved_key_pairs(&self) -> &[ResolvedJoinKeyPair] {
+        &self.resolved_key_pairs
+    }
+
+    /// Returns the number of local filter stages on the left operand before the join.
+    #[must_use]
+    pub const fn left_local_filter_count(&self) -> usize {
+        self.left_local_filter_count
+    }
+
+    /// Returns the number of local filter stages on the right operand before the join.
+    #[must_use]
+    pub const fn right_local_filter_count(&self) -> usize {
+        self.right_local_filter_count
+    }
+
+    /// Returns `true` iff any post-join `Filter` node exists above the join.
+    #[must_use]
+    pub const fn has_post_join_filter(&self) -> bool {
+        self.has_post_join_filter
+    }
+
+    /// Returns the pending coverage obligations blocking execution until `V03`.
+    #[must_use]
+    pub fn pending_obligations(&self) -> &[JoinPendingObligation] {
+        &self.pending_obligations
+    }
+
     /// Returns `true` when any pending obligation has not been established.
     ///
     /// Always returns `true` for plans produced by `V02`, because aligned match
@@ -718,6 +930,28 @@ pub enum JoinTypeCheckError {
         /// Observed incompatible semantic type.
         found: SemanticType,
     },
+    /// Untyped [`SemanticType::Null`] was used as a declared alias, group key, or output type.
+    #[error("untyped null semantic type is forbidden in {context}")]
+    NullSemanticTypeNotAllowed {
+        /// Operator or expression context where untyped `Null` appeared.
+        context: String,
+    },
+    /// Non-`COUNT` aggregate measure omitted its required input expression (`expr: None`).
+    #[error("aggregate measure {alias:?} with op {op:?} requires an input expression")]
+    MissingMeasureExpr {
+        /// Offending measure alias.
+        alias: String,
+        /// Aggregate operator requiring an explicit operand expression.
+        op: AggregateOp,
+    },
+    /// Referenced catalog field declared an unrecognized physical storage type.
+    #[error("unsupported physical type {physical_type:?} in {context}")]
+    UnsupportedFieldPhysicalType {
+        /// Expression context referencing the field.
+        context: String,
+        /// Unrecognized catalog `physicalType` string.
+        physical_type: String,
+    },
     /// Case-insensitive pattern matching (`ILIKE`) requires locale folding and is rejected.
     #[error("locale folding (case-insensitive LIKE) is forbidden in {context}")]
     LocaleFoldingNotSupported {
@@ -969,23 +1203,17 @@ pub fn execution_gate_status(outcome: &JoinStaticAdmissionOutcome) -> Obligation
 }
 
 /// Guarded execution helper verifying the `V02` safe intermediate state:
-/// invokes `scan` **only** if a join plan is both statically typed and has zero
-/// undischarged obligations.
+/// unconditionally refuses execution in `V02` and performs zero provider scans.
 ///
-/// Because `V02` does not discharge coverage obligations (that belongs to
-/// `V03`), this always returns `None` and performs zero provider scans.
+/// Coverage discharge belongs to `V03` and requires an unforgeable discharge
+/// proof, so `V02` always returns `None`.
 #[must_use]
 pub fn run_join_if_admitted<T>(
     outcome: &JoinStaticAdmissionOutcome,
     scan: impl FnOnce(&TypedJoinPlan) -> T,
 ) -> Option<T> {
-    match outcome {
-        JoinStaticAdmissionOutcome::ReadyForCoverage(plan) if !plan.is_execution_blocked() => {
-            Some(scan(plan))
-        }
-        JoinStaticAdmissionOutcome::ReadyForCoverage(_)
-        | JoinStaticAdmissionOutcome::Refused { .. } => None,
-    }
+    let _ = (outcome, scan);
+    None
 }
 
 fn refuse_static(error: JoinTypeCheckError) -> JoinStaticAdmissionOutcome {
@@ -1570,7 +1798,12 @@ fn check_local_operand_filters(
     rel: &ResolvedRelation<'_>,
 ) -> Result<(), JoinTypeCheckError> {
     for predicate in operand.local_filters() {
-        let _ = check_local_expr(predicate, side, rel)?;
+        let pred_type = check_local_expr(predicate, side, rel)?;
+        check_exact_non_null_semantic_type(
+            &format!("join.{side}.localFilter"),
+            SemanticType::Bool,
+            pred_type.semantic_type,
+        )?;
     }
     Ok(())
 }
@@ -1605,25 +1838,15 @@ fn check_local_expr(
             semantic_type: literal_semantic_type(value),
             meta: None,
         }),
-        Expr::Compare { left, right, .. } => {
-            let l = check_local_expr(left, side, rel)?;
-            let r = check_local_expr(right, side, rel)?;
-            check_semantic_type_compatible(
-                &format!("join.{side}.filter.compare"),
-                l.semantic_type,
-                r.semantic_type,
-            )?;
-            if let (Some(lm), Some(rm)) = (&l.meta, &r.meta) {
-                check_nominal_meta_compatible(lm, rm)?;
-            }
-            Ok(LocalExprType {
-                semantic_type: SemanticType::Bool,
-                meta: None,
-            })
-        }
+        Expr::Compare { left, right, .. } => check_local_compare(left, right, side, rel),
         Expr::Boolean { args, .. } => {
             for arg in args {
-                let _ = check_local_expr(arg, side, rel)?;
+                let arg_type = check_local_expr(arg, side, rel)?;
+                check_exact_non_null_semantic_type(
+                    &format!("join.{side}.filter.boolean"),
+                    SemanticType::Bool,
+                    arg_type.semantic_type,
+                )?;
             }
             Ok(LocalExprType {
                 semantic_type: SemanticType::Bool,
@@ -1648,7 +1871,7 @@ fn check_local_expr(
                 });
             }
             let inner = check_local_expr(input, side, rel)?;
-            check_semantic_type_compatible(
+            check_exact_non_null_semantic_type(
                 &format!("join.{side}.filter.like"),
                 SemanticType::String,
                 inner.semantic_type,
@@ -1658,34 +1881,67 @@ fn check_local_expr(
                 meta: None,
             })
         }
-        Expr::In { input, values, .. } => {
-            let base = check_local_expr(input, side, rel)?;
-            for v in values {
-                let vm = check_local_expr(v, side, rel)?;
-                check_semantic_type_compatible(
-                    &format!("join.{side}.filter.in"),
-                    base.semantic_type,
-                    vm.semantic_type,
-                )?;
-                if let (Some(lm), Some(rm)) = (&base.meta, &vm.meta) {
-                    check_nominal_meta_compatible(lm, rm)?;
-                }
-            }
-            Ok(LocalExprType {
-                semantic_type: SemanticType::Bool,
-                meta: None,
-            })
-        }
+        Expr::In { input, values, .. } => check_local_in(input, values, side, rel),
         Expr::AggregateRef { .. } => Err(JoinTypeCheckError::IrV2(
             IrV2Error::AggregateInLocalFilter { side },
         )),
     }
 }
 
+fn check_local_compare(
+    left: &Expr,
+    right: &Expr,
+    side: JoinSide,
+    rel: &ResolvedRelation<'_>,
+) -> Result<LocalExprType, JoinTypeCheckError> {
+    let l = check_local_expr(left, side, rel)?;
+    let r = check_local_expr(right, side, rel)?;
+    check_operand_types_comparable(
+        &format!("join.{side}.filter.compare"),
+        l.semantic_type,
+        is_null_literal_v1(left),
+        r.semantic_type,
+        is_null_literal_v1(right),
+    )?;
+    if let (Some(lm), Some(rm)) = (&l.meta, &r.meta) {
+        check_nominal_meta_compatible(lm, rm)?;
+    }
+    Ok(LocalExprType {
+        semantic_type: SemanticType::Bool,
+        meta: None,
+    })
+}
+
+fn check_local_in(
+    input: &Expr,
+    values: &[Expr],
+    side: JoinSide,
+    rel: &ResolvedRelation<'_>,
+) -> Result<LocalExprType, JoinTypeCheckError> {
+    let base = check_local_expr(input, side, rel)?;
+    let base_is_null = is_null_literal_v1(input);
+    for v in values {
+        let vm = check_local_expr(v, side, rel)?;
+        check_operand_types_comparable(
+            &format!("join.{side}.filter.in"),
+            base.semantic_type,
+            base_is_null,
+            vm.semantic_type,
+            is_null_literal_v1(v),
+        )?;
+        if let (Some(lm), Some(rm)) = (&base.meta, &vm.meta) {
+            check_nominal_meta_compatible(lm, rm)?;
+        }
+    }
+    Ok(LocalExprType {
+        semantic_type: SemanticType::Bool,
+        meta: None,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct ColumnInfo {
     physical_type: String,
-    semantic_type: Option<SemanticType>,
     meta: FieldMeta,
 }
 
@@ -1695,7 +1951,31 @@ struct AliasInfo {
     meta: Option<FieldMeta>,
     origin_sides: BTreeSet<JoinSide>,
     origin_field: Option<(JoinSide, String, String)>,
+    grain_dim: Option<GrainDim>,
     aggregate_op: Option<AggregateOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum GrainDim {
+    /// Original left-relation catalog field name (eligible to match `additive_across`).
+    LeftCatalogField(String),
+    /// Original right-relation catalog field name (can never spoof a left catalog
+    /// dimension in `additive_across`).
+    RightCatalogField(String),
+    /// Derived group key with unique creation identity (can never spoof an original
+    /// catalog dimension in `additive_across`, and can never be spoofed by a later
+    /// group key that merely reuses the same output alias text).
+    DerivedKey { id: u64, alias: String },
+}
+
+impl GrainDim {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::LeftCatalogField(name)
+            | Self::RightCatalogField(name)
+            | Self::DerivedKey { alias: name, .. } => name.as_str(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1703,7 +1983,8 @@ struct JoinEnv {
     join_kind: JoinKind,
     left_relation: String,
     right_relation: String,
-    left_grain: Vec<String>,
+    left_grain: Vec<GrainDim>,
+    next_derived_key_id: u64,
     raw_join_in_scope: bool,
     left_fields: BTreeMap<String, ColumnInfo>,
     right_fields: BTreeMap<String, ColumnInfo>,
@@ -1716,6 +1997,7 @@ struct ExprV2Info {
     meta: Option<FieldMeta>,
     origin_sides: BTreeSet<JoinSide>,
     origin_field: Option<(JoinSide, String, String)>,
+    grain_dim: Option<GrainDim>,
 }
 
 fn build_initial_join_env(
@@ -1732,7 +2014,6 @@ fn build_initial_join_env(
                 f.id.clone(),
                 ColumnInfo {
                     physical_type: f.physical_type.clone(),
-                    semantic_type: expected_semantic_type_for_physical(&f.physical_type),
                     meta: field_meta_from_v2(f),
                 },
             )
@@ -1751,7 +2032,6 @@ fn build_initial_join_env(
                     f.id.clone(),
                     ColumnInfo {
                         physical_type: f.physical_type.clone(),
-                        semantic_type: expected_semantic_type_for_physical(&f.physical_type),
                         meta: field_meta_from_v2(f),
                     },
                 )
@@ -1763,7 +2043,14 @@ fn build_initial_join_env(
         join_kind,
         left_relation: left_rel.base.name.clone(),
         right_relation: right_rel.base.name.clone(),
-        left_grain: left_rel.base.grain.clone(),
+        left_grain: left_rel
+            .base
+            .grain
+            .iter()
+            .cloned()
+            .map(GrainDim::LeftCatalogField)
+            .collect(),
+        next_derived_key_id: 0,
         raw_join_in_scope: true,
         left_fields,
         right_fields,
@@ -1781,7 +2068,12 @@ fn check_post_join_node(
         QueryNodeV2::Filter { input, predicate } => {
             let env = check_post_join_node(input, initial_env, has_post_join_filter)?;
             *has_post_join_filter = true;
-            let _ = check_expr_v2(predicate, &env, true)?;
+            let pred = check_expr_v2(predicate, &env)?;
+            check_exact_non_null_semantic_type(
+                "post_join.filter",
+                SemanticType::Bool,
+                pred.semantic_type,
+            )?;
             Ok(env)
         }
         QueryNodeV2::Group {
@@ -1799,7 +2091,7 @@ fn check_post_join_node(
         QueryNodeV2::Sort { input, keys } => {
             let env = check_post_join_node(input, initial_env, has_post_join_filter)?;
             for key in keys {
-                let _ = check_expr_v2(&key.expr, &env, false)?;
+                let _ = check_expr_v2(&key.expr, &env)?;
             }
             Ok(env)
         }
@@ -1815,22 +2107,30 @@ fn check_group_node_v2(
     measures: &[MeasureV2],
 ) -> Result<JoinEnv, JoinTypeCheckError> {
     let mut seen_aliases = BTreeSet::new();
-    let mut grouped_left_dims = BTreeSet::new();
+    let mut grouped_dims = BTreeSet::new();
     let mut out_aliases = BTreeMap::new();
     let mut out_grain = Vec::new();
+    let mut next_derived_key_id = env.next_derived_key_id;
 
     for key in keys {
         register_unique_alias(&key.alias, "group", &mut seen_aliases)?;
-        let info = check_expr_v2(&key.expr, env, false)?;
-        if let Some((JoinSide::Left, _, ref field_id)) = info.origin_field {
-            grouped_left_dims.insert(field_id.clone());
+        let info = check_expr_v2(&key.expr, env)?;
+        if info.semantic_type == SemanticType::Null {
+            return Err(JoinTypeCheckError::NullSemanticTypeNotAllowed {
+                context: format!("group.key.{}", key.alias),
+            });
         }
-        let grouped_origin =
-            if info.origin_sides.len() == 1 && info.origin_sides.contains(&JoinSide::Left) {
-                Some((JoinSide::Left, env.left_relation.clone(), key.alias.clone()))
-            } else {
-                info.origin_field
-            };
+        let grain_dim = if let Some(dim) = info.grain_dim {
+            grouped_dims.insert(dim.clone());
+            dim
+        } else {
+            let id = next_derived_key_id;
+            next_derived_key_id = next_derived_key_id.saturating_add(1);
+            GrainDim::DerivedKey {
+                id,
+                alias: key.alias.clone(),
+            }
+        };
         out_aliases.insert(
             key.alias.clone(),
             AliasInfo {
@@ -1840,19 +2140,31 @@ fn check_group_node_v2(
                     ..m
                 }),
                 origin_sides: info.origin_sides,
-                origin_field: grouped_origin,
+                origin_field: info.origin_field,
+                grain_dim: Some(grain_dim.clone()),
                 aggregate_op: None,
             },
         );
-        out_grain.push(key.alias.clone());
+        if !out_grain.contains(&grain_dim) {
+            out_grain.push(grain_dim);
+        }
     }
 
-    let collapsed_left_grain: Vec<String> = env
+    let collapsed_left_grain: Vec<GrainDim> = env
         .left_grain
         .iter()
-        .filter(|dim| !grouped_left_dims.contains(*dim))
+        .filter(|dim| !grouped_dims.contains(*dim))
         .cloned()
         .collect();
+
+    if !collapsed_left_grain.is_empty() {
+        for alias_info in out_aliases.values_mut() {
+            if let Some(meta) = &mut alias_info.meta {
+                meta.law = MeasureLaw::NonAdditive;
+                meta.additive_across.clear();
+            }
+        }
+    }
 
     for measure in measures {
         register_unique_alias(&measure.alias, "group", &mut seen_aliases)?;
@@ -1865,6 +2177,7 @@ fn check_group_node_v2(
         left_relation: env.left_relation.clone(),
         right_relation: env.right_relation.clone(),
         left_grain: out_grain,
+        next_derived_key_id,
         raw_join_in_scope: false,
         left_fields: BTreeMap::new(),
         right_fields: BTreeMap::new(),
@@ -1875,10 +2188,10 @@ fn check_group_node_v2(
 fn check_measure_v2(
     measure: &MeasureV2,
     env: &JoinEnv,
-    collapsed_left_grain: &[String],
+    collapsed_left_grain: &[GrainDim],
 ) -> Result<AliasInfo, JoinTypeCheckError> {
     let expr_info = match &measure.expr {
-        Some(expr) => Some(check_expr_v2(expr, env, false)?),
+        Some(expr) => Some(check_expr_v2(expr, env)?),
         None => None,
     };
 
@@ -1902,7 +2215,7 @@ fn check_measure_v2(
     match measure.op {
         AggregateOp::Sum => check_sum_measure_v2(measure, expr_info, collapsed_left_grain),
         AggregateOp::Count => {
-            check_semantic_type_compatible(
+            check_exact_non_null_semantic_type(
                 &format!("group.measure.{}", measure.alias),
                 SemanticType::ExactInt,
                 measure.semantic_type,
@@ -1912,6 +2225,7 @@ fn check_measure_v2(
                 meta: None,
                 origin_sides: expr_info.map(|i| i.origin_sides).unwrap_or_default(),
                 origin_field: None,
+                grain_dim: None,
                 aggregate_op: Some(measure.op),
             })
         }
@@ -1922,7 +2236,7 @@ fn check_measure_v2(
 fn check_sum_measure_v2(
     measure: &MeasureV2,
     expr_info: Option<ExprV2Info>,
-    collapsed_left_grain: &[String],
+    collapsed_left_grain: &[GrainDim],
 ) -> Result<AliasInfo, JoinTypeCheckError> {
     let Some(info) = expr_info else {
         return Err(JoinTypeCheckError::TypeCheck(
@@ -1931,6 +2245,26 @@ fn check_sum_measure_v2(
             },
         ));
     };
+    if let Some(meta) = &info.meta
+        && meta.law != MeasureLaw::Sum
+    {
+        check_exact_non_null_semantic_type(
+            &format!("group.measure.{}", measure.alias),
+            info.semantic_type,
+            measure.semantic_type,
+        )?;
+        return Err(JoinTypeCheckError::TypeCheck(
+            TypeCheckError::NonAdditiveSum {
+                field_id: meta.field_id.clone(),
+                law: meta.law,
+                collapsed: collapsed_left_grain
+                    .iter()
+                    .map(GrainDim::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            },
+        ));
+    }
     let Some((JoinSide::Left, _, _)) = &info.origin_field else {
         return Err(JoinTypeCheckError::TypeCheck(
             TypeCheckError::UnsupportedSumExpr {
@@ -1945,24 +2279,28 @@ fn check_sum_measure_v2(
             },
         ));
     };
-    check_semantic_type_compatible(
-        &format!("group.measure.{}", measure.alias),
-        info.semantic_type,
-        measure.semantic_type,
-    )?;
-    if meta.law != MeasureLaw::Sum {
-        return Err(JoinTypeCheckError::TypeCheck(
-            TypeCheckError::NonAdditiveSum {
-                field_id: meta.field_id.clone(),
-                law: meta.law,
-                collapsed: collapsed_left_grain.to_vec(),
-            },
-        ));
-    }
+    let context = format!("group.measure.{}", measure.alias);
+    let expected_output = match info.semantic_type {
+        SemanticType::ExactInt | SemanticType::ExactRational | SemanticType::Binary64Finite => {
+            info.semantic_type
+        }
+        other => {
+            return Err(JoinTypeCheckError::ImplicitCastNotAllowed {
+                context,
+                expected: SemanticType::ExactInt,
+                found: other,
+            });
+        }
+    };
+    check_exact_non_null_semantic_type(&context, expected_output, measure.semantic_type)?;
     let disallowed: Vec<String> = collapsed_left_grain
         .iter()
-        .filter(|dim| !meta.additive_across.contains(*dim))
-        .cloned()
+        .filter_map(|dim| match dim {
+            GrainDim::LeftCatalogField(name) if meta.additive_across.contains(name) => None,
+            GrainDim::LeftCatalogField(_)
+            | GrainDim::RightCatalogField(_)
+            | GrainDim::DerivedKey { .. } => Some(dim.as_str().to_owned()),
+        })
         .collect();
     if !disallowed.is_empty() {
         return Err(JoinTypeCheckError::TypeCheck(
@@ -1981,6 +2319,7 @@ fn check_sum_measure_v2(
         }),
         origin_sides: info.origin_sides,
         origin_field: None,
+        grain_dim: None,
         aggregate_op: Some(measure.op),
     })
 }
@@ -1989,36 +2328,47 @@ fn check_other_measure_v2(
     measure: &MeasureV2,
     expr_info: Option<ExprV2Info>,
 ) -> Result<AliasInfo, JoinTypeCheckError> {
-    if let Some(info) = &expr_info {
-        if matches!(measure.op, AggregateOp::Min | AggregateOp::Max) {
-            check_semantic_type_compatible(
-                &format!("group.measure.{}", measure.alias),
+    let Some(info) = expr_info else {
+        return Err(JoinTypeCheckError::MissingMeasureExpr {
+            alias: measure.alias.clone(),
+            op: measure.op,
+        });
+    };
+    let context = format!("group.measure.{}", measure.alias);
+    match measure.op {
+        AggregateOp::Avg | AggregateOp::Median => {
+            let expected_output = match info.semantic_type {
+                SemanticType::ExactInt | SemanticType::ExactRational => SemanticType::ExactRational,
+                SemanticType::Binary64Finite => SemanticType::Binary64Finite,
+                other => {
+                    return Err(JoinTypeCheckError::ImplicitCastNotAllowed {
+                        context,
+                        expected: SemanticType::ExactRational,
+                        found: other,
+                    });
+                }
+            };
+            check_exact_non_null_semantic_type(&context, expected_output, measure.semantic_type)?;
+        }
+        _ => {
+            check_exact_non_null_semantic_type(
+                &context,
                 info.semantic_type,
                 measure.semantic_type,
             )?;
-        } else if matches!(measure.op, AggregateOp::Avg | AggregateOp::Median)
-            && !matches!(
-                info.semantic_type,
-                SemanticType::ExactInt | SemanticType::ExactRational | SemanticType::Binary64Finite
-            )
-        {
-            return Err(JoinTypeCheckError::ImplicitCastNotAllowed {
-                context: format!("group.measure.{}", measure.alias),
-                expected: SemanticType::ExactRational,
-                found: info.semantic_type,
-            });
         }
     }
     Ok(AliasInfo {
         semantic_type: measure.semantic_type,
-        meta: expr_info.as_ref().and_then(|i| {
-            i.meta.as_ref().map(|m| FieldMeta {
-                field_id: measure.alias.clone(),
-                ..m.clone()
-            })
+        meta: info.meta.map(|m| FieldMeta {
+            field_id: measure.alias.clone(),
+            law: MeasureLaw::NonAdditive,
+            additive_across: BTreeSet::new(),
+            ..m
         }),
-        origin_sides: expr_info.map(|i| i.origin_sides).unwrap_or_default(),
+        origin_sides: info.origin_sides,
         origin_field: None,
+        grain_dim: None,
         aggregate_op: Some(measure.op),
     })
 }
@@ -2032,8 +2382,8 @@ fn check_project_node_v2(
 
     for field in fields {
         register_unique_alias(&field.alias, "project", &mut seen_aliases)?;
-        let info = check_expr_v2(&field.expr, env, false)?;
-        check_semantic_type_compatible(
+        let info = check_expr_v2(&field.expr, env)?;
+        check_exact_non_null_semantic_type(
             &format!("project.field.{}", field.alias),
             info.semantic_type,
             field.semantic_type,
@@ -2045,6 +2395,7 @@ fn check_project_node_v2(
                 meta: info.meta,
                 origin_sides: info.origin_sides,
                 origin_field: info.origin_field,
+                grain_dim: info.grain_dim,
                 aggregate_op: None,
             },
         );
@@ -2055,6 +2406,7 @@ fn check_project_node_v2(
         left_relation: env.left_relation.clone(),
         right_relation: env.right_relation.clone(),
         left_grain: env.left_grain.clone(),
+        next_derived_key_id: env.next_derived_key_id,
         raw_join_in_scope: false,
         left_fields: BTreeMap::new(),
         right_fields: BTreeMap::new(),
@@ -2077,11 +2429,7 @@ fn register_unique_alias(
     Ok(())
 }
 
-fn check_expr_v2(
-    expr: &ExprV2,
-    env: &JoinEnv,
-    reject_cross_side_predicates: bool,
-) -> Result<ExprV2Info, JoinTypeCheckError> {
+fn check_expr_v2(expr: &ExprV2, env: &JoinEnv) -> Result<ExprV2Info, JoinTypeCheckError> {
     match expr {
         ExprV2::JoinField {
             side,
@@ -2102,14 +2450,18 @@ fn check_expr_v2(
             meta: None,
             origin_sides: BTreeSet::new(),
             origin_field: None,
+            grain_dim: None,
         }),
-        ExprV2::Compare { cmp, left, right } => {
-            check_compare_v2(*cmp, left, right, env, reject_cross_side_predicates)
-        }
+        ExprV2::Compare { cmp, left, right } => check_compare_v2(*cmp, left, right, env),
         ExprV2::Boolean { args, .. } => {
             let mut sides = BTreeSet::new();
             for arg in args {
-                let info = check_expr_v2(arg, env, reject_cross_side_predicates)?;
+                let info = check_expr_v2(arg, env)?;
+                check_exact_non_null_semantic_type(
+                    "post_join.boolean",
+                    SemanticType::Bool,
+                    info.semantic_type,
+                )?;
                 sides.extend(info.origin_sides);
             }
             Ok(ExprV2Info {
@@ -2117,15 +2469,17 @@ fn check_expr_v2(
                 meta: None,
                 origin_sides: sides,
                 origin_field: None,
+                grain_dim: None,
             })
         }
         ExprV2::IsNull { input, .. } => {
-            let inner = check_expr_v2(input, env, reject_cross_side_predicates)?;
+            let inner = check_expr_v2(input, env)?;
             Ok(ExprV2Info {
                 semantic_type: SemanticType::Bool,
                 meta: None,
                 origin_sides: inner.origin_sides,
                 origin_field: None,
+                grain_dim: None,
             })
         }
         ExprV2::Like {
@@ -2138,8 +2492,8 @@ fn check_expr_v2(
                     context: "post_join.like".to_owned(),
                 });
             }
-            let inner = check_expr_v2(input, env, reject_cross_side_predicates)?;
-            check_semantic_type_compatible(
+            let inner = check_expr_v2(input, env)?;
+            check_exact_non_null_semantic_type(
                 "post_join.like",
                 SemanticType::String,
                 inner.semantic_type,
@@ -2149,11 +2503,10 @@ fn check_expr_v2(
                 meta: None,
                 origin_sides: inner.origin_sides,
                 origin_field: None,
+                grain_dim: None,
             })
         }
-        ExprV2::In { input, values, .. } => {
-            check_in_v2(input, values, env, reject_cross_side_predicates)
-        }
+        ExprV2::In { input, values, .. } => check_in_v2(input, values, env),
     }
 }
 
@@ -2162,11 +2515,10 @@ fn check_compare_v2(
     left: &ExprV2,
     right: &ExprV2,
     env: &JoinEnv,
-    reject_cross_side_predicates: bool,
 ) -> Result<ExprV2Info, JoinTypeCheckError> {
-    let l = check_expr_v2(left, env, reject_cross_side_predicates)?;
-    let r = check_expr_v2(right, env, reject_cross_side_predicates)?;
-    if reject_cross_side_predicates && spans_both_sides(&l.origin_sides, &r.origin_sides) {
+    let l = check_expr_v2(left, env)?;
+    let r = check_expr_v2(right, env)?;
+    if spans_both_sides(&l.origin_sides, &r.origin_sides) {
         return match cmp {
             CompareOp::Lt | CompareOp::Lte | CompareOp::Gt | CompareOp::Gte => {
                 Err(JoinTypeCheckError::RangeJoinNotSupported { cmp })
@@ -2176,7 +2528,13 @@ fn check_compare_v2(
             }
         };
     }
-    check_semantic_type_compatible("post_join.compare", l.semantic_type, r.semantic_type)?;
+    check_operand_types_comparable(
+        "post_join.compare",
+        l.semantic_type,
+        is_null_literal_v2(left),
+        r.semantic_type,
+        is_null_literal_v2(right),
+    )?;
     if let (Some(lm), Some(rm)) = (&l.meta, &r.meta) {
         check_nominal_meta_compatible(lm, rm)?;
     }
@@ -2187,6 +2545,7 @@ fn check_compare_v2(
         meta: None,
         origin_sides: sides,
         origin_field: None,
+        grain_dim: None,
     })
 }
 
@@ -2194,16 +2553,22 @@ fn check_in_v2(
     input: &ExprV2,
     values: &[ExprV2],
     env: &JoinEnv,
-    reject_cross_side_predicates: bool,
 ) -> Result<ExprV2Info, JoinTypeCheckError> {
-    let base = check_expr_v2(input, env, reject_cross_side_predicates)?;
+    let base = check_expr_v2(input, env)?;
+    let base_is_null = is_null_literal_v2(input);
     let mut sides = base.origin_sides.clone();
     for v in values {
-        let vm = check_expr_v2(v, env, reject_cross_side_predicates)?;
-        if reject_cross_side_predicates && spans_both_sides(&base.origin_sides, &vm.origin_sides) {
+        let vm = check_expr_v2(v, env)?;
+        if spans_both_sides(&base.origin_sides, &vm.origin_sides) {
             return Err(JoinTypeCheckError::ArbitraryJoinPredicateNotSupported { context: "in" });
         }
-        check_semantic_type_compatible("post_join.in", base.semantic_type, vm.semantic_type)?;
+        check_operand_types_comparable(
+            "post_join.in",
+            base.semantic_type,
+            base_is_null,
+            vm.semantic_type,
+            is_null_literal_v2(v),
+        )?;
         if let (Some(lm), Some(rm)) = (&base.meta, &vm.meta) {
             check_nominal_meta_compatible(lm, rm)?;
         }
@@ -2214,6 +2579,7 @@ fn check_in_v2(
         meta: None,
         origin_sides: sides,
         origin_field: None,
+        grain_dim: None,
     })
 }
 
@@ -2250,12 +2616,16 @@ fn resolve_join_field_expr(
         &col.physical_type,
         semantic_type,
     )?;
-    let _ = col.semantic_type;
+    let grain_dim = match side {
+        JoinSide::Left => GrainDim::LeftCatalogField(field_id.to_owned()),
+        JoinSide::Right => GrainDim::RightCatalogField(field_id.to_owned()),
+    };
     Ok(ExprV2Info {
         semantic_type,
         meta: Some(col.meta.clone()),
         origin_sides: BTreeSet::from([side]),
         origin_field: Some((side, relation.clone(), field_id.to_owned())),
+        grain_dim: Some(grain_dim),
     })
 }
 
@@ -2270,7 +2640,7 @@ fn resolve_alias_ref_expr(
         .ok_or_else(|| JoinTypeCheckError::UnknownAlias {
             alias: alias.to_owned(),
         })?;
-    check_semantic_type_compatible(
+    check_exact_non_null_semantic_type(
         &format!("post_join.alias.{alias}"),
         info.semantic_type,
         semantic_type,
@@ -2280,6 +2650,7 @@ fn resolve_alias_ref_expr(
         meta: info.meta.clone(),
         origin_sides: info.origin_sides.clone(),
         origin_field: info.origin_field.clone(),
+        grain_dim: info.grain_dim.clone(),
     })
 }
 
@@ -2300,7 +2671,7 @@ fn resolve_aggregate_ref_expr(
             alias: alias.to_owned(),
         });
     }
-    check_semantic_type_compatible(
+    check_exact_non_null_semantic_type(
         &format!("post_join.aggregate.{alias}"),
         info.semantic_type,
         semantic_type,
@@ -2310,6 +2681,7 @@ fn resolve_aggregate_ref_expr(
         meta: info.meta.clone(),
         origin_sides: info.origin_sides.clone(),
         origin_field: None,
+        grain_dim: None,
     })
 }
 
@@ -2319,31 +2691,43 @@ fn spans_both_sides(left: &BTreeSet<JoinSide>, right: &BTreeSet<JoinSide>) -> bo
     has_left && has_right
 }
 
+const fn is_null_literal_v1(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            value: LiteralValue::Null
+        }
+    )
+}
+
+const fn is_null_literal_v2(expr: &ExprV2) -> bool {
+    matches!(
+        expr,
+        ExprV2::Literal {
+            value: LiteralValue::Null
+        }
+    )
+}
+
 fn check_field_semantic_type(
     context: &str,
     physical_type: &str,
     found: SemanticType,
 ) -> Result<(), JoinTypeCheckError> {
-    if let Some(expected) = expected_semantic_type_for_physical(physical_type)
-        && expected != found
-    {
-        return Err(JoinTypeCheckError::ImplicitCastNotAllowed {
+    let Some(expected) = expected_semantic_type_for_physical(physical_type) else {
+        return Err(JoinTypeCheckError::UnsupportedFieldPhysicalType {
             context: context.to_owned(),
-            expected,
-            found,
+            physical_type: physical_type.to_owned(),
         });
-    }
-    Ok(())
+    };
+    check_exact_non_null_semantic_type(context, expected, found)
 }
 
-fn check_semantic_type_compatible(
+fn check_exact_non_null_semantic_type(
     context: &str,
     expected: SemanticType,
     found: SemanticType,
 ) -> Result<(), JoinTypeCheckError> {
-    if expected == SemanticType::Null || found == SemanticType::Null {
-        return Ok(());
-    }
     if expected != found {
         return Err(JoinTypeCheckError::ImplicitCastNotAllowed {
             context: context.to_owned(),
@@ -2351,7 +2735,25 @@ fn check_semantic_type_compatible(
             found,
         });
     }
+    if expected == SemanticType::Null {
+        return Err(JoinTypeCheckError::NullSemanticTypeNotAllowed {
+            context: context.to_owned(),
+        });
+    }
     Ok(())
+}
+
+fn check_operand_types_comparable(
+    context: &str,
+    left_type: SemanticType,
+    left_is_null_literal: bool,
+    right_type: SemanticType,
+    right_is_null_literal: bool,
+) -> Result<(), JoinTypeCheckError> {
+    if left_is_null_literal || right_is_null_literal {
+        return Ok(());
+    }
+    check_exact_non_null_semantic_type(context, left_type, right_type)
 }
 
 fn check_nominal_meta_compatible(

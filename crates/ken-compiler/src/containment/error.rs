@@ -2,6 +2,7 @@
 
 use thiserror::Error;
 
+use crate::containment::partition::AtomicCell;
 use crate::domain::DomainError;
 use crate::evidence::{EvidenceError, PlanStrategy, PopulationDomain};
 use crate::ir::Layer;
@@ -106,10 +107,30 @@ pub struct CoverageGap {
     pub layer: Layer,
     /// Typed gap classification.
     pub kind: CoverageGapKind,
-    /// Exact uncovered atomic population domain when a range/NULL hole was identified.
+    /// RFC 10 [`PopulationDomain`] covering the gap when a range/NULL hole was identified.
+    ///
+    /// When [`Self::uncovered_cell`] is `Some(cell)` and `!cell.domain_is_exact`, this domain is a
+    /// conservative half-open superset of the exact uncovered [`AtomicCell`] (for example, a dense
+    /// open-lower gap `(k, z)` is lowered to `[k, z)` while `cell.atoms` preserves
+    /// `CutPoint::After(k)`).
     pub uncovered_domain: Option<PopulationDomain>,
+    /// Exact uncovered [`AtomicCell`] carrying typed `CutPoint` bounds (`At`, `After`, `NegInf`,
+    /// `PosInf`) and `NULL` atoms when this gap originates from a partitioned cell.
+    pub uncovered_cell: Option<AtomicCell>,
     /// Human-readable diagnostic detail.
     pub detail: String,
+}
+
+impl CoverageGap {
+    /// Returns `true` when [`Self::uncovered_domain`] represents the uncovered population
+    /// exactly, or `false` when it is a conservative half-open superset of
+    /// [`Self::uncovered_cell`].
+    #[must_use]
+    pub fn is_uncovered_domain_exact(&self) -> bool {
+        self.uncovered_cell
+            .as_ref()
+            .is_none_or(|cell| cell.domain_is_exact)
+    }
 }
 
 /// Machine-classified reason coverage admission was rejected as invalid or contradictory (`Rejected`).
