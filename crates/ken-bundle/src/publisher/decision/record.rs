@@ -521,6 +521,31 @@ impl ReleaseDecision {
         Ok(decision)
     }
 
+    pub(crate) fn reconstruct_verified(
+        parts: ReleaseDecisionParts,
+        expected_digest: &str,
+        expected_subject_digest: Option<&str>,
+    ) -> Result<Self, ReleaseEvaluationError> {
+        let decision = Self::build(parts)?;
+        if decision.decision_digest != expected_digest {
+            return Err(ReleaseEvaluationError::InvalidIdentifier {
+                field: "decisionDigest",
+                detail: format!(
+                    "recomputed decision digest {} disagreed with stored digest {expected_digest}",
+                    decision.decision_digest
+                ),
+            });
+        }
+        if decision.decision_subject_digest.as_deref() != expected_subject_digest {
+            return Err(ReleaseEvaluationError::InvalidIdentifier {
+                field: "decisionSubjectDigest",
+                detail: "recomputed decision subject digest disagreed with stored digest"
+                    .to_owned(),
+            });
+        }
+        Ok(decision)
+    }
+
     /// Wire version (`ken.release-decision/v1`).
     #[must_use]
     pub fn version(&self) -> &str {

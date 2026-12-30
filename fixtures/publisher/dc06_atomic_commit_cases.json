@@ -1,0 +1,69 @@
+{
+  "fixtureVersion": "ken.dc06-atomic-commit-fixture/v1",
+  "probe": "DC06",
+  "card": "U09",
+  "description": "Synthetic multi-domain atomic exposure and delivery-intent commit fixtures for RFC 12 section 5 (U09).",
+  "workedTrace": {
+    "cutDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "measureName": "bonus_minor_units",
+    "timeBasis": "FISCAL_2026_Q1",
+    "unitDomain": "domain.employee",
+    "unitKeyFields": ["employee_id"],
+    "minDistinctUnits": 5,
+    "minMinorUnits": "0",
+    "maxMinorUnits": "50",
+    "units": [
+      { "unit": "emp-01", "contribution": "20" },
+      { "unit": "emp-02", "contribution": "20" },
+      { "unit": "emp-03", "contribution": "20" },
+      { "unit": "emp-04", "contribution": "20" },
+      { "unit": "emp-05", "contribution": "20" },
+      { "unit": "emp-06", "contribution": "30" },
+      { "unit": "emp-07", "contribution": "30" },
+      { "unit": "emp-08", "contribution": "30" },
+      { "unit": "emp-09", "contribution": "30" },
+      { "unit": "emp-10", "contribution": "30" },
+      { "unit": "emp-11", "contribution": "17" }
+    ],
+    "candidates": {
+      "A": {
+        "cellId": "cell.u09.all11",
+        "expectedSum": "267",
+        "unitIndices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      },
+      "B": {
+        "cellId": "cell.u09.first5",
+        "expectedSum": "100",
+        "unitIndices": [0, 1, 2, 3, 4]
+      },
+      "C": {
+        "cellId": "cell.u09.next5",
+        "expectedSum": "150",
+        "unitIndices": [5, 6, 7, 8, 9]
+      }
+    }
+  },
+  "domains": {
+    "publicDomain": "domain.public.global",
+    "partnerADomain": "comp.u09.partner-a",
+    "partnerBDomain": "comp.u09.partner-b",
+    "partnerCDomain": "comp.u09.partner-c",
+    "disjointDomain": "comp.u09.disjoint"
+  },
+  "expectedRaceSchedules": [
+    {
+      "name": "B_commits_first_C_reevaluates_to_deny",
+      "firstWinner": "B",
+      "secondLoser": "C",
+      "expectedFinalDomainSequence": 2,
+      "expectedDeliveryIntentCount": 2
+    },
+    {
+      "name": "C_commits_first_B_reevaluates_to_deny",
+      "firstWinner": "C",
+      "secondLoser": "B",
+      "expectedFinalDomainSequence": 2,
+      "expectedDeliveryIntentCount": 2
+    }
+  ]
+}

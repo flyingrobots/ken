@@ -73,6 +73,7 @@ pub mod policy;
 pub mod projection;
 pub mod residual_classes;
 pub mod staging;
+pub mod store;
 pub mod unit_resolution;
 
 pub use authority::{
@@ -145,6 +146,15 @@ pub use staging::{
     StagingRequest, StagingTarget, SurfaceCategory, SurfaceViolationKind,
     approved_offline_reader_assets, build_bundle_v2_from_staged_projection, stage_publication,
     verify_and_stage_candidate_bytes,
+};
+pub use store::{
+    CommitCandidateInput, CommitConflictPolicy, CommitOutcome, CommitStatement,
+    CommittedDecisionEntry, CommittedRequestBinding, DELIVERY_INTENT_DOMAIN, DeliveryIntentRecord,
+    DeliveryIntentState, FaultPlan, FaultTiming, IntegrityViolation, POLICY_REGISTRY_DOMAIN,
+    PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC, PublisherStore, RecoveryReport,
+    STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SnapshotConflictReason,
+    SnapshotPreflight, StoreError, StoreInitConfig, StoreLimits, StoreSnapshot, TraceStep,
+    TransactionTrace,
 };
 pub use unit_resolution::{
     CONTRIBUTION_MAP_DOMAIN, CellResolutionRequest, CheckedCellContributions, ContributionRecord,
