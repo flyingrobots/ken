@@ -17,7 +17,7 @@ pub mod comparator;
 pub mod evaluator;
 pub mod io;
 pub mod isolated_store;
-mod predicate;
+pub(crate) mod predicate;
 pub mod wire;
 
 use std::collections::BTreeSet;
