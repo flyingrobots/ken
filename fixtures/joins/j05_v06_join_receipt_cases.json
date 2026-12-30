@@ -1,0 +1,110 @@
+{
+  "format": "ken.test-fixture.v06-join-receipt/v1",
+  "probe": "J05",
+  "issue": "flyingrobots/ken#125",
+  "spec": "RFC-11 §J05-§J07; ADR-0002; ADR-0004; V06",
+  "description": "Versioned ken.join-receipt/v1 codec, verifier, G0 canonical vectors, permutation invariance, equal-price distinct-evidence lineage separation, observed-vs-hypothetical subject separation, non-semantic metadata exclusion, large tagged integer round-tripping, v1 refusal, witness/absence substitution refusal, forged self-signed receipt structural rejections, and complete semantic binding mutation table.",
+  "vectors": "vectors/join_receipt_v1.json",
+  "catalogs": {
+    "base": "vectors/evidence_catalog_v1_customer_order_base.json",
+    "companion": "vectors/evidence_catalog_v1_customer_order_companion.json",
+    "baseDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+    "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39"
+  },
+  "domains": {
+    "receipt": "ken.join-receipt/v1",
+    "result": "ken.join-receipt-result/v1",
+    "lineage": "ken.join-receipt-lineage/v1",
+    "legacyV1Unchanged": "ken.derivation-receipt/v1"
+  },
+  "goldenCases": [
+    {
+      "id": "v06_reordering_provider_inputs_leaves_receipt_unchanged",
+      "description": "All 36 Customer x Order input bag permutations yield identical resultDigest, lineageDigest, receiptDigest, and canonical payload bytes for forward Left and reverse Anti joins."
+    },
+    {
+      "id": "v06_equal_price_distinct_absence_or_evidence_changes_lineage",
+      "description": "Unchanged total 600 with NullJoinKey vs VerifiedAbsence(buyer='D') or revised native evidence_refs keeps resultDigest equal while changing lineageDigest and receiptDigest."
+    },
+    {
+      "id": "v06_invocation_metadata_excluded_from_canonical_digest",
+      "description": "Varying invocationId, physicalPlanId, elapsedMs, and cacheHit leaves canonical payload bytes and all three digests unchanged."
+    },
+    {
+      "id": "v06_observed_and_hypothetical_subjects_separated",
+      "description": "Observed and Hypothetical subjects carrying identical rows and lineage produce distinct receiptDigest values; only Hypothetical carries scenarioId, scenarioDigest, and baselineReceiptDigest."
+    },
+    {
+      "id": "v06_large_tagged_integers_and_rationals_round_trip",
+      "description": "Exact integers outside ±(2^53 - 1) and reduced rationals serialize as ken.int/v1 and ken.rational/v1 and round-trip losslessly."
+    },
+    {
+      "id": "v06_forward_anti_and_grouped_anti_and_empty_left_modes",
+      "description": "Forward Anti (NullJoinKey + VerifiedAbsence), grouped Anti, KeyScopedMultiplicities, and EmptyLeftNoScan receipts emit and verify cleanly."
+    },
+    {
+      "id": "v06_g0_canonical_vectors_match_independent_sha256",
+      "description": "Independently derived RFC 8785 JCS + SHA-256 vectors in vectors/join_receipt_v1.json match Rust codec and verifier byte-for-byte."
+    }
+  ],
+  "boundaryCases": [
+    {
+      "id": "v06_v1_receipt_presented_for_v2_refused",
+      "expectedErrorCode": "UNSUPPORTED_VERSION"
+    },
+    {
+      "id": "v06_substituted_key_witness_refused",
+      "expectedErrorCode": "EVIDENCE_MISMATCH"
+    },
+    {
+      "id": "v06_absence_replaced_with_null_key_in_place_refused",
+      "expectedErrorCode": "DIGEST_MISMATCH"
+    },
+    {
+      "id": "v06_absence_replaced_with_null_key_forged_against_outcome_refused",
+      "expectedErrorCode": "EVIDENCE_MISMATCH"
+    },
+    {
+      "id": "v06_bare_result_digest_omits_absence_basis_join_receipt_binds_it",
+      "expectedBehavior": "Equal bare resultDigest with distinct absence basis yields EqualValuesDistinctEvidence"
+    },
+    {
+      "id": "v06_forged_self_signed_structural_violations_fail_closed",
+      "expectedBehavior": "All forged self-signed structural, digest-format, ordering, profile, coverage, and subject violations fail verify_join_receipt"
+    }
+  ],
+  "bindingMutationTable": [
+    { "binding": "queryIrDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "orderedSubjects.left.nativeCutDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "orderedSubjects.right.branchId", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "baseCatalogDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "evidenceCatalogDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "numericProfileId", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "executionProfile", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "relationship", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "joinKind", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "direction", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "audience", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "populationScope", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "scopeDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "authorizedScope", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.contextBindingDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.decisionDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.leftWitnessDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.matchWitnessDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.trustSnapshotDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.admissionPolicyDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.leftPredicatesDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.rightPredicatesDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.demandedKeysDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.coverageMode", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "coverage.leftFilteredRowCount", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "matchEvidence.witnessId", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "matchEvidence.leftInputContentDigest", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "rows[0].fields.cents", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "rowLineages[0].contributors[0].leftGrain", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "rowLineages[0].contributors[0].rightEvidenceRefs", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "rowLineages[3].contributors[0].evidence", "mutatesReceiptDigest": true, "failsInPlaceVerify": true },
+    { "binding": "subjectKind", "mutatesReceiptDigest": true, "failsInPlaceVerify": true }
+  ]
+}
