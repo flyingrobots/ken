@@ -1170,48 +1170,20 @@ fn classify_single_candidate<'a>(
 
     match segment_intersects_requirement(req_parsed, &seg_parsed, rel_meta, &seg_field_types) {
         Ok(true) if all_fields_present => {
-            if req.kind == CompletenessKind::SufficientStatistics
-                && seg.completeness_kind == CompletenessKind::SufficientStatistics
-            {
-                match segment_subset_of_requirement(
-                    &seg_parsed,
-                    req_parsed,
-                    rel_meta,
-                    &seg_field_types,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        out.sufficient_stats_rejections.push(CoverageRejection {
-                            requirement_id: Some(req.id.clone()),
-                            kind: CoverageRejectionKind::SufficientStatsScopeMismatch {
-                                segment_id: seg.segment_id.clone(),
-                            },
-                            detail: format!(
-                                "sufficient-statistics cohort {:?} extends beyond the demanded domain and cannot be sliced",
-                                seg.segment_id
-                            ),
-                        });
-                        return;
-                    }
-                    Err(err) => {
-                        out.fatal_rejections.push(CoverageRejection {
-                            requirement_id: Some(req.id.clone()),
-                            kind: CoverageRejectionKind::MalformedSegmentDomain {
-                                segment_id: seg.segment_id.clone(),
-                            },
-                            detail: format!(
-                                "segment {:?} subset check failed: {err:?}",
-                                seg.segment_id
-                            ),
-                        });
-                        return;
-                    }
-                }
+            if check_sufficient_stats_scope(
+                req,
+                seg,
+                &seg_parsed,
+                req_parsed,
+                rel_meta,
+                &seg_field_types,
+                out,
+            ) {
+                out.compatible.push(PreparedCandidate {
+                    admissible: adm,
+                    parsed: seg_parsed,
+                });
             }
-            out.compatible.push(PreparedCandidate {
-                admissible: adm,
-                parsed: seg_parsed,
-            });
         }
         Ok(true) => {
             out.partial_projections.push(PartialCandidate {
@@ -1230,6 +1202,48 @@ fn classify_single_candidate<'a>(
             },
             detail: format!("segment {:?} intersection failed: {err:?}", seg.segment_id),
         }),
+    }
+}
+
+fn check_sufficient_stats_scope(
+    req: &EvidenceRequirement,
+    seg: &SegmentDescriptor,
+    seg_parsed: &ParsedDomain,
+    req_parsed: &ParsedDomain,
+    rel_meta: &RelationMeta,
+    seg_field_types: &BTreeMap<String, crate::ir::SemanticType>,
+    out: &mut ClassifiedCandidates<'_>,
+) -> bool {
+    if req.kind != CompletenessKind::SufficientStatistics
+        || seg.completeness_kind != CompletenessKind::SufficientStatistics
+    {
+        return true;
+    }
+    match segment_subset_of_requirement(seg_parsed, req_parsed, rel_meta, seg_field_types) {
+        Ok(true) => true,
+        Ok(false) => {
+            out.sufficient_stats_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::SufficientStatsScopeMismatch {
+                    segment_id: seg.segment_id.clone(),
+                },
+                detail: format!(
+                    "sufficient-statistics cohort {:?} extends beyond the demanded domain and cannot be sliced",
+                    seg.segment_id
+                ),
+            });
+            false
+        }
+        Err(err) => {
+            out.fatal_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::MalformedSegmentDomain {
+                    segment_id: seg.segment_id.clone(),
+                },
+                detail: format!("segment {:?} subset check failed: {err:?}", seg.segment_id),
+            });
+            false
+        }
     }
 }
 
@@ -1548,48 +1562,17 @@ fn evaluate_cell_suppliers(
     });
 
     if req.kind == CompletenessKind::SufficientStatistics {
-        if let Some(&primary) = suppliers.first() {
-            if suppliers.len() >= 2 {
-                for &other in &suppliers[1..] {
-                    hard_rejections.push(CoverageRejection {
-                        requirement_id: Some(req.id.clone()),
-                        kind: CoverageRejectionKind::OverlappingSufficientStatistics {
-                            left_segment_id: primary.admissible.segment.segment_id.clone(),
-                            right_segment_id: other.admissible.segment.segment_id.clone(),
-                            overlap_domain: cell.domain.clone(),
-                        },
-                        detail: format!(
-                            "sufficient-statistics cohorts {:?} and {:?} overlap on cell {}; overlapping aggregates cannot be combined",
-                            primary.admissible.segment.segment_id,
-                            other.admissible.segment.segment_id,
-                            cell.cell_index
-                        ),
-                    });
-                }
-                return;
-            }
-            if let Some(rej) = verify_single_supplier_empty_consistency(
-                ctx,
-                subject,
-                req,
-                primary.admissible,
-                cell,
-            ) {
-                hard_rejections.push(rej);
-                return;
-            }
-            if hard_rejections.is_empty() {
-                record_cell_assignment(
-                    primary.admissible,
-                    &[],
-                    cell,
-                    assignments,
-                    accepted_witnesses,
-                );
-            }
-        } else {
-            gaps.push(build_uncovered_cell_gap(req, cell));
-        }
+        evaluate_sufficient_stats_cell_suppliers(
+            ctx,
+            subject,
+            req,
+            &suppliers,
+            cell,
+            assignments,
+            gaps,
+            hard_rejections,
+            accepted_witnesses,
+        );
         return;
     }
 
@@ -1628,6 +1611,61 @@ fn evaluate_cell_suppliers(
         record_cell_assignment(
             primary.admissible,
             redundant,
+            cell,
+            assignments,
+            accepted_witnesses,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cell evaluation accumulator for disjoint sufficient-statistics cohorts"
+)]
+fn evaluate_sufficient_stats_cell_suppliers(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    req: &EvidenceRequirement,
+    suppliers: &[&PreparedCandidate<'_>],
+    cell: &AtomicCell,
+    assignments: &mut Vec<CellAssignment>,
+    gaps: &mut Vec<CoverageGap>,
+    hard_rejections: &mut Vec<CoverageRejection>,
+    accepted_witnesses: &mut BTreeSet<String>,
+) {
+    let Some(&primary) = suppliers.first() else {
+        gaps.push(build_uncovered_cell_gap(req, cell));
+        return;
+    };
+    if suppliers.len() >= 2 {
+        for &other in &suppliers[1..] {
+            hard_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::OverlappingSufficientStatistics {
+                    left_segment_id: primary.admissible.segment.segment_id.clone(),
+                    right_segment_id: other.admissible.segment.segment_id.clone(),
+                    overlap_domain: cell.domain.clone(),
+                },
+                detail: format!(
+                    "sufficient-statistics cohorts {:?} and {:?} overlap on cell {}; overlapping aggregates cannot be combined",
+                    primary.admissible.segment.segment_id,
+                    other.admissible.segment.segment_id,
+                    cell.cell_index
+                ),
+            });
+        }
+        return;
+    }
+    if let Some(rej) =
+        verify_single_supplier_empty_consistency(ctx, subject, req, primary.admissible, cell)
+    {
+        hard_rejections.push(rej);
+        return;
+    }
+    if hard_rejections.is_empty() {
+        record_cell_assignment(
+            primary.admissible,
+            &[],
             cell,
             assignments,
             accepted_witnesses,

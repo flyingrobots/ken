@@ -55,7 +55,7 @@ pub fn reconstruct_left_key_demand(
     if left_rows.len() > budget.max_left_rows {
         return Err(JoinCoverageError::LimitExceeded {
             limit: "maxLeftRows",
-            context: format!("leftScan({})", typed_plan.left_relation),
+            context: format!("leftScan({})", typed_plan.left_relation()),
             observed: left_rows.len(),
             max: budget.max_left_rows,
         });
@@ -65,15 +65,15 @@ pub fn reconstruct_left_key_demand(
     let join = ir.join_node();
     let left_filters = join.left.local_filters();
     let left_predicates_digest =
-        compute_local_predicates_digest(&typed_plan.left_relation, &left_filters, &ir.parameters)?;
+        compute_local_predicates_digest(typed_plan.left_relation(), &left_filters, &ir.parameters)?;
 
     let key_specs: Vec<(String, SemanticType)> = typed_plan
-        .resolved_key_pairs
+        .resolved_key_pairs()
         .iter()
         .map(|p| (p.left_field.clone(), p.semantic_type))
         .collect();
     let key_domains: Vec<JoinKeyDomainBinding> = typed_plan
-        .resolved_key_pairs
+        .resolved_key_pairs()
         .iter()
         .map(JoinKeyDomainBinding::from)
         .collect();
@@ -91,7 +91,7 @@ pub fn reconstruct_left_key_demand(
             row,
             &key_specs,
             JoinSide::Left,
-            &typed_plan.left_relation,
+            typed_plan.left_relation(),
             row_index,
         )? {
             Some(key_tuple) => {
@@ -100,7 +100,7 @@ pub fn reconstruct_left_key_demand(
                 {
                     return Err(JoinCoverageError::LimitExceeded {
                         limit: "maxDistinctKeys",
-                        context: format!("leftDemand({})", typed_plan.left_relation),
+                        context: format!("leftDemand({})", typed_plan.left_relation()),
                         observed: distinct_keys.len().saturating_add(1),
                         max: budget.max_distinct_keys,
                     });
@@ -115,8 +115,8 @@ pub fn reconstruct_left_key_demand(
 
     let demanded_keys: Vec<JoinKeyTuple> = distinct_keys.into_iter().collect();
     let demanded_keys_digest = compute_demanded_keys_digest(
-        &typed_plan.left_relation,
-        &typed_plan.right_relation,
+        typed_plan.left_relation(),
+        typed_plan.right_relation(),
         &key_domains,
         &left_predicates_digest,
         &demanded_keys,
