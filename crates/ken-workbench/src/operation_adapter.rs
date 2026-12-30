@@ -9,7 +9,7 @@
 //! Legacy [`crate::inspect_lineage`], [`crate::build_explain_delta_view`], and
 //! [`crate::SqlTabSession`] remain intact without elevated claims.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ken_compiler::evidence::{CoverageDecisionStatus, OperationKind};
 use ken_compiler::operations::{
@@ -19,7 +19,7 @@ use ken_compiler::operations::{
 use ken_compiler::trust::EvidenceVerifier;
 use ken_compiler::{CheckedExecutionContext, ConsumerDiagnostic};
 use ken_delta::{CheckedDeltaError, explain_checked_silver_delta};
-use ken_exec::{DerivationReceipt, Row};
+use ken_exec::{CheckedExecutionReceipt, Row};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -84,18 +84,23 @@ impl WorkbenchOperationMatrixView {
         self.badges.iter().find(|b| b.operation == operation)
     }
 
-    /// Returns `true` iff every admitted badge carries a distinct `token_binding_digest`
-    /// across distinct operations (no operation shares a value-only success token).
+    /// Returns `true` iff every admitted badge carries a `token_binding_digest` and no two
+    /// distinct operations share a `token_binding_digest` (repeated identical requests for
+    /// the same [`OperationKind`] are permitted).
     #[must_use]
     pub fn has_distinct_admitted_tokens(&self) -> bool {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut seen: BTreeMap<&str, OperationKind> = BTreeMap::new();
         for badge in &self.badges {
             if badge.status == CoverageDecisionStatus::Established {
                 let Some(tok) = badge.token_binding_digest.as_deref() else {
                     return false;
                 };
-                if !seen.insert(tok) {
-                    return false;
+                if let Some(&prev_op) = seen.get(tok) {
+                    if prev_op != badge.operation {
+                        return false;
+                    }
+                } else {
+                    seen.insert(tok, badge.operation);
                 }
             }
         }
@@ -225,9 +230,9 @@ pub fn guard_workbench_value_context_not_used_for_replay(
 /// Returns [`WorkbenchOperationError::CheckedDelta`] if token revalidation or per-grain diff fails.
 pub fn build_checked_explain_delta_view(
     token: &OperationAdmissionToken,
-    from: &DerivationReceipt,
+    from: &CheckedExecutionReceipt,
     from_rows: &[Row],
-    to: &DerivationReceipt,
+    to: &CheckedExecutionReceipt,
     to_rows: &[Row],
     grain_fields: &[&str],
     authorized_evidence: &BTreeSet<String>,

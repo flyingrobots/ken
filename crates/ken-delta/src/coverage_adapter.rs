@@ -11,16 +11,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ken_compiler::containment::CoverageSolverConfig;
 use ken_compiler::domain::DomainBudget;
-use ken_compiler::evidence::{EvidenceSubject, OperationKind};
+use ken_compiler::evidence::{EvidenceSubject, ObservationKind, OperationKind};
 use ken_compiler::footprint::FootprintLimits;
 use ken_compiler::operations::{
-    DeltaComparisonSpec, DeltaSubjectSlot, OperationAdmissionOutcome, OperationAdmissionRequest,
-    OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
-    SubjectEvidenceInput, WhySelector, admit_operation,
+    AdmittedSubjectCoverageBinding, DeltaComparisonSpec, DeltaSubjectSlot,
+    OperationAdmissionOutcome, OperationAdmissionRequest, OperationAdmissionToken,
+    OperationEvidenceBundle, OperationFootprintVariant, SubjectEvidenceInput, WhySelector,
+    admit_operation,
 };
 use ken_compiler::trust::{EvidenceVerifier, PinnedCatalogPair, TrustSnapshot, UtcTimestamp};
 use ken_compiler::{CheckedAuthorization, ObligationEvidence, QueryIr, RelationMeta, SemanticType};
-use ken_exec::{DerivationReceipt, ExecError, Row, verify_derivation_receipt};
+use ken_exec::{CheckedExecError, CheckedExecutionReceipt, Row, verify_checked_execution_receipt};
 use thiserror::Error;
 
 use crate::diff::{DeltaError, DeltaReport, EXPLAIN_DELTA_VERSION, explain_silver_delta};
@@ -36,7 +37,24 @@ pub enum CheckedDeltaError {
         /// Actual operation bound on the supplied token.
         observed: OperationKind,
     },
-    /// One of the supplied derivation receipts disagreed with the token's ordered subjects.
+    /// Supplied `ExplainDelta` token did not admit [`ObservationKind::Lineage`], which
+    /// per-grain Silver delta attribution requires.
+    #[error("lineage observation not admitted on ExplainDelta token: admitted {admitted:?}")]
+    LineageObservationNotAdmitted {
+        /// Ordered observations bound on the supplied token.
+        admitted: Vec<ObservationKind>,
+    },
+    /// Supplied `ExplainDelta` token bound a targeted selector whose scoped execution is
+    /// not supported by [`explain_checked_silver_delta`].
+    #[error(
+        "selector-scoped checked delta execution is not supported (admitted selector digest {selector_digest})"
+    )]
+    UnsupportedSelectorScope {
+        /// Canonical `ken.why-selector/v1` digest bound on the token.
+        selector_digest: String,
+    },
+    /// One of the supplied checked execution receipts disagreed with the token's ordered
+    /// subjects or admitted coverage bindings.
     #[error(
         "delta subject binding mismatch on {field}: admitted {expected:?}, observed {observed:?}"
     )]
@@ -64,14 +82,14 @@ pub enum CheckedDeltaError {
         /// Ordered grain fields passed to execution.
         requested: Vec<String>,
     },
-    /// Supplied derivation receipt failed integrity verification against its output rows.
-    #[error("derivation receipt verification failed for {slot:?} side: {source}")]
+    /// Supplied checked execution receipt failed integrity verification against its output rows.
+    #[error("checked execution receipt verification failed for {slot:?} side: {source}")]
     ReceiptIntegrityMismatch {
         /// Ordered delta subject slot (`Before` or `After`).
         slot: DeltaSubjectSlot,
-        /// Underlying receipt integrity verification failure.
+        /// Underlying checked receipt integrity verification failure.
         #[source]
-        source: ExecError,
+        source: CheckedExecError,
     },
     /// Underlying `EXPLAIN DELTA` contract validation or per-grain diff failed.
     #[error(transparent)]
@@ -197,31 +215,104 @@ pub fn admit_explain_delta(
 }
 
 /// Runs per-grain Silver diff (`explain_silver_delta`) only after revalidating that `token`
-/// was minted specifically for [`OperationKind::ExplainDelta`] over the exact ordered
-/// `[from, to]` subjects, query IR, explanation version, and grain fields (`F08`: `EF07`).
+/// was minted specifically for [`OperationKind::ExplainDelta`] with [`ObservationKind::Lineage`]
+/// admitted, without an unsupported targeted selector, and that both `from` and `to` are
+/// verified [`CheckedExecutionReceipt`]s bound to the exact ordered `[before, after]` subjects,
+/// coverage decisions, manifests, witnesses, selected segments, audience, scope, trust snapshot,
+/// admission policy, query IR, explanation version, and grain fields (`F08`: `EF07`).
 ///
 /// # Errors
 ///
-/// Returns [`CheckedDeltaError`] on token operation mismatch, ordered subject/contract
-/// mismatch, version mismatch, grain mismatch, or underlying delta failure.
+/// Returns [`CheckedDeltaError`] on token operation mismatch, missing lineage observation,
+/// unsupported selector scope, ordered subject or coverage binding mismatch, version mismatch,
+/// grain mismatch, checked receipt integrity failure, or underlying delta failure.
 pub fn explain_checked_silver_delta(
     token: &OperationAdmissionToken,
-    from: &DerivationReceipt,
+    from: &CheckedExecutionReceipt,
     from_rows: &[Row],
-    to: &DerivationReceipt,
+    to: &CheckedExecutionReceipt,
     to_rows: &[Row],
     grain_fields: &[&str],
 ) -> Result<CheckedDeltaReport, CheckedDeltaError> {
+    let ((before, before_binding), (after, after_binding)) = validate_delta_token(token)?;
+
+    let requested_grain: Vec<String> = grain_fields.iter().map(|s| (*s).to_owned()).collect();
+    if token.delta_grain_fields() != requested_grain.as_slice() {
+        return Err(CheckedDeltaError::GrainMismatch {
+            admitted: token.delta_grain_fields().to_vec(),
+            requested: requested_grain,
+        });
+    }
+
+    check_checked_receipt_matches_side(
+        DeltaSubjectSlot::Before,
+        token,
+        before,
+        before_binding,
+        from,
+    )?;
+    check_checked_receipt_matches_side(DeltaSubjectSlot::After, token, after, after_binding, to)?;
+
+    verify_checked_execution_receipt(from, from_rows).map_err(|source| {
+        CheckedDeltaError::ReceiptIntegrityMismatch {
+            slot: DeltaSubjectSlot::Before,
+            source,
+        }
+    })?;
+    verify_checked_execution_receipt(to, to_rows).map_err(|source| {
+        CheckedDeltaError::ReceiptIntegrityMismatch {
+            slot: DeltaSubjectSlot::After,
+            source,
+        }
+    })?;
+
+    let report = explain_silver_delta(
+        &from.derivation_receipt,
+        from_rows,
+        &to.derivation_receipt,
+        to_rows,
+        grain_fields,
+    )?;
+    Ok(CheckedDeltaReport {
+        token_binding_digest: token.binding_digest().to_owned(),
+        footprint_digest: token.footprint_digest().to_owned(),
+        decision_digests: token.decision_digests().to_vec(),
+        explanation_version: EXPLAIN_DELTA_VERSION.to_owned(),
+        report,
+    })
+}
+
+type DeltaTokenSides<'a> = (
+    (&'a EvidenceSubject, &'a AdmittedSubjectCoverageBinding),
+    (&'a EvidenceSubject, &'a AdmittedSubjectCoverageBinding),
+);
+
+fn validate_delta_token(
+    token: &OperationAdmissionToken,
+) -> Result<DeltaTokenSides<'_>, CheckedDeltaError> {
     if token.operation() != OperationKind::ExplainDelta {
         return Err(CheckedDeltaError::OperationTokenMismatch {
             expected: OperationKind::ExplainDelta,
             observed: token.operation(),
         });
     }
+    if !token
+        .requested_observations()
+        .contains(&ObservationKind::Lineage)
+    {
+        return Err(CheckedDeltaError::LineageObservationNotAdmitted {
+            admitted: token.requested_observations().to_vec(),
+        });
+    }
     if token.explanation_version() != Some(EXPLAIN_DELTA_VERSION) {
         return Err(CheckedDeltaError::ExplanationVersionMismatch {
             expected: EXPLAIN_DELTA_VERSION,
             observed: token.explanation_version().map(str::to_owned),
+        });
+    }
+    if let Some(selector_digest) = token.selector_digest() {
+        return Err(CheckedDeltaError::UnsupportedSelectorScope {
+            selector_digest: selector_digest.to_owned(),
         });
     }
     let subjects = token.ordered_subjects();
@@ -232,108 +323,221 @@ pub fn explain_checked_silver_delta(
             observed: subjects.len().to_string(),
         });
     };
-
-    check_receipt_matches_subject("before", before, token.query_ir_digest(), from)?;
-    check_receipt_matches_subject("after", after, token.query_ir_digest(), to)?;
-
-    let requested_grain: Vec<String> = grain_fields.iter().map(|s| (*s).to_owned()).collect();
-    if token.delta_grain_fields() != requested_grain.as_slice() {
-        return Err(CheckedDeltaError::GrainMismatch {
-            admitted: token.delta_grain_fields().to_vec(),
-            requested: requested_grain,
+    let bindings = token.subject_coverage_bindings();
+    let [before_binding, after_binding] = bindings else {
+        return Err(CheckedDeltaError::SubjectBindingMismatch {
+            field: "subjectCoverageBindings.len",
+            expected: "2".to_owned(),
+            observed: bindings.len().to_string(),
         });
-    }
-
-    verify_derivation_receipt(from, from_rows).map_err(|source| {
-        CheckedDeltaError::ReceiptIntegrityMismatch {
-            slot: DeltaSubjectSlot::Before,
-            source,
-        }
-    })?;
-    verify_derivation_receipt(to, to_rows).map_err(|source| {
-        CheckedDeltaError::ReceiptIntegrityMismatch {
-            slot: DeltaSubjectSlot::After,
-            source,
-        }
-    })?;
-
-    let report = explain_silver_delta(from, from_rows, to, to_rows, grain_fields)?;
-    Ok(CheckedDeltaReport {
-        token_binding_digest: token.binding_digest().to_owned(),
-        footprint_digest: token.footprint_digest().to_owned(),
-        decision_digests: token.decision_digests().to_vec(),
-        explanation_version: EXPLAIN_DELTA_VERSION.to_owned(),
-        report,
-    })
+    };
+    let decision_digests = token.decision_digests();
+    let [before_decision, after_decision] = decision_digests else {
+        return Err(CheckedDeltaError::SubjectBindingMismatch {
+            field: "decisionDigests.len",
+            expected: "2".to_owned(),
+            observed: decision_digests.len().to_string(),
+        });
+    };
+    check_str_binding(
+        "before.decisionDigest",
+        before_decision,
+        before_binding.decision_digest(),
+    )?;
+    check_str_binding(
+        "after.decisionDigest",
+        after_decision,
+        after_binding.decision_digest(),
+    )?;
+    Ok(((before, before_binding), (after, after_binding)))
 }
 
-fn check_receipt_matches_subject(
-    side: &'static str,
+const fn side_field(
+    slot: DeltaSubjectSlot,
+    before: &'static str,
+    after: &'static str,
+) -> &'static str {
+    match slot {
+        DeltaSubjectSlot::Before => before,
+        DeltaSubjectSlot::After => after,
+    }
+}
+
+fn check_checked_receipt_matches_side(
+    slot: DeltaSubjectSlot,
+    token: &OperationAdmissionToken,
+    subject: &EvidenceSubject,
+    binding: &AdmittedSubjectCoverageBinding,
+    receipt: &CheckedExecutionReceipt,
+) -> Result<(), CheckedDeltaError> {
+    check_derivation_matches_subject(slot, subject, token.query_ir_digest(), receipt)?;
+    check_coverage_bindings_match_side(slot, binding, receipt)?;
+    check_authority_bindings_match_side(slot, token, binding, receipt)
+}
+
+fn check_derivation_matches_subject(
+    slot: DeltaSubjectSlot,
     subject: &EvidenceSubject,
     expected_ir_digest: &str,
-    receipt: &DerivationReceipt,
+    receipt: &CheckedExecutionReceipt,
 ) -> Result<(), CheckedDeltaError> {
-    if receipt.query_ir_digest != expected_ir_digest {
-        return Err(CheckedDeltaError::SubjectBindingMismatch {
-            field: if side == "before" {
-                "before.queryIrDigest"
-            } else {
-                "after.queryIrDigest"
-            },
-            expected: expected_ir_digest.to_owned(),
-            observed: receipt.query_ir_digest.clone(),
-        });
-    }
-    if receipt.cut_digest != subject.native_cut_digest {
-        return Err(CheckedDeltaError::SubjectBindingMismatch {
-            field: if side == "before" {
-                "before.cutDigest"
-            } else {
-                "after.cutDigest"
-            },
-            expected: subject.native_cut_digest.clone(),
-            observed: receipt.cut_digest.clone(),
-        });
-    }
-    if receipt.catalog_digest != subject.catalog_digest {
-        return Err(CheckedDeltaError::SubjectBindingMismatch {
-            field: if side == "before" {
-                "before.catalogDigest"
-            } else {
-                "after.catalogDigest"
-            },
-            expected: subject.catalog_digest.clone(),
-            observed: receipt.catalog_digest.clone(),
-        });
-    }
-    if receipt.numeric_profile_id != subject.numeric_profile_id
-        || receipt.numeric_profile_digest != subject.numeric_profile_digest
+    let deriv = &receipt.derivation_receipt;
+    check_str_binding(
+        side_field(slot, "before.queryIrDigest", "after.queryIrDigest"),
+        expected_ir_digest,
+        &deriv.query_ir_digest,
+    )?;
+    check_str_binding(
+        side_field(slot, "before.cutDigest", "after.cutDigest"),
+        &subject.native_cut_digest,
+        &deriv.cut_digest,
+    )?;
+    check_str_binding(
+        side_field(slot, "before.catalogDigest", "after.catalogDigest"),
+        &subject.catalog_digest,
+        &deriv.catalog_digest,
+    )?;
+    if deriv.numeric_profile_id != subject.numeric_profile_id
+        || deriv.numeric_profile_digest != subject.numeric_profile_digest
     {
         return Err(CheckedDeltaError::SubjectBindingMismatch {
-            field: if side == "before" {
-                "before.numericProfile"
-            } else {
-                "after.numericProfile"
-            },
+            field: side_field(slot, "before.numericProfile", "after.numericProfile"),
             expected: format!(
                 "{}:{}",
                 subject.numeric_profile_id, subject.numeric_profile_digest
             ),
             observed: format!(
                 "{}:{}",
-                receipt.numeric_profile_id, receipt.numeric_profile_digest
+                deriv.numeric_profile_id, deriv.numeric_profile_digest
             ),
         });
     }
-    if receipt.execution_profile != subject.execution_profile {
+    check_str_binding(
+        side_field(slot, "before.executionProfile", "after.executionProfile"),
+        &subject.execution_profile,
+        &deriv.execution_profile,
+    )
+}
+
+fn check_coverage_bindings_match_side(
+    slot: DeltaSubjectSlot,
+    binding: &AdmittedSubjectCoverageBinding,
+    receipt: &CheckedExecutionReceipt,
+) -> Result<(), CheckedDeltaError> {
+    check_str_binding(
+        side_field(slot, "before.footprintDigest", "after.footprintDigest"),
+        binding.footprint_digest(),
+        &receipt.footprint_digest,
+    )?;
+    check_str_binding(
+        side_field(slot, "before.manifestDigest", "after.manifestDigest"),
+        binding.manifest_digest(),
+        &receipt.manifest_digest,
+    )?;
+    check_str_binding(
+        side_field(slot, "before.decisionDigest", "after.decisionDigest"),
+        binding.decision_digest(),
+        &receipt.decision_digest,
+    )?;
+    check_str_binding(
+        side_field(
+            slot,
+            "before.selectedAlternativeId",
+            "after.selectedAlternativeId",
+        ),
+        binding.selected_alternative_id(),
+        &receipt.selected_alternative_id,
+    )?;
+    check_slice_binding(
+        side_field(
+            slot,
+            "before.acceptedWitnessDigests",
+            "after.acceptedWitnessDigests",
+        ),
+        binding.accepted_witness_digests(),
+        &receipt.accepted_witness_digests,
+    )?;
+    check_slice_binding(
+        side_field(
+            slot,
+            "before.selectedSegmentIds",
+            "after.selectedSegmentIds",
+        ),
+        binding.selected_segment_ids(),
+        &receipt.selected_segment_ids,
+    )?;
+    check_slice_binding(
+        side_field(
+            slot,
+            "before.requestedObservations",
+            "after.requestedObservations",
+        ),
+        binding.requested_observations(),
+        &receipt.requested_observations,
+    )
+}
+
+fn check_authority_bindings_match_side(
+    slot: DeltaSubjectSlot,
+    token: &OperationAdmissionToken,
+    binding: &AdmittedSubjectCoverageBinding,
+    receipt: &CheckedExecutionReceipt,
+) -> Result<(), CheckedDeltaError> {
+    check_str_binding(
+        side_field(slot, "before.audience", "after.audience"),
+        token.audience(),
+        &receipt.audience,
+    )?;
+    check_str_binding(
+        side_field(slot, "before.scopeDigest", "after.scopeDigest"),
+        binding.scope_digest(),
+        &receipt.scope_digest,
+    )?;
+    check_str_binding(
+        side_field(
+            slot,
+            "before.trustSnapshotDigest",
+            "after.trustSnapshotDigest",
+        ),
+        token.trust_snapshot_digest(),
+        &receipt.trust_snapshot_digest,
+    )?;
+    check_str_binding(
+        side_field(
+            slot,
+            "before.admissionPolicyDigest",
+            "after.admissionPolicyDigest",
+        ),
+        token.admission_policy_digest(),
+        &receipt.admission_policy_digest,
+    )
+}
+
+fn check_str_binding(
+    field: &'static str,
+    expected: &str,
+    observed: &str,
+) -> Result<(), CheckedDeltaError> {
+    if observed != expected {
         return Err(CheckedDeltaError::SubjectBindingMismatch {
-            field: if side == "before" {
-                "before.executionProfile"
-            } else {
-                "after.executionProfile"
-            },
-            expected: subject.execution_profile.clone(),
-            observed: receipt.execution_profile.clone(),
+            field,
+            expected: expected.to_owned(),
+            observed: observed.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_slice_binding<T: PartialEq + std::fmt::Debug>(
+    field: &'static str,
+    expected: &[T],
+    observed: &[T],
+) -> Result<(), CheckedDeltaError> {
+    if observed != expected {
+        return Err(CheckedDeltaError::SubjectBindingMismatch {
+            field,
+            expected: format!("{expected:?}"),
+            observed: format!("{observed:?}"),
         });
     }
     Ok(())

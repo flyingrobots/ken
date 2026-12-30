@@ -16,10 +16,10 @@ pub mod admit;
 pub mod spec;
 
 pub use admit::{
-    OPERATION_ADMISSION_TOKEN_DOMAIN, OperationAdmissionOutcome, OperationAdmissionRequest,
-    OperationAdmissionToken, OperationCoverageMatrix, OperationEvidenceBundle,
-    OperationMatrixEntry, OperationRefusalReason, SubjectEvidenceInput, admit_operation,
-    evaluate_operation_matrix,
+    AdmittedSubjectCoverageBinding, OPERATION_ADMISSION_TOKEN_DOMAIN, OperationAdmissionOutcome,
+    OperationAdmissionRequest, OperationAdmissionToken, OperationCoverageMatrix,
+    OperationEvidenceBundle, OperationMatrixEntry, OperationRefusalReason, SubjectEvidenceInput,
+    admit_operation, evaluate_operation_matrix,
 };
 pub use spec::{
     DEFAULT_DELTA_EXPLANATION_VERSION, DEFAULT_SOURCE_REHEARSAL_VERSION,

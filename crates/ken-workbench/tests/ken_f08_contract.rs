@@ -45,18 +45,19 @@ mod ken_f08_contract {
         TrustedKey, UtcTimestamp, WitnessProof, trust_snapshot_digest_hex,
     };
     use ken_compiler::{
-        AudienceGrant, CheckedAuthorization, CheckedRefusalReason, DEFAULT_EXECUTION_PROFILE,
-        DiagnosticDisclosurePolicy, FieldMeta, Layer, MeasureLaw, ObligationEvidence, QueryIr,
-        RelationMeta, SemanticType, TemporalRole, parse_sql_to_ir,
+        AudienceGrant, CheckedAdmissionRequest, CheckedAuthorization, CheckedRefusalReason,
+        DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, FieldMeta, Layer, MeasureLaw,
+        ObligationEvidence, QueryIr, RelationMeta, SemanticType, TemporalRole, admit_checked_query,
+        parse_sql_to_ir,
     };
     use ken_delta::{
         CheckedDeltaError, DeltaCoverageRequest, EXPLAIN_DELTA_VERSION, TransitionKind,
         admit_explain_delta, explain_checked_silver_delta, explain_silver_delta,
     };
     use ken_exec::{
-        CheckedDispatchContracts, CheckedDispatchRequest, DerivationReceipt, ExecContext,
-        ExecutionMetadata, InMemoryCutProvider, Row, ScanSpyProvider, Value,
-        emit_derivation_receipt, execute_checked,
+        CheckedDispatchContracts, CheckedDispatchRequest, CheckedExecutionReceipt,
+        DerivationReceipt, ExecContext, ExecutionMetadata, InMemoryCutProvider, Row,
+        ScanSpyProvider, Value, emit_derivation_receipt, execute_checked,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, NumericProfile,
@@ -206,6 +207,84 @@ mod ken_f08_contract {
                 domain_budget: DomainBudget::DEFAULT,
                 solver_config: &self.config,
             }
+        }
+
+        fn per_grain_delta_ir() -> QueryIr {
+            parse_sql_to_ir(
+                "SELECT day, repo, views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03'",
+            )
+            .expect("parse per-grain delta SQL")
+        }
+
+        fn execute_checked_per_grain(
+            &self,
+            ir: &QueryIr,
+            subject: &EvidenceSubject,
+            bundle: &ManifestBundle,
+            auth: &CheckedAuthorization,
+            rows: Vec<Row>,
+        ) -> (CheckedExecutionReceipt, Vec<Row>) {
+            let obs = [
+                ObservationKind::Values,
+                ObservationKind::RowMultiplicity,
+                ObservationKind::Lineage,
+            ];
+            let admitted = admit_checked_query(
+                &CheckedAdmissionRequest {
+                    ir,
+                    operation: OperationKind::Query,
+                    requested_observations: &obs,
+                    subject,
+                    catalog: &self.catalog,
+                    catalog_pair: &self.catalog_pair,
+                    field_types: &self.field_types,
+                    manifest: &bundle.manifest,
+                    claim_inputs: &bundle.inputs,
+                    trust_snapshot: &self.snap,
+                    authorization: auth,
+                    evaluation_time: self.eval_time,
+                    live_revocation_verified: false,
+                    disjointness_evidence: &[],
+                    required_disjointness_fields: &self.disjoint,
+                    footprint_limits: FootprintLimits::DEFAULT,
+                    domain_budget: DomainBudget::DEFAULT,
+                    solver_config: &self.config,
+                },
+                &self.verifier,
+                &bundle.store,
+            );
+            let ctx = admitted.as_admitted().expect("side checked query admitted");
+            let mut mem = InMemoryCutProvider::new();
+            mem.insert(&subject.native_cut_digest, "gh_profile_repo_daily", rows);
+            let exec_ctx = ExecContext::with_scopes(["gh_profile_repo_daily"]);
+            let contracts = CheckedDispatchContracts {
+                provider_kind: PROVIDER_KIND,
+                namespace: NAMESPACE,
+                active_cut_digest: &subject.native_cut_digest,
+                resolver_version: RESOLVER_VERSION,
+                catalog_pair: &self.catalog_pair,
+                trust_snapshot_digest: &self.trust_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                authorization: auth,
+                dispatch_time: self.dispatch_time,
+            };
+            let res = execute_checked(
+                &CheckedDispatchRequest::with_default_budget(
+                    ctx,
+                    ir,
+                    &contracts,
+                    &exec_ctx,
+                    ExecutionMetadata {
+                        invocation_id: "inv-f08-delta-side".to_owned(),
+                        physical_plan_id: "plan-f08-delta-side".to_owned(),
+                        elapsed_ms: 0,
+                        cache_hit: false,
+                    },
+                ),
+                &mem,
+            )
+            .expect("side checked execution succeeds");
+            (res.receipt, res.rows)
         }
     }
 
@@ -1243,26 +1322,36 @@ mod ken_f08_contract {
                 &build_segment_rows(a_json),
             );
 
-            let admitted = admit_explain_delta(
-                &env.delta_request(
-                    &s1,
-                    &s2,
-                    Some(before.as_subject_input()),
-                    Some(after.as_subject_input()),
-                    Some(true),
-                    &auth,
-                ),
-                &env.verifier,
+            let per_grain_ir = F08Env::per_grain_delta_ir();
+            let mut delta_req = env.delta_request(
+                &s1,
+                &s2,
+                Some(before.as_subject_input()),
+                Some(after.as_subject_input()),
+                Some(true),
+                &auth,
             );
+            delta_req.ir = &per_grain_ir;
+            let admitted = admit_explain_delta(&delta_req, &env.verifier);
             let delta_tok = admitted.as_admitted().expect("both sides admitted");
             assert_eq!(delta_tok.operation(), OperationKind::ExplainDelta);
             assert_eq!(delta_tok.explanation_version(), Some(EXPLAIN_DELTA_VERSION));
             assert_eq!(delta_tok.decision_digests().len(), 2);
 
-            let b_rows = build_exec_rows(b_json);
-            let a_rows = build_exec_rows(a_json);
-            let r1 = emit_v1_receipt(&env.ir, CUT1_DIGEST, &b_rows);
-            let r2 = emit_v1_receipt(&env.ir, CUT2_DIGEST, &a_rows);
+            let (r1, b_rows) = env.execute_checked_per_grain(
+                &per_grain_ir,
+                &s1,
+                &before,
+                &auth,
+                build_exec_rows(b_json),
+            );
+            let (r2, a_rows) = env.execute_checked_per_grain(
+                &per_grain_ir,
+                &s2,
+                &after,
+                &auth,
+                build_exec_rows(a_json),
+            );
 
             let checked = explain_checked_silver_delta(
                 delta_tok,
@@ -1702,13 +1791,26 @@ mod ken_f08_contract {
                 .all_authorized
             );
 
+            let s2 = subject_for_cut(CUT2_DIGEST);
             let b1 = make_manifest_bundle(
                 &s1,
                 &env.trust_digest,
                 day_interval_domain("2026-01-03"),
                 false,
-                &build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap()),
+                &build_segment_rows(eq["beforeRows"].as_array().unwrap()),
             );
+            let b2 = make_manifest_bundle(
+                &s2,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &build_segment_rows(eq["afterRows"].as_array().unwrap()),
+            );
+            let per_grain_ir = F08Env::per_grain_delta_ir();
+            let (before_checked_receipt, checked_before_rows) =
+                env.execute_checked_per_grain(&per_grain_ir, &s1, &b1, &auth, b_rows);
+            let (after_checked_receipt, checked_after_rows) =
+                env.execute_checked_per_grain(&per_grain_ir, &s2, &b2, &auth, a_rows);
             let v_q = OperationFootprintVariant::ValueQuery {
                 subject: s1,
                 requested_observations: vec![ObservationKind::Values],
@@ -1724,7 +1826,14 @@ mod ken_f08_contract {
                 .as_admitted()
                 .unwrap();
             assert!(matches!(
-                explain_checked_silver_delta(q_tok, &r1, &b_rows, &r2, &a_rows, &["day", "repo"]),
+                explain_checked_silver_delta(
+                    q_tok,
+                    &before_checked_receipt,
+                    &checked_before_rows,
+                    &after_checked_receipt,
+                    &checked_after_rows,
+                    &["day", "repo"]
+                ),
                 Err(CheckedDeltaError::OperationTokenMismatch {
                     expected: OperationKind::ExplainDelta,
                     observed: OperationKind::Query,
@@ -2280,23 +2389,33 @@ mod ken_f08_contract {
                 false,
                 &build_segment_rows(a_json),
             );
-            let admitted = admit_explain_delta(
-                &env.delta_request(
-                    &s1,
-                    &s2,
-                    Some(before.as_subject_input()),
-                    Some(after.as_subject_input()),
-                    Some(true),
-                    &auth,
-                ),
-                &env.verifier,
+            let per_grain_ir = F08Env::per_grain_delta_ir();
+            let mut delta_req = env.delta_request(
+                &s1,
+                &s2,
+                Some(before.as_subject_input()),
+                Some(after.as_subject_input()),
+                Some(true),
+                &auth,
             );
+            delta_req.ir = &per_grain_ir;
+            let admitted = admit_explain_delta(&delta_req, &env.verifier);
             let delta_tok = admitted.as_admitted().expect("delta admitted");
 
-            let b_rows = build_exec_rows(b_json);
-            let a_rows = build_exec_rows(a_json);
-            let r1 = emit_v1_receipt(&env.ir, CUT1_DIGEST, &b_rows);
-            let r2 = emit_v1_receipt(&env.ir, CUT2_DIGEST, &a_rows);
+            let (r1, b_rows) = env.execute_checked_per_grain(
+                &per_grain_ir,
+                &s1,
+                &before,
+                &auth,
+                build_exec_rows(b_json),
+            );
+            let (r2, a_rows) = env.execute_checked_per_grain(
+                &per_grain_ir,
+                &s2,
+                &after,
+                &auth,
+                build_exec_rows(a_json),
+            );
             let auth_ev = BTreeSet::from(["ev-gh-003".to_owned(), "ev-gh-004-v1".to_owned()]);
 
             let mut tampered_b_rows = b_rows.clone();
@@ -2324,7 +2443,7 @@ mod ken_f08_contract {
             ));
 
             let mut forged_r2 = r2.clone();
-            forged_r2.derivation_digest = "a".repeat(64);
+            forged_r2.derivation_receipt.derivation_digest = "a".repeat(64);
             assert!(matches!(
                 build_checked_explain_delta_view(
                     delta_tok,
@@ -2854,6 +2973,60 @@ mod ken_f08_contract {
                 CoverageDecisionStatus::Established
             );
             assert!(both_discharged_out.as_admitted().is_some());
+        }
+
+        /// Oracle: CR-22 — repeated identical admitted requests for the SAME `OperationKind`
+        /// legitimately share their deterministic token binding digest, while sharing a digest
+        /// across DISTINCT operations or omitting a token on an `Established` badge returns `false`.
+        #[test]
+        fn cr22_repeated_identical_operation_matrix_allows_same_op_token_and_rejects_cross_op() {
+            let env = F08Env::new();
+            let auth = full_authorization(DiagnosticDisclosurePolicy::FullInternal);
+            let s1 = subject_for_cut(CUT1_DIGEST);
+            let silver_rows =
+                build_segment_rows(env.fixture["silverOnlyFixture"]["rows"].as_array().unwrap());
+            let b1 = make_manifest_bundle(
+                &s1,
+                &env.trust_digest,
+                day_interval_domain("2026-01-03"),
+                false,
+                &silver_rows,
+            );
+            let v_q1 = OperationFootprintVariant::ValueQuery {
+                subject: s1.clone(),
+                requested_observations: vec![ObservationKind::Values],
+            };
+            let v_q2 = OperationFootprintVariant::ValueQuery {
+                subject: s1,
+                requested_observations: vec![ObservationKind::Values],
+            };
+            let reqs = vec![
+                env.op_request(&v_q1, b1.as_single(None), &auth),
+                env.op_request(&v_q2, b1.as_single(None), &auth),
+            ];
+            let wb = evaluate_workbench_operation_matrix(&reqs, &env.verifier);
+            assert_eq!(wb.view.badges.len(), 2);
+            assert_eq!(
+                wb.view.badges[0].token_binding_digest,
+                wb.view.badges[1].token_binding_digest
+            );
+            wb.matrix
+                .verify_distinct_admitted_tokens()
+                .expect("same-operation repeated token is valid in matrix");
+            assert!(
+                wb.view.has_distinct_admitted_tokens(),
+                "CR-22: repeated identical Query requests must pass has_distinct_admitted_tokens"
+            );
+
+            // Cross-operation token sharing must still return false.
+            let mut cross_op = wb.view.clone();
+            cross_op.badges[1].operation = OperationKind::Why;
+            assert!(!cross_op.has_distinct_admitted_tokens());
+
+            // Missing token digest on an Established badge must still return false.
+            let mut missing_tok = wb.view;
+            missing_tok.badges[0].token_binding_digest = None;
+            assert!(!missing_tok.has_distinct_admitted_tokens());
         }
     }
 }
