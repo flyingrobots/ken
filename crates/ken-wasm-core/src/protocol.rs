@@ -274,6 +274,11 @@ pub enum WasmOperation {
     /// execution, and private `ken.branch-receipt/v1` attribution over a `.ken` v2 carrier
     /// strictly in memory.
     ReplayScenario(Box<ReplayScenarioRequest>),
+    /// Replays an offline `.ken` v2 investigation carrier strictly in memory with zero
+    /// source credentials, recomputing Parley-vous history resolution and the full
+    /// admitted query plan before independently comparing against any embedded expected
+    /// commitment (`T08`, `RFC 13 §5`, `PR06`).
+    ReplayInvestigation(Box<ReplayInvestigationRequest>),
 }
 
 /// Wire DTO for [`AdmittedPlan`] passed across the WASM byte boundary.
@@ -618,6 +623,70 @@ pub struct ReplayScenarioResult {
     pub branch_receipt_digest: String,
     /// Verified private counterfactual `ken.branch-receipt/v1`.
     pub branch_receipt: BranchReceipt,
+}
+
+/// Offline investigation replay request over a `.ken` v2 carrier with zero source
+/// credentials (`T08`, `RFC 13 §5`, `PR06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplayInvestigationRequest {
+    /// Strict RFC 4648 base64 encoding of the `.ken` v2 binary carrier extracted from
+    /// the inert HTML data element or standalone `.ken` file.
+    pub carrier_base64: String,
+}
+
+/// Independent post-execution comparison verdict against embedded expected commitments
+/// (`RFC 13 §4–§5`, `PR05`, `PR06`, `T08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ReplayMatchStatus {
+    /// Recomputed canonical result and receipt matched the embedded expected commitment.
+    Matched,
+    /// Recomputed canonical result or lineage disagreed with the embedded expected commitment.
+    Mismatch,
+    /// Carrier embedded no expected receipt/result digest to compare against.
+    NotProvided,
+}
+
+/// Successful payload returned for [`WasmOperation::ReplayInvestigation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplayInvestigationResult {
+    /// Canonical v2 `artifactDigest` of the verified `.ken` carrier.
+    pub carrier_artifact_digest: String,
+    /// Verified bundle kind (`baseline` or `branch`).
+    pub bundle_kind: BundleKindV2,
+    /// Always `true` — every manifest entry was embedded locally and verified offline.
+    pub offline_complete: bool,
+    /// Verified Parley-vous cut identity derived from embedded cut files.
+    pub cut_id: String,
+    /// Target relation resolved from the embedded Parley-vous cut.
+    pub relation: String,
+    /// Canonical `data-query-ir/v1` SHA-256 digest of the embedded query plan.
+    pub query_ir_digest: String,
+    /// Active ratified numeric profile identifier (`bunny.exact/v1` or `ken.binary64.finite/v1`).
+    pub numeric_profile_id: String,
+    /// Canonical `ken.numeric-profile/v1` SHA-256 digest.
+    pub numeric_profile_digest: String,
+    /// Active execution profile identifier (`ken.exec/v1`).
+    pub execution_profile: String,
+    /// Number of resolved Silver rows produced from the embedded Parley-vous cut.
+    pub resolved_row_count: usize,
+    /// Recomputed canonical output rows with exact values strictly tagged.
+    pub rows: Vec<WireRowOutput>,
+    /// Canonical `ken.derivation-result/v1` SHA-256 hex digest of `rows`.
+    pub result_digest: String,
+    /// Sorted deduplicated native lineage references backing `rows`.
+    pub lineage_refs: Vec<String>,
+    /// Recomputed canonical `ken.derivation-receipt/v1` (zeroed deterministic runtime metadata).
+    pub receipt: DerivationReceipt,
+    /// Independent post-execution match verdict against withheld expected commitments.
+    pub replay_match: ReplayMatchStatus,
+    /// Explicit separate trust fact stating offline local verification only (no live source auth).
+    pub source_authentication: String,
+    /// Explicit scenario status (`observed-baseline` or `observed-baseline-from-branch`).
+    pub scenario_status: String,
 }
 
 /// Top-level versioned WebAssembly response envelope (`ken.wasm-response/v1`).

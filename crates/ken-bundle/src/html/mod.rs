@@ -14,6 +14,14 @@
 
 mod base64;
 mod parser;
+mod reader;
+
+pub use self::reader::{
+    HTML_OFFLINE_READER_SHELL_VERSION, HTML_WASM_ELEMENT_ID, HTML_WASM_MIME_TYPE,
+    HTML_WASM_SHA256_ATTR, HTML_WORKER_SOURCE_ELEMENT_ID, HTML_WORKER_SOURCE_MIME_TYPE,
+    OfflineReaderDocument, OfflineReaderLimits, OfflineReaderShellSpec,
+    render_offline_html_reader_v2, write_offline_html_reader_v2_to_path,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
