@@ -2876,5 +2876,664 @@ mod ken_v02_contract {
             assert_eq!(gate.coverage_entries(), 0);
             assert_eq!(gate.provider_scans(), 0);
         }
+
+        fn semi_additive_catalog_pair() -> CheckedCatalogPair {
+            let field = |id: &str,
+                         phys: &str,
+                         kind: &str,
+                         unit: &str,
+                         law: &str,
+                         across: &[&str]| {
+                json!({
+                    "id": id,
+                    "physicalType": phys,
+                    "semanticType": {
+                        "quantityKind": kind,
+                        "unit": unit,
+                        "currency": if unit == "cent" { Value::String("USD".to_owned()) } else { Value::Null },
+                        "temporalRole": null,
+                        "law": law,
+                        "additiveAcross": across,
+                        "zeroDenominator": null
+                    }
+                })
+            };
+            let base = json!({
+                "format": "wesley-data-catalog/v2",
+                "semanticProfile": "ken.semantic/v1",
+                "numericProfiles": ["bunny.exact/v1"],
+                "lawIds": ["D01", "S01"],
+                "relations": [
+                    {
+                        "name": "Customer",
+                        "layer": "silver",
+                        "grain": ["id"],
+                        "fields": [
+                            field("id", "String", "CustomerId", "id", "NON_ADDITIVE", &[]),
+                            field("region", "String", "RegionCode", "code", "NON_ADDITIVE", &[])
+                        ]
+                    },
+                    {
+                        "name": "Order",
+                        "layer": "silver",
+                        "grain": ["day", "id"],
+                        "fields": [
+                            field("day", "String", "CalendarDay", "day", "NON_ADDITIVE", &[]),
+                            field("id", "String", "OrderId", "id", "NON_ADDITIVE", &[]),
+                            field("buyer", "String", "CustomerId", "id", "NON_ADDITIVE", &[]),
+                            field("snapshot_cents", "Int64", "OrderAmountCents", "cent", "SUM", &["id"])
+                        ]
+                    }
+                ]
+            });
+            let cat = ken_catalog::load_catalog_v2_json(&base.to_string()).unwrap();
+            let digest = ken_catalog::catalog_digest_hex(&cat).unwrap();
+            let comp = json!({
+                "format": "ken.evidence-catalog/v1",
+                "baseCatalogDigest": digest,
+                "relations": {
+                    "Customer": {
+                        "privacyUnit": { "domain": "storeA.customer/v1", "key": ["id"] },
+                        "fields": {
+                            "id": { "nullable": false, "domain": "storeA.customer/v1", "roles": ["pseudonymous"] },
+                            "region": { "nullable": false, "domain": null, "roles": ["public"] }
+                        }
+                    },
+                    "Order": {
+                        "privacyUnit": { "domain": "storeA.customer/v1", "key": ["buyer"] },
+                        "fields": {
+                            "day": { "nullable": false, "domain": null, "roles": ["public"] },
+                            "id": { "nullable": false, "domain": "storeA.order/v1", "roles": ["pseudonymous"] },
+                            "buyer": { "nullable": false, "domain": "storeA.customer/v1", "roles": ["pseudonymous"] },
+                            "snapshot_cents": { "nullable": false, "domain": null, "roles": ["public"] }
+                        }
+                    }
+                },
+                "relationships": {
+                    "purchase": {
+                        "from": { "relation": "Order", "key": ["buyer"] },
+                        "to": { "relation": "Customer", "key": ["id"] },
+                        "cardinality": "MANY_TO_ONE",
+                        "alignment": "SAME_CUT",
+                        "roles": ["public"]
+                    }
+                }
+            });
+            load_checked_catalog_pair_json(&base.to_string(), &comp.to_string()).unwrap()
+        }
+
+        fn assert_refused_e042_non_additive(
+            outcome: &JoinStaticAdmissionOutcome,
+            expected_law: Option<MeasureLaw>,
+            msg: &str,
+        ) {
+            assert!(
+                matches!(
+                    outcome,
+                    JoinStaticAdmissionOutcome::Refused {
+                        error: JoinTypeCheckError::TypeCheck(TypeCheckError::NonAdditiveSum {
+                            law,
+                            ..
+                        }),
+                        reason,
+                        ..
+                    } if expected_law.is_none_or(|exp| *law == exp)
+                        && reason.contains(ERR_NON_ADDITIVE_SUM)
+                ),
+                "{msg}, got {outcome:?}"
+            );
+        }
+
+        fn assert_db1_non_additive_agg_reentry_rejected(
+            pair: &CheckedCatalogPair,
+            ctx: &JoinTypeCheckContext<'_>,
+            gate: &CountingJoinGate,
+        ) {
+            for (op, out_ty) in [
+                (AggregateOp::Avg, SemanticType::ExactRational),
+                (AggregateOp::Median, SemanticType::ExactRational),
+                (AggregateOp::Min, SemanticType::ExactInt),
+                (AggregateOp::Max, SemanticType::ExactInt),
+            ] {
+                let group1 = QueryNodeV2::Group {
+                    input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                    keys: vec![GroupKeyV2 {
+                        alias: "buyer_region".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Right,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![MeasureV2 {
+                        alias: "agg_cents".to_owned(),
+                        op,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: out_ty,
+                    }],
+                };
+
+                // 3-stage exploit: Group3(SUM) -> Group2(key "id": AggregateRef) -> Group1(op) -> Join
+                let chained_sum = wrap_v2(
+                    pair,
+                    QueryNodeV2::Group {
+                        input: Box::new(QueryNodeV2::Group {
+                            input: Box::new(group1.clone()),
+                            keys: vec![GroupKeyV2 {
+                                alias: "id".to_owned(),
+                                expr: ExprV2::AggregateRef {
+                                    alias: "agg_cents".to_owned(),
+                                    agg: op,
+                                    semantic_type: out_ty,
+                                },
+                            }],
+                            measures: vec![],
+                        }),
+                        keys: vec![],
+                        measures: vec![MeasureV2 {
+                            alias: "sum_of_non_additive".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(ExprV2::AliasRef {
+                                alias: "id".to_owned(),
+                                semantic_type: out_ty,
+                            }),
+                            semantic_type: out_ty,
+                        }],
+                    },
+                );
+                assert_refused_e042_non_additive(
+                    &gate.admit_and_probe(&chained_sum, ctx),
+                    Some(MeasureLaw::NonAdditive),
+                    &format!("chained SUM of {op:?} via key alias \"id\" must refuse with E042"),
+                );
+
+                // Direct Group2(SUM(AggregateRef(agg_cents))) -> Group1(op(Order.cents))
+                let direct_sum = wrap_v2(
+                    pair,
+                    QueryNodeV2::Group {
+                        input: Box::new(group1),
+                        keys: vec![],
+                        measures: vec![MeasureV2 {
+                            alias: "direct_sum_of_agg".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(ExprV2::AggregateRef {
+                                alias: "agg_cents".to_owned(),
+                                agg: op,
+                                semantic_type: out_ty,
+                            }),
+                            semantic_type: out_ty,
+                        }],
+                    },
+                );
+                assert_refused_e042_non_additive(
+                    &gate.admit_and_probe(&direct_sum, ctx),
+                    Some(MeasureLaw::NonAdditive),
+                    &format!("direct SUM of {op:?} must refuse with E042"),
+                );
+            }
+        }
+
+        fn assert_db1_aggregate_ref_key_never_fabricates_origin(
+            pair: &CheckedCatalogPair,
+            ctx: &JoinTypeCheckContext<'_>,
+            gate: &CountingJoinGate,
+        ) {
+            // Even when Group1 is SUM (law == Sum) with empty grain, Group2 must not
+            // fabricate a raw left origin_field for an AggregateRef key.
+            let chained_sum_of_sum = wrap_v2(
+                pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(QueryNodeV2::Group {
+                            input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                            keys: vec![],
+                            measures: vec![MeasureV2 {
+                                alias: "total_cents".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            }],
+                        }),
+                        keys: vec![GroupKeyV2 {
+                            alias: "id".to_owned(),
+                            expr: ExprV2::AggregateRef {
+                                alias: "total_cents".to_owned(),
+                                agg: AggregateOp::Sum,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        }],
+                        measures: vec![],
+                    }),
+                    keys: vec![],
+                    measures: vec![MeasureV2 {
+                        alias: "sum_of_sum".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "id".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            let sum_of_sum_outcome = gate.admit_and_probe(&chained_sum_of_sum, ctx);
+            assert!(
+                matches!(
+                    sum_of_sum_outcome,
+                    JoinStaticAdmissionOutcome::Refused {
+                        error: JoinTypeCheckError::TypeCheck(
+                            TypeCheckError::UnsupportedSumExpr { .. }
+                        ),
+                        ..
+                    }
+                ),
+                "AggregateRef laundered through GroupKey must not fabricate raw left origin_field, got {sum_of_sum_outcome:?}"
+            );
+        }
+
+        fn assert_db1_semi_additive_day_alias_spoof_rejected(gate: &CountingJoinGate) {
+            // Semi-additive catalog: Order grain = ["day", "id"], snapshot_cents additiveAcross = ["id"].
+            // Lossless Group1 aliases Left.day as "id"; Group2 collapses it and tries to SUM snapshot_cents.
+            let semi_pair = semi_additive_catalog_pair();
+            let semi_subject = same_subject("storeA", CUT_A);
+            let semi_policy =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Inner, JoinDirection::Forward);
+            let semi_ctx =
+                JoinTypeCheckContext::new(&semi_pair, &semi_subject, &semi_subject, &semi_policy);
+
+            let spoof_day_as_id = wrap_v2(
+                &semi_pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(
+                            forward_single_purchase_ir(&semi_pair, JoinKind::Inner).root,
+                        ),
+                        keys: vec![
+                            GroupKeyV2 {
+                                alias: "real_id".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            },
+                            GroupKeyV2 {
+                                alias: "id".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "day".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            },
+                            GroupKeyV2 {
+                                alias: "amt".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "snapshot_cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                            },
+                        ],
+                        measures: vec![],
+                    }),
+                    keys: vec![
+                        GroupKeyV2 {
+                            alias: "real_id".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "real_id".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                        GroupKeyV2 {
+                            alias: "amt".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "amt".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        },
+                    ],
+                    measures: vec![MeasureV2 {
+                        alias: "spoofed_day_sum".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "amt".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            let spoof_day_outcome = gate.admit_and_probe(&spoof_day_as_id, &semi_ctx);
+            assert!(
+                matches!(
+                    &spoof_day_outcome,
+                    JoinStaticAdmissionOutcome::Refused {
+                        error: JoinTypeCheckError::TypeCheck(TypeCheckError::NonAdditiveSum {
+                            law: MeasureLaw::Sum,
+                            collapsed,
+                            ..
+                        }),
+                        reason,
+                        ..
+                    } if collapsed == &vec!["day".to_owned()] && reason.contains(ERR_NON_ADDITIVE_SUM)
+                ),
+                "aliasing Left.day as \"id\" must not spoof additive_across, got {spoof_day_outcome:?}"
+            );
+        }
+
+        fn assert_db1_right_alias_spoof_rejected(
+            pair: &CheckedCatalogPair,
+            ctx: &JoinTypeCheckContext<'_>,
+            gate: &CountingJoinGate,
+        ) {
+            // Right-side column Customer.region aliased as "id" on lossless Group1 must not spoof additive_across.
+            let spoof_right_as_id = wrap_v2(
+                pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                        keys: vec![
+                            GroupKeyV2 {
+                                alias: "real_id".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            },
+                            GroupKeyV2 {
+                                alias: "id".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Right,
+                                    field_id: "region".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            },
+                            GroupKeyV2 {
+                                alias: "amt".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                            },
+                        ],
+                        measures: vec![],
+                    }),
+                    keys: vec![
+                        GroupKeyV2 {
+                            alias: "real_id".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "real_id".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                        GroupKeyV2 {
+                            alias: "amt".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "amt".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        },
+                    ],
+                    measures: vec![MeasureV2 {
+                        alias: "spoofed_right_sum".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "amt".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            assert_refused_e042_non_additive(
+                &gate.admit_and_probe(&spoof_right_as_id, ctx),
+                Some(MeasureLaw::Sum),
+                "aliasing Right.region as \"id\" must not spoof additive_across",
+            );
+        }
+
+        fn assert_db1_measure_alias_spoof_rejected(
+            pair: &CheckedCatalogPair,
+            ctx: &JoinTypeCheckContext<'_>,
+            gate: &CountingJoinGate,
+        ) {
+            // Aliasing Order.cents itself as "id" in Group1 must not allow SUM(DISTINCT Order.cents).
+            let spoof_cents_as_id = wrap_v2(
+                pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                        keys: vec![GroupKeyV2 {
+                            alias: "id".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        }],
+                        measures: vec![],
+                    }),
+                    keys: vec![],
+                    measures: vec![MeasureV2 {
+                        alias: "distinct_sum".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "id".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            assert_refused_e042_non_additive(
+                &gate.admit_and_probe(&spoof_cents_as_id, ctx),
+                None,
+                "aliasing Order.cents as \"id\" must not permit SUM(DISTINCT cents)",
+            );
+        }
+
+        fn assert_db1_lossy_group_key_measure_dedup_rejected(gate: &CountingJoinGate) {
+            // Multitenant catalog: Order grain = ["tenant_id", "id"], cents additiveAcross = ["tenant_id", "id"].
+            // Lossy Group1 collapses "id" while keeping (tenant_id, cents); Group2 must not SUM deduplicated cents.
+            let pair = multitenant_pair();
+            let subject = same_subject("tenantA", CUT_B);
+            let policy = JoinAuthorizationPolicy::allow(
+                "tenant_purchase",
+                JoinKind::Inner,
+                JoinDirection::Forward,
+            );
+            let ctx = JoinTypeCheckContext::new(&pair, &subject, &subject, &policy);
+
+            let dedup_sum = wrap_v2(
+                &pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(QueryNodeV2::Join(multitenant_forward_join_node(
+                            JoinKind::Inner,
+                        ))),
+                        keys: vec![
+                            GroupKeyV2 {
+                                alias: "t".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "tenant_id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            },
+                            GroupKeyV2 {
+                                alias: "c".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                            },
+                        ],
+                        measures: vec![],
+                    }),
+                    keys: vec![GroupKeyV2 {
+                        alias: "c2".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "c".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    }],
+                    measures: vec![MeasureV2 {
+                        alias: "dedup_sum".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "c".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            let outcome = gate.admit_and_probe(&dedup_sum, &ctx);
+            assert!(
+                matches!(
+                    &outcome,
+                    JoinStaticAdmissionOutcome::Refused {
+                        error: JoinTypeCheckError::TypeCheck(TypeCheckError::NonAdditiveSum {
+                            law: MeasureLaw::NonAdditive,
+                            ..
+                        }),
+                        reason,
+                        ..
+                    } if reason.contains(ERR_NON_ADDITIVE_SUM)
+                ),
+                "lossy Group1 collapsing \"id\" must downgrade measure key to NonAdditive, got {outcome:?}"
+            );
+        }
+
+        fn assert_db1_positive_controls(pair: &CheckedCatalogPair, ctx: &JoinTypeCheckContext<'_>) {
+            // Positive control 1: lossless Group1 keeping true Left.id + Left.cents allows
+            // Group2 to collapse genuine Left.id when summing Left.cents.
+            let genuine_chained_sum = wrap_v2(
+                pair,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                        keys: vec![
+                            GroupKeyV2 {
+                                alias: "order_id".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            },
+                            GroupKeyV2 {
+                                alias: "amt".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                            },
+                        ],
+                        measures: vec![],
+                    }),
+                    keys: vec![GroupKeyV2 {
+                        alias: "amt".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "amt".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    }],
+                    measures: vec![MeasureV2 {
+                        alias: "sum_by_amt".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::AliasRef {
+                            alias: "amt".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            assert!(matches!(
+                admit_join_static(&genuine_chained_sum, ctx),
+                JoinStaticAdmissionOutcome::ReadyForCoverage(_)
+            ));
+
+            // Positive control 2: AVG output remains usable in non-SUM post-group Filter.
+            let avg_filter = wrap_v2(
+                pair,
+                QueryNodeV2::Filter {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(forward_single_purchase_ir(pair, JoinKind::Inner).root),
+                        keys: vec![GroupKeyV2 {
+                            alias: "buyer_region".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Right,
+                                field_id: "region".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        }],
+                        measures: vec![MeasureV2 {
+                            alias: "avg_cents".to_owned(),
+                            op: AggregateOp::Avg,
+                            expr: Some(ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactRational,
+                        }],
+                    }),
+                    predicate: ExprV2::Compare {
+                        cmp: CompareOp::Gt,
+                        left: Box::new(ExprV2::AggregateRef {
+                            alias: "avg_cents".to_owned(),
+                            agg: AggregateOp::Avg,
+                            semantic_type: SemanticType::ExactRational,
+                        }),
+                        right: Box::new(ExprV2::Literal {
+                            value: LiteralValue::ExactRational("0/1".to_owned()),
+                        }),
+                    },
+                },
+            );
+            assert!(matches!(
+                admit_join_static(&avg_filter, ctx),
+                JoinStaticAdmissionOutcome::ReadyForCoverage(_)
+            ));
+        }
+
+        #[test]
+        fn db1_chained_group_sum_of_avg_and_alias_spoofing_cannot_bypass_e042() {
+            // Oracle: Blind Baker Street DB-1 (RFC-01 E042 / RFC-11 §J05) —
+            // non-additive measures (AVG/MEDIAN/MIN/MAX) downgrade to NonAdditive with
+            // empty additive_across, GroupKey never fabricates a raw left origin_field,
+            // and user-chosen GroupKey aliases never spoof original catalog grain dims.
+            let pair = single_key_pair();
+            let subject = same_subject("storeA", CUT_A);
+            let policy =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Inner, JoinDirection::Forward);
+            let ctx = JoinTypeCheckContext::new(&pair, &subject, &subject, &policy);
+            let gate = CountingJoinGate::new();
+
+            assert_db1_non_additive_agg_reentry_rejected(&pair, &ctx, &gate);
+            assert_db1_aggregate_ref_key_never_fabricates_origin(&pair, &ctx, &gate);
+            assert_db1_semi_additive_day_alias_spoof_rejected(&gate);
+            assert_db1_right_alias_spoof_rejected(&pair, &ctx, &gate);
+            assert_db1_measure_alias_spoof_rejected(&pair, &ctx, &gate);
+            assert_db1_lossy_group_key_measure_dedup_rejected(&gate);
+            assert_eq!(gate.coverage_entries(), 0);
+            assert_eq!(gate.provider_scans(), 0);
+
+            assert_db1_positive_controls(&pair, &ctx);
+        }
     }
 }
