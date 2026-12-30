@@ -345,8 +345,8 @@ pub fn verify_checked_execution_receipt(
             ),
         }));
     }
-    verify_derivation_receipt(&receipt.derivation_receipt, rows)?;
     validate_checked_receipt_structure(receipt)?;
+    verify_derivation_receipt(&receipt.derivation_receipt, rows)?;
     let expected_digest = compute_checked_receipt_digest(receipt)?;
     if receipt.checked_receipt_digest != expected_digest {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
@@ -367,17 +367,13 @@ fn validate_checked_receipt_structure(
             ),
         }));
     }
+    validate_derivation_receipt_for_checked(&receipt.derivation_receipt)?;
     if receipt.accepted_witness_digests.is_empty() {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
             reason: "checked execution receipt acceptedWitnessDigests must not be empty".to_owned(),
         }));
     }
-    if receipt.selected_segment_ids.is_empty()
-        || receipt
-            .selected_segment_ids
-            .iter()
-            .any(|id| id.trim().is_empty())
-    {
+    if receipt.selected_segment_ids.is_empty() {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
             reason: "checked execution receipt selectedSegmentIds must be non-empty".to_owned(),
         }));
@@ -387,16 +383,8 @@ fn validate_checked_receipt_structure(
             reason: "checked execution receipt requestedObservations must not be empty".to_owned(),
         }));
     }
-    if receipt.selected_alternative_id.trim().is_empty() {
-        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
-            reason: "checked execution receipt selectedAlternativeId must not be empty".to_owned(),
-        }));
-    }
-    if receipt.audience.trim().is_empty() {
-        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
-            reason: "checked execution receipt audience must not be empty".to_owned(),
-        }));
-    }
+    validate_non_blank_no_nul(&receipt.selected_alternative_id, "selectedAlternativeId")?;
+    validate_non_blank_no_nul(&receipt.audience, "audience")?;
 
     validate_sha256_hex(&receipt.context_binding_digest, "contextBindingDigest")?;
     validate_sha256_hex(&receipt.footprint_digest, "footprintDigest")?;
@@ -405,10 +393,90 @@ fn validate_checked_receipt_structure(
     validate_sha256_hex(&receipt.trust_snapshot_digest, "trustSnapshotDigest")?;
     validate_sha256_hex(&receipt.admission_policy_digest, "admissionPolicyDigest")?;
     validate_sha256_hex(&receipt.scope_digest, "scopeDigest")?;
+
     for (idx, digest) in receipt.accepted_witness_digests.iter().enumerate() {
         validate_sha256_hex(digest, &format!("acceptedWitnessDigests[{idx}]"))?;
     }
+    validate_strictly_sorted_unique(&receipt.accepted_witness_digests, "acceptedWitnessDigests")?;
 
+    for (idx, segment_id) in receipt.selected_segment_ids.iter().enumerate() {
+        validate_non_blank_no_nul(segment_id, &format!("selectedSegmentIds[{idx}]"))?;
+    }
+    validate_strictly_sorted_unique(&receipt.selected_segment_ids, "selectedSegmentIds")?;
+
+    if receipt
+        .requested_observations
+        .windows(2)
+        .any(|pair| pair[0].as_wire_str() >= pair[1].as_wire_str())
+    {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason:
+                "checked execution receipt requestedObservations must be strictly sorted and unique"
+                    .to_owned(),
+        }));
+    }
+
+    Ok(())
+}
+
+fn validate_derivation_receipt_for_checked(dr: &DerivationReceipt) -> Result<(), CheckedExecError> {
+    validate_sha256_hex(&dr.query_ir_digest, "derivationReceipt.queryIrDigest")?;
+    validate_sha256_hex(&dr.cut_digest, "derivationReceipt.cutDigest")?;
+    validate_sha256_hex(&dr.catalog_digest, "derivationReceipt.catalogDigest")?;
+    validate_sha256_hex(
+        &dr.numeric_profile_digest,
+        "derivationReceipt.numericProfileDigest",
+    )?;
+
+    let profile = parse_numeric_profile(&dr.numeric_profile_id).map_err(|_| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "checked execution receipt derivationReceipt.numericProfileId {:?} is not a ratified profile",
+                dr.numeric_profile_id
+            ),
+        })
+    })?;
+    let expected_numeric_digest = profile_digest_hex(profile).map_err(ExecError::from)?;
+    if dr.numeric_profile_digest != expected_numeric_digest {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt derivationReceipt.numericProfileDigest does not match numericProfileId".to_owned(),
+        }));
+    }
+
+    validate_non_blank_no_nul(&dr.execution_profile, "derivationReceipt.executionProfile")?;
+    if dr.authorized_scope.is_empty() {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "checked execution receipt derivationReceipt.authorizedScope must not be empty"
+                .to_owned(),
+        }));
+    }
+    for (idx, scope) in dr.authorized_scope.iter().enumerate() {
+        validate_non_blank_no_nul(scope, &format!("derivationReceipt.authorizedScope[{idx}]"))?;
+    }
+    validate_strictly_sorted_unique(&dr.authorized_scope, "derivationReceipt.authorizedScope")?;
+
+    Ok(())
+}
+
+fn validate_non_blank_no_nul(value: &str, field: &str) -> Result<(), CheckedExecError> {
+    if value.trim().is_empty() || value.contains('\0') {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "checked execution receipt field {field} must be non-blank and NUL-free"
+            ),
+        }));
+    }
+    Ok(())
+}
+
+fn validate_strictly_sorted_unique(values: &[String], field: &str) -> Result<(), CheckedExecError> {
+    if values.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!(
+                "checked execution receipt field {field} must be strictly sorted and unique"
+            ),
+        }));
+    }
     Ok(())
 }
 
