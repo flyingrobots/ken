@@ -2,7 +2,7 @@
 //! persistence (`RFC 12` §6, `DC08`, `U13`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
@@ -120,6 +120,9 @@ pub fn run_cli_submission_from_path(
     limits: ManagedPublishLimits,
 ) -> Result<CliSubmissionOutcome, ManagedPublishCliError> {
     validate_output_path_safe(output_path)?;
+    audit_log_path
+        .map(validate_audit_log_path_safe)
+        .transpose()?;
     let wire = load_wire_request(request_path, limits)?;
 
     let audit_secret = config
@@ -182,6 +185,10 @@ pub fn run_cli_submission_from_path(
         staged_input,
     );
 
+    let mut audit_file = audit_log_path
+        .map(open_privileged_audit_file_for_append)
+        .transpose()?;
+
     let session_export = auth_request.session_export;
     let mut sink = AtomicFileDeliverySink::new(&wire.destination, output_path);
     let outcome = publisher.publish(
@@ -195,7 +202,9 @@ pub fn run_cli_submission_from_path(
         &mut audit_log,
     );
 
-    persist_audit_log_if_configured(&audit_log, &audit_secret, audit_log_path)?;
+    if let Some(file) = audit_file.as_mut() {
+        persist_audit_log_to_file(&audit_log, &audit_secret, file)?;
+    }
     Ok(CliSubmissionOutcome {
         success: outcome.exit_code == 0,
         public_response: outcome.public_response,
@@ -213,6 +222,16 @@ pub fn append_privileged_audit_records_path(
     path: &Path,
     records: &[PrivilegedAuditRecord],
 ) -> Result<(), ManagedPublishCliError> {
+    let mut file = open_privileged_audit_file_for_append(path)?;
+    write_privileged_audit_records_to_file(&mut file, records)
+}
+
+fn open_privileged_audit_file_for_append(path: &Path) -> Result<File, ManagedPublishCliError> {
+    if path.as_os_str().is_empty() {
+        return Err(ManagedPublishCliError::UnsafePath {
+            reason: "audit log path must not be empty",
+        });
+    }
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -228,7 +247,7 @@ pub fn append_privileged_audit_records_path(
         opts.mode(0o600)
             .custom_flags(crate::verify::io::UNIX_O_NOFOLLOW | crate::verify::io::UNIX_O_NONBLOCK);
     }
-    let mut file = opts.open(path).map_err(|_| ManagedPublishCliError::Io)?;
+    let file = opts.open(path).map_err(|_| ManagedPublishCliError::Io)?;
     let meta = file.metadata().map_err(|_| ManagedPublishCliError::Io)?;
     if !meta.is_file() {
         return Err(ManagedPublishCliError::UnsafePath {
@@ -244,6 +263,13 @@ pub fn append_privileged_audit_records_path(
             });
         }
     }
+    Ok(file)
+}
+
+fn write_privileged_audit_records_to_file(
+    file: &mut File,
+    records: &[PrivilegedAuditRecord],
+) -> Result<(), ManagedPublishCliError> {
     for rec in records {
         let val = serde_json::to_value(rec).map_err(|_| ManagedPublishCliError::Io)?;
         let line = canonicalize_value_jcs(&val).map_err(|_| ManagedPublishCliError::Io)?;
@@ -313,6 +339,65 @@ fn validate_output_path_safe(output_path: &Path) -> Result<(), ManagedPublishCli
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ManagedPublishCliError::Io),
+    }
+}
+
+fn validate_audit_log_path_safe(path: &Path) -> Result<(), ManagedPublishCliError> {
+    if path.as_os_str().is_empty() {
+        return Err(ManagedPublishCliError::UnsafePath {
+            reason: "audit log path must not be empty",
+        });
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(ManagedPublishCliError::UnsafePath {
+                    reason: "audit log path must be a regular non-symlink file",
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(ManagedPublishCliError::UnsafePath {
+                        reason: "audit log file must not have group or world permissions",
+                    });
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                match fs::metadata(parent) {
+                    Ok(parent_meta) if parent_meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(ManagedPublishCliError::UnsafePath {
+                            reason: "audit log parent path must be a directory",
+                        });
+                    }
+                    Err(parent_err) if parent_err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ManagedPublishCliError::UnsafePath {
+                            reason: "audit log parent directory does not exist",
+                        });
+                    }
+                    Err(parent_err) if parent_err.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(ManagedPublishCliError::UnsafePath {
+                            reason: "audit log parent path must be a directory",
+                        });
+                    }
+                    Err(_) => return Err(ManagedPublishCliError::Io),
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+            Err(ManagedPublishCliError::UnsafePath {
+                reason: "audit log parent path must be a directory",
+            })
+        }
         Err(_) => Err(ManagedPublishCliError::Io),
     }
 }
@@ -746,15 +831,25 @@ fn build_staging_target_and_renderer(
     }
 }
 
+fn persist_audit_log_to_file(
+    audit_log: &PrivilegedAuditLog,
+    audit_secret: &SubmitterSecret,
+    file: &mut File,
+) -> Result<(), ManagedPublishCliError> {
+    let records = audit_log
+        .read_authorized(audit_secret)
+        .map_err(|_| ManagedPublishCliError::Unauthorized)?;
+    write_privileged_audit_records_to_file(file, records)
+}
+
 fn persist_audit_log_if_configured(
     audit_log: &PrivilegedAuditLog,
     audit_secret: &SubmitterSecret,
     audit_log_path: Option<&Path>,
 ) -> Result<(), ManagedPublishCliError> {
-    if let Some(log_path) = audit_log_path
-        && let Ok(records) = audit_log.read_authorized(audit_secret)
-    {
-        append_privileged_audit_records_path(log_path, records)?;
+    if let Some(log_path) = audit_log_path {
+        let mut file = open_privileged_audit_file_for_append(log_path)?;
+        persist_audit_log_to_file(audit_log, audit_secret, &mut file)?;
     }
     Ok(())
 }

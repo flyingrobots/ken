@@ -3740,5 +3740,304 @@ mod ken_u13_contract {
                 );
             }
         }
+
+        #[test]
+        fn cli_submission_rejects_unsafe_audit_log_before_committing_or_delivering() {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("boundary-unsafe-audit-precheck");
+            let store_dir = tmp.path().join("store");
+            let (store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let req_path = tmp.path().join("allow-req.json");
+            let req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.audit.precheck.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "allow-precheck.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json").display().to_string(),
+                "companionCatalogPath": repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json").display().to_string(),
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "audit-precheck",
+                "bundleNote": "approved-public-summary",
+                "protectedMarkers": []
+            });
+            fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+            let before_gen = store.read_snapshot().unwrap().generation();
+            let before_exposures = store.read_snapshot().unwrap().total_exposure_count();
+
+            // 1. Empty and directory --audit-log paths must fail before commit or delivery.
+            let empty_out = tmp.path().join("out-empty-audit.ken");
+            let err_empty = run_cli_submission_from_path(
+                &cli_cfg,
+                &req_path,
+                &empty_out,
+                Some(&submitter_secret),
+                Some(Path::new("")),
+                ManagedPublishLimits::default(),
+            );
+            assert!(
+                matches!(err_empty, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for empty audit log path, got {err_empty:?}"
+            );
+            assert!(!empty_out.exists());
+            assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+            assert_eq!(
+                store.read_snapshot().unwrap().total_exposure_count(),
+                before_exposures
+            );
+
+            let audit_dir = tmp.path().join("audit-dir");
+            fs::create_dir_all(&audit_dir).unwrap();
+            let dir_out = tmp.path().join("out-dir.ken");
+            let err_dir = run_cli_submission_from_path(
+                &cli_cfg,
+                &req_path,
+                &dir_out,
+                Some(&submitter_secret),
+                Some(&audit_dir),
+                ManagedPublishLimits::default(),
+            );
+            assert!(
+                matches!(err_dir, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for directory audit log, got {err_dir:?}"
+            );
+            assert!(
+                !dir_out.exists(),
+                "directory audit log must reject before delivering recipient output"
+            );
+            assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+            assert_eq!(
+                store.read_snapshot().unwrap().total_exposure_count(),
+                before_exposures
+            );
+
+            // 2. Missing parent directory and non-directory parent must fail before commit/delivery.
+            let missing_parent_audit = tmp.path().join("no-such-dir").join("audit.jsonl");
+            let missing_out = tmp.path().join("out-missing-parent.ken");
+            let err_missing = run_cli_submission_from_path(
+                &cli_cfg,
+                &req_path,
+                &missing_out,
+                Some(&submitter_secret),
+                Some(&missing_parent_audit),
+                ManagedPublishLimits::default(),
+            );
+            assert!(
+                matches!(err_missing, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for missing parent dir, got {err_missing:?}"
+            );
+            assert!(!missing_out.exists());
+            assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+            assert_eq!(
+                store.read_snapshot().unwrap().total_exposure_count(),
+                before_exposures
+            );
+
+            let file_parent = tmp.path().join("not-a-dir");
+            fs::write(&file_parent, b"regular-file").unwrap();
+            let non_dir_parent_audit = file_parent.join("audit.jsonl");
+            let non_dir_out = tmp.path().join("out-non-dir-parent.ken");
+            let err_non_dir = run_cli_submission_from_path(
+                &cli_cfg,
+                &req_path,
+                &non_dir_out,
+                Some(&submitter_secret),
+                Some(&non_dir_parent_audit),
+                ManagedPublishLimits::default(),
+            );
+            assert!(
+                matches!(err_non_dir, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for non-directory parent, got {err_non_dir:?}"
+            );
+            assert!(!non_dir_out.exists());
+            assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+            assert_eq!(
+                store.read_snapshot().unwrap().total_exposure_count(),
+                before_exposures
+            );
+
+            // 3. Unix: 0o644 pre-existing file, symlink, and FIFO --audit-log must fail before commit/delivery.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt, symlink};
+
+                let audit_644 = tmp.path().join("audit-0644.jsonl");
+                fs::write(&audit_644, b"SENTINEL-0644\n").unwrap();
+                fs::set_permissions(&audit_644, fs::Permissions::from_mode(0o644)).unwrap();
+                let out_644 = tmp.path().join("out-0644.ken");
+                let err_644 = run_cli_submission_from_path(
+                    &cli_cfg,
+                    &req_path,
+                    &out_644,
+                    Some(&submitter_secret),
+                    Some(&audit_644),
+                    ManagedPublishLimits::default(),
+                );
+                assert!(
+                    matches!(err_644, Err(ManagedPublishCliError::UnsafePath { .. })),
+                    "expected UnsafePath for 0o644 audit log, got {err_644:?}"
+                );
+                assert!(
+                    !out_644.exists(),
+                    "0o644 audit log must reject before delivering recipient output"
+                );
+                assert_eq!(fs::read(&audit_644).unwrap(), b"SENTINEL-0644\n");
+                assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+                assert_eq!(
+                    store.read_snapshot().unwrap().total_exposure_count(),
+                    before_exposures
+                );
+
+                let target_file = tmp.path().join("target-0600.jsonl");
+                fs::write(&target_file, b"TARGET-SENTINEL\n").unwrap();
+                fs::set_permissions(&target_file, fs::Permissions::from_mode(0o600)).unwrap();
+                let sym_audit = tmp.path().join("symlink-audit.jsonl");
+                symlink(&target_file, &sym_audit).unwrap();
+                let out_sym = tmp.path().join("out-sym.ken");
+                let err_sym = run_cli_submission_from_path(
+                    &cli_cfg,
+                    &req_path,
+                    &out_sym,
+                    Some(&submitter_secret),
+                    Some(&sym_audit),
+                    ManagedPublishLimits::default(),
+                );
+                assert!(
+                    matches!(err_sym, Err(ManagedPublishCliError::UnsafePath { .. })),
+                    "expected UnsafePath for symlink audit log, got {err_sym:?}"
+                );
+                assert!(
+                    !out_sym.exists(),
+                    "symlink audit log must reject before delivering recipient output"
+                );
+                assert_eq!(fs::read(&target_file).unwrap(), b"TARGET-SENTINEL\n");
+                assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+                assert_eq!(
+                    store.read_snapshot().unwrap().total_exposure_count(),
+                    before_exposures
+                );
+
+                let fifo_audit = tmp.path().join("submit-audit.fifo");
+                let fifo_status = Command::new("mkfifo")
+                    .arg(&fifo_audit)
+                    .status()
+                    .expect("run mkfifo");
+                assert!(fifo_status.success());
+                let out_fifo = tmp.path().join("out-fifo.ken");
+                let err_fifo = run_cli_submission_from_path(
+                    &cli_cfg,
+                    &req_path,
+                    &out_fifo,
+                    Some(&submitter_secret),
+                    Some(&fifo_audit),
+                    ManagedPublishLimits::default(),
+                );
+                assert!(
+                    matches!(err_fifo, Err(ManagedPublishCliError::UnsafePath { .. })),
+                    "expected UnsafePath for FIFO audit log, got {err_fifo:?}"
+                );
+                assert!(
+                    !out_fifo.exists(),
+                    "FIFO audit log must reject before delivering recipient output"
+                );
+                assert_eq!(store.read_snapshot().unwrap().generation(), before_gen);
+                assert_eq!(
+                    store.read_snapshot().unwrap().total_exposure_count(),
+                    before_exposures
+                );
+            }
+
+            // 4. Malformed request with fresh audit path must not leave a stray empty audit file.
+            let bad_req_path = tmp.path().join("malformed-req.json");
+            fs::write(&bad_req_path, b"{not valid json").unwrap();
+            let stray_audit = tmp.path().join("no-stray-audit.jsonl");
+            let bad_req_out = tmp.path().join("out-bad-req.ken");
+            let err_bad_req = run_cli_submission_from_path(
+                &cli_cfg,
+                &bad_req_path,
+                &bad_req_out,
+                Some(&submitter_secret),
+                Some(&stray_audit),
+                ManagedPublishLimits::default(),
+            );
+            assert!(
+                matches!(
+                    err_bad_req,
+                    Err(ManagedPublishCliError::InvalidRequest { .. })
+                ),
+                "expected InvalidRequest for malformed request, got {err_bad_req:?}"
+            );
+            assert!(!bad_req_out.exists());
+            assert!(
+                !stray_audit.exists(),
+                "request parse failure must not create a stray empty audit file"
+            );
+
+            // 5. Positive control: the exact same Allow request succeeds with a fresh safe audit log.
+            let ok_audit = tmp.path().join("audit-ok.jsonl");
+            let ok_out = tmp.path().join("out-ok.ken");
+            let ok_outcome = run_cli_submission_from_path(
+                &cli_cfg,
+                &req_path,
+                &ok_out,
+                Some(&submitter_secret),
+                Some(&ok_audit),
+                ManagedPublishLimits::default(),
+            )
+            .expect("valid Allow request with safe audit log succeeds");
+            assert!(ok_outcome.success);
+            assert!(ok_out.exists());
+            assert!(store.read_snapshot().unwrap().generation() > before_gen);
+            assert!(store.read_snapshot().unwrap().total_exposure_count() > before_exposures);
+            let records = read_privileged_audit_records_path(
+                &cli_cfg,
+                &ok_audit,
+                &SubmitterSecret::new(AUDIT_SECRET_RAW),
+                ManagedPublishLimits::default(),
+            )
+            .expect("read persisted privileged audit records");
+            assert_eq!(records.len(), 1);
+            assert!(matches!(
+                records[0].reason,
+                PrivilegedAuditReason::Delivered { .. }
+            ));
+        }
     }
 }
