@@ -5,17 +5,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::domain_digest_hex;
-use ken_compiler::operations::OperationAdmissionToken;
+use ken_compiler::operations::{
+    OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
+};
+use ken_compiler::trust::ScopeBinding;
 use ken_compiler::{
     AdmittedPlan, DiagnosticDisclosurePolicy, Layer, QueryIr, QueryNode, RelationRef,
     query_ir_digest_hex,
 };
 use ken_history::{
     Assertion, AssertionKind, AssertionOverlay, AuthoritativeInventory, CoverageError, CutManifest,
-    CutManifestError, PARLEY_PROVIDER_KIND, ScenarioRefusalReason, ScenarioResolutionOutcome,
-    ScenarioResolutionRequest, SilverRow, compute_assertion_overlay_digest, parse_assertion,
-    resolve_assertions, resolve_parley_scenario, scan_verified_cut,
-    validate_authoritative_inventory, verify_cut_against_inventory, verify_manifest,
+    CutManifestError, PARLEY_PROVIDER_KIND, ScanError, ScenarioRefusalReason,
+    ScenarioResolutionOutcome, ScenarioResolutionRequest, SilverRow,
+    compute_assertion_overlay_digest, parse_assertion, resolve_assertions, resolve_parley_scenario,
+    validate_authoritative_inventory, validate_manifest_integrity, verify_and_scan_cut_with_limit,
+    verify_cut_against_inventory,
 };
 use ken_numeric::{
     EXACT_PROFILE_ID, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile,
@@ -132,13 +136,20 @@ pub fn orchestrate_parley_scenario_branch(
         return failed(BranchExecError::Cancelled, policy, counts);
     }
 
-    let bound = match check_parley_authority_and_bindings(request, policy, counts) {
-        Ok(v) => v,
-        Err(outcome) => return *outcome,
-    };
+    let (bound, canonical_source_history) =
+        match check_parley_authority_and_bindings(request, policy, counts) {
+            Ok(v) => v,
+            Err(outcome) => return *outcome,
+        };
 
     if let Err(err) = request.schema.validate() {
         return failed(err, policy, counts);
+    }
+
+    if let Err(outcome) =
+        check_source_history_role_completeness(&canonical_source_history, policy, counts)
+    {
+        return *outcome;
     }
 
     let baseline_silver = match resolve_baseline_prefix_before_targets(
@@ -338,7 +349,7 @@ fn check_parley_authority_and_bindings<'a>(
     request: &'a ParleyBranchRequest<'a>,
     policy: DiagnosticDisclosurePolicy,
     counts: BranchExecutionCounts,
-) -> Result<VerifiedBindings<'a>, Box<BranchExecutionOutcome>> {
+) -> Result<(VerifiedBindings<'a>, SourceHistoryInventory), Box<BranchExecutionOutcome>> {
     if request.overlay.targets().len() > request.scenario_budget.max_targets {
         return Err(Box::new(rejected(
             BranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
@@ -382,16 +393,48 @@ fn check_parley_authority_and_bindings<'a>(
         counts,
     )?;
 
-    verify_parley_source_history_binding(request, policy, counts)?;
+    verify_parley_authorization_scope_binding(request, policy, counts)?;
+    let canonical_source_history = verify_parley_source_history_binding(request, policy, counts)?;
 
-    Ok(bound)
+    Ok((bound, canonical_source_history))
+}
+
+fn verify_parley_authorization_scope_binding(
+    request: &ParleyBranchRequest<'_>,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
+    let scope_binding = ScopeBinding::new(
+        request.admission_token.audience(),
+        request.authorization_scope,
+    )
+    .map_err(|err| {
+        Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: format!("failed to derive admission token scope binding: {err}"),
+            },
+            policy,
+            counts,
+        ))
+    })?;
+    if scope_binding.scope_digest() != request.admission_token.scope_digest() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "request authorization_scope disagreed with admission token scope binding"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+    Ok(())
 }
 
 fn verify_parley_source_history_binding(
     request: &ParleyBranchRequest<'_>,
     policy: DiagnosticDisclosurePolicy,
     counts: BranchExecutionCounts,
-) -> Result<(), Box<BranchExecutionOutcome>> {
+) -> Result<SourceHistoryInventory, Box<BranchExecutionOutcome>> {
     let Some(token_hist_digest) = request.admission_token.source_history_digest() else {
         return Err(Box::new(rejected(
             BranchRefusalReason::OperationTokenRejected {
@@ -463,6 +506,62 @@ fn verify_parley_source_history_binding(
             counts,
         )));
     }
+    Ok(canonical)
+}
+
+fn check_source_history_role_completeness(
+    canonical: &SourceHistoryInventory,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
+    let role_states: BTreeMap<(&str, SourceHistoryRole), SourceRoleCoverageState> = canonical
+        .entries
+        .iter()
+        .map(|entry| ((entry.fact_id.as_str(), entry.role), entry.state))
+        .collect();
+    let present_facts: BTreeSet<&str> = canonical
+        .entries
+        .iter()
+        .map(|entry| entry.fact_id.as_str())
+        .collect();
+
+    for fact_id in present_facts {
+        for role in SourceHistoryRole::ALL {
+            match role_states.get(&(fact_id, role)).copied() {
+                None | Some(SourceRoleCoverageState::Missing) => {
+                    return Err(Box::new(requires_evidence(
+                        BranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::IncompleteSourceHistory {
+                                fact_id: fact_id.to_owned(),
+                                role,
+                                detail: format!(
+                                    "source history role {role:?} is missing for fact `{fact_id}`"
+                                ),
+                            },
+                        ),
+                        policy,
+                        counts,
+                    )));
+                }
+                Some(SourceRoleCoverageState::Redacted) => {
+                    return Err(Box::new(requires_evidence(
+                        BranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::RedactedSourceHistory {
+                                fact_id: fact_id.to_owned(),
+                                role,
+                                detail: format!(
+                                    "source history role {role:?} for fact `{fact_id}` is redacted and cannot establish absence"
+                                ),
+                            },
+                        ),
+                        policy,
+                        counts,
+                    )));
+                }
+                Some(SourceRoleCoverageState::Complete) => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -483,17 +582,17 @@ fn validate_inventory_and_manifest_integrity(
             counts,
         ))
     })?;
-    if manifest.entries.is_empty() || manifest.digest.trim().is_empty() {
-        return Err(Box::new(rejected(
+    validate_manifest_integrity(manifest).map_err(|err| {
+        Box::new(rejected(
             BranchRefusalReason::ScenarioResolution(
                 ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                    detail: "cut manifest must have non-empty entries and digest".to_owned(),
+                    detail: err.to_string(),
                 },
             ),
             policy,
             counts,
-        )));
-    }
+        ))
+    })?;
     Ok(())
 }
 
@@ -651,6 +750,25 @@ fn verify_token_subject_and_plan(
         )));
     }
 
+    if inputs.admission_token.scope_digest() != inputs.overlay.scope_digest() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "admission token scope_digest disagreed with overlay binding".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+
+    verify_subject_profiles(inputs, subject, policy, counts)
+}
+
+fn verify_subject_profiles(
+    inputs: &CommonBindingInputs<'_>,
+    subject: &ken_compiler::evidence::EvidenceSubject,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
     let profile = parse_numeric_profile(&inputs.ir.numeric_profile, policy, counts)?;
     let computed_profile_digest = profile_digest_hex(profile).map_err(|err| {
         Box::new(rejected(
@@ -922,33 +1040,39 @@ fn resolve_baseline_prefix_before_targets(
         return Err(Box::new(classify_coverage_error(err, policy, counts)));
     }
 
-    if let Err(err) = verify_manifest(fs, root, request.manifest) {
-        return Err(Box::new(classify_manifest_error(err, policy, counts)));
-    }
-
-    let scanned = scan_verified_cut(fs, root, request.manifest).map_err(|err| {
-        Box::new(rejected(
-            BranchRefusalReason::ScenarioResolution(
-                ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                    detail: err.to_string(),
-                },
-            ),
-            policy,
-            counts,
-        ))
-    })?;
-
-    if scanned.records.len() > request.scenario_budget.max_assertions {
-        return Err(Box::new(rejected(
-            BranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
-                limit: "maxAssertions",
-                observed: scanned.records.len(),
-                max: request.scenario_budget.max_assertions,
-            }),
-            policy,
-            counts,
-        )));
-    }
+    let (_verified_cut, scanned) = match verify_and_scan_cut_with_limit(
+        fs,
+        root,
+        request.manifest,
+        request.scenario_budget.max_assertions,
+    ) {
+        Ok(pair) => pair,
+        Err(ScanError::RecordLimitExceeded { observed, max }) => {
+            return Err(Box::new(rejected(
+                BranchRefusalReason::ScenarioResolution(ScenarioRefusalReason::BudgetExceeded {
+                    limit: "maxAssertions",
+                    observed,
+                    max,
+                }),
+                policy,
+                counts,
+            )));
+        }
+        Err(ScanError::Manifest(err)) => {
+            return Err(Box::new(classify_manifest_error(err, policy, counts)));
+        }
+        Err(err) => {
+            return Err(Box::new(rejected(
+                BranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::InvalidAuthorityOrManifest {
+                        detail: err.to_string(),
+                    },
+                ),
+                policy,
+                counts,
+            )));
+        }
+    };
 
     if scanned.cut_id != request.overlay.base_cut_digest() {
         return Err(Box::new(rejected(

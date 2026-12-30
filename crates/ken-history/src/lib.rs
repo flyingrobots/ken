@@ -58,7 +58,7 @@ pub use manifest::{
     CUT_MANIFEST_DOMAIN, CUT_MANIFEST_FORMAT, CaptureInput, CutFileEntry, CutFileSource,
     CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, VerifiedCut, VerifiedCutEntry,
     capture_manifest, capture_manifest_from_located, parse_manifest_json, serialize_manifest_jcs,
-    verify_manifest,
+    validate_manifest_integrity, verify_manifest,
 };
 pub use overlay::{
     ASSERTION_OVERLAY_DOMAIN, ASSERTION_OVERLAY_VERSION, AssertionOverlay, AssertionOverlayTarget,
@@ -74,6 +74,7 @@ pub use resolve::{
 pub use scan::{
     CUT_IDENTITY_DOMAIN, ScanError, ScannedCut, ScannedRecord, compute_cut_identity,
     scan_jsonl_slice, scan_verified_cut, scan_verified_cut_with_limit,
+    verify_and_scan_cut_with_limit,
 };
 pub use scenario::{
     BranchResolutionTrace, DEFAULT_MAX_SCENARIO_ASSERTIONS, DEFAULT_MAX_SCENARIO_FACTS,

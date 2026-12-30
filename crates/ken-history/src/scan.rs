@@ -417,7 +417,19 @@ fn scan_entry_bounded(
 
 /// Verifies a [`CutManifest`] and streams its committed prefixes in bounded chunks while
 /// enforcing `max_records`, returning both the [`VerifiedCut`] receipt and [`ScannedCut`].
-pub(crate) fn verify_and_scan_cut_with_limit(
+///
+/// Missing or truncated prefixes are rejected via metadata pre-check before reading file
+/// contents. Once the number of unique `(run, seq)` records would exceed `max_records`,
+/// scanning stops immediately without reading remaining chunks or subsequent files and
+/// returns [`ScanError::RecordLimitExceeded`].
+///
+/// # Errors
+///
+/// Returns [`ScanError`] if manifest integrity or prefix verification fails
+/// ([`ScanError::Manifest`]), any file fails scanning, unique records exceed `max_records`
+/// ([`ScanError::RecordLimitExceeded`]), or two records share `(run, seq)` with conflicting
+/// canonical payloads.
+pub fn verify_and_scan_cut_with_limit(
     fs: &impl Filesystem,
     root: &str,
     manifest: &CutManifest,

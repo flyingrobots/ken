@@ -13,6 +13,7 @@
 )]
 
 mod ken_t03_contract {
+    use std::cell::{Cell, RefCell};
     use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +33,8 @@ mod ken_t03_contract {
     use ken_compiler::operations::{
         DEFAULT_SOURCE_REHEARSAL_VERSION, OperationAdmissionOutcome, OperationAdmissionRequest,
         OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
-        SourceHistoryInventory, SourceRehearsalSpec, SourceRetractionTarget, admit_operation,
+        SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget,
+        SourceRoleCoverageState, SourceRoleEntry, admit_operation,
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
@@ -72,7 +74,9 @@ mod ken_t03_contract {
     };
     use parley_vous_core::digest::sha256_hex;
     use parley_vous_core::memory::MemoryFilesystem;
-    use parley_vous_core::port::{Access, ByteWindow, Filesystem, UnixNanos};
+    use parley_vous_core::port::{
+        Access, ByteWindow, Filesystem, FsError, FsErrorKind, IfAbsent, Metadata, UnixNanos,
+    };
     use serde::Deserialize;
     use serde_json::Value as JsonValue;
 
@@ -3752,5 +3756,761 @@ mod ken_t03_contract {
             },
         );
         assert_eq!(ok_out.status(), CoverageDecisionStatus::Established);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadAtFault {
+        None,
+        NotFoundOnPath(&'static str),
+        ShortReadOnPath(&'static str),
+        CorruptByteOnPath(&'static str),
+    }
+
+    struct SpyFilesystem<'a> {
+        inner: &'a MemoryFilesystem,
+        metadata_calls: Cell<u64>,
+        read_calls: Cell<u64>,
+        paths_read: RefCell<BTreeSet<String>>,
+        read_at_fault: ReadAtFault,
+    }
+
+    impl<'a> SpyFilesystem<'a> {
+        fn new(inner: &'a MemoryFilesystem) -> Self {
+            Self {
+                inner,
+                metadata_calls: Cell::new(0),
+                read_calls: Cell::new(0),
+                paths_read: RefCell::new(BTreeSet::new()),
+                read_at_fault: ReadAtFault::None,
+            }
+        }
+
+        fn with_fault(inner: &'a MemoryFilesystem, fault: ReadAtFault) -> Self {
+            Self {
+                read_at_fault: fault,
+                ..Self::new(inner)
+            }
+        }
+
+        fn metadata_calls(&self) -> u64 {
+            self.metadata_calls.get()
+        }
+
+        fn read_calls(&self) -> u64 {
+            self.read_calls.get()
+        }
+
+        fn paths_read(&self) -> BTreeSet<String> {
+            self.paths_read.borrow().clone()
+        }
+    }
+
+    impl Filesystem for SpyFilesystem<'_> {
+        fn read(&self, path: &str) -> Result<Vec<u8>, FsError> {
+            self.read_calls.set(self.read_calls.get() + 1);
+            self.paths_read.borrow_mut().insert(path.to_owned());
+            self.inner.read(path)
+        }
+
+        fn read_at(&self, path: &str, window: ByteWindow) -> Result<Vec<u8>, FsError> {
+            self.read_calls.set(self.read_calls.get() + 1);
+            self.paths_read.borrow_mut().insert(path.to_owned());
+            match self.read_at_fault {
+                ReadAtFault::NotFoundOnPath(target) if path.ends_with(target) => {
+                    return Err(FsError::new(
+                        FsErrorKind::NotFound,
+                        format!("injected disappearance during read_at: {path}"),
+                    ));
+                }
+                ReadAtFault::ShortReadOnPath(target) if path.ends_with(target) => {
+                    let bytes = self.inner.read_at(path, window)?;
+                    return Ok(if window.offset() == 0 && bytes.len() > 1 {
+                        bytes[..1].to_vec()
+                    } else {
+                        Vec::new()
+                    });
+                }
+                ReadAtFault::CorruptByteOnPath(target) if path.ends_with(target) => {
+                    let mut bytes = self.inner.read_at(path, window)?;
+                    if let Some(first) = bytes.first_mut() {
+                        *first ^= 0x01;
+                    }
+                    return Ok(bytes);
+                }
+                _ => {}
+            }
+            self.inner.read_at(path, window)
+        }
+
+        fn metadata(&self, path: &str) -> Result<Metadata, FsError> {
+            self.metadata_calls.set(self.metadata_calls.get() + 1);
+            self.inner.metadata(path)
+        }
+
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {
+            self.inner.list_dir(path)
+        }
+
+        fn canonicalize(&self, path: &str) -> Result<String, FsError> {
+            self.inner.canonicalize(path)
+        }
+
+        fn create_dir_all(&mut self, _path: &str, _access: Access) -> Result<(), FsError> {
+            unreachable!("read-only spy filesystem")
+        }
+
+        fn create_new(
+            &mut self,
+            _path: &str,
+            _bytes: &[u8],
+            _access: Access,
+        ) -> Result<(), FsError> {
+            unreachable!("read-only spy filesystem")
+        }
+
+        fn append(
+            &mut self,
+            _path: &str,
+            _bytes: &[u8],
+            _if_absent: IfAbsent,
+        ) -> Result<(), FsError> {
+            unreachable!("read-only spy filesystem")
+        }
+
+        fn hard_link(&mut self, _existing: &str, _new: &str) -> Result<(), FsError> {
+            unreachable!("read-only spy filesystem")
+        }
+
+        fn remove_file(&mut self, _path: &str) -> Result<(), FsError> {
+            unreachable!("read-only spy filesystem")
+        }
+
+        fn remove_dir_all(&mut self, _path: &str) -> Result<(), FsError> {
+            unreachable!("read-only spy filesystem")
+        }
+    }
+
+    /// Oracle: HB-1 — Pre-I/O `ScopeBinding` verification of `request.authorization_scope`
+    /// against `admission_token.scope_digest()` MUST reject before any filesystem I/O,
+    /// baseline replay, incomplete-prefix check, or schema validation.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hb1_pre_io_scope_binding_rejects_mismatched_authorization_scope_before_io_and_schema() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-hb1",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        let partial_manifest = capture_manifest(
+            &mounted.fs,
+            &mounted.namespace,
+            &[CaptureInput {
+                logical_name: "history/02_corrections.jsonl".to_owned(),
+                path: format!("{}/history/02_corrections.jsonl", mounted.root),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture partial manifest");
+
+        let invalid_schema = BranchRelationSchema {
+            relation: mounted.relation.clone(),
+            fact_id_field: None,
+            fields: Vec::new(),
+        };
+
+        let cases = [
+            ("complete_manifest", &mounted.manifest, &harness.schema),
+            ("partial_manifest", &partial_manifest, &harness.schema),
+            ("invalid_schema", &mounted.manifest, &invalid_schema),
+        ];
+
+        for (label, manifest, schema) in cases {
+            let spy = SpyFilesystem::new(&mounted.fs);
+            let out = orchestrate_parley_scenario_branch(
+                &spy,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest,
+                    overlay: &harness.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: "scope:wrong-tenant",
+                    source_history: Some(&mounted.source_history),
+                    admission_token: &harness.source_token,
+                    plan: &harness.plan,
+                    ir: &harness.ir,
+                    schema,
+                    expected_baseline_receipt: &harness.baseline_receipt,
+                    exec_ctx: &harness.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::RedactedGeneric,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::OperationTokenRejected { .. },
+                        ..
+                    }
+                ),
+                "{label}: expected Rejected(OperationTokenRejected), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(out.counts().baseline_provider_scans, 0, "{label}");
+            assert_eq!(out.counts().branch_executions, 0, "{label}");
+            assert_eq!(
+                spy.metadata_calls(),
+                0,
+                "{label}: must not touch fs metadata"
+            );
+            assert_eq!(spy.read_calls(), 0, "{label}: must not read fs");
+            assert_eq!(
+                out.consumer_diagnostic(),
+                ConsumerDiagnostic::redacted_unavailable(),
+                "{label}: RedactedGeneric must withhold internal scope details"
+            );
+        }
+    }
+
+    /// Oracle: HB-2 — `validate_inventory_and_manifest_integrity` MUST validate complete
+    /// manifest integrity in Step 1 (beating `schema.validate()` and `fs` I/O on tampered
+    /// non-empty manifests) while allowing structurally valid empty `CutManifest`s to be
+    /// classified by `verify_cut_against_inventory` as `RequiresEvidence(IncompletePrefix)`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hb2_manifest_integrity_validates_tampered_and_classifies_empty_as_incomplete_prefix() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-hb2",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        // 1. Structurally valid empty CutManifest -> RequiresEvidence(IncompletePrefix), matching T02.
+        let empty_manifest =
+            capture_manifest(&mounted.fs, &mounted.namespace, &[]).expect("capture empty manifest");
+        let spy_empty = SpyFilesystem::new(&mounted.fs);
+        let empty_out = orchestrate_parley_scenario_branch(
+            &spy_empty,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &empty_manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                empty_out,
+                BranchExecutionOutcome::RequiresEvidence {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::IncompletePrefix { .. }
+                    ),
+                    ..
+                }
+            ),
+            "structurally valid empty manifest must yield RequiresEvidence(IncompletePrefix), got {empty_out:?}"
+        );
+        assert_eq!(empty_out.counts().baseline_executions, 0);
+        assert_eq!(empty_out.counts().branch_executions, 0);
+
+        // 2. Tampered non-empty CutManifests MUST be rejected in Step 1 BEFORE schema.validate() and fs I/O!
+        let invalid_schema = BranchRelationSchema {
+            relation: mounted.relation.clone(),
+            fact_id_field: None,
+            fields: Vec::new(),
+        };
+
+        let mut bad_digest = mounted.manifest.clone();
+        bad_digest.digest = "0".repeat(64);
+
+        let mut tampered_entry = mounted.manifest.clone();
+        tampered_entry.entries[0].byte_len = tampered_entry.entries[0].byte_len.saturating_add(1);
+
+        let mut bad_format = mounted.manifest.clone();
+        bad_format.format = "ken-cut-manifest/v999".to_owned();
+
+        let mut unsorted_entries = mounted.manifest.clone();
+        unsorted_entries.entries.reverse();
+
+        for (label, tampered_manifest) in [
+            ("bad_digest", bad_digest),
+            ("tampered_entry_byte_len", tampered_entry),
+            ("bad_format", bad_format),
+            ("unsorted_entries", unsorted_entries),
+        ] {
+            let spy = SpyFilesystem::new(&mounted.fs);
+            let out = orchestrate_parley_scenario_branch(
+                &spy,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &tampered_manifest,
+                    overlay: &harness.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: &mounted.authorization_scope,
+                    source_history: Some(&mounted.source_history),
+                    admission_token: &harness.source_token,
+                    plan: &harness.plan,
+                    ir: &harness.ir,
+                    schema: &invalid_schema,
+                    expected_baseline_receipt: &harness.baseline_receipt,
+                    exec_ctx: &harness.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ScenarioResolution(
+                            ken_history::ScenarioRefusalReason::InvalidAuthorityOrManifest { .. }
+                        ),
+                        ..
+                    }
+                ),
+                "{label}: expected Rejected(InvalidAuthorityOrManifest) before schema.validate(), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(spy.metadata_calls(), 0, "{label}");
+            assert_eq!(spy.read_calls(), 0, "{label}");
+        }
+    }
+
+    /// Oracle: HB-3 — `resolve_baseline_prefix_before_targets` MUST enforce
+    /// `scenario_budget.max_assertions` during bounded scanning (stopping before reading
+    /// subsequent files) and classify `ScanError::Manifest` prefix gaps (`MissingPrefix`,
+    /// `TruncatedPrefix`) as `RequiresEvidence(IncompletePrefix)`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hb3_bounded_prefix_scan_enforces_max_assertions_and_classifies_prefix_gaps() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-hb3",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        // 1. max_assertions = 2 stops during file 1 (which has 3 records) without reading file 2!
+        let spy_budget = SpyFilesystem::new(&mounted.fs);
+        let budget_out = orchestrate_parley_scenario_branch(
+            &spy_budget,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget {
+                    max_assertions: 2,
+                    ..ScenarioResolutionBudget::DEFAULT
+                },
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                budget_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::BudgetExceeded {
+                            limit: "maxAssertions",
+                            observed: 3,
+                            max: 2,
+                        }
+                    ),
+                    ..
+                }
+            ),
+            "expected bounded BudgetExceeded(observed=3, max=2), got {budget_out:?}"
+        );
+        assert_eq!(budget_out.counts().baseline_executions, 0);
+        assert!(
+            !spy_budget
+                .paths_read()
+                .iter()
+                .any(|p| p.ends_with("02_corrections.jsonl")),
+            "bounded scan must stop before reading subsequent files, read paths: {:?}",
+            spy_budget.paths_read()
+        );
+        assert_eq!(
+            spy_budget.read_calls(),
+            1,
+            "single bounded verify+scan pass must read only the first chunk once"
+        );
+
+        // 2. Mid-read NotFound and short-read truncation during scan classify as RequiresEvidence(IncompletePrefix).
+        for (label, fault) in [
+            (
+                "mid_read_not_found",
+                ReadAtFault::NotFoundOnPath("02_corrections.jsonl"),
+            ),
+            (
+                "mid_read_truncated",
+                ReadAtFault::ShortReadOnPath("02_corrections.jsonl"),
+            ),
+        ] {
+            let spy = SpyFilesystem::with_fault(&mounted.fs, fault);
+            let out = orchestrate_parley_scenario_branch(
+                &spy,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    overlay: &harness.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: &mounted.authorization_scope,
+                    source_history: Some(&mounted.source_history),
+                    admission_token: &harness.source_token,
+                    plan: &harness.plan,
+                    ir: &harness.ir,
+                    schema: &harness.schema,
+                    expected_baseline_receipt: &harness.baseline_receipt,
+                    exec_ctx: &harness.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::RequiresEvidence {
+                        reason: BranchRefusalReason::ScenarioResolution(
+                            ken_history::ScenarioRefusalReason::IncompletePrefix { .. }
+                        ),
+                        ..
+                    }
+                ),
+                "{label}: expected RequiresEvidence(IncompletePrefix), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+        }
+
+        // 3. Corrupted prefix bytes during scan still reject as InvalidAuthorityOrManifest.
+        let spy_corrupt = SpyFilesystem::with_fault(
+            &mounted.fs,
+            ReadAtFault::CorruptByteOnPath("02_corrections.jsonl"),
+        );
+        let corrupt_out = orchestrate_parley_scenario_branch(
+            &spy_corrupt,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                corrupt_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::InvalidAuthorityOrManifest { .. }
+                    ),
+                    ..
+                }
+            ),
+            "corrupted prefix bytes must reject as InvalidAuthorityOrManifest, got {corrupt_out:?}"
+        );
+        assert_eq!(corrupt_out.counts().baseline_executions, 0);
+    }
+
+    /// Oracle: HB-4 — `orchestrate_parley_scenario_branch` MUST verify per-role
+    /// completeness of every fact present in `canonical` `source_history` after all
+    /// `Rejected` pre-I/O checks and `schema.validate()`, returning
+    /// `RequiresEvidence(IncompleteSourceHistory | RedactedSourceHistory)` BEFORE any
+    /// filesystem I/O or baseline replay (`baseline_executions == 0`, `baseline_provider_scans == 0`).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hb4_pre_io_source_history_role_completeness_refuses_before_fs_and_baseline() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-hb4",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+
+        let build_extra_fact_entries = |incomplete_role: SourceHistoryRole,
+                                        state: Option<SourceRoleCoverageState>|
+         -> SourceHistoryInventory {
+            let mut hist = mounted.source_history.clone();
+            for role in SourceHistoryRole::ALL {
+                if role == incomplete_role {
+                    if let Some(s) = state {
+                        hist.entries.push(SourceRoleEntry {
+                            fact_id: "r_extra".to_owned(),
+                            role,
+                            state: s,
+                            assertion_ids: Vec::new(),
+                        });
+                    }
+                } else {
+                    hist.entries.push(SourceRoleEntry {
+                        fact_id: "r_extra".to_owned(),
+                        role,
+                        state: SourceRoleCoverageState::Complete,
+                        assertion_ids: Vec::new(),
+                    });
+                }
+            }
+            hist
+        };
+
+        // 1. Redacted role on an extra fact present in canonical source_history.
+        let redacted_hist = build_extra_fact_entries(
+            SourceHistoryRole::Considered,
+            Some(SourceRoleCoverageState::Redacted),
+        );
+        let redacted_h = build_harness_with_history(
+            &mounted,
+            ranked_top_k_query_ir(&ds.relation, None, 1),
+            &ds.scenario_id,
+            &ds.targets,
+            Some(&redacted_hist),
+        );
+        let spy_redacted = SpyFilesystem::new(&mounted.fs);
+        let redacted_out = orchestrate_parley_scenario_branch(
+            &spy_redacted,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &redacted_h.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&redacted_hist),
+                admission_token: &redacted_h.source_token,
+                plan: &redacted_h.plan,
+                ir: &redacted_h.ir,
+                schema: &redacted_h.schema,
+                expected_baseline_receipt: &redacted_h.baseline_receipt,
+                exec_ctx: &redacted_h.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                redacted_out,
+                BranchExecutionOutcome::RequiresEvidence {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::RedactedSourceHistory {
+                            ref fact_id,
+                            role: SourceHistoryRole::Considered,
+                            ..
+                        }
+                    ),
+                    ..
+                } if fact_id == "r_extra"
+            ),
+            "expected pre-I/O RequiresEvidence(RedactedSourceHistory), got {redacted_out:?}"
+        );
+        assert_eq!(redacted_out.counts().baseline_executions, 0);
+        assert_eq!(redacted_out.counts().baseline_provider_scans, 0);
+        assert_eq!(redacted_out.counts().branch_executions, 0);
+        assert_eq!(spy_redacted.metadata_calls(), 0);
+        assert_eq!(spy_redacted.read_calls(), 0);
+
+        // 2. Explicit Missing role AND omitted role on an extra fact -> IncompleteSourceHistory before I/O.
+        for (label, state_opt) in [
+            ("explicit_missing", Some(SourceRoleCoverageState::Missing)),
+            ("omitted_role", None),
+        ] {
+            let missing_hist = build_extra_fact_entries(SourceHistoryRole::Retracted, state_opt);
+            let missing_h = build_harness_with_history(
+                &mounted,
+                ranked_top_k_query_ir(&ds.relation, None, 1),
+                &ds.scenario_id,
+                &ds.targets,
+                Some(&missing_hist),
+            );
+            let spy = SpyFilesystem::new(&mounted.fs);
+            let out = orchestrate_parley_scenario_branch(
+                &spy,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    overlay: &missing_h.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: &mounted.authorization_scope,
+                    source_history: Some(&missing_hist),
+                    admission_token: &missing_h.source_token,
+                    plan: &missing_h.plan,
+                    ir: &missing_h.ir,
+                    schema: &missing_h.schema,
+                    expected_baseline_receipt: &missing_h.baseline_receipt,
+                    exec_ctx: &missing_h.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::RequiresEvidence {
+                        reason: BranchRefusalReason::ScenarioResolution(
+                            ken_history::ScenarioRefusalReason::IncompleteSourceHistory {
+                                ref fact_id,
+                                role: SourceHistoryRole::Retracted,
+                                ..
+                            }
+                        ),
+                        ..
+                    } if fact_id == "r_extra"
+                ),
+                "{label}: expected pre-I/O RequiresEvidence(IncompleteSourceHistory), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(out.counts().baseline_provider_scans, 0, "{label}");
+            assert_eq!(out.counts().branch_executions, 0, "{label}");
+            assert_eq!(spy.metadata_calls(), 0, "{label}");
+            assert_eq!(spy.read_calls(), 0, "{label}");
+        }
+
+        // 3. Ordering invariant: pre-I/O Rejected baseline receipt header AND Failed(InvalidSchema)
+        //    still fire BEFORE RequiresEvidence(RedactedSourceHistory).
+        let mut bad_receipt = redacted_h.baseline_receipt.clone();
+        bad_receipt.derivation_digest = "f".repeat(64);
+        let spy_bad_receipt = SpyFilesystem::new(&mounted.fs);
+        let bad_receipt_out = orchestrate_parley_scenario_branch(
+            &spy_bad_receipt,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &redacted_h.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&redacted_hist),
+                admission_token: &redacted_h.source_token,
+                plan: &redacted_h.plan,
+                ir: &redacted_h.ir,
+                schema: &redacted_h.schema,
+                expected_baseline_receipt: &bad_receipt,
+                exec_ctx: &redacted_h.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                bad_receipt_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::BaselineVerificationFailed { .. },
+                    ..
+                }
+            ),
+            "tampered baseline receipt header must still beat RequiresEvidence, got {bad_receipt_out:?}"
+        );
+        assert_eq!(spy_bad_receipt.read_calls(), 0);
+
+        let invalid_schema = BranchRelationSchema {
+            relation: mounted.relation.clone(),
+            fact_id_field: None,
+            fields: Vec::new(),
+        };
+        let spy_bad_schema = SpyFilesystem::new(&mounted.fs);
+        let bad_schema_out = orchestrate_parley_scenario_branch(
+            &spy_bad_schema,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &redacted_h.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&redacted_hist),
+                admission_token: &redacted_h.source_token,
+                plan: &redacted_h.plan,
+                ir: &redacted_h.ir,
+                schema: &invalid_schema,
+                expected_baseline_receipt: &redacted_h.baseline_receipt,
+                exec_ctx: &redacted_h.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                bad_schema_out,
+                BranchExecutionOutcome::Failed {
+                    error: BranchExecError::InvalidSchema { .. },
+                    ..
+                }
+            ),
+            "invalid schema must still beat RequiresEvidence(RedactedSourceHistory), got {bad_schema_out:?}"
+        );
+        assert_eq!(spy_bad_schema.read_calls(), 0);
     }
 }
