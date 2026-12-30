@@ -2279,8 +2279,15 @@ fn extract_scan_relation(node: &QueryNode) -> &RelationRef {
     }
 }
 
+enum UniqueKey {
+    /// Guaranteed at most one output row (produced only by scalar `GROUP BY ()`).
+    Singleton,
+    /// Non-empty set of column identifiers that uniquely identify each row.
+    Columns(BTreeSet<String>),
+}
+
 struct OrderKeySummary {
-    unique_key: Option<BTreeSet<String>>,
+    unique_key: Option<UniqueKey>,
     sort_without_unique_key: bool,
 }
 
@@ -2314,9 +2321,13 @@ fn analyze_order_keys(
 ) -> OrderKeySummary {
     match node {
         QueryNode::Scan { relation } => {
-            let unique_key = catalog
-                .get(&relation.name)
-                .map(|m| m.grain.iter().cloned().collect());
+            let unique_key = catalog.get(&relation.name).and_then(|m| {
+                if m.grain.is_empty() {
+                    None
+                } else {
+                    Some(UniqueKey::Columns(m.grain.iter().cloned().collect()))
+                }
+            });
             OrderKeySummary {
                 unique_key,
                 sort_without_unique_key: false,
@@ -2327,28 +2338,37 @@ fn analyze_order_keys(
         }
         QueryNode::Group { input, keys, .. } => {
             let child = analyze_order_keys(input, catalog);
-            let group_keys: BTreeSet<String> = keys.iter().map(|k| k.alias.clone()).collect();
+            let unique_key = if keys.is_empty() {
+                Some(UniqueKey::Singleton)
+            } else {
+                Some(UniqueKey::Columns(
+                    keys.iter().map(|k| k.alias.clone()).collect(),
+                ))
+            };
             OrderKeySummary {
-                unique_key: Some(group_keys),
+                unique_key,
                 sort_without_unique_key: child.sort_without_unique_key,
             }
         }
         QueryNode::Project { input, fields } => {
             let child = analyze_order_keys(input, catalog);
-            let mapped = child.unique_key.and_then(|keys| {
-                if keys.is_empty() {
-                    return Some(BTreeSet::new());
+            let mapped = child.unique_key.and_then(|key| match key {
+                UniqueKey::Singleton => Some(UniqueKey::Singleton),
+                UniqueKey::Columns(keys) => {
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    let mut preserved = BTreeSet::new();
+                    for k in &keys {
+                        let alias = fields.iter().find_map(|f| match &f.expr {
+                            Expr::Field { field_id, .. } if field_id == k => Some(f.alias.clone()),
+                            Expr::AggregateRef { alias, .. } if alias == k => Some(f.alias.clone()),
+                            _ => None,
+                        })?;
+                        preserved.insert(alias);
+                    }
+                    Some(UniqueKey::Columns(preserved))
                 }
-                let mut preserved = BTreeSet::new();
-                for k in &keys {
-                    let alias = fields.iter().find_map(|f| match &f.expr {
-                        Expr::Field { field_id, .. } if field_id == k => Some(f.alias.clone()),
-                        Expr::AggregateRef { alias, .. } if alias == k => Some(f.alias.clone()),
-                        _ => None,
-                    })?;
-                    preserved.insert(alias);
-                }
-                Some(preserved)
             });
             OrderKeySummary {
                 unique_key: mapped,
@@ -2370,5 +2390,170 @@ fn parse_ratified_numeric_profile(id: &str) -> Option<NumericProfile> {
         EXACT_PROFILE_ID => Some(NumericProfile::ExactV1),
         KEN_BINARY64_PROFILE_ID => Some(NumericProfile::Binary64FiniteV1),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, GroupKey, Measure, NullsOrder,
+        ProjectedField, SortDirection, SortKey,
+    };
+    use crate::sql::parse_sql_to_ir;
+    use crate::typecheck::MeasureLaw;
+
+    fn rank_catalog(grain: Vec<&str>) -> BTreeMap<String, RelationMeta> {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "repo".to_owned(),
+            FieldMeta {
+                field_id: "repo".to_owned(),
+                quantity_kind: "RepoId".to_owned(),
+                unit: "id".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::NonAdditive,
+                additive_across: BTreeSet::new(),
+            },
+        );
+        fields.insert(
+            "views".to_owned(),
+            FieldMeta {
+                field_id: "views".to_owned(),
+                quantity_kind: "Count".to_owned(),
+                unit: "count".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::Sum,
+                additive_across: BTreeSet::from(["repo".to_owned()]),
+            },
+        );
+        BTreeMap::from([(
+            "repo_rank".to_owned(),
+            RelationMeta {
+                name: "repo_rank".to_owned(),
+                grain: grain.into_iter().map(str::to_owned).collect(),
+                fields,
+            },
+        )])
+    }
+
+    #[test]
+    fn empty_catalog_grain_sort_limit_with_lineage_is_rejected() -> Result<(), String> {
+        // Oracle: RFC 10 §3 & G-17 — an empty catalog grain does not uniquely identify rows
+        // and must NOT be treated as a singleton key; Sort/Limit with Lineage must be rejected.
+        let ir = parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1")
+            .map_err(|e| e.to_string())?;
+        let catalog = rank_catalog(vec![]);
+
+        let lineage_obs = [
+            ObservationKind::Values,
+            ObservationKind::RowOrder,
+            ObservationKind::Lineage,
+        ];
+        assert!(
+            check_total_order_for_lineage(&ir, &catalog, &lineage_obs).is_err(),
+            "empty catalog grain under Sort/Limit with Lineage must be rejected"
+        );
+
+        let per_grain_obs = [
+            ObservationKind::Values,
+            ObservationKind::PerGrainExplanation,
+        ];
+        assert!(
+            check_total_order_for_lineage(&ir, &catalog, &per_grain_obs).is_err(),
+            "empty catalog grain under Sort/Limit with PerGrainExplanation must be rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_group_singleton_sort_limit_with_lineage_is_admitted() {
+        // Oracle: G-17 — scalar GROUP BY () produces at most one row (UniqueKey::Singleton),
+        // so Sort/Limit with Lineage remains deterministic even if the base relation has empty grain.
+        let ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Limit {
+                input: Box::new(QueryNode::Sort {
+                    input: Box::new(QueryNode::Project {
+                        input: Box::new(QueryNode::Group {
+                            input: Box::new(QueryNode::Scan {
+                                relation: RelationRef {
+                                    layer: crate::ir::Layer::Silver,
+                                    name: "repo_rank".to_owned(),
+                                    schema_digest: None,
+                                },
+                            }),
+                            keys: Vec::<GroupKey>::new(),
+                            measures: vec![Measure {
+                                alias: "total_views".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(Expr::Field {
+                                    field_id: "views".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            }],
+                        }),
+                        fields: vec![ProjectedField {
+                            alias: "total_views".to_owned(),
+                            expr: Expr::AggregateRef {
+                                alias: "total_views".to_owned(),
+                                agg: AggregateOp::Sum,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        }],
+                    }),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "total_views".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                }),
+                count: 1,
+            },
+        };
+        let obs = [
+            ObservationKind::Values,
+            ObservationKind::RowOrder,
+            ObservationKind::Lineage,
+        ];
+
+        assert!(
+            check_total_order_for_lineage(&ir, &rank_catalog(vec!["repo"]), &obs).is_ok(),
+            "scalar GROUP BY () singleton under Sort/Limit must admit with non-empty grain"
+        );
+        assert!(
+            check_total_order_for_lineage(&ir, &rank_catalog(vec![]), &obs).is_ok(),
+            "scalar GROUP BY () singleton under Sort/Limit must admit even over empty-grain scan"
+        );
+    }
+
+    #[test]
+    fn non_empty_grain_preserved_admits_and_dropped_rejects() -> Result<(), String> {
+        let catalog = rank_catalog(vec!["repo"]);
+        let obs = [
+            ObservationKind::Values,
+            ObservationKind::RowOrder,
+            ObservationKind::Lineage,
+        ];
+
+        let preserved =
+            parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1")
+                .map_err(|e| e.to_string())?;
+        assert!(check_total_order_for_lineage(&preserved, &catalog, &obs).is_ok());
+
+        let dropped = parse_sql_to_ir("SELECT views FROM repo_rank ORDER BY views DESC LIMIT 1")
+            .map_err(|e| e.to_string())?;
+        assert!(check_total_order_for_lineage(&dropped, &catalog, &obs).is_err());
+        Ok(())
     }
 }

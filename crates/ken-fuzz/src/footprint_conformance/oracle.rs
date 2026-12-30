@@ -892,14 +892,20 @@ fn eval_oracle_expr(expr: &Expr, row: &OracleRow) -> Result<OracleValue, String>
                 return Ok(OracleValue::Null);
             }
             let mut found = false;
+            let mut saw_null = false;
             for item_expr in values {
                 let item = eval_oracle_expr(item_expr, row)?;
-                if !matches!(item, OracleValue::Null)
-                    && cmp_oracle_non_null(&candidate, &item)? == Ordering::Equal
-                {
+                if matches!(item, OracleValue::Null) {
+                    saw_null = true;
+                    continue;
+                }
+                if cmp_oracle_non_null(&candidate, &item)? == Ordering::Equal {
                     found = true;
                     break;
                 }
+            }
+            if !found && saw_null {
+                return Ok(OracleValue::Null);
             }
             Ok(OracleValue::Bool {
                 value: if *negated { !found } else { found },
@@ -1460,4 +1466,97 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
         b = r;
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::SemanticType;
+
+    fn row_with_x(val: OracleValue) -> OracleRow {
+        OracleRow {
+            fields: BTreeMap::from([("x".to_owned(), val)]),
+            evidence_refs: vec!["ev-x".to_owned()],
+        }
+    }
+
+    fn in_expr(items: Vec<LiteralValue>, negated: bool) -> Expr {
+        Expr::In {
+            input: Box::new(Expr::Field {
+                field_id: "x".to_owned(),
+                semantic_type: SemanticType::String,
+            }),
+            values: items
+                .into_iter()
+                .map(|value| Expr::Literal { value })
+                .collect(),
+            negated,
+        }
+    }
+
+    #[test]
+    fn oracle_in_and_not_in_follow_sql_three_valued_logic_with_null_in_list() -> Result<(), String>
+    {
+        // Oracle: SQL 3VL (ISO/IEC 9075) & G-18 — x IN ('a', NULL) and x NOT IN ('a', NULL).
+        let row_b = row_with_x(OracleValue::String {
+            value: "b".to_owned(),
+        });
+        let row_a = row_with_x(OracleValue::String {
+            value: "a".to_owned(),
+        });
+        let row_null = row_with_x(OracleValue::Null);
+
+        let list_a_null = vec![LiteralValue::String("a".to_owned()), LiteralValue::Null];
+        let list_null_a = vec![LiteralValue::Null, LiteralValue::String("a".to_owned())];
+        let list_a_only = vec![LiteralValue::String("a".to_owned())];
+
+        // 'b' IN ('a', NULL) -> NULL
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_null.clone(), false), &row_b)?,
+            OracleValue::Null
+        );
+        // 'b' NOT IN ('a', NULL) -> NULL
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_null.clone(), true), &row_b)?,
+            OracleValue::Null
+        );
+        // 'a' IN ('a', NULL) -> TRUE
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_null.clone(), false), &row_a)?,
+            OracleValue::Bool { value: true }
+        );
+        // 'a' NOT IN ('a', NULL) -> FALSE
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_null, true), &row_a)?,
+            OracleValue::Bool { value: false }
+        );
+        // Order independence: NULL before matching element
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_null_a.clone(), false), &row_a)?,
+            OracleValue::Bool { value: true }
+        );
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_null_a, true), &row_a)?,
+            OracleValue::Bool { value: false }
+        );
+        // Control without NULL: 'b' NOT IN ('a') -> TRUE, 'b' IN ('a') -> FALSE
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_only.clone(), true), &row_b)?,
+            OracleValue::Bool { value: true }
+        );
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_only.clone(), false), &row_b)?,
+            OracleValue::Bool { value: false }
+        );
+        // NULL candidate -> NULL for both IN and NOT IN
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_only.clone(), false), &row_null)?,
+            OracleValue::Null
+        );
+        assert_eq!(
+            eval_oracle_expr(&in_expr(list_a_only, true), &row_null)?,
+            OracleValue::Null
+        );
+        Ok(())
+    }
 }

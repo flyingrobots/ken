@@ -425,6 +425,13 @@ mod ken_f10_contract {
                     !ev.first_differing_dependency.is_empty(),
                     "must record first differing dependency"
                 );
+                if ctrl.control_id == "neg_ctrl_missing_cohort_c2" {
+                    assert!(
+                        ev.first_differing_dependency.contains("seg-cohort-2"),
+                        "missing cohort control must verify cohort-trace containment gate caught seg-cohort-2, got: {}",
+                        ev.first_differing_dependency
+                    );
+                }
                 assert!(
                     !ev.requested_observations.is_empty(),
                     "must retain requested observations"
@@ -460,6 +467,182 @@ mod ken_f10_contract {
             assert!(
                 !evaluate_promotion_gate(&[], &[]),
                 "promotion MUST halt when zero negative controls ran"
+            );
+        }
+
+        #[test]
+        fn ef09_reference_oracle_in_and_not_in_project_three_valued_logic_with_null() {
+            // Oracle: SQL 3VL (ISO/IEC 9075) & G-18 — x IN ('a', NULL) and x NOT IN ('a', NULL)
+            // evaluate to NULL when x does not match 'a', and TRUE / FALSE when x matches 'a'.
+            use ken_compiler::{
+                DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, LiteralValue,
+                ProjectedField, QueryIr, QueryNode, RelationRef, SemanticType,
+            };
+            use ken_numeric::EXACT_PROFILE_ID;
+
+            let list_with_null = vec![
+                Expr::Literal {
+                    value: LiteralValue::String("a".to_owned()),
+                },
+                Expr::Literal {
+                    value: LiteralValue::Null,
+                },
+            ];
+            let x_field = Expr::Field {
+                field_id: "x".to_owned(),
+                semantic_type: SemanticType::String,
+            };
+            let project_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Project {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "t".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    fields: vec![
+                        ProjectedField {
+                            alias: "x".to_owned(),
+                            expr: x_field.clone(),
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedField {
+                            alias: "in_res".to_owned(),
+                            expr: Expr::In {
+                                input: Box::new(x_field.clone()),
+                                values: list_with_null.clone(),
+                                negated: false,
+                            },
+                            semantic_type: SemanticType::Bool,
+                        },
+                        ProjectedField {
+                            alias: "not_in_res".to_owned(),
+                            expr: Expr::In {
+                                input: Box::new(x_field),
+                                values: list_with_null,
+                                negated: true,
+                            },
+                            semantic_type: SemanticType::Bool,
+                        },
+                    ],
+                },
+            };
+
+            let row_for = |val: &str, ev: &str| OracleRow {
+                fields: BTreeMap::from([(
+                    "x".to_owned(),
+                    OracleValue::String {
+                        value: val.to_owned(),
+                    },
+                )]),
+                evidence_refs: vec![ev.to_owned()],
+            };
+            let rows = vec![row_for("b", "ev-b"), row_for("a", "ev-a")];
+            let OracleEvalOutcome::Deterministic(out) =
+                evaluate_oracle_query(&project_ir, &rows, &[ObservationKind::Values]).unwrap()
+            else {
+                panic!("projection query must be deterministic");
+            };
+            assert_eq!(out.len(), 2);
+
+            let find_x = |v: &str| {
+                out.iter()
+                    .find(|r| {
+                        r.fields.get("x")
+                            == Some(&OracleValue::String {
+                                value: v.to_owned(),
+                            })
+                    })
+                    .expect("row present")
+            };
+            assert_eq!(find_x("b").fields.get("in_res"), Some(&OracleValue::Null));
+            assert_eq!(
+                find_x("b").fields.get("not_in_res"),
+                Some(&OracleValue::Null)
+            );
+            assert_eq!(
+                find_x("a").fields.get("in_res"),
+                Some(&OracleValue::Bool { value: true })
+            );
+            assert_eq!(
+                find_x("a").fields.get("not_in_res"),
+                Some(&OracleValue::Bool { value: false })
+            );
+        }
+
+        #[test]
+        fn ef09_reference_oracle_not_in_with_null_filters_out_non_matching_rows() {
+            // Oracle: SQL 3VL (ISO/IEC 9075) & G-18 — in WHERE, `'b' NOT IN ('a', NULL)`
+            // evaluates to NULL and therefore filters out `'b'`.
+            use ken_compiler::{
+                DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, LiteralValue,
+                QueryIr, QueryNode, RelationRef, SemanticType,
+            };
+            use ken_numeric::EXACT_PROFILE_ID;
+
+            let filter_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Filter {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "t".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    predicate: Expr::In {
+                        input: Box::new(Expr::Field {
+                            field_id: "x".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        values: vec![
+                            Expr::Literal {
+                                value: LiteralValue::String("a".to_owned()),
+                            },
+                            Expr::Literal {
+                                value: LiteralValue::Null,
+                            },
+                        ],
+                        negated: true,
+                    },
+                },
+            };
+            let rows = vec![
+                OracleRow {
+                    fields: BTreeMap::from([(
+                        "x".to_owned(),
+                        OracleValue::String {
+                            value: "b".to_owned(),
+                        },
+                    )]),
+                    evidence_refs: vec!["ev-b".to_owned()],
+                },
+                OracleRow {
+                    fields: BTreeMap::from([(
+                        "x".to_owned(),
+                        OracleValue::String {
+                            value: "a".to_owned(),
+                        },
+                    )]),
+                    evidence_refs: vec!["ev-a".to_owned()],
+                },
+            ];
+            let OracleEvalOutcome::Deterministic(filtered) =
+                evaluate_oracle_query(&filter_ir, &rows, &[ObservationKind::Values]).unwrap()
+            else {
+                panic!("filter query must be deterministic");
+            };
+            assert!(
+                filtered.is_empty(),
+                "x NOT IN ('a', NULL) must filter out both 'a' (FALSE) and 'b' (NULL), got {filtered:?}"
             );
         }
     }
