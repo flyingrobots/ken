@@ -72,7 +72,26 @@ impl LocalParleyProviderAdapter {
                 .any(|e| e.logical_name == spec.logical_name);
             let file_path =
                 resolve_safe_child_path(&self.root_path, &spec.logical_name, is_pinned_file)?;
-            let bytes = read_source_file(&file_path, limits.max_source_file_bytes, is_pinned_file)?;
+            let remaining = limits.max_total_source_bytes.saturating_sub(total_bytes);
+            let total_cap_is_tighter = remaining < limits.max_source_file_bytes;
+            let (read_limit, limit_kind) = if total_cap_is_tighter {
+                (remaining, "total_source_bytes")
+            } else {
+                (limits.max_source_file_bytes, "source_file_bytes")
+            };
+            let bytes = read_source_file(&file_path, read_limit, limit_kind, is_pinned_file)
+                .map_err(|err| match err {
+                    ParleySourceError::LimitExceeded {
+                        kind: "total_source_bytes",
+                        actual,
+                        ..
+                    } if total_cap_is_tighter => ParleySourceError::LimitExceeded {
+                        kind: "total_source_bytes",
+                        limit: limits.max_total_source_bytes,
+                        actual: total_bytes.saturating_add(actual),
+                    },
+                    other => other,
+                })?;
 
             total_bytes = total_bytes.saturating_add(bytes.len());
             if total_bytes > limits.max_total_source_bytes {
@@ -117,9 +136,10 @@ impl LocalParleyProviderAdapter {
 fn read_source_file(
     file_path: &Path,
     max_file_bytes: usize,
+    limit_kind: &'static str,
     is_pinned_file: bool,
 ) -> Result<Vec<u8>, ParleySourceError> {
-    match read_regular_file_bounded(file_path, max_file_bytes, "source_file_bytes") {
+    match read_regular_file_bounded(file_path, max_file_bytes, limit_kind) {
         Ok(b) => Ok(b),
         Err(VerifyError::LimitExceeded {
             kind,
@@ -182,10 +202,18 @@ impl ParleySourcePort for LocalParleyProviderAdapter {
         }
 
         for pinned_entry in &pinned_manifest.entries {
-            if !configured_by_name.contains_key(pinned_entry.logical_name.as_str()) {
+            let Some(spec) = configured_by_name.get(pinned_entry.logical_name.as_str()) else {
                 return Err(ParleySourceError::Diverged {
                     code: "MISSING_PINNED_PREFIX",
                     internal_detail: "pinned file absent from local provider file list".to_owned(),
+                });
+            };
+            if spec.source != pinned_entry.source {
+                return Err(ParleySourceError::Diverged {
+                    code: "SOURCE_KIND_MISMATCH",
+                    internal_detail:
+                        "configured provider file source disagreed with pinned manifest entry"
+                            .to_owned(),
                 });
             }
         }

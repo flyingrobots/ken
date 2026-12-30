@@ -3122,5 +3122,311 @@ mod ken_t13_contract {
             assert!(counts.get("diverged").copied().unwrap_or(0) > 0);
             assert_eq!(sha256_file_hex(&orig_path), orig_sha);
         }
+
+        #[test]
+        fn pinned_file_source_kind_mismatch_reports_diverged_without_fresh_carrier() {
+            // Oracle: F-S3-1 / RFC 13 §5 — a pinned file listed with a mismatched CutFileSource
+            // must be classified as Diverged (SOURCE_KIND_MISMATCH), never Advanced.
+            let fx = load_fixture();
+            let ds = &fx.datasets.ranked_advance;
+            let built = build_pr08_artifacts(
+                &fx,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                1,
+                None,
+                false,
+            );
+            let dir = scratch_dir("boundary-source-kind-mismatch");
+            let store_root = dir.join(&fx.private_markers.root_segment);
+            write_parley_store(&store_root, &ds.pinned_files);
+
+            let mut cfg = build_local_provider_config(
+                &fx,
+                store_root,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                true,
+            );
+            assert_eq!(
+                cfg.files[0].source,
+                CutFileSource::History,
+                "fixture pinned file must start as History"
+            );
+            cfg.files[0].source = CutFileSource::Receipt;
+
+            let adapter = LocalParleyProviderAdapter::from_config(&cfg);
+            let mut session = TrustedReaderSession::open_carrier_bytes(
+                &built.baseline_ken_bytes,
+                CarrierFormat::Ken,
+                &built.policy,
+                true,
+                ConnectedReadLimits::default(),
+            )
+            .expect("open baseline carrier");
+
+            let report = session
+                .compare_with_source(&cfg, &adapter)
+                .expect("source kind mismatch returns diverged report");
+
+            assert_eq!(
+                report.source_comparison.source_status,
+                SourceStatus::Diverged,
+                "CutFileSource mismatch must report Diverged, not Advanced"
+            );
+            assert!(
+                report
+                    .source_comparison
+                    .reason
+                    .contains("SOURCE_KIND_MISMATCH"),
+                "expected SOURCE_KIND_MISMATCH in reason, got {:?}",
+                report.source_comparison.reason
+            );
+            assert!(!report.source_comparison.pinned_cut_verified_against_source);
+            assert!(report.source_comparison.fresh_investigation.is_none());
+            assert!(session.last_fresh_carrier_bytes().is_none());
+            assert!(!report.passed(true));
+        }
+
+        #[test]
+        fn zero_append_manifest_digest_divergence_reports_diverged_not_advanced() {
+            // Oracle: F-S3-1 — if a port returns a valid live_manifest with zero appended bytes
+            // and zero new files whose digest disagrees with the pinned manifest (e.g., altered
+            // CutFileSource metadata), TrustedReaderSession must record SourceStatus::Diverged
+            // immediately and never call evaluate_fresh_advance.
+            struct ZeroAppendDigestMismatchPort<P> {
+                inner: P,
+            }
+
+            impl<P: ParleySourcePort> ParleySourcePort for ZeroAppendDigestMismatchPort<P> {
+                fn inspect_against_pinned(
+                    &self,
+                    pinned_manifest: &ken_history::CutManifest,
+                    limits: ConnectedReadLimits,
+                ) -> Result<ParleyLiveSnapshot, ParleySourceError> {
+                    let mut snap = self.inner.inspect_against_pinned(pinned_manifest, limits)?;
+                    assert_eq!(snap.appended_bytes_on_pinned_files, 0);
+                    assert_eq!(snap.new_file_count, 0);
+
+                    // Recapture a structurally valid live_manifest over the exact same files
+                    // with a flipped CutFileSource so scan_verified_cut_with_limit passes while
+                    // live_manifest.digest disagrees with pinned_manifest.digest.
+                    let mut fs_mem =
+                        MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+                    let mut inputs = Vec::with_capacity(snap.live_manifest.entries.len());
+                    for (idx, entry) in snap.live_manifest.entries.iter().enumerate() {
+                        let full = format!("/re/{}", entry.logical_name);
+                        if let Some((parent, _)) = full.rsplit_once('/') {
+                            fs_mem.create_dir_all(parent, Access::Default).expect("dir");
+                        }
+                        let raw = snap
+                            .live_files
+                            .get(&entry.logical_name)
+                            .expect("live file bytes");
+                        fs_mem
+                            .create_new(&full, raw, Access::Default)
+                            .expect("write file");
+                        let source = if idx == 0 {
+                            CutFileSource::Receipt
+                        } else {
+                            entry.source
+                        };
+                        inputs.push(CaptureInput {
+                            logical_name: entry.logical_name.clone(),
+                            path: full,
+                            source,
+                        });
+                    }
+                    snap.live_manifest =
+                        capture_manifest(&fs_mem, &snap.live_manifest.namespace, &inputs)
+                            .expect("recapture valid mismatched manifest");
+                    assert_ne!(snap.live_manifest.digest, pinned_manifest.digest);
+                    Ok(snap)
+                }
+            }
+
+            let fx = load_fixture();
+            let ds = &fx.datasets.ranked_advance;
+            let built = build_pr08_artifacts(
+                &fx,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                1,
+                None,
+                false,
+            );
+            let dir = scratch_dir("boundary-zero-append-divergence");
+            let store_root = dir.join(&fx.private_markers.root_segment);
+            write_parley_store(&store_root, &ds.pinned_files);
+
+            let cfg = build_local_provider_config(
+                &fx,
+                store_root,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                true,
+            );
+            let port = ZeroAppendDigestMismatchPort {
+                inner: LocalParleyProviderAdapter::from_config(&cfg),
+            };
+            let mut session = TrustedReaderSession::open_carrier_bytes(
+                &built.baseline_ken_bytes,
+                CarrierFormat::Ken,
+                &built.policy,
+                true,
+                ConnectedReadLimits::default(),
+            )
+            .expect("open baseline carrier");
+
+            let report = session
+                .compare_with_source(&cfg, &port)
+                .expect("zero-append divergence returns diverged report");
+
+            assert_eq!(
+                report.source_comparison.source_status,
+                SourceStatus::Diverged,
+                "zero-append digest divergence must report Diverged, not Advanced"
+            );
+            assert!(
+                report
+                    .source_comparison
+                    .reason
+                    .contains("ZERO_APPEND_DIVERGENCE"),
+                "expected ZERO_APPEND_DIVERGENCE in reason, got {:?}",
+                report.source_comparison.reason
+            );
+            assert!(!report.source_comparison.pinned_cut_verified_against_source);
+            assert!(report.source_comparison.fresh_investigation.is_none());
+            assert!(session.last_fresh_carrier_bytes().is_none());
+            assert!(!report.passed(true));
+        }
+
+        #[test]
+        fn total_source_bytes_limit_clamps_per_file_read_before_allocation() {
+            // Oracle: F-S3-2 — when max_total_source_bytes < max_source_file_bytes,
+            // load_configured_files_into_memory must clamp each per-file read to the
+            // remaining total budget before opening/allocating and preserve kind="total_source_bytes".
+            let fx = load_fixture();
+            let ds = &fx.datasets.ranked_advance;
+            let built = build_pr08_artifacts(
+                &fx,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                1,
+                None,
+                false,
+            );
+            let pinned_cut_bytes = match built
+                .baseline_bundle
+                .resolve_path("inputs/pinned-cut.json")
+                .expect("pinned-cut.json present")
+            {
+                ken_bundle::EntryResolutionV2::Embedded { bytes, .. } => bytes,
+                ken_bundle::EntryResolutionV2::External { .. } => panic!("expected embedded"),
+            };
+            let pinned_cut: PinnedParleyCutEntry =
+                serde_json::from_slice(pinned_cut_bytes).expect("parse pinned cut");
+
+            let dir = scratch_dir("boundary-total-bytes-clamp");
+            let store_root = dir.join(&fx.private_markers.root_segment);
+            write_parley_store(&store_root, &ds.pinned_files);
+
+            let first_len = usize::try_from(
+                fs::metadata(store_root.join(&ds.pinned_files[0].logical_name))
+                    .expect("stat first file")
+                    .len(),
+            )
+            .expect("first len fits usize");
+            let second_path = store_root.join(&ds.pinned_files[1].logical_name);
+            let second_len =
+                usize::try_from(fs::metadata(&second_path).expect("stat second file").len())
+                    .expect("second len fits usize");
+            assert!(first_len > 0 && second_len > 1);
+
+            let cfg = build_local_provider_config(
+                &fx,
+                store_root,
+                &ds.namespace,
+                &ds.relation,
+                &ds.authorization_scope,
+                &ds.pinned_files,
+                true,
+            );
+            let adapter = LocalParleyProviderAdapter::from_config(&cfg);
+
+            // Set max_total_source_bytes tighter than max_source_file_bytes so file 1 fits
+            // cleanly while file 2 exceeds `remaining` even though file 2 <= max_source_file_bytes.
+            let tight_total_cap = first_len + second_len - 1;
+            let limits = ConnectedReadLimits {
+                max_source_file_bytes: first_len + second_len + 4096,
+                max_total_source_bytes: tight_total_cap,
+                ..ConnectedReadLimits::default()
+            };
+
+            // On Unix, revoke read permission on file 2 (0o000): stat/symlink_metadata succeeds,
+            // while open(2) fails with EACCES. Pre-allocation clamping rejects on metadata length
+            // BEFORE open(2), returning LimitExceeded(total_source_bytes) instead of Diverged(Io).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&second_path, fs::Permissions::from_mode(0o000))
+                    .expect("chmod 0o000 on second file");
+            }
+            let pre_open_res = adapter.inspect_against_pinned(&pinned_cut.manifest, limits);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&second_path, fs::Permissions::from_mode(0o644))
+                    .expect("restore chmod 0o644 on second file");
+            }
+            assert_eq!(
+                pre_open_res,
+                Err(ParleySourceError::LimitExceeded {
+                    kind: "total_source_bytes",
+                    limit: tight_total_cap,
+                    actual: first_len + second_len,
+                }),
+                "must reject on remaining total byte cap BEFORE opening/allocating file 2"
+            );
+
+            // Also verify readable store through TrustedReaderSession reports Diverged with
+            // kind="total_source_bytes" and zero fresh carrier.
+            let mut session = TrustedReaderSession::open_carrier_bytes(
+                &built.baseline_ken_bytes,
+                CarrierFormat::Ken,
+                &built.policy,
+                true,
+                limits,
+            )
+            .expect("open baseline carrier with tight source limits");
+            let report = session
+                .compare_with_source(&cfg, &adapter)
+                .expect("limit exceeded returns diverged report");
+            assert_eq!(
+                report.source_comparison.source_status,
+                SourceStatus::Diverged
+            );
+            assert!(
+                report
+                    .source_comparison
+                    .reason
+                    .contains("total_source_bytes"),
+                "expected total_source_bytes in reason, got {:?}",
+                report.source_comparison.reason
+            );
+            assert!(report.source_comparison.fresh_investigation.is_none());
+            assert!(session.last_fresh_carrier_bytes().is_none());
+            assert!(!report.passed(true));
+        }
     }
 }

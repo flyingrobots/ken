@@ -20,10 +20,12 @@ use std::sync::atomic::AtomicBool;
 use ken_bundle::{BundleKindV2, BundleRoleV2, PortableBundleV2, verify_bundle_v2};
 use ken_canon::{decode_strict_json, domain_digest_hex};
 use ken_compiler::domain::{
-    DischargeVerdict, DomainBudget, SliceSpec, check_slice_discharge, solve_query_demand,
+    DischargeVerdict, DomainBudget, ScanDemand, SliceSpec, check_slice_discharge,
+    solve_query_demand,
 };
 use ken_compiler::evidence::{
-    CompletenessKind, EvidenceSubject, ObservationKind, SegmentDescriptor,
+    CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind, EvidenceSubject,
+    ObservationKind, SegmentDescriptor,
 };
 use ken_compiler::footprint::{FootprintLimits, FootprintRequest};
 use ken_compiler::operations::{
@@ -107,6 +109,8 @@ struct ReaderCoverageManifestView {
     #[serde(default)]
     segments: Vec<SegmentDescriptor>,
     #[serde(default)]
+    coverage_claims: Vec<CoverageClaim>,
+    #[serde(default)]
     subject: Option<ReaderCoverageManifestSubjectView>,
 }
 
@@ -131,6 +135,7 @@ struct ReaderCarrierContext {
     baseline: ExecutedInvestigation,
     baseline_match: ReplayMatchStatus,
     segments: Vec<SegmentDescriptor>,
+    coverage_claims: Vec<CoverageClaim>,
     coverage_manifest_scope_digest: Option<String>,
     inventory: Option<AuthoritativeInventory>,
     source_history: Option<SourceHistoryInventory>,
@@ -238,10 +243,17 @@ fn load_reader_carrier_context(
     let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
     cancel.check()?;
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
-    let baseline_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &baseline)?;
+    let baseline_match = compare_withheld_expected_commitments(
+        &bundle,
+        &files_by_path,
+        &baseline,
+        loaded.numeric_profile,
+    )?;
 
-    let (segments, coverage_manifest_scope_digest) =
-        parse_coverage_manifest_view(&bundle, &files_by_path);
+    let coverage_manifest = parse_coverage_manifest_view(&bundle, &files_by_path);
+    let segments = coverage_manifest.segments;
+    let coverage_claims = coverage_manifest.coverage_claims;
+    let coverage_manifest_scope_digest = coverage_manifest.subject.and_then(|s| s.scope_digest);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
@@ -273,6 +285,7 @@ fn load_reader_carrier_context(
         baseline,
         baseline_match,
         segments,
+        coverage_claims,
         coverage_manifest_scope_digest,
         inventory,
         source_history,
@@ -334,16 +347,13 @@ fn collect_pinned_entries<'a>(
 fn parse_coverage_manifest_view(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
-) -> (Vec<SegmentDescriptor>, Option<String>) {
+) -> ReaderCoverageManifestView {
     parse_singleton_role_json::<ReaderCoverageManifestView>(
         bundle,
         files_by_path,
         BundleRoleV2::CoverageManifest,
     )
-    .map_or_else(
-        |_| (Vec::new(), None),
-        |v| (v.segments, v.subject.and_then(|s| s.scope_digest)),
-    )
+    .unwrap_or_default()
 }
 
 fn parse_optional_source_history(
@@ -937,15 +947,14 @@ fn compare_child_branch_withheld_commitments(
     recomputed_scenario_digest: &str,
     branch_exec: &ExecutedInvestigation,
 ) -> Result<ReplayMatchStatus, WasmAdapterError> {
-    let mut compared_any = ctx.baseline_match != ReplayMatchStatus::NotProvided;
+    let mut compared_result = ctx.baseline_match == ReplayMatchStatus::Matched;
     let mut mismatched = ctx.baseline_match == ReplayMatchStatus::Mismatch;
 
     if let Some(res_bytes) = branch_data.withheld_expected_result.as_deref() {
-        match compare_expected_result_bytes(res_bytes, branch_exec)? {
+        match compare_expected_result_bytes(res_bytes, branch_exec, ctx.loaded.numeric_profile)? {
             CommitmentComparison::NotProvided => {}
-            CommitmentComparison::Matched => compared_any = true,
+            CommitmentComparison::Matched => compared_result = true,
             CommitmentComparison::Mismatch => {
-                compared_any = true;
                 mismatched = true;
             }
         }
@@ -953,17 +962,15 @@ fn compare_child_branch_withheld_commitments(
 
     if let Some(lin_bytes) = branch_data.withheld_expected_lineage.as_deref() {
         match compare_expected_lineage_bytes(lin_bytes, branch_exec)? {
-            CommitmentComparison::NotProvided => {}
-            CommitmentComparison::Matched => compared_any = true,
+            CommitmentComparison::NotProvided | CommitmentComparison::Matched => {}
             CommitmentComparison::Mismatch => {
-                compared_any = true;
                 mismatched = true;
             }
         }
     }
 
     if let Some(rcpt_bytes) = branch_data.withheld_branch_receipt.as_deref() {
-        compared_any = true;
+        compared_result = true;
         let Ok(rcpt) = decode_branch_receipt_json(rcpt_bytes) else {
             return Ok(ReplayMatchStatus::Mismatch);
         };
@@ -992,7 +999,7 @@ fn compare_child_branch_withheld_commitments(
 
     if mismatched {
         Ok(ReplayMatchStatus::Mismatch)
-    } else if compared_any {
+    } else if compared_result {
         Ok(ReplayMatchStatus::Matched)
     } else {
         Ok(ReplayMatchStatus::NotProvided)
@@ -1492,6 +1499,61 @@ fn check_question_relation_and_layer(
     Ok(())
 }
 
+fn silver_segment_discharges_demand(
+    ctx: &ReaderCarrierContext,
+    seg: &SegmentDescriptor,
+    scan_demand: &ScanDemand,
+) -> bool {
+    if seg.layer != Layer::Silver || seg.relation != ctx.relation {
+        return false;
+    }
+    if !matches!(
+        seg.completeness_kind,
+        CompletenessKind::CompleteRange
+            | CompletenessKind::CompleteRelation
+            | CompletenessKind::CompleteKeySet
+            | CompletenessKind::EmptyCompleteRange
+    ) {
+        return false;
+    }
+    if !matches!(seg.content_ref, ContentRef::Local { .. }) {
+        return false;
+    }
+    let fields_covered = scan_demand.fields.iter().all(|demanded| {
+        seg.fields.iter().any(|provided| {
+            provided.field_id == demanded.field_id
+                && provided.semantic_type == demanded.semantic_type
+        })
+    });
+    if !fields_covered {
+        return false;
+    }
+    let claim_established = ctx.coverage_claims.is_empty()
+        || ctx.coverage_claims.iter().any(|claim| {
+            claim.segment_id == seg.segment_id
+                && matches!(
+                    claim.establishment_kind,
+                    EstablishmentKind::Reconstructed | EstablishmentKind::Attested
+                )
+        });
+    if !claim_established {
+        return false;
+    }
+    matches!(
+        check_slice_discharge(
+            scan_demand,
+            &SliceSpec {
+                relation: seg.relation.clone(),
+                layer: seg.layer,
+                domain: seg.domain.clone(),
+                temporal_axis: seg.temporal_axis.clone(),
+            },
+            &ctx.loaded.relation_catalog,
+        ),
+        Ok(DischargeVerdict::Discharged)
+    )
+}
+
 fn admit_question_ir(
     ctx: &ReaderCarrierContext,
     sql: &str,
@@ -1562,23 +1624,10 @@ fn admit_question_ir(
         ));
     };
 
-    let discharged = ctx.segments.iter().any(|seg| {
-        seg.layer == Layer::Silver
-            && seg.relation == ctx.relation
-            && matches!(
-                check_slice_discharge(
-                    &demand_norm.scan_demand,
-                    &SliceSpec {
-                        relation: seg.relation.clone(),
-                        layer: seg.layer,
-                        domain: seg.domain.clone(),
-                        temporal_axis: seg.temporal_axis.clone(),
-                    },
-                    &ctx.loaded.relation_catalog
-                ),
-                Ok(DischargeVerdict::Discharged)
-            )
-    });
+    let discharged = ctx
+        .segments
+        .iter()
+        .any(|seg| silver_segment_discharges_demand(ctx, seg, &demand_norm.scan_demand));
     if !discharged {
         return Err(refuse_question(
             ctx,

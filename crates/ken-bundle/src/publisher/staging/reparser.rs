@@ -12,9 +12,10 @@ use crate::carrier::{
     CARRIER_HEADER_LEN, CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, decode_carrier_v2,
 };
 use crate::html::{
-    HTML_PAYLOAD_ELEMENT_ID, HTML_WASM_ELEMENT_ID, HTML_WASM_MIME_TYPE, HTML_WASM_SHA256_ATTR,
-    HTML_WORKER_SOURCE_ELEMENT_ID, HTML_WORKER_SOURCE_MIME_TYPE, HtmlCarrierProfile,
-    compute_html_distribution_digest, decode_base64_bounded, decode_html_carrier_v2,
+    DecodedHtmlBundleV2, HTML_PAYLOAD_ELEMENT_ID, HTML_WASM_ELEMENT_ID, HTML_WASM_MIME_TYPE,
+    HTML_WASM_SHA256_ATTR, HTML_WORKER_SOURCE_ELEMENT_ID, HTML_WORKER_SOURCE_MIME_TYPE,
+    HtmlCarrierError, HtmlCarrierLimits, HtmlCarrierProfile, compute_html_distribution_digest,
+    decode_base64_bounded, decode_html_carrier_v2,
 };
 use crate::v2::{
     BundleEntryV2, BundleRoleV2, EntryAvailabilityV2, encode_manifest_v2_jcs,
@@ -27,8 +28,8 @@ use super::inventory::{
     StagingLimits, SurfaceCategory,
 };
 use super::surfaces::{
-    MarkerMatcher, StagingBudget, find_close_tag_ci, inspect_html_document_surfaces,
-    inspect_json_entry_bytes, inspect_text_surface,
+    HtmlSurfaceScope, MarkerMatcher, StagingBudget, find_close_tag_ci,
+    inspect_html_document_surfaces, inspect_json_entry_bytes, inspect_text_surface,
 };
 
 /// WebAssembly binary v1 magic header (`\0asm\x01\0\0\0`).
@@ -121,7 +122,13 @@ pub(crate) fn reparse_top_level_html(
     };
 
     check_html_trailing_bytes(html, budget);
-    inspect_html_document_surfaces(html, renderer.carrier_kind, false, matcher, budget);
+    inspect_html_document_surfaces(
+        html,
+        renderer.carrier_kind,
+        HtmlSurfaceScope::TopLevel,
+        matcher,
+        budget,
+    );
     verify_html_shell_version_meta(html, renderer, budget);
 
     let mut regions = Vec::new();
@@ -131,35 +138,7 @@ pub(crate) fn reparse_top_level_html(
         None
     };
 
-    // Estimate decoded `.ken` carrier size BEFORE invoking base64 decoding.
-    let mut html_limits = limits.html;
-    html_limits.max_document_bytes = html_limits.max_document_bytes.min(limits.max_staged_bytes);
-    let remaining_decoded = budget.remaining_decoded_bytes();
-    let payload_decoded_cap = html_limits.effective_decoded_limit().min(remaining_decoded);
-    if let Some((payload_start, payload_end)) =
-        locate_script_body_by_id(html, HTML_PAYLOAD_ELEMENT_ID)
-    {
-        let encoded_len = payload_end.saturating_sub(payload_start);
-        let est_decoded = encoded_len.div_ceil(4).saturating_mul(3);
-        if est_decoded > payload_decoded_cap {
-            budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
-                limit_kind: "total_decoded_bytes",
-                limit: limits.max_total_decoded_bytes,
-                actual: est_decoded,
-            });
-            return None;
-        }
-    }
-
-    let decoded_html = match decode_html_carrier_v2(html_bytes, profile, html_limits) {
-        Ok(d) => d,
-        Err(err) => {
-            budget.push_deny(StagingBlockReason::MalformedStagedCarrier {
-                detail: format!("execution-free HTML extraction failed: {err}"),
-            });
-            return None;
-        }
-    };
+    let decoded_html = decode_top_level_html_bounded(html, html_bytes, profile, limits, budget)?;
 
     if !budget.reserve_decoded_bytes(
         decoded_html.extracted.carrier_bytes.len(),
@@ -211,6 +190,73 @@ pub(crate) fn reparse_top_level_html(
         regions: all_regions,
         total_accounted_top_level_bytes: top_accounted,
     })
+}
+
+fn clamp_html_limits_to_budget(
+    base: HtmlCarrierLimits,
+    max_document_bytes: usize,
+    remaining_decoded: usize,
+) -> (HtmlCarrierLimits, usize) {
+    let mut html_limits = base;
+    html_limits.max_document_bytes = html_limits.max_document_bytes.min(max_document_bytes);
+    let payload_decoded_cap = html_limits.effective_decoded_limit().min(remaining_decoded);
+    html_limits.max_decoded_bytes = html_limits.max_decoded_bytes.min(payload_decoded_cap);
+    html_limits.max_encoded_payload_bytes = html_limits.max_encoded_payload_bytes.min(
+        payload_decoded_cap
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(4),
+    );
+    (html_limits, payload_decoded_cap)
+}
+
+fn decode_top_level_html_bounded(
+    html: &str,
+    html_bytes: &[u8],
+    profile: HtmlCarrierProfile,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+) -> Option<DecodedHtmlBundleV2> {
+    let (html_limits, payload_decoded_cap) = clamp_html_limits_to_budget(
+        limits.html,
+        limits.max_staged_bytes,
+        budget.remaining_decoded_bytes(),
+    );
+    if let Some((payload_start, payload_end)) =
+        locate_script_body_by_id(html, HTML_PAYLOAD_ELEMENT_ID)
+    {
+        let encoded_len = payload_end.saturating_sub(payload_start);
+        let est_decoded = encoded_len.div_ceil(4).saturating_mul(3);
+        if est_decoded > payload_decoded_cap {
+            budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
+                limit_kind: "total_decoded_bytes",
+                limit: limits.max_total_decoded_bytes,
+                actual: est_decoded,
+            });
+            return None;
+        }
+    }
+    match decode_html_carrier_v2(html_bytes, profile, html_limits) {
+        Ok(d) => Some(d),
+        Err(HtmlCarrierError::LimitExceeded {
+            kind,
+            limit,
+            actual,
+        }) => {
+            budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
+                limit_kind: kind,
+                limit,
+                actual,
+            });
+            None
+        }
+        Err(err) => {
+            budget.push_deny(StagingBlockReason::MalformedStagedCarrier {
+                detail: format!("execution-free HTML extraction failed: {err}"),
+            });
+            None
+        }
+    }
 }
 
 fn check_html_trailing_bytes(html: &str, budget: &mut StagingBudget) {
@@ -978,7 +1024,7 @@ fn parse_ken_header_and_manifest<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reparse_ken_bytes_recursive(
+pub(crate) fn reparse_ken_bytes_recursive(
     bytes: &[u8],
     carrier_nesting_depth: usize,
     inventory_depth: usize,
@@ -1301,18 +1347,21 @@ fn inspect_embedded_entry_payload(
             entry.role,
             region_loc,
             carrier_nesting_depth,
-            renderer.allow_nested_carriers,
+            inventory_depth,
+            renderer,
             matcher,
             limits,
             budget,
+            regions,
         );
-    } else if let Ok(text) = std::str::from_utf8(data_slice) {
+    } else {
+        let text = String::from_utf8_lossy(data_slice);
         let surface = if carrier_nesting_depth > 0 {
             SurfaceCategory::NestedFile
         } else {
             SurfaceCategory::BundlePayload
         };
-        inspect_text_surface(text, surface, region_loc, matcher, budget);
+        inspect_text_surface(&text, surface, region_loc, matcher, budget);
     }
 }
 
@@ -1388,38 +1437,85 @@ fn inspect_nested_html_entry(
         });
         return;
     }
+    let pre_doc_remaining = budget.remaining_decoded_bytes();
     if !budget.reserve_decoded_bytes(data_slice.len(), "total_decoded_bytes") {
         return;
     }
-    if let Ok(nested_html) = std::str::from_utf8(data_slice) {
-        inspect_html_document_surfaces(
-            nested_html,
-            StagedCarrierKind::HtmlInertV1,
-            true,
-            matcher,
-            budget,
-        );
-        if let Ok(decoded_nested) =
-            decode_html_carrier_v2(data_slice, HtmlCarrierProfile::V1, limits.html)
-        {
-            if !budget.reserve_decoded_bytes(
-                decoded_nested.extracted.carrier_bytes.len(),
-                "total_decoded_bytes",
-            ) {
-                return;
+    let Ok(nested_html) = std::str::from_utf8(data_slice) else {
+        budget.push_deny(StagingBlockReason::MalformedStagedCarrier {
+            detail: format!("nested HTML entry {region_loc} is not valid UTF-8"),
+        });
+        return;
+    };
+
+    let (nested_html_limits, _) = clamp_html_limits_to_budget(
+        limits.html,
+        limits.max_staged_bytes.min(pre_doc_remaining),
+        budget.remaining_decoded_bytes(),
+    );
+
+    let decoded_nested =
+        match decode_html_carrier_v2(data_slice, HtmlCarrierProfile::V1, nested_html_limits) {
+            Ok(decoded) => {
+                if budget.reserve_decoded_bytes(
+                    decoded.extracted.carrier_bytes.len(),
+                    "total_decoded_bytes",
+                ) {
+                    Some(decoded)
+                } else {
+                    None
+                }
             }
-            let _ = reparse_ken_bytes_recursive(
-                &decoded_nested.extracted.carrier_bytes,
-                next_carrier_depth,
-                inventory_depth.saturating_add(1),
-                Some(region_loc),
-                renderer,
-                matcher,
-                limits,
-                budget,
-                regions,
-            );
-        }
+            Err(HtmlCarrierError::LimitExceeded {
+                kind,
+                limit,
+                actual,
+            }) => {
+                budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
+                    limit_kind: kind,
+                    limit,
+                    actual,
+                });
+                None
+            }
+            Err(HtmlCarrierError::MissingPayload)
+                if !nested_html.contains(HTML_PAYLOAD_ELEMENT_ID) =>
+            {
+                None
+            }
+            Err(err) => {
+                budget.push_deny(StagingBlockReason::MalformedStagedCarrier {
+                    detail: format!("nested HTML carrier extraction failed at {region_loc}: {err}"),
+                });
+                None
+            }
+        };
+
+    let nested_scope = if decoded_nested.is_some() {
+        HtmlSurfaceScope::NestedVerifiedInertPayload
+    } else {
+        HtmlSurfaceScope::NestedUnverified
+    };
+    inspect_html_document_surfaces(
+        nested_html,
+        StagedCarrierKind::HtmlInertV1,
+        nested_scope,
+        matcher,
+        budget,
+    );
+
+    if let Some(decoded_nested) = decoded_nested {
+        let _ = reparse_ken_bytes_recursive(
+            &decoded_nested.extracted.carrier_bytes,
+            next_carrier_depth,
+            inventory_depth.saturating_add(1),
+            Some(region_loc),
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
     }
 }
 
@@ -1502,4 +1598,79 @@ fn read_u64_be(bytes: &[u8], offset: usize) -> Option<u64> {
     let end = offset.checked_add(8)?;
     let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
     Some(u64::from_be_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publisher::staging::inventory::RendererApproval;
+    use crate::publisher::staging::surfaces::{MarkerMatcher, StagingBudget};
+
+    #[test]
+    fn reparse_top_level_html_enforces_decoded_limit_before_allocation_on_reordered_script_attrs() {
+        let oversized_b64 = "AAAA".repeat(1024);
+        let html = format!(
+            concat!(
+                "<!DOCTYPE html>\n",
+                "<html lang=\"en\">\n",
+                "<head>\n",
+                "<meta charset=\"utf-8\">\n",
+                "<meta name=\"ken-shell-version\" content=\"ken.shell-inert/v1\">\n",
+                "<title>Test</title>\n",
+                "</head>\n",
+                "<body>\n",
+                "<main><p>Static summary</p></main>\n",
+                "<script type=\"application/vnd.ken.carrier+base64\" ",
+                "id=\"ken-investigation-payload\" ",
+                "data-ken-profile=\"ken.html-carrier/v1\" ",
+                "data-ken-encoding=\"base64\">{oversized_b64}</script>\n",
+                "</body>\n",
+                "</html>\n"
+            ),
+            oversized_b64 = oversized_b64
+        );
+        let html_bytes = html.as_bytes();
+        let limits = StagingLimits {
+            max_total_decoded_bytes: html_bytes.len().saturating_add(256),
+            ..StagingLimits::default()
+        };
+        let renderer = RendererApproval {
+            template_id: "template.inert/v1".to_owned(),
+            output_shape: "html.inert/v1".to_owned(),
+            carrier_kind: StagedCarrierKind::HtmlInertV1,
+            approved_shell_version: Some("ken.shell-inert/v1".to_owned()),
+            approved_wasm_sha256: None,
+            approved_script_sha256_integrity: None,
+            approved_style_sha256_integrity: None,
+            approved_worker_sha256: None,
+            allowed_bundle_roles: RendererApproval::standard_baseline_roles(),
+            allow_nested_carriers: false,
+            allow_external_entries: false,
+        };
+        let matcher = MarkerMatcher::build(&BTreeSet::new(), None);
+        let mut budget = StagingBudget::new(&limits, limits.max_total_decoded_bytes, 100_000);
+
+        let reparsed = reparse_top_level_html(
+            html_bytes,
+            HtmlCarrierProfile::V1,
+            &renderer,
+            &matcher,
+            &limits,
+            &mut budget,
+        );
+        assert!(reparsed.is_none());
+        assert!(
+            budget.deny_reasons.is_empty(),
+            "pre-allocation limit must yield pure Review without MalformedStagedCarrier: {:?}",
+            budget.deny_reasons
+        );
+        assert!(
+            budget
+                .review_reasons
+                .iter()
+                .any(|r| matches!(r, StagingBlockReason::DecodedSizeLimitExceeded { .. })),
+            "expected DecodedSizeLimitExceeded in review_reasons, got {:?}",
+            budget.review_reasons
+        );
+    }
 }

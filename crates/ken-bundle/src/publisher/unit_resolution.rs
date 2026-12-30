@@ -842,6 +842,23 @@ impl CheckedCellContributions {
     pub const fn unit_contributions(&self) -> &BTreeMap<ProtectedUnitKey, i128> {
         &self.contributions
     }
+
+    /// Clones this checked contribution map under a deterministic scoped modeling ID
+    /// (and optional attested equivalent cut digest) for joint release evaluation (`U08`),
+    /// leaving unit contributions, bounds, measure, and map digest untouched.
+    #[must_use]
+    pub(crate) fn for_release_modeling(
+        &self,
+        scoped_cell_id: String,
+        normalized_cut_digest: Option<String>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.cell_id = scoped_cell_id;
+        if let Some(cut) = normalized_cut_digest {
+            cloned.cut_digest = cut;
+        }
+        cloned
+    }
 }
 
 /// Outcome of `U03` per-cell protected-unit resolution.
