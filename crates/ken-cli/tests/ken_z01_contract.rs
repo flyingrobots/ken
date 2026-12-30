@@ -584,6 +584,17 @@ mod ken_z01_contract {
         covered_intervals: &[CoveredIntervalSpec],
         claims: Option<Vec<CoverageClaim>>,
     ) -> BuiltScopeCarrier {
+        build_scope_carrier_with_overrides(fixture, files, covered_intervals, claims, None, None)
+    }
+
+    fn build_scope_carrier_with_overrides(
+        fixture: &Z01Fixture,
+        files: &[FixtureFile],
+        covered_intervals: &[CoveredIntervalSpec],
+        claims: Option<Vec<CoverageClaim>>,
+        expected_result_override: Option<Vec<u8>>,
+        coverage_manifest_override: Option<Vec<u8>>,
+    ) -> BuiltScopeCarrier {
         let (fs, capture_inputs, cut_files) = mount_scope_files(files);
         let cut_manifest =
             capture_manifest(&fs, &fixture.namespace, &capture_inputs).expect("capture manifest");
@@ -619,6 +630,15 @@ mod ken_z01_contract {
             cov_manifest["coverageClaims"] =
                 serde_json::to_value(claim_list).expect("serialize claims");
         }
+        let coverage_manifest_json = coverage_manifest_override
+            .unwrap_or_else(|| serde_json::to_vec(&cov_manifest).expect("cov manifest"));
+        let expected_result_json = expected_result_override.unwrap_or_else(|| {
+            serde_json::to_vec(&json!({
+                "resultDigest": expected_result_digest,
+                "derivationDigest": derivation_digest,
+            }))
+            .expect("expected result")
+        });
 
         let inputs = BaselineCarrierInputs {
             query_ir_json: serde_json::to_vec(&baseline_ir).expect("ir json"),
@@ -637,16 +657,12 @@ mod ken_z01_contract {
                 resolver_version: RESOLVER_VERSION.to_owned(),
             })
             .expect("res profile"),
-            coverage_manifest_json: serde_json::to_vec(&cov_manifest).expect("cov manifest"),
+            coverage_manifest_json,
             cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
                 .expect("cut jcs")
                 .into_bytes(),
             cut_files,
-            expected_result_json: serde_json::to_vec(&json!({
-                "resultDigest": expected_result_digest,
-                "derivationDigest": derivation_digest,
-            }))
-            .expect("expected result"),
+            expected_result_json,
             expected_lineage_json: serde_json::to_vec(&json!({
                 "lineageRefs": lineage_refs,
             }))
@@ -1581,6 +1597,134 @@ mod ken_z01_contract {
             for (idx, sess) in sessions.iter().enumerate() {
                 assert_eq!(sess.parent_carrier_sha256(), original_shas[idx]);
                 assert_ne!(sess.history().len(), 0);
+            }
+        }
+
+        #[test]
+        fn tampered_expected_result_carrier_is_refused_by_session_and_cli() {
+            // Oracle: F-7 / R-7 — OfflineQuestionSession::from_carrier_bytes and CLI `ken ask`
+            // must fail closed when embedded expected/result.json disagrees with replayed baseline
+            // execution, even when outer .ken v2 transport hashes are valid.
+            let fixture = load_fixture();
+            let tampered_expected = serde_json::to_vec(&json!({
+                "resultDigest": "f".repeat(64),
+                "derivationDigest": "e".repeat(64),
+            }))
+            .expect("serialize tampered expected/result.json");
+            let tampered_carrier = build_scope_carrier_with_overrides(
+                &fixture,
+                &fixture.two_day_ken_scope.files,
+                &fixture.two_day_ken_scope.covered_intervals,
+                None,
+                Some(tampered_expected),
+                None,
+            );
+
+            // Confirm outer carrier framing and SHA-256 transport hashes are completely valid.
+            let decoded =
+                decode_carrier_v2(&tampered_carrier.carrier_bytes, BundleLimitsV2::default())
+                    .expect("outer .ken v2 transport framing must be valid");
+            ken_bundle::verify_bundle_v2(&decoded, BundleLimitsV2::default())
+                .expect("outer .ken v2 transport hashes must verify");
+
+            let session_err = OfflineQuestionSession::from_carrier_bytes(
+                &tampered_carrier.carrier_bytes,
+                CarrierFormat::Ken,
+                OfflineQuestionLimits::default(),
+            )
+            .expect_err("from_carrier_bytes must refuse commitment-tampered carrier");
+            assert!(
+                session_err.to_string().contains("mismatch"),
+                "expected replay mismatch diagnostic, got: {session_err}"
+            );
+
+            let scratch = scratch_dir("tampered-expected-result");
+            let ken_path = scratch.join("tampered.ken");
+            fs::write(&ken_path, &tampered_carrier.carrier_bytes).expect("write tampered carrier");
+
+            let out = Command::new(env!("CARGO_BIN_EXE_ken"))
+                .args([
+                    "ask",
+                    "--carrier",
+                    ken_path.to_str().expect("utf8 path"),
+                    "--sql",
+                    &fixture.two_day_question_sql,
+                ])
+                .output()
+                .expect("run ken ask on tampered carrier");
+            assert!(
+                !out.status.success(),
+                "CLI `ken ask` must exit non-zero on tampered expected/result.json; stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.trim().is_empty() && !stdout.contains("established"),
+                "CLI `ken ask` must not emit an Established report on tampered carrier; stdout={stdout}"
+            );
+            let stderr_val: JsonValue =
+                serde_json::from_slice(&out.stderr).expect("CLI stderr must be JSON error");
+            assert_eq!(stderr_val["error"].as_str(), Some("ASK_ERROR"));
+        }
+
+        #[test]
+        fn corrupt_coverage_manifest_fails_closed_even_with_preview_enabled() {
+            // Oracle: F-9 / R-9 — When a CoverageManifest role entry is present in the carrier
+            // with corrupt JSON or schema, coverage_manifest_valid must be false so both normal
+            // and preview: true questions fail closed with Rejected and zero rows.
+            let fixture = load_fixture();
+            let wasm_path = ensure_compiled_wasm().map(PathBuf::as_path);
+
+            for (label, corrupt_bytes) in [
+                ("malformed-json", b"{not valid json".to_vec()),
+                ("wrong-schema", br#"{"segments":"not-an-array"}"#.to_vec()),
+            ] {
+                let corrupt_carrier = build_scope_carrier_with_overrides(
+                    &fixture,
+                    &fixture.two_day_ken_scope.files,
+                    &fixture.two_day_ken_scope.covered_intervals,
+                    None,
+                    None,
+                    Some(corrupt_bytes),
+                );
+                let mut session = OfflineQuestionSession::from_carrier_bytes(
+                    &corrupt_carrier.carrier_bytes,
+                    CarrierFormat::Ken,
+                    OfflineQuestionLimits::default(),
+                )
+                .expect("open session with corrupt coverage manifest");
+
+                for preview in [false, true] {
+                    let req = OfflineQuestionRequest::new(&fixture.two_day_question_sql)
+                        .with_preview(preview);
+                    let native = session.ask(&req).expect("evaluate question");
+                    let wasm = invoke_wasm_portable_question(
+                        wasm_path,
+                        &corrupt_carrier.carrier_b64,
+                        &req,
+                    );
+                    assert_native_and_wasm_parity(&native, &wasm);
+                    assert_eq!(
+                        native.evidence_coverage_status,
+                        ReaderCoverageStatus::Rejected,
+                        "{label} (preview={preview}) must fail closed as Rejected"
+                    );
+                    assert_eq!(
+                        native.rows.len(),
+                        0,
+                        "{label} (preview={preview}) must return zero rows"
+                    );
+                    assert!(
+                        native.result_digest.is_none(),
+                        "{label} (preview={preview}) must emit no resultDigest"
+                    );
+                    assert_eq!(
+                        native.lineage_refs.len(),
+                        0,
+                        "{label} (preview={preview}) must emit no lineageRefs"
+                    );
+                }
             }
         }
     }
