@@ -8,21 +8,38 @@
 
 use std::collections::BTreeSet;
 
-use ken_compiler::evidence::ObservationKind;
-use ken_compiler::{Layer, RelationRef, parse_sql_to_ir};
-use ken_exec::{ExecContext, InMemoryCutProvider, Row, execute_query};
+use ken_compiler::domain::DomainBudget;
+use ken_compiler::evidence::{CompletenessKind, ObservationKind, PlanStrategy};
+use ken_compiler::footprint::FootprintLimits;
+use ken_compiler::sufficient_stats::{
+    SufficientStatsRewritePolicy, analyze_sufficient_stats_rewrite,
+};
+use ken_compiler::trust::UtcTimestamp;
+use ken_compiler::{
+    CheckedAdmissionOutcome, CheckedAdmissionRequest, Layer, RelationRef,
+    admit_checked_query_with_rewrite, parse_sql_to_ir,
+};
+use ken_exec::{
+    CheckedDispatchContracts, CheckedSufficientStatsDispatchRequest, ExecContext,
+    ExecutionMetadata, InMemoryCutProvider, Row, SufficientStatsExecBudget,
+    execute_checked_sufficient_stats, execute_query,
+};
+use ken_numeric::NumericProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::footprint_conformance::corpus::{
-    CUT_BASE, F10FailureRecord, F10WorldEnv, daily_row, derive_canonical_footprint_for_control,
-    ken_day_domain, minimize_f10_failure, rank_row, trial_row,
+    ADMISSION_POLICY_DIGEST, CUT_BASE, F10FailureRecord, F10WorldEnv, NAMESPACE, PROVIDER_KIND,
+    RESOLVER_VERSION, SmallWorldSegment, cohort_domain, collect_query_base_fields, daily_row,
+    derive_canonical_footprint_for_control, ken_day_domain, make_cohort, minimize_f10_failure,
+    rank_row, trial_row,
 };
 use crate::footprint_conformance::oracle::{
-    CompletionDeterminacyVerdict, OracleEvalOutcome, check_completion_determinacy,
-    compare_exec_rows_with_oracle, evaluate_oracle_query,
+    CompletionDeterminacyVerdict, OracleEvalOutcome, OracleRow, OracleValue,
+    check_completion_determinacy, compare_exec_rows_with_oracle, evaluate_oracle_query,
 };
 use crate::footprint_conformance::trace::{
-    FieldRestrictedCutProvider, TracingCutProvider, check_row_trace_contained_in_footprint,
+    FieldRestrictedCutProvider, TracingCutProvider, TracingSufficientStatsProvider,
+    check_cohort_trace_contained_in_footprint, check_row_trace_contained_in_footprint,
     independent_exec_row_matches_domain,
 };
 
@@ -52,7 +69,7 @@ pub fn run_f10_negative_controls(seed: u64) -> Result<Vec<F10NegativeControlOutc
         control_missing_unprojected_filter_field(&env, seed)?,
         control_preview_missing_competitor(&env, seed)?,
         control_ambiguous_lineage_tie(&env, seed)?,
-        control_missing_sufficient_stats_cohort(seed)?,
+        control_missing_sufficient_stats_cohort(&env, seed)?,
     ])
 }
 
@@ -311,11 +328,39 @@ fn control_ambiguous_lineage_tie(
     })
 }
 
+struct MissingCohortControlContext<'a> {
+    env: &'a F10WorldEnv,
+    ir: &'a ken_compiler::QueryIr,
+    c1_only_ir: &'a ken_compiler::QueryIr,
+    obs: &'a [ObservationKind],
+    subject: &'a ken_compiler::evidence::EvidenceSubject,
+    auth: &'a ken_compiler::CheckedAuthorization,
+    eval_time: UtcTimestamp,
+    contracts: &'a CheckedDispatchContracts<'a>,
+    ctx: &'a ExecContext,
+    bad_fp: &'a ken_compiler::evidence::EvidenceFootprint,
+    bad_alt_id: &'a str,
+    required_fields: &'a BTreeSet<String>,
+}
+
 /// Negative control 5: deliberately accepts a sufficient-statistics plan missing cohort `c2`.
-fn control_missing_sufficient_stats_cohort(seed: u64) -> Result<F10NegativeControlOutcome, String> {
+///
+/// Exercises both `execute_checked_sufficient_stats` (via `TracingSufficientStatsProvider`)
+/// and `check_cohort_trace_contained_in_footprint` against a deliberately cohort-omitting
+/// footprint (`cohort = 'c1'` only) so both the oracle and the cohort-trace containment gate
+/// are verified to catch missing cohort `c2`.
+fn control_missing_sufficient_stats_cohort(
+    env: &F10WorldEnv,
+    seed: u64,
+) -> Result<F10NegativeControlOutcome, String> {
     let ir = parse_sql_to_ir(
         "SELECT AVG(success) AS avg_success, SUM(success) AS total_success \
          FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+    )
+    .map_err(|e| e.to_string())?;
+    let c1_only_ir = parse_sql_to_ir(
+        "SELECT AVG(success) AS avg_success, SUM(success) AS total_success \
+         FROM ab_trials WHERE cohort = 'c1'",
     )
     .map_err(|e| e.to_string())?;
     let obs = vec![ObservationKind::Values];
@@ -327,13 +372,55 @@ fn control_missing_sufficient_stats_cohort(seed: u64) -> Result<F10NegativeContr
         trial_row("c2", "t4", "g1", Some(1), "ev-t4"),
     ];
 
-    let plan = ken_compiler::AdmittedPlan {
-        query_ir_digest: "ir-neg-coh".to_owned(),
-        cut_digest: CUT_BASE.to_owned(),
-        catalog_digest: "cat-neg".to_owned(),
-        obligations: Vec::new(),
+    let subject = env.subject(CUT_BASE, NumericProfile::ExactV1)?;
+    let mut bad_fp_req =
+        ken_compiler::footprint::FootprintRequest::query(&subject, &env.catalog, obs.clone());
+    bad_fp_req.field_types.clone_from(&env.field_types);
+    let bad_rewrite = analyze_sufficient_stats_rewrite(
+        &c1_only_ir,
+        &bad_fp_req,
+        &DomainBudget::DEFAULT,
+        SufficientStatsRewritePolicy::Enabled,
+    )
+    .map_err(|e| e.to_string())?;
+    let bad_fp = bad_rewrite.footprint;
+    let bad_alt_id = bad_fp
+        .alternatives
+        .iter()
+        .find(|a| a.strategy == PlanStrategy::SufficientStatistics)
+        .map(|a| a.alternative_id.clone())
+        .ok_or_else(|| "c1-only footprint missing SufficientStatistics alternative".to_owned())?;
+    let required_fields = collect_query_base_fields(&ir.root);
+
+    let auth = F10WorldEnv::authorization("ab_trials");
+    let eval_time = UtcTimestamp::parse("2026-06-15T12:00:00Z").map_err(|e| e.to_string())?;
+    let dispatch_time = UtcTimestamp::parse("2026-06-15T12:05:00Z").map_err(|e| e.to_string())?;
+    let contracts = CheckedDispatchContracts {
+        provider_kind: PROVIDER_KIND,
+        namespace: NAMESPACE,
+        active_cut_digest: CUT_BASE,
+        resolver_version: RESOLVER_VERSION,
+        catalog_pair: &env.pair,
+        trust_snapshot_digest: &env.trust_digest,
+        admission_policy_digest: ADMISSION_POLICY_DIGEST,
+        authorization: &auth,
+        dispatch_time,
     };
     let ctx = ExecContext::with_scopes(["ab_trials"]);
+    let control_ctx = MissingCohortControlContext {
+        env,
+        ir: &ir,
+        c1_only_ir: &c1_only_ir,
+        obs: &obs,
+        subject: &subject,
+        auth: &auth,
+        eval_time,
+        contracts: &contracts,
+        ctx: &ctx,
+        bad_fp: &bad_fp,
+        bad_alt_id: &bad_alt_id,
+        required_fields: &required_fields,
+    };
 
     let minimized = minimize_f10_failure(
         seed,
@@ -341,28 +428,7 @@ fn control_missing_sufficient_stats_cohort(seed: u64) -> Result<F10NegativeContr
         &full_rows,
         &obs,
         64,
-        |candidate| {
-            // Simulate a buggy accepted sufficient-stats plan that only read cohort `c1` (omitting `c2`).
-            let c1_only: Vec<Row> = candidate
-                .iter()
-                .filter(|r| {
-                    r.fields.get("cohort")
-                        == Some(&crate::footprint_conformance::oracle::OracleValue::String {
-                            value: "c1".to_owned(),
-                        })
-                })
-                .filter_map(|r| r.to_exec_row().ok())
-                .collect();
-            let mut mem = InMemoryCutProvider::new();
-            mem.insert(CUT_BASE, "ab_trials", c1_only);
-            let partial_out = execute_query(&plan, &ir, &mem, &ctx).ok()?;
-            let Ok(OracleEvalOutcome::Deterministic(oracle_full)) =
-                evaluate_oracle_query(&ir, candidate, &obs)
-            else {
-                return None;
-            };
-            compare_exec_rows_with_oracle(&partial_out, &oracle_full, &obs).err()
-        },
+        |candidate| evaluate_missing_cohort_candidate(&control_ctx, candidate),
     );
 
     Ok(F10NegativeControlOutcome {
@@ -372,4 +438,168 @@ fn control_missing_sufficient_stats_cohort(seed: u64) -> Result<F10NegativeContr
         caught: minimized.is_some(),
         minimized_evidence: minimized,
     })
+}
+
+fn evaluate_missing_cohort_candidate(
+    c: &MissingCohortControlContext<'_>,
+    candidate: &[OracleRow],
+) -> Option<String> {
+    let c1_seg = build_cohort_segment_from_rows(candidate, "seg-cohort-1", "c1", "ev-c1").ok()?;
+    let c2_seg = build_cohort_segment_from_rows(candidate, "seg-cohort-2", "c2", "ev-c2").ok()?;
+
+    // 1. Run the deliberately cohort-omitting sufficient-stats plan (`c1` only) through
+    //    real checked sufficient-statistics execution and compare against full oracle.
+    let (partial_rows, _) = run_checked_sufficient_stats_for_control(
+        c,
+        c.c1_only_ir,
+        candidate,
+        std::slice::from_ref(&c1_seg),
+        "neg-ctrl-c1-only",
+    )
+    .ok()?;
+    let Ok(OracleEvalOutcome::Deterministic(oracle_full)) =
+        evaluate_oracle_query(c.ir, candidate, c.obs)
+    else {
+        return None;
+    };
+    let oracle_diff = compare_exec_rows_with_oracle(&partial_rows, &oracle_full, c.obs).err()?;
+
+    // 2. Run the full sufficient-stats plan (`c1` + `c2`) through TracingSufficientStatsProvider
+    //    and verify check_cohort_trace_contained_in_footprint catches missing cohort `c2`
+    //    against the deliberately cohort-omitting footprint `bad_fp`.
+    let (_, fetched_cohorts) = run_checked_sufficient_stats_for_control(
+        c,
+        c.ir,
+        candidate,
+        &[c1_seg, c2_seg],
+        "neg-ctrl-full-trace",
+    )
+    .ok()?;
+    let trace_report = check_cohort_trace_contained_in_footprint(
+        c.bad_fp,
+        c.bad_alt_id,
+        &fetched_cohorts,
+        c.required_fields,
+    );
+    if trace_report.contained {
+        return None;
+    }
+    let trace_diff = trace_report
+        .first_differing_dependency
+        .unwrap_or_else(|| "cohort trace escaped footprint".to_owned());
+    Some(format!("{trace_diff}; oracle divergence: {oracle_diff}"))
+}
+
+fn build_cohort_segment_from_rows(
+    rows: &[OracleRow],
+    segment_id: &str,
+    cohort_val: &str,
+    ev: &str,
+) -> Result<SmallWorldSegment, String> {
+    let mut row_count: usize = 0;
+    let mut non_null_count: usize = 0;
+    let mut sum: i128 = 0;
+    for row in rows {
+        let is_cohort = row.fields.get("cohort")
+            == Some(&OracleValue::String {
+                value: cohort_val.to_owned(),
+            });
+        if !is_cohort {
+            continue;
+        }
+        row_count = row_count.saturating_add(1);
+        if let Some(OracleValue::Int { value }) = row.fields.get("success") {
+            non_null_count = non_null_count.saturating_add(1);
+            sum = sum.checked_add(*value).ok_or("cohort sum overflow")?;
+        }
+    }
+    let partial_sum = (non_null_count > 0).then(|| sum.to_string());
+    let cohort = make_cohort(
+        segment_id,
+        cohort_val,
+        partial_sum.as_deref(),
+        &non_null_count.to_string(),
+        &row_count.to_string(),
+        ev,
+    )?;
+    Ok(SmallWorldSegment {
+        segment_id: segment_id.to_owned(),
+        relation: "ab_trials".to_owned(),
+        layer: Layer::Silver,
+        kind: CompletenessKind::SufficientStatistics,
+        domain: cohort_domain(cohort_val),
+        temporal_axis: None,
+        cohort: Some(cohort),
+    })
+}
+
+fn run_checked_sufficient_stats_for_control(
+    c: &MissingCohortControlContext<'_>,
+    ir: &ken_compiler::QueryIr,
+    candidate: &[OracleRow],
+    segments: &[SmallWorldSegment],
+    invocation_tag: &str,
+) -> Result<
+    (
+        Vec<Row>,
+        Vec<crate::footprint_conformance::trace::TracedCohortRecord>,
+    ),
+    String,
+> {
+    let (manifest, claim_inputs, row_store, cohort_store) = c
+        .env
+        .build_manifest_and_stores(c.subject, candidate, segments)?;
+    let empty_disjoint = BTreeSet::new();
+    let req = CheckedAdmissionRequest {
+        ir,
+        operation: ken_compiler::evidence::OperationKind::Query,
+        requested_observations: c.obs,
+        subject: c.subject,
+        catalog: &c.env.catalog,
+        catalog_pair: &c.env.pair,
+        field_types: &c.env.field_types,
+        manifest: &manifest,
+        claim_inputs: &claim_inputs,
+        trust_snapshot: &c.env.trust_snapshot,
+        authorization: c.auth,
+        evaluation_time: c.eval_time,
+        live_revocation_verified: false,
+        disjointness_evidence: &[],
+        required_disjointness_fields: &empty_disjoint,
+        footprint_limits: FootprintLimits::DEFAULT,
+        domain_budget: DomainBudget::DEFAULT,
+        solver_config: &c.env.solver_config,
+    };
+    let CheckedAdmissionOutcome::Admitted(checked) = admit_checked_query_with_rewrite(
+        &req,
+        SufficientStatsRewritePolicy::Enabled,
+        &c.env.verifier,
+        &row_store,
+    ) else {
+        return Err(format!("expected admission for {invocation_tag}"));
+    };
+    if checked.selected_strategy() != PlanStrategy::SufficientStatistics {
+        return Err(format!(
+            "expected SufficientStatistics strategy for {invocation_tag}"
+        ));
+    }
+    let spy = TracingSufficientStatsProvider::new(&cohort_store);
+    let res = execute_checked_sufficient_stats(
+        &CheckedSufficientStatsDispatchRequest {
+            checked: &checked,
+            ir,
+            contracts: c.contracts,
+            exec_ctx: c.ctx,
+            budget: SufficientStatsExecBudget::default(),
+            metadata: ExecutionMetadata {
+                invocation_id: format!("inv-{invocation_tag}"),
+                physical_plan_id: "phys-f10-neg-ctrl".to_owned(),
+                elapsed_ms: 1,
+                cache_hit: false,
+            },
+        },
+        &spy,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((res.rows, spy.fetched_cohorts()))
 }

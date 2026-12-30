@@ -511,7 +511,7 @@ pub fn check_cohort_trace_contained_in_footprint(
         }
     }
 
-    for (seg_id, layer, relation, _domain, fields) in fetched_cohorts {
+    for (seg_id, layer, relation, cohort_domain, fields) in fetched_cohorts {
         checked = checked.saturating_add(1);
         let rel_ok = reqs
             .iter()
@@ -522,6 +522,20 @@ pub fn check_cohort_trace_contained_in_footprint(
                 dependencies_checked: checked,
                 first_differing_dependency: Some(format!(
                     "fetched cohort {seg_id:?} ({relation:?} at {layer:?}) outside footprint"
+                )),
+            };
+        }
+        let domain_ok = reqs.iter().any(|req| {
+            req.relation == *relation
+                && req.layer == *layer
+                && independent_domain_contained_in(cohort_domain, &req.domain)
+        });
+        if !domain_ok {
+            return DependencyContainmentReport {
+                contained: false,
+                dependencies_checked: checked,
+                first_differing_dependency: Some(format!(
+                    "fetched cohort {seg_id:?} domain falls outside admitted footprint"
                 )),
             };
         }
@@ -671,6 +685,236 @@ fn compare_exec_to_canonical(
     }
 }
 
+/// Independently tests whether `inner` [`PopulationDomain`] is contained within `outer`
+/// (`inner ⊆ outer`), without sharing `ken_compiler::domain` normalization or solver logic.
+#[must_use]
+pub fn independent_domain_contained_in(inner: &PopulationDomain, outer: &PopulationDomain) -> bool {
+    if outer.unrestricted {
+        return true;
+    }
+    if let Some(outer_role) = outer.temporal_role
+        && inner.temporal_role != Some(outer_role)
+    {
+        return false;
+    }
+
+    outer
+        .equalities
+        .iter()
+        .all(|eq| domain_satisfies_equality(inner, &eq.field_id, &eq.value))
+        && outer
+            .key_sets
+            .iter()
+            .all(|ks| domain_satisfies_key_set(inner, &ks.field_id, &ks.values))
+        && outer.intervals.iter().all(|iv| {
+            domain_satisfies_interval(
+                inner,
+                &iv.field_id,
+                iv.lower_inclusive.as_ref(),
+                iv.upper_exclusive.as_ref(),
+            )
+        })
+        && outer
+            .null_constraints
+            .iter()
+            .all(|nc| domain_satisfies_null_constraint(inner, &nc.field_id, nc.constraint))
+}
+
+fn domain_satisfies_equality(
+    inner: &PopulationDomain,
+    field_id: &str,
+    expected: &CanonicalValue,
+) -> bool {
+    let eq_matches = inner
+        .equalities
+        .iter()
+        .any(|c_eq| c_eq.field_id == field_id && canonical_values_equal(&c_eq.value, expected));
+    let ks_matches = inner.key_sets.iter().any(|c_ks| {
+        c_ks.field_id == field_id
+            && !c_ks.values.is_empty()
+            && c_ks
+                .values
+                .iter()
+                .all(|cv| canonical_values_equal(cv, expected))
+    });
+    eq_matches || ks_matches
+}
+
+fn domain_satisfies_key_set(
+    inner: &PopulationDomain,
+    field_id: &str,
+    allowed: &[CanonicalValue],
+) -> bool {
+    let eq_matches = inner.equalities.iter().any(|c_eq| {
+        c_eq.field_id == field_id
+            && allowed
+                .iter()
+                .any(|ov| canonical_values_equal(&c_eq.value, ov))
+    });
+    let ks_matches = inner.key_sets.iter().any(|c_ks| {
+        c_ks.field_id == field_id
+            && !c_ks.values.is_empty()
+            && c_ks
+                .values
+                .iter()
+                .all(|cv| allowed.iter().any(|ov| canonical_values_equal(cv, ov)))
+    });
+    eq_matches || ks_matches
+}
+
+fn domain_satisfies_interval(
+    inner: &PopulationDomain,
+    field_id: &str,
+    lo: Option<&CanonicalValue>,
+    hi: Option<&CanonicalValue>,
+) -> bool {
+    let eq_matches = inner
+        .equalities
+        .iter()
+        .any(|c_eq| c_eq.field_id == field_id && canonical_value_in_interval(&c_eq.value, lo, hi));
+    let ks_matches = inner.key_sets.iter().any(|c_ks| {
+        c_ks.field_id == field_id
+            && !c_ks.values.is_empty()
+            && c_ks
+                .values
+                .iter()
+                .all(|cv| canonical_value_in_interval(cv, lo, hi))
+    });
+    let iv_matches = inner.intervals.iter().any(|c_iv| {
+        c_iv.field_id == field_id
+            && interval_contained_in(
+                c_iv.lower_inclusive.as_ref(),
+                c_iv.upper_exclusive.as_ref(),
+                lo,
+                hi,
+            )
+    });
+    eq_matches || ks_matches || iv_matches
+}
+
+fn domain_satisfies_null_constraint(
+    inner: &PopulationDomain,
+    field_id: &str,
+    constraint: NullConstraintKind,
+) -> bool {
+    match constraint {
+        NullConstraintKind::IsNull => {
+            inner.null_constraints.iter().any(|c_nc| {
+                c_nc.field_id == field_id && c_nc.constraint == NullConstraintKind::IsNull
+            }) || inner
+                .equalities
+                .iter()
+                .any(|c_eq| c_eq.field_id == field_id && matches!(c_eq.value, CanonicalValue::Null))
+        }
+        NullConstraintKind::IsNotNull => {
+            inner.null_constraints.iter().any(|c_nc| {
+                c_nc.field_id == field_id && c_nc.constraint == NullConstraintKind::IsNotNull
+            }) || inner.equalities.iter().any(|c_eq| {
+                c_eq.field_id == field_id && !matches!(c_eq.value, CanonicalValue::Null)
+            }) || inner.key_sets.iter().any(|c_ks| {
+                c_ks.field_id == field_id
+                    && !c_ks.values.is_empty()
+                    && c_ks
+                        .values
+                        .iter()
+                        .all(|cv| !matches!(cv, CanonicalValue::Null))
+            }) || inner.intervals.iter().any(|c_iv| c_iv.field_id == field_id)
+        }
+    }
+}
+
+fn canonical_values_equal(a: &CanonicalValue, b: &CanonicalValue) -> bool {
+    match (a, b) {
+        (CanonicalValue::Null, CanonicalValue::Null) => true,
+        (CanonicalValue::Bool(x), CanonicalValue::Bool(y)) => x == y,
+        (CanonicalValue::String(x), CanonicalValue::String(y)) => x == y,
+        (CanonicalValue::ExactInt(x), CanonicalValue::ExactInt(y)) => x.as_str() == y.as_str(),
+        (CanonicalValue::ExactRational(x), CanonicalValue::ExactRational(y)) => {
+            x.num() == y.num() && x.den() == y.den()
+        }
+        (CanonicalValue::Binary64Finite(x), CanonicalValue::Binary64Finite(y)) => {
+            let nx = if *x == 0.0 { 0.0 } else { *x };
+            let ny = if *y == 0.0 { 0.0 } else { *y };
+            nx.to_bits() == ny.to_bits()
+        }
+        _ => false,
+    }
+}
+
+fn compare_canonical_values(a: &CanonicalValue, b: &CanonicalValue) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (CanonicalValue::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
+        (CanonicalValue::String(x), CanonicalValue::String(y)) => {
+            Some(x.as_bytes().cmp(y.as_bytes()))
+        }
+        (CanonicalValue::ExactInt(x), CanonicalValue::ExactInt(y)) => {
+            let xi = x.as_str().parse::<i128>().ok()?;
+            let yi = y.as_str().parse::<i128>().ok()?;
+            Some(xi.cmp(&yi))
+        }
+        (CanonicalValue::Binary64Finite(x), CanonicalValue::Binary64Finite(y)) => x.partial_cmp(y),
+        _ => None,
+    }
+}
+
+fn canonical_value_in_interval(
+    val: &CanonicalValue,
+    lo: Option<&CanonicalValue>,
+    hi: Option<&CanonicalValue>,
+) -> bool {
+    if matches!(val, CanonicalValue::Null) {
+        return false;
+    }
+    if let Some(lower) = lo {
+        let Some(ord) = compare_canonical_values(val, lower) else {
+            return false;
+        };
+        if ord == std::cmp::Ordering::Less {
+            return false;
+        }
+    }
+    if let Some(upper) = hi {
+        let Some(ord) = compare_canonical_values(val, upper) else {
+            return false;
+        };
+        if ord != std::cmp::Ordering::Less {
+            return false;
+        }
+    }
+    true
+}
+
+fn interval_contained_in(
+    inner_lo: Option<&CanonicalValue>,
+    inner_hi: Option<&CanonicalValue>,
+    outer_lo: Option<&CanonicalValue>,
+    outer_hi: Option<&CanonicalValue>,
+) -> bool {
+    if let Some(o_lo) = outer_lo {
+        let Some(i_lo) = inner_lo else {
+            return false;
+        };
+        let Some(ord) = compare_canonical_values(i_lo, o_lo) else {
+            return false;
+        };
+        if ord == std::cmp::Ordering::Less {
+            return false;
+        }
+    }
+    if let Some(o_hi) = outer_hi {
+        let Some(i_hi) = inner_hi else {
+            return false;
+        };
+        let Some(ord) = compare_canonical_values(i_hi, o_hi) else {
+            return false;
+        };
+        if ord == std::cmp::Ordering::Greater {
+            return false;
+        }
+    }
+    true
+}
+
 /// Renders a deterministic concise summary of an execution [`Row`].
 #[must_use]
 pub fn summarize_exec_row(row: &Row) -> String {
@@ -690,4 +934,91 @@ pub fn summarize_exec_row(row: &Row) -> String {
         parts.push(format!("ev={:?}", row.evidence_refs));
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::domain::DomainBudget;
+    use ken_compiler::evidence::{ObservationKind, PlanStrategy};
+    use ken_compiler::footprint::FootprintRequest;
+    use ken_compiler::parse_sql_to_ir;
+    use ken_compiler::sufficient_stats::{
+        SufficientStatsRewritePolicy, analyze_sufficient_stats_rewrite,
+    };
+    use ken_numeric::NumericProfile;
+
+    use crate::footprint_conformance::corpus::{CUT_BASE, F10WorldEnv, cohort_domain};
+
+    #[test]
+    fn cohort_trace_containment_rejects_cohort_outside_footprint_domain() -> Result<(), String> {
+        // Oracle: RFC 10 EF09 & G-19 — a cohort trace carrying cohort `c2` must be rejected
+        // by check_cohort_trace_contained_in_footprint when the admitted footprint only covers `c1`.
+        let env = F10WorldEnv::new()?;
+        let subject = env.subject(CUT_BASE, NumericProfile::ExactV1)?;
+        let c1_ir = parse_sql_to_ir(
+            "SELECT AVG(success) AS avg_success, SUM(success) AS total_success \
+             FROM ab_trials WHERE cohort = 'c1'",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut req =
+            FootprintRequest::query(&subject, &env.catalog, vec![ObservationKind::Values]);
+        req.field_types.clone_from(&env.field_types);
+        let rewrite = analyze_sufficient_stats_rewrite(
+            &c1_ir,
+            &req,
+            &DomainBudget::DEFAULT,
+            SufficientStatsRewritePolicy::Enabled,
+        )
+        .map_err(|e| e.to_string())?;
+        let alt_id = rewrite
+            .footprint
+            .alternatives
+            .iter()
+            .find(|a| a.strategy == PlanStrategy::SufficientStatistics)
+            .map(|a| a.alternative_id.clone())
+            .ok_or_else(|| "missing SufficientStatistics alternative".to_owned())?;
+
+        let required_fields = BTreeSet::from(["cohort".to_owned(), "success".to_owned()]);
+        let traced_c1_only = vec![(
+            "seg-cohort-1".to_owned(),
+            Layer::Silver,
+            "ab_trials".to_owned(),
+            cohort_domain("c1"),
+            vec!["success".to_owned()],
+        )];
+        let ok_report = check_cohort_trace_contained_in_footprint(
+            &rewrite.footprint,
+            &alt_id,
+            &traced_c1_only,
+            &required_fields,
+        );
+        assert!(
+            ok_report.contained,
+            "cohort c1 must be contained in c1 footprint, got: {:?}",
+            ok_report.first_differing_dependency
+        );
+
+        let traced_with_c2 = vec![
+            traced_c1_only[0].clone(),
+            (
+                "seg-cohort-2".to_owned(),
+                Layer::Silver,
+                "ab_trials".to_owned(),
+                cohort_domain("c2"),
+                vec!["success".to_owned()],
+            ),
+        ];
+        let bad_report = check_cohort_trace_contained_in_footprint(
+            &rewrite.footprint,
+            &alt_id,
+            &traced_with_c2,
+            &required_fields,
+        );
+        assert!(
+            !bad_report.contained,
+            "cohort c2 MUST be rejected by check_cohort_trace_contained_in_footprint against c1-only footprint"
+        );
+        Ok(())
+    }
 }
