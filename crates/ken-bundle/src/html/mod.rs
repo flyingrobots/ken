@@ -15,10 +15,8 @@
 mod base64;
 mod parser;
 
-#[cfg(unix)]
-use std::fs::OpenOptions;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -332,19 +330,28 @@ pub fn compute_html_shell_digest(prefix_bytes: &[u8], suffix_bytes: &[u8]) -> St
 /// # Errors
 ///
 /// Returns [`HtmlCarrierError`] on bundle verification failure, shell NUL bytes,
-/// or tag/encoded/decoded/document limit overrun.
+/// or tag/attribute/encoded/decoded/document limit overrun.
 pub fn render_html_carrier_v2(
     bundle: &PortableBundleV2,
     profile: HtmlCarrierProfile,
     shell: &HtmlShellSpec,
     limits: HtmlCarrierLimits,
 ) -> Result<HtmlCarrierDocument, HtmlCarrierError> {
+    const PAYLOAD_SCRIPT_ATTR_COUNT: usize = 4;
+
     if shell.title.as_bytes().contains(&0)
         || shell.shell_version.as_bytes().contains(&0)
         || shell.static_summary.as_bytes().contains(&0)
     {
         return Err(HtmlCarrierError::MalformedHtml {
             detail: "html shell fields must not contain NUL bytes".to_owned(),
+        });
+    }
+    if limits.max_attributes_per_tag < PAYLOAD_SCRIPT_ATTR_COUNT {
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "html_tag_attributes",
+            limit: limits.max_attributes_per_tag,
+            actual: PAYLOAD_SCRIPT_ATTR_COUNT,
         });
     }
 
@@ -401,10 +408,14 @@ pub fn render_html_carrier_v2(
 /// Renders a verified [`PortableBundleV2`] into an inert HTML carrier file at `path`.
 ///
 /// Fails cleanly before creating or writing any bytes if verification or limits fail.
+/// Rejects symlinks and non-regular files at `path`, opens with `O_NOFOLLOW` on Unix,
+/// and re-validates regular-file status on the opened file descriptor before writing
+/// to close TOCTOU races.
 ///
 /// # Errors
 ///
-/// Returns [`HtmlCarrierError`] on verification, limit, or filesystem I/O failure.
+/// Returns [`HtmlCarrierError`] on verification, limit, symlink/non-regular rejection,
+/// or filesystem I/O failure.
 pub fn write_html_carrier_v2_to_path(
     bundle: &PortableBundleV2,
     profile: HtmlCarrierProfile,
@@ -413,19 +424,36 @@ pub fn write_html_carrier_v2_to_path(
     limits: HtmlCarrierLimits,
 ) -> Result<HtmlCarrierDocument, HtmlCarrierError> {
     let doc = render_html_carrier_v2(bundle, profile, shell, limits)?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(HtmlCarrierError::AmbiguousHtml {
-            detail: format!("html carrier path {} must not be a symlink", path.display()),
-        });
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: format!("html carrier path {} must not be a symlink", path.display()),
+            });
+        }
+        if !meta.file_type().is_file() {
+            return Err(HtmlCarrierError::Io(format!(
+                "html carrier path {} must be a regular file",
+                path.display()
+            )));
+        }
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
     }
-    fs::write(path, &doc.html_bytes).map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    let mut file = open_writable_regular_file_nofollow(path)?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(HtmlCarrierError::Io(format!(
+            "html carrier path {} must be a regular file",
+            path.display()
+        )));
+    }
+    file.write_all(&doc.html_bytes)
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
     Ok(doc)
 }
 
@@ -747,6 +775,40 @@ fn open_regular_file_nofollow(path: &Path) -> Result<File, HtmlCarrierError> {
     }
 }
 
+/// Opens `path` for writing (create/truncate) with `O_NOFOLLOW` on Unix to prevent symlink TOCTOU races.
+fn open_writable_regular_file_nofollow(path: &Path) -> Result<File, HtmlCarrierError> {
+    #[cfg(unix)]
+    {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(UNIX_O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                if UNIX_ELOOP.is_some() && e.raw_os_error() == UNIX_ELOOP {
+                    HtmlCarrierError::AmbiguousHtml {
+                        detail: format!(
+                            "html carrier path {} must not be a symlink",
+                            path.display()
+                        ),
+                    }
+                } else {
+                    HtmlCarrierError::Io(e.to_string())
+                }
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| HtmlCarrierError::Io(e.to_string()))
+    }
+}
+
 /// Builds the deterministic HTML prefix and suffix surrounding the inert base64 payload,
 /// enforcing `max_tag_bytes` on all emitted start tags.
 fn build_inert_shell_parts(
@@ -844,7 +906,9 @@ mod unix_nofollow_tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use super::{HtmlCarrierError, open_regular_file_nofollow};
+    use super::{
+        HtmlCarrierError, open_regular_file_nofollow, open_writable_regular_file_nofollow,
+    };
 
     #[test]
     fn open_regular_file_nofollow_rejects_symlink_at_open_boundary() {
@@ -867,6 +931,47 @@ mod unix_nofollow_tests {
 
         let ok = open_regular_file_nofollow(&target);
         assert!(ok.is_ok(), "O_NOFOLLOW must open regular file, got {ok:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_writable_regular_file_nofollow_rejects_symlink_at_open_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "ken-html-write-nofollow-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let create_res = fs::create_dir_all(&dir);
+        assert!(create_res.is_ok());
+
+        let target = dir.join("target.html");
+        let link = dir.join("link.html");
+        let fresh = dir.join("fresh.html");
+        assert!(fs::write(&target, b"sentinel").is_ok());
+        assert!(symlink(&target, &link).is_ok());
+
+        let err = open_writable_regular_file_nofollow(&link);
+        assert!(
+            matches!(err, Err(HtmlCarrierError::AmbiguousHtml { .. })),
+            "write O_NOFOLLOW must reject symlink with AmbiguousHtml, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&target).ok().as_deref(),
+            Some(b"sentinel".as_slice())
+        );
+
+        let ok_existing = open_writable_regular_file_nofollow(&target);
+        assert!(
+            ok_existing.is_ok(),
+            "write O_NOFOLLOW must open existing regular file, got {ok_existing:?}"
+        );
+
+        let ok_fresh = open_writable_regular_file_nofollow(&fresh);
+        assert!(
+            ok_fresh.is_ok(),
+            "write O_NOFOLLOW must create new regular file, got {ok_fresh:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

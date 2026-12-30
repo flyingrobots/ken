@@ -265,6 +265,36 @@
       "expectedError": "AmbiguousHtml",
       "rationale": "<frameset> causes HTML5 browsers to drop <script> elements in frameset insertion mode.",
       "html": "<!DOCTYPE html><html><frameset><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></frameset></html>"
+    },
+    {
+      "id": "leading_equals_attribute_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Leading '=' before an attribute name is treated by WHATWG HTML5 as an attribute name starting with '=' so '>' closes the tag early, exposing the smuggled script.",
+      "html": "<!DOCTYPE html><html><body><div ='x><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script><!--'--></div><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "illegal_quote_in_attribute_name",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "WHATWG HTML5 illegal attribute-name characters ('\"', '\\'', '<') risk quote-boundary divergence.",
+      "html": "<!DOCTYPE html><html><body><div a'b=\"c\"></div><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "select_xmp_rawtext_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Inside <select>, WHATWG HTML5 ignores <xmp> and other rawtext/RCDATA tags while inserting <script>, creating an unbounded browser-vs-native polyglot.",
+      "html": "<!DOCTYPE html><html><body><select><xmp><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script></xmp></select><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "tab_entity_obfuscated_mime_type",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Named whitespace entity &Tab; decodes to U+0009 in HTML5 attribute values and must not hide carrier MIME markers.",
+      "html": "<!DOCTYPE html><html><body><script type=\"&Tab;application/vnd.ken.carrier+base64\">AAAA</script><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "newline_entity_obfuscated_mime_type",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Named whitespace entity &NewLine; decodes to U+000A in HTML5 attribute values and must not hide carrier MIME markers.",
+      "html": "<!DOCTYPE html><html><body><script type=\"&NewLine;application/vnd.ken.carrier+base64\">AAAA</script><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
     }
   ]
 }

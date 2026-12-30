@@ -2099,5 +2099,354 @@ mod ken_t06_contract {
             }
             fs::remove_dir_all(&dir).expect("cleanup non-regular scratch dir");
         }
+
+        /// Regression (`GB-1`): Leading `=` before an attribute name and WHATWG
+        /// illegal attribute-name characters (`"`, `'`, `<`) must fail closed as
+        /// `AmbiguousHtml`, eliminating the HTML5 leading-`=` quoted-value polyglot.
+        #[test]
+        fn leading_equals_and_illegal_attr_name_chars_rejected_as_ambiguous_html() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let decoy = valid_payload_script("AAAA");
+            let payload = valid_payload_script(&b64);
+
+            let rejected_cases = [
+                (
+                    "leading_equals_single_quoted_polyglot",
+                    format!(
+                        "<!DOCTYPE html><html><body><div ='x>{decoy}<!--'--></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "leading_equals_double_quoted_polyglot",
+                    format!(
+                        "<!DOCTYPE html><html><body><div =\"x>{decoy}<!--\"--></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "leading_equals_after_quoted_attr",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a='1'='x>{decoy}<!--'--></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "leading_equals_unquoted",
+                    format!("<!DOCTYPE html><html><body><div =foo></div>{payload}</body></html>"),
+                ),
+                (
+                    "double_quote_start_attr_name",
+                    format!("<!DOCTYPE html><html><body><div \"x></div>{payload}</body></html>"),
+                ),
+                (
+                    "single_quote_start_attr_name",
+                    format!("<!DOCTYPE html><html><body><div 'x></div>{payload}</body></html>"),
+                ),
+                (
+                    "lt_start_attr_name",
+                    format!("<!DOCTYPE html><html><body><div <x></div>{payload}</body></html>"),
+                ),
+                (
+                    "double_quote_mid_attr_name",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a\"b=\"c\"></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "single_quote_mid_attr_name",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a'b=\"c\"></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "lt_mid_attr_name",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a<b=\"c\"></div>{payload}</body></html>"
+                    ),
+                ),
+            ];
+
+            for (label, html) in rejected_cases {
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "{label} must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            // Positive control: '=' inside quoted attribute values remains valid.
+            let benign = format!(
+                "<!DOCTYPE html><html><body><div data-expr=\"a=b\" data-q='c=d'>ok</div>{payload}</body></html>"
+            );
+            let extracted =
+                extract_carrier_bytes_from_html(benign.as_bytes(), HtmlCarrierProfile::V1, limits)
+                    .expect("quoted '=' attribute values must pass");
+            assert_eq!(extracted.carrier_bytes, carrier);
+        }
+
+        /// Regression (`GB-2`): `<select>` enters a WHATWG HTML5 insertion mode that
+        /// ignores rawtext/RCDATA tags (`<xmp>`, `<style>`, `<title>`, `<iframe>`,
+        /// `<noembed>`, `<noframes>`) while inserting `<script>`; it must be rejected
+        /// as `AmbiguousHtml`.
+        #[test]
+        fn select_element_rejected_as_ambiguous_html() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let decoy = valid_payload_script("AAAA");
+            let payload = valid_payload_script(&b64);
+
+            for raw_tag in ["xmp", "style", "title", "iframe", "noembed", "noframes"] {
+                let html = format!(
+                    "<!DOCTYPE html><html><body><select><{raw_tag}>{decoy}</{raw_tag}></select>{payload}</body></html>"
+                );
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("<select><{raw_tag}> polyglot must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "<select><{raw_tag}> must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            let uppercase = format!(
+                "<!DOCTYPE html><html><body><SELECT><option>1</option></SELECT>{payload}</body></html>"
+            );
+            let err = extract_carrier_bytes_from_html(
+                uppercase.as_bytes(),
+                HtmlCarrierProfile::V1,
+                limits,
+            )
+            .expect_err("uppercase <SELECT> must fail closed");
+            assert!(
+                matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                "uppercase <SELECT> must return AmbiguousHtml, got {err:?}"
+            );
+        }
+
+        /// Regression (`GB-3`): `write_html_carrier_v2_to_path` rejects non-regular
+        /// files (directories, devices, FIFOs) without blocking and rejects symlinks
+        /// without touching their target.
+        #[test]
+        fn write_to_path_rejects_non_regular_files_without_blocking() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let shell = HtmlShellSpec::default();
+            let dir = scratch_dir("html-write-non-regular");
+
+            // 1. Directory path fails closed.
+            assert!(matches!(
+                write_html_carrier_v2_to_path(
+                    &bundle,
+                    HtmlCarrierProfile::V1,
+                    &shell,
+                    &dir,
+                    default_limits
+                ),
+                Err(HtmlCarrierError::Io(_))
+            ));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                // 2. Character device (/dev/null) fails closed.
+                let dev_null = PathBuf::from("/dev/null");
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &shell,
+                        &dev_null,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::Io(_))
+                ));
+
+                // 3. FIFO fails closed without blocking on open(O_WRONLY).
+                let fifo_path = dir.join("carrier.fifo");
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo_path)
+                    .status()
+                    .expect("spawn mkfifo");
+                assert!(status.success(), "mkfifo must succeed");
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &shell,
+                        &fifo_path,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::Io(_))
+                ));
+
+                // 4. Symlink fails closed with AmbiguousHtml and leaves target unmodified.
+                let target = dir.join("target.html");
+                let link = dir.join("link.html");
+                fs::write(&target, b"sentinel").expect("write sentinel");
+                symlink(&target, &link).expect("create symlink");
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &shell,
+                        &link,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::AmbiguousHtml { .. })
+                ));
+                assert_eq!(fs::read(&target).expect("read sentinel"), b"sentinel");
+            }
+
+            // 5. Regular file creation and overwrite both succeed and round-trip.
+            let out_path = dir.join("nested").join("carrier.html");
+            let doc1 = write_html_carrier_v2_to_path(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                &out_path,
+                default_limits,
+            )
+            .expect("write new regular file");
+            let doc2 = write_html_carrier_v2_to_path(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                &out_path,
+                default_limits,
+            )
+            .expect("overwrite existing regular file");
+            assert_eq!(doc1, doc2);
+            let reloaded =
+                read_html_carrier_v2_from_path(&out_path, HtmlCarrierProfile::V1, default_limits)
+                    .expect("read written carrier");
+            assert_eq!(reloaded.bundle, bundle);
+
+            fs::remove_dir_all(&dir).expect("cleanup write non-regular scratch dir");
+        }
+
+        /// Regression (`GB-5`): Named whitespace entities `&Tab;` and `&NewLine;` are
+        /// decoded during payload marker inspection so entity-obfuscated markers fail
+        /// closed as `AmbiguousHtml`, while benign uses on unrelated elements pass.
+        #[test]
+        fn named_tab_and_newline_entities_rejected_as_ambiguous_html() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let payload = valid_payload_script(&b64);
+
+            let obfuscated_cases = [
+                (
+                    "tab_entity_decoy_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script type=\"&Tab;{HTML_PAYLOAD_MIME_TYPE}\">AAAA</script>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "newline_entity_decoy_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script type=\"&NewLine;{HTML_PAYLOAD_MIME_TYPE}\">AAAA</script>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "tab_entity_payload_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"&Tab;{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+                (
+                    "newline_entity_payload_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"&NewLine;{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+                (
+                    "tab_entity_profile_attr",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"&Tab;{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+                (
+                    "newline_entity_encoding_attr",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"&NewLine;{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+            ];
+
+            for (label, html) in obfuscated_cases {
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "{label} must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            // Positive control: &Tab; / &NewLine; on non-marker elements still pass.
+            let benign = format!(
+                "<!DOCTYPE html><html><body><div title=\"&Tab;ok&NewLine;\">ok</div>{payload}</body></html>"
+            );
+            let extracted =
+                extract_carrier_bytes_from_html(benign.as_bytes(), HtmlCarrierProfile::V1, limits)
+                    .expect("benign &Tab;/&NewLine; on non-marker attribute must pass");
+            assert_eq!(extracted.carrier_bytes, carrier);
+        }
+
+        /// Regression (`GB-5`): `render_html_carrier_v2` enforces
+        /// `limits.max_attributes_per_tag >= 4` so any rendered document always
+        /// satisfies `decode_html_carrier_v2` under identical limits.
+        #[test]
+        fn render_enforces_max_attributes_per_tag_consistent_with_decode() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let shell = HtmlShellSpec::default();
+
+            for cap in [0usize, 1, 2, 3] {
+                let tight_limits = HtmlCarrierLimits {
+                    max_attributes_per_tag: cap,
+                    ..default_limits
+                };
+                let err =
+                    render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, tight_limits)
+                        .expect_err(&format!("max_attributes_per_tag={cap} must fail render"));
+                assert_eq!(
+                    err,
+                    HtmlCarrierError::LimitExceeded {
+                        kind: "html_tag_attributes",
+                        limit: cap,
+                        actual: 4,
+                    }
+                );
+            }
+
+            let exact_limits = HtmlCarrierLimits {
+                max_attributes_per_tag: 4,
+                ..default_limits
+            };
+            let rendered =
+                render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, exact_limits)
+                    .expect("max_attributes_per_tag=4 must render");
+            let decoded =
+                decode_html_carrier_v2(&rendered.html_bytes, HtmlCarrierProfile::V1, exact_limits)
+                    .expect("max_attributes_per_tag=4 must decode with identical limits");
+            assert_eq!(decoded.bundle, bundle);
+        }
     }
 }

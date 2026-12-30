@@ -5,7 +5,7 @@
 //! - Tracking HTML comments, raw-text/RCDATA elements, `<script>` data state
 //!   (rejecting HTML5 double-escaped `<!-- <script>` script comments), `<template>`,
 //!   `<noscript>`, and foreign `<svg>`/`<math>` contexts.
-//! - Rejecting `<plaintext>`, `<![CDATA[`, NUL bytes, non-UTF-8, unclosed elements,
+//! - Rejecting `<plaintext>`, `<frameset>`, `<select>`, `<![CDATA[`, NUL bytes, non-UTF-8, unclosed elements,
 //!   duplicate attributes on `<script>` or marker-bearing elements, entity-obfuscated
 //!   payload markers, duplicate payload elements, and duplicate `id` attributes
 //!   across the entire document.
@@ -174,7 +174,7 @@ fn handle_start_tag(
     found_payload: &mut Option<PayloadSpan>,
 ) -> Result<usize, HtmlCarrierError> {
     let parsed = parse_start_tag(bytes, pos, limits)?;
-    if matches!(parsed.tag.as_str(), "plaintext" | "frameset") {
+    if matches!(parsed.tag.as_str(), "plaintext" | "frameset" | "select") {
         return Err(HtmlCarrierError::AmbiguousHtml {
             detail: format!("<{}> element is forbidden", parsed.tag),
         });
@@ -700,7 +700,17 @@ fn parse_one_attribute(
         if is_whatwg_ascii_whitespace(b) || b == b'=' || b == b'>' || b == b'/' {
             break;
         }
+        if matches!(b, b'"' | b'\'' | b'<') {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: "illegal character in html attribute name".to_owned(),
+            });
+        }
         pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+    }
+    if pos == name_start {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: "leading '=' before attribute name is forbidden".to_owned(),
+        });
     }
     let name_slice = bytes
         .get(name_start..pos)
@@ -1208,6 +1218,8 @@ fn try_decode_entity_at(input: &str, pos: usize) -> Option<(char, usize)> {
         "period" => '.',
         "hyphen" | "dash" => '-',
         "lowbar" => '_',
+        "Tab" => '\t',
+        "NewLine" => '\n',
         _ => return None,
     };
     Some((named, next_pos))
