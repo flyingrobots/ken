@@ -197,15 +197,21 @@ dependencies = [
 name = "ken-cli"
 version = "0.1.0"
 dependencies = [
+ "hex",
+ "ken-bundle",
  "ken-canon",
+ "ken-catalog",
  "ken-compiler",
  "ken-delta",
  "ken-exec",
  "ken-history",
  "ken-numeric",
  "ken-workbench",
+ "parley-vous-core",
  "serde",
  "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

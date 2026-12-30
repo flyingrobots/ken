@@ -1,10 +1,11 @@
-//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, and `why` (`P4`, `W01`, `E23`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), and `verify` (`PR05`, `T09`).
 
 #![forbid(unsafe_code)]
 
 mod cross_policy_cli;
 mod rehearsal_cmd;
 mod sql_cmd;
+mod verify_cmd;
 mod why;
 
 use std::collections::BTreeMap;
@@ -58,6 +59,26 @@ struct QueryFile {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("verify") {
+        return match verify_cmd::run_verify(&args[1..]) {
+            Ok(outcome) => {
+                println!("{}", outcome.stdout_json);
+                if outcome.success {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err((code, msg)) => {
+                let err_json = json!({
+                    "error": code,
+                    "message": msg,
+                });
+                eprintln!("{err_json}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(&args) {
         Ok(json_out) => {
             println!("{json_out}");
@@ -79,14 +100,14 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken <explain-delta|check-sql|rehearse|why> ... (run `ken --help` for commands)"
+            "usage: ken <explain-delta|check-sql|rehearse|why|verify> ... (run `ken --help` for commands)"
                 .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ...",
-            "commands": ["explain-delta", "check-sql", "rehearse", "why"],
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ... | ken verify --carrier <PATH> --policy <POLICY_JSON> [--format auto|ken|html] [--require-historical-trust]",
+            "commands": ["explain-delta", "check-sql", "rehearse", "why", "verify"],
             "commandOperations": {
                 "rehearse": {
                     "operationKind": RESULT_FILTER_OPERATION_LABEL,
