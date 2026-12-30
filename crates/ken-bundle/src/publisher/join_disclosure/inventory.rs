@@ -261,6 +261,7 @@ enum JoinStageFlag {
 #[derive(Debug, Clone, Default)]
 struct JoinHiddenContext {
     deps: BTreeMap<SourceFieldRef, BTreeSet<DependencyChannel>>,
+    preserved_left_grain: Vec<SourceFieldRef>,
     join_absence_keys: BTreeSet<SourceFieldRef>,
     filter_predicate_sources: BTreeSet<SourceFieldRef>,
     extra_roles: BTreeSet<EvidenceRole>,
@@ -801,6 +802,20 @@ impl V2PropagationRun<'_> {
         let left_rel = &join.left.scan_relation().name;
         let right_rel = &join.right.scan_relation().name;
 
+        if let Some(base_left) = self
+            .catalog_pair
+            .base()
+            .relations
+            .iter()
+            .find(|r| r.name == *left_rel)
+        {
+            for grain_dim in &base_left.grain {
+                hidden_ctx
+                    .preserved_left_grain
+                    .push(SourceFieldRef::new(left_rel, grain_dim));
+            }
+        }
+
         let left_env = self.walk_operand(&join.left, JoinSide::Left, &mut hidden_ctx)?;
         let right_env = self.walk_operand(&join.right, JoinSide::Right, &mut hidden_ctx)?;
 
@@ -978,9 +993,18 @@ impl V2PropagationRun<'_> {
             let key_state = self.resolve_v2_expr(&key.expr, &env, "sort")?;
             merge_expr_into_hidden(key_state, DependencyChannel::Ordering, &mut hidden_ctx);
         }
-        // RFC 11 §J05 deterministic tie-break reads every in-scope column before limit.
+        // RFC 11 §J05 deterministic tie-break reads every in-scope column and the
+        // preserved left-relation grain (carried through Project/Group in ken-exec).
         for col in env.values() {
             merge_expr_into_hidden(col.clone(), DependencyChannel::Ordering, &mut hidden_ctx);
+        }
+        let preserved_grains = hidden_ctx.preserved_left_grain.clone();
+        for grain_ref in preserved_grains {
+            hidden_ctx
+                .deps
+                .entry(grain_ref)
+                .or_default()
+                .insert(DependencyChannel::Ordering);
         }
         hidden_ctx.flags.insert(JoinStageFlag::DeterministicOrder);
         Ok((env, hidden_ctx))
@@ -1001,6 +1025,14 @@ impl V2PropagationRun<'_> {
         {
             for col in env.values() {
                 merge_expr_into_hidden(col.clone(), DependencyChannel::Ranking, &mut hidden_ctx);
+            }
+            let preserved_grains = hidden_ctx.preserved_left_grain.clone();
+            for grain_ref in preserved_grains {
+                hidden_ctx
+                    .deps
+                    .entry(grain_ref)
+                    .or_default()
+                    .insert(DependencyChannel::Ranking);
             }
         }
         for channels in hidden_ctx.deps.values_mut() {
@@ -1496,8 +1528,12 @@ impl<'a> JoinInventoryBuilder<'a> {
                 hidden_src,
                 dep_channels,
             );
-            let is_pure_public = domain.is_none()
+            let domain_is_pure_public = domain
+                .as_deref()
+                .is_none_or(|d| is_purely_public_domain(self.catalog_pair, self.policy, d));
+            let is_pure_public = domain_is_pure_public
                 && class == FieldClassification::Public
+                && !roles.is_empty()
                 && roles.iter().all(|r| *r == EvidenceRole::Public);
             if !is_pure_public && !non_join_channels.is_empty() {
                 self.record_hidden_assoc(
@@ -1599,8 +1635,12 @@ impl<'a> JoinInventoryBuilder<'a> {
                 hidden_src,
                 dep_channels,
             );
-            let is_pure_public = domain.is_none()
+            let domain_is_pure_public = domain
+                .as_deref()
+                .is_none_or(|d| is_purely_public_domain(self.catalog_pair, self.policy, d));
+            let is_pure_public = domain_is_pure_public
                 && class == FieldClassification::Public
+                && !roles.is_empty()
                 && roles.iter().all(|r| *r == EvidenceRole::Public);
             if !is_pure_public && !non_join_channels.is_empty() {
                 self.record_hidden_assoc(
@@ -2265,18 +2305,11 @@ fn merge_hidden_into_col(col: &mut ColumnState, hidden_ctx: &JoinHiddenContext) 
         .extend(hidden_ctx.extra_transformations.iter().cloned());
 }
 
-pub(crate) fn is_purely_public_join_domain(
+fn is_purely_public_domain(
     catalog_pair: &CheckedCatalogPair,
     policy: Option<&ReleasePolicy>,
-    relationship: &str,
     domain: &str,
 ) -> bool {
-    let Some(rel_ev) = catalog_pair.relationship(relationship) else {
-        return false;
-    };
-    if rel_ev.roles.is_empty() || !rel_ev.roles.iter().all(|r| *r == EvidenceRole::Public) {
-        return false;
-    }
     let mut saw_domain = false;
     for (rel_name, rel) in &catalog_pair.companion().relations {
         for (field_name, field_ev) in &rel.fields {
@@ -2296,6 +2329,21 @@ pub(crate) fn is_purely_public_join_domain(
         }
     }
     saw_domain
+}
+
+pub(crate) fn is_purely_public_join_domain(
+    catalog_pair: &CheckedCatalogPair,
+    policy: Option<&ReleasePolicy>,
+    relationship: &str,
+    domain: &str,
+) -> bool {
+    let Some(rel_ev) = catalog_pair.relationship(relationship) else {
+        return false;
+    };
+    if rel_ev.roles.is_empty() || !rel_ev.roles.iter().all(|r| *r == EvidenceRole::Public) {
+        return false;
+    }
+    is_purely_public_domain(catalog_pair, policy, domain)
 }
 
 fn bind_public_only_join_domain_labels(
