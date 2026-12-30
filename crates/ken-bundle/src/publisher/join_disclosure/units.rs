@@ -9,7 +9,9 @@ use ken_catalog::{CheckedCatalogPair, EvidenceRole};
 use ken_exec::JoinMatchState;
 
 use super::super::authority::{PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseVerdict};
-use super::super::policy::ReleasePolicy;
+use super::super::inventory::SourceFieldRef;
+use super::super::linkage::classify_source_field;
+use super::super::policy::{FieldClassification, ReleasePolicy};
 use super::super::unit_resolution::{
     CellResolutionRequest, ContributionRecord, PreaggregationMode, ProtectionUnitSpec,
     SourceFanout, UnitMapping, UnitResolutionError, UnitResolutionOutcome, UnitResolutionReason,
@@ -96,10 +98,16 @@ pub fn resolve_joined_cell_units(
         ));
     };
 
-    let right_has_non_public_fields = right_ev
-        .fields
-        .values()
-        .any(|f| f.roles.is_empty() || f.roles.iter().any(|r| *r != EvidenceRole::Public));
+    let right_has_non_public_fields = right_ev.fields.is_empty()
+        || right_ev.fields.iter().any(|(field_id, f)| {
+            if f.roles.is_empty() || f.roles.iter().any(|r| *r != EvidenceRole::Public) {
+                return true;
+            }
+            let src = SourceFieldRef::new(&spec.right_relation, field_id);
+            let (_roles, _domain, effective_class) =
+                classify_source_field(catalog_pair, Some(policy), &src);
+            effective_class != FieldClassification::Public
+        });
     if right_ev.privacy_unit.is_none() && right_has_non_public_fields {
         return Ok(blocked_review(
             UnitResolutionReason::UnresolvedUnitMapping {

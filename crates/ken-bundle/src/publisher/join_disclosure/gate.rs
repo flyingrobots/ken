@@ -17,15 +17,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ken_catalog::CheckedCatalogPair;
+use ken_canon::decode_strict_json;
+use ken_catalog::{
+    CatalogV2, CheckedCatalogPair, EvidenceCatalogV1, catalog_digest_hex,
+    evidence_catalog_digest_hex,
+};
 use ken_compiler::{
-    DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, ExprV2, GroupKey, GroupKeyV2, JoinSide,
-    Layer, Measure, MeasureV2, ProjectedField, QueryIr, QueryNode, QueryNodeV2, RelationRef,
-    SemanticType,
+    DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, ExprV2, GroupKey, GroupKeyV2, JoinKind,
+    JoinSide, Layer, Measure, MeasureV2, ProjectedField, QueryIr, QueryIrV2, QueryNode,
+    QueryNodeV2, RelationRef, SemanticType, query_ir_v2_digest_hex,
 };
 use ken_numeric::EXACT_PROFILE_ID;
+use serde_json::Value;
 
-use crate::v2::PortableBundleV2;
+use crate::v2::{BundleRoleV2, EntryResolutionV2, PortableBundleV2, sha256_hex};
 
 use super::super::authority::{ReleaseAuthRequest, ReleaseVerdict, SessionExportState};
 use super::super::classifier::{
@@ -352,16 +357,23 @@ impl ManagedJoinPublicationGate {
             );
         };
 
+        if let Err(reason) = verify_join_bundle_binding(submission, &join_decision) {
+            return record_blocked(audit_log, meta, reason, Some(join_decision));
+        }
+
         let effective_auth_req =
             build_effective_commit_auth_request(submission.auth_request, policy, &join_decision);
-        let (bridge_queries, bridge_labels, package_id) = build_ledger_bridge_queries(
+        let (bridge_queries, bridge_labels, package_id) = match build_ledger_bridge_queries(
             submission.catalog_pair,
             policy,
             submission.candidate,
             &join_decision,
             &context.prior_releases,
             submission.trusted_association_labels,
-        );
+        ) {
+            Ok(bridge) => bridge,
+            Err(reason) => return record_blocked(audit_log, meta, reason, Some(join_decision)),
+        };
         let bridge_disclosure = match evaluate_bridge_disclosure(
             submission,
             snapshot,
@@ -493,6 +505,395 @@ fn evaluate_bridge_disclosure(
     }
 }
 
+fn bundle_binding_denied(
+    decision: &JoinDisclosureDecision,
+    detail: impl Into<String>,
+) -> PrivilegedAuditReason {
+    PrivilegedAuditReason::ReleaseDenied {
+        decision_id: Some(decision.join_inventory().join_inventory_digest().to_owned()),
+        reasons: vec![format!("bundle_binding_mismatch: {}", detail.into())],
+    }
+}
+
+fn decode_embedded_json_entry(
+    res: EntryResolutionV2<'_>,
+    role_label: &str,
+) -> Result<Value, String> {
+    let EntryResolutionV2::Embedded { entry, bytes } = res else {
+        return Err(format!("{role_label} entry must be embedded, not external"));
+    };
+    if sha256_hex(bytes) != entry.sha256 {
+        return Err(format!(
+            "{role_label} entry bytes digest disagreed with manifest sha256"
+        ));
+    }
+    decode_strict_json(bytes).map_err(|err| format!("{role_label} entry invalid JSON: {err}"))
+}
+
+fn verify_join_bundle_binding(
+    submission: &ManagedJoinSubmission<'_>,
+    decision: &JoinDisclosureDecision,
+) -> Result<(), PrivilegedAuditReason> {
+    let expected_query_digest = decision.query_ir_v2_digest();
+    if let Some(receipt) = &submission.candidate.join_receipt {
+        if receipt.query_ir_digest != expected_query_digest {
+            return Err(bundle_binding_denied(
+                decision,
+                "candidate join_receipt query_ir_digest disagreed with assessed QueryIrV2",
+            ));
+        }
+        if receipt.base_catalog_digest != submission.catalog_pair.base_digest()
+            || receipt.evidence_catalog_digest != submission.catalog_pair.companion_digest()
+        {
+            return Err(bundle_binding_denied(
+                decision,
+                "candidate join_receipt catalog digests disagreed with bound CheckedCatalogPair",
+            ));
+        }
+    }
+
+    if submission.staged_projection.is_some() {
+        return Ok(());
+    }
+
+    verify_bundle_query_entry(submission, decision, expected_query_digest)?;
+    verify_bundle_result_entry(submission, decision)?;
+    verify_bundle_lineage_and_receipt_entries(submission, decision, expected_query_digest)?;
+    verify_bundle_profile_and_catalog_entries(submission, decision)?;
+    Ok(())
+}
+
+fn verify_bundle_query_entry(
+    submission: &ManagedJoinSubmission<'_>,
+    decision: &JoinDisclosureDecision,
+    expected_query_digest: &str,
+) -> Result<(), PrivilegedAuditReason> {
+    let query_entries = submission.bundle.resolve_role(BundleRoleV2::Query);
+    let [query_res] = query_entries.as_slice() else {
+        return Err(bundle_binding_denied(
+            decision,
+            format!(
+                "expected exactly one embedded Query entry, found {}",
+                query_entries.len()
+            ),
+        ));
+    };
+    let query_val = decode_embedded_json_entry(*query_res, "Query")
+        .map_err(|detail| bundle_binding_denied(decision, detail))?;
+    let embedded_query: QueryIrV2 = serde_json::from_value(query_val).map_err(|err| {
+        bundle_binding_denied(
+            decision,
+            format!("bundle Query entry is not a valid QueryIrV2: {err}"),
+        )
+    })?;
+    let embedded_digest = query_ir_v2_digest_hex(&embedded_query).map_err(|err| {
+        bundle_binding_denied(decision, format!("bundle Query entry digest failed: {err}"))
+    })?;
+    if embedded_query != submission.candidate.query || embedded_digest != expected_query_digest {
+        return Err(bundle_binding_denied(
+            decision,
+            "bundle Query entry disagreed with assessed QueryIrV2 candidate",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_result_rows_and_digest(result_val: &Value) -> Result<(&[Value], Option<&str>), String> {
+    match result_val {
+        Value::Array(rows) => Ok((rows.as_slice(), None)),
+        Value::Object(map) => {
+            for key in map.keys() {
+                if !matches!(key.as_str(), "rows" | "resultDigest" | "rowCount") {
+                    return Err(format!(
+                        "ExpectedResult envelope contained unexpected key {key:?}"
+                    ));
+                }
+            }
+            let Some(Value::Array(rows)) = map.get("rows") else {
+                return Err("ExpectedResult envelope missing array field \"rows\"".to_owned());
+            };
+            if let Some(count_val) = map.get("rowCount") {
+                let Some(count) = count_val.as_u64() else {
+                    return Err(
+                        "ExpectedResult envelope \"rowCount\" must be a non-negative integer"
+                            .to_owned(),
+                    );
+                };
+                if count != u64::try_from(rows.len()).unwrap_or(u64::MAX) {
+                    return Err(
+                        "ExpectedResult envelope \"rowCount\" disagreed with rows length"
+                            .to_owned(),
+                    );
+                }
+            }
+            let result_digest = match map.get("resultDigest") {
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return Err(
+                        "ExpectedResult envelope \"resultDigest\" must be a string".to_owned()
+                    );
+                }
+                None => None,
+            };
+            Ok((rows.as_slice(), result_digest))
+        }
+        _ => Err("ExpectedResult must be a JSON row array or result envelope object".to_owned()),
+    }
+}
+
+fn verify_bundle_result_entry(
+    submission: &ManagedJoinSubmission<'_>,
+    decision: &JoinDisclosureDecision,
+) -> Result<(), PrivilegedAuditReason> {
+    let expected_cols = expected_output_columns_for_v2_query(
+        submission.catalog_pair,
+        &submission.candidate.query.root,
+    )
+    .ok_or_else(|| {
+        bundle_binding_denied(
+            decision,
+            "unable to derive expected output columns from assessed QueryIrV2",
+        )
+    })?;
+
+    let result_entries = submission.bundle.resolve_role(BundleRoleV2::ExpectedResult);
+    let [result_res] = result_entries.as_slice() else {
+        return Err(bundle_binding_denied(
+            decision,
+            format!(
+                "expected exactly one embedded ExpectedResult entry, found {}",
+                result_entries.len()
+            ),
+        ));
+    };
+    let result_val = decode_embedded_json_entry(*result_res, "ExpectedResult")
+        .map_err(|detail| bundle_binding_denied(decision, detail))?;
+    let (rows, embedded_result_digest) = extract_result_rows_and_digest(&result_val)
+        .map_err(|detail| bundle_binding_denied(decision, detail))?;
+
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(row_obj) = row.as_object() else {
+            return Err(bundle_binding_denied(
+                decision,
+                format!("ExpectedResult row {idx} must be a JSON object"),
+            ));
+        };
+        let row_cols: BTreeSet<String> = row_obj.keys().cloned().collect();
+        if row_cols != expected_cols {
+            return Err(bundle_binding_denied(
+                decision,
+                format!(
+                    "ExpectedResult row {idx} columns disagreed with assessed QueryIrV2 projected schema"
+                ),
+            ));
+        }
+    }
+
+    if let Some(receipt) = &submission.candidate.join_receipt {
+        if rows.len() != receipt.row_lineages.len() {
+            return Err(bundle_binding_denied(
+                decision,
+                "ExpectedResult row count disagreed with candidate join_receipt",
+            ));
+        }
+        if let Some(digest) = embedded_result_digest
+            && digest != receipt.result_digest
+        {
+            return Err(bundle_binding_denied(
+                decision,
+                "ExpectedResult resultDigest disagreed with candidate join_receipt",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_bundle_lineage_and_receipt_entries(
+    submission: &ManagedJoinSubmission<'_>,
+    decision: &JoinDisclosureDecision,
+    expected_query_digest: &str,
+) -> Result<(), PrivilegedAuditReason> {
+    let roles = [
+        (BundleRoleV2::ExpectedLineage, "ExpectedLineage"),
+        (BundleRoleV2::BaselineReceipt, "BaselineReceipt"),
+        (BundleRoleV2::BranchReceipt, "BranchReceipt"),
+    ];
+    for (role, label) in roles {
+        for res in submission.bundle.resolve_role(role) {
+            let val = decode_embedded_json_entry(res, label)
+                .map_err(|detail| bundle_binding_denied(decision, detail))?;
+            let Some(obj) = val.as_object() else {
+                return Err(bundle_binding_denied(
+                    decision,
+                    format!("{label} entry must be a JSON object"),
+                ));
+            };
+            if let Some(qd) = obj.get("queryIrDigest")
+                && qd.as_str() != Some(expected_query_digest)
+            {
+                return Err(bundle_binding_denied(
+                    decision,
+                    format!("{label} queryIrDigest disagreed with assessed QueryIrV2"),
+                ));
+            }
+            if let Some(receipt) = &submission.candidate.join_receipt {
+                if let Some(rd) = obj.get("receiptDigest")
+                    && rd.as_str() != Some(receipt.receipt_digest.as_str())
+                {
+                    return Err(bundle_binding_denied(
+                        decision,
+                        format!("{label} receiptDigest disagreed with candidate join_receipt"),
+                    ));
+                }
+                if let Some(ld) = obj.get("lineageDigest")
+                    && ld.as_str() != Some(receipt.lineage_digest.as_str())
+                {
+                    return Err(bundle_binding_denied(
+                        decision,
+                        format!("{label} lineageDigest disagreed with candidate join_receipt"),
+                    ));
+                }
+                if let Some(res_d) = obj.get("resultDigest")
+                    && res_d.as_str() != Some(receipt.result_digest.as_str())
+                {
+                    return Err(bundle_binding_denied(
+                        decision,
+                        format!("{label} resultDigest disagreed with candidate join_receipt"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_bundle_profile_and_catalog_entries(
+    submission: &ManagedJoinSubmission<'_>,
+    decision: &JoinDisclosureDecision,
+) -> Result<(), PrivilegedAuditReason> {
+    for res in submission.bundle.resolve_role(BundleRoleV2::NumericProfile) {
+        let val = decode_embedded_json_entry(res, "NumericProfile")
+            .map_err(|detail| bundle_binding_denied(decision, detail))?;
+        if let Some(prof) = val.get("numericProfile").and_then(Value::as_str)
+            && prof != submission.candidate.query.numeric_profile
+        {
+            return Err(bundle_binding_denied(
+                decision,
+                "NumericProfile entry disagreed with assessed QueryIrV2 numeric_profile",
+            ));
+        }
+    }
+    for res in submission
+        .bundle
+        .resolve_role(BundleRoleV2::ExecutionProfile)
+    {
+        let val = decode_embedded_json_entry(res, "ExecutionProfile")
+            .map_err(|detail| bundle_binding_denied(decision, detail))?;
+        if let Some(prof) = val.get("executionProfile").and_then(Value::as_str)
+            && prof != submission.candidate.query.execution_profile
+        {
+            return Err(bundle_binding_denied(
+                decision,
+                "ExecutionProfile entry disagreed with assessed QueryIrV2 execution_profile",
+            ));
+        }
+    }
+    for res in submission.bundle.resolve_role(BundleRoleV2::BaseCatalog) {
+        let val = decode_embedded_json_entry(res, "BaseCatalog")
+            .map_err(|detail| bundle_binding_denied(decision, detail))?;
+        if val.get("relations").is_some() {
+            let base: CatalogV2 = serde_json::from_value(val).map_err(|err| {
+                bundle_binding_denied(decision, format!("invalid BaseCatalog entry: {err}"))
+            })?;
+            let digest = catalog_digest_hex(&base).map_err(|err| {
+                bundle_binding_denied(decision, format!("BaseCatalog digest failed: {err}"))
+            })?;
+            if digest != submission.catalog_pair.base_digest() {
+                return Err(bundle_binding_denied(
+                    decision,
+                    "BaseCatalog entry digest disagreed with bound CheckedCatalogPair",
+                ));
+            }
+        }
+    }
+    for res in submission
+        .bundle
+        .resolve_role(BundleRoleV2::EvidenceCatalog)
+    {
+        let val = decode_embedded_json_entry(res, "EvidenceCatalog")
+            .map_err(|detail| bundle_binding_denied(decision, detail))?;
+        if let Some(bd) = val.get("baseCatalogDigest")
+            && bd.as_str() != Some(submission.catalog_pair.base_digest())
+        {
+            return Err(bundle_binding_denied(
+                decision,
+                "EvidenceCatalog baseCatalogDigest disagreed with bound CheckedCatalogPair",
+            ));
+        }
+        if val.get("relations").is_some() {
+            let comp: EvidenceCatalogV1 = serde_json::from_value(val).map_err(|err| {
+                bundle_binding_denied(decision, format!("invalid EvidenceCatalog entry: {err}"))
+            })?;
+            let digest = evidence_catalog_digest_hex(&comp).map_err(|err| {
+                bundle_binding_denied(decision, format!("EvidenceCatalog digest failed: {err}"))
+            })?;
+            if digest != submission.catalog_pair.companion_digest() {
+                return Err(bundle_binding_denied(
+                    decision,
+                    "EvidenceCatalog entry digest disagreed with bound CheckedCatalogPair",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expected_output_columns_for_v2_query(
+    catalog_pair: &CheckedCatalogPair,
+    node: &QueryNodeV2,
+) -> Option<BTreeSet<String>> {
+    match node {
+        QueryNodeV2::Filter { input, .. }
+        | QueryNodeV2::Sort { input, .. }
+        | QueryNodeV2::Limit { input, .. } => {
+            expected_output_columns_for_v2_query(catalog_pair, input)
+        }
+        QueryNodeV2::Project { fields, .. } => {
+            Some(fields.iter().map(|f| f.alias.clone()).collect())
+        }
+        QueryNodeV2::Group { keys, measures, .. } => {
+            let mut cols = BTreeSet::new();
+            for k in keys {
+                cols.insert(k.alias.clone());
+            }
+            for m in measures {
+                cols.insert(m.alias.clone());
+            }
+            Some(cols)
+        }
+        QueryNodeV2::Join(join) => {
+            let mut cols = BTreeSet::new();
+            let left_rel = &join.left.scan_relation().name;
+            let left_ev = catalog_pair.relation_evidence(left_rel)?;
+            if join.kind == JoinKind::Anti {
+                for field_id in left_ev.fields.keys() {
+                    cols.insert(field_id.clone());
+                }
+            } else {
+                for field_id in left_ev.fields.keys() {
+                    cols.insert(format!("left.{field_id}"));
+                }
+                let right_rel = &join.right.scan_relation().name;
+                let right_ev = catalog_pair.relation_evidence(right_rel)?;
+                for field_id in right_ev.fields.keys() {
+                    cols.insert(format!("right.{field_id}"));
+                }
+            }
+            Some(cols)
+        }
+    }
+}
+
 fn stage_join_candidate(
     policy: &super::super::policy::ReleasePolicy,
     bridge_disclosure: &super::super::classifier::DisclosureDecision,
@@ -603,6 +1004,31 @@ fn build_restricted_composition_input(
     })
 }
 
+type LedgerBridgeResult = (
+    Vec<CandidateQuerySpec>,
+    BTreeMap<String, String>,
+    Option<String>,
+);
+
+fn wrap_bridge_query_ir(root: QueryNode) -> QueryIr {
+    QueryIr {
+        version: DATA_QUERY_IR_VERSION.to_owned(),
+        root,
+        parameters: BTreeMap::new(),
+        numeric_profile: EXACT_PROFILE_ID.to_owned(),
+        execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+    }
+}
+
+fn bridge_budget_denied(decision: &JoinDisclosureDecision) -> PrivilegedAuditReason {
+    PrivilegedAuditReason::ReleaseDenied {
+        decision_id: Some(decision.join_inventory().join_inventory_digest().to_owned()),
+        reasons: vec![format!(
+            "bridge_expr_node_budget_exceeded: limit={MAX_BRIDGE_EXPR_NODES}"
+        )],
+    }
+}
+
 fn build_ledger_bridge_queries(
     catalog_pair: &CheckedCatalogPair,
     policy: &ReleasePolicy,
@@ -610,11 +1036,7 @@ fn build_ledger_bridge_queries(
     decision: &JoinDisclosureDecision,
     prior_releases: &[super::super::classifier::PriorReleaseSummary],
     base_labels: &BTreeMap<String, String>,
-) -> (
-    Vec<CandidateQuerySpec>,
-    BTreeMap<String, String>,
-    Option<String>,
-) {
+) -> Result<LedgerBridgeResult, PrivilegedAuditReason> {
     let lineage = decision.join_inventory().join_lineage();
     let hidden_join = HiddenJoinDependency {
         relationship_name: Some(lineage.relationship.clone()),
@@ -645,7 +1067,8 @@ fn build_ledger_bridge_queries(
         JoinSide::Left,
         &candidate.query.root,
         decision.projected_left_fields(),
-    );
+    )
+    .map_err(|_| bridge_budget_denied(decision))?;
     let left_ds_id = if decision.projected_right_fields().is_empty() {
         candidate.dataset_id.clone()
     } else {
@@ -653,13 +1076,7 @@ fn build_ledger_bridge_queries(
     };
     let left_spec = CandidateQuerySpec {
         dataset_id: left_ds_id.clone(),
-        query: QueryIr {
-            version: DATA_QUERY_IR_VERSION.to_owned(),
-            root: left_root,
-            parameters: BTreeMap::new(),
-            numeric_profile: EXACT_PROFILE_ID.to_owned(),
-            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
-        },
+        query: wrap_bridge_query_ir(left_root),
         hidden_joins: vec![hidden_join],
         extra_surfaces,
         stable_references: candidate.stable_references.clone(),
@@ -676,7 +1093,7 @@ fn build_ledger_bridge_queries(
     );
 
     if decision.projected_right_fields().is_empty() {
-        return (vec![left_spec], labels, None);
+        return Ok((vec![left_spec], labels, None));
     }
 
     let right_ds_id = format!("{}__right", candidate.dataset_id);
@@ -692,16 +1109,11 @@ fn build_ledger_bridge_queries(
         JoinSide::Right,
         &candidate.query.root,
         decision.projected_right_fields(),
-    );
+    )
+    .map_err(|_| bridge_budget_denied(decision))?;
     let right_spec = CandidateQuerySpec {
         dataset_id: right_ds_id.clone(),
-        query: QueryIr {
-            version: DATA_QUERY_IR_VERSION.to_owned(),
-            root: right_root,
-            parameters: BTreeMap::new(),
-            numeric_profile: EXACT_PROFILE_ID.to_owned(),
-            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
-        },
+        query: wrap_bridge_query_ir(right_root),
         hidden_joins: Vec::new(),
         extra_surfaces: Vec::new(),
         stable_references: Vec::new(),
@@ -716,11 +1128,11 @@ fn build_ledger_bridge_queries(
         &mut labels,
     );
 
-    (
+    Ok((
         vec![left_spec, right_spec],
         labels,
         Some(candidate.dataset_id.clone()),
-    )
+    ))
 }
 
 fn collect_non_projected_hidden_dependencies(
@@ -837,12 +1249,86 @@ fn bind_pair_domain_labels(
     }
 }
 
+/// Hard node-allocation budget for expression alias substitution and translation during
+/// ledger bridge construction (`CR-4`), bounding exponential alias doubling (`x = AND(x, x)`).
+const MAX_BRIDGE_EXPR_NODES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BridgeExprBudgetExceeded;
+
+fn charge_bridge_node(budget: &mut usize) -> Result<(), BridgeExprBudgetExceeded> {
+    let Some(next) = budget.checked_sub(1) else {
+        return Err(BridgeExprBudgetExceeded);
+    };
+    *budget = next;
+    Ok(())
+}
+
+fn clone_v2_expr_budgeted(
+    expr: &ExprV2,
+    budget: &mut usize,
+) -> Result<ExprV2, BridgeExprBudgetExceeded> {
+    charge_bridge_node(budget)?;
+    match expr {
+        ExprV2::JoinField { .. }
+        | ExprV2::AliasRef { .. }
+        | ExprV2::AggregateRef { .. }
+        | ExprV2::Literal { .. } => Ok(expr.clone()),
+        ExprV2::Compare { cmp, left, right } => Ok(ExprV2::Compare {
+            cmp: *cmp,
+            left: Box::new(clone_v2_expr_budgeted(left, budget)?),
+            right: Box::new(clone_v2_expr_budgeted(right, budget)?),
+        }),
+        ExprV2::Boolean { bool_op, args } => {
+            let mut cloned_args = Vec::with_capacity(args.len());
+            for arg in args {
+                cloned_args.push(clone_v2_expr_budgeted(arg, budget)?);
+            }
+            Ok(ExprV2::Boolean {
+                bool_op: *bool_op,
+                args: cloned_args,
+            })
+        }
+        ExprV2::IsNull { input, negated } => Ok(ExprV2::IsNull {
+            input: Box::new(clone_v2_expr_budgeted(input, budget)?),
+            negated: *negated,
+        }),
+        ExprV2::In {
+            input,
+            values,
+            negated,
+        } => {
+            let cloned_input = Box::new(clone_v2_expr_budgeted(input, budget)?);
+            let mut cloned_values = Vec::with_capacity(values.len());
+            for val in values {
+                cloned_values.push(clone_v2_expr_budgeted(val, budget)?);
+            }
+            Ok(ExprV2::In {
+                input: cloned_input,
+                values: cloned_values,
+                negated: *negated,
+            })
+        }
+        ExprV2::Like {
+            input,
+            pattern,
+            case_insensitive,
+            negated,
+        } => Ok(ExprV2::Like {
+            input: Box::new(clone_v2_expr_budgeted(input, budget)?),
+            pattern: pattern.clone(),
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
+    }
+}
+
 fn build_side_bridge_root(
     relation: &str,
     side: JoinSide,
     query_root: &QueryNodeV2,
     projected_fields: &BTreeSet<String>,
-) -> QueryNode {
+) -> Result<QueryNode, BridgeExprBudgetExceeded> {
     let scan = QueryNode::Scan {
         relation: RelationRef {
             layer: Layer::Silver,
@@ -851,8 +1337,9 @@ fn build_side_bridge_root(
         },
     };
 
+    let mut budget = MAX_BRIDGE_EXPR_NODES;
     if let Some((keys, measures, alias_map, surviving_aliases)) =
-        find_outermost_group_context(query_root)
+        find_outermost_group_context(query_root, &mut budget)?
     {
         return build_side_group_root(
             scan,
@@ -862,14 +1349,15 @@ fn build_side_bridge_root(
             &alias_map,
             surviving_aliases.as_ref(),
             projected_fields,
+            &mut budget,
         );
     }
 
     if projected_fields.is_empty() {
-        return QueryNode::Project {
+        return Ok(QueryNode::Project {
             input: Box::new(scan),
             fields: Vec::new(),
-        };
+        });
     }
 
     let fields = projected_fields
@@ -883,10 +1371,10 @@ fn build_side_bridge_root(
             semantic_type: SemanticType::String,
         })
         .collect();
-    QueryNode::Project {
+    Ok(QueryNode::Project {
         input: Box::new(scan),
         fields,
-    }
+    })
 }
 
 type GroupContext<'a> = (
@@ -896,7 +1384,10 @@ type GroupContext<'a> = (
     Option<BTreeSet<String>>,
 );
 
-fn find_outermost_group_context(root: &QueryNodeV2) -> Option<GroupContext<'_>> {
+fn find_outermost_group_context<'a>(
+    root: &'a QueryNodeV2,
+    budget: &mut usize,
+) -> Result<Option<GroupContext<'a>>, BridgeExprBudgetExceeded> {
     let mut cursor = root;
     let mut surviving_aliases: Option<BTreeSet<String>> = None;
     loop {
@@ -907,8 +1398,8 @@ fn find_outermost_group_context(root: &QueryNodeV2) -> Option<GroupContext<'_>> 
                 measures,
             } => {
                 let mut alias_map = BTreeMap::new();
-                collect_inner_project_aliases(input, &mut alias_map);
-                return Some((keys, measures, alias_map, surviving_aliases));
+                collect_inner_project_aliases(input, &mut alias_map, budget)?;
+                return Ok(Some((keys, measures, alias_map, surviving_aliases)));
             }
             QueryNodeV2::Project { input, fields } => {
                 let mut next = BTreeSet::new();
@@ -928,18 +1419,23 @@ fn find_outermost_group_context(root: &QueryNodeV2) -> Option<GroupContext<'_>> 
             | QueryNodeV2::Limit { input, .. } => {
                 cursor = input.as_ref();
             }
-            QueryNodeV2::Join(_) => return None,
+            QueryNodeV2::Join(_) => return Ok(None),
         }
     }
 }
 
-fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<String, ExprV2>) {
+fn collect_inner_project_aliases(
+    node: &QueryNodeV2,
+    alias_map: &mut BTreeMap<String, ExprV2>,
+    budget: &mut usize,
+) -> Result<(), BridgeExprBudgetExceeded> {
     match node {
         QueryNodeV2::Project { input, fields } => {
-            collect_inner_project_aliases(input, alias_map);
+            collect_inner_project_aliases(input, alias_map, budget)?;
             let mut next_map = BTreeMap::new();
             for f in fields {
-                next_map.insert(f.alias.clone(), substitute_v2_aliases(&f.expr, alias_map));
+                let substituted = substitute_v2_aliases(&f.expr, alias_map, budget)?;
+                next_map.insert(f.alias.clone(), substituted);
             }
             *alias_map = next_map;
         }
@@ -948,20 +1444,16 @@ fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<St
             keys,
             measures,
         } => {
-            collect_inner_project_aliases(input, alias_map);
+            collect_inner_project_aliases(input, alias_map, budget)?;
             let mut next_map = BTreeMap::new();
             for key in keys {
-                next_map.insert(
-                    key.alias.clone(),
-                    substitute_v2_aliases(&key.expr, alias_map),
-                );
+                let substituted = substitute_v2_aliases(&key.expr, alias_map, budget)?;
+                next_map.insert(key.alias.clone(), substituted);
             }
             for measure in measures {
                 if let Some(expr) = &measure.expr {
-                    next_map.insert(
-                        measure.alias.clone(),
-                        substitute_v2_aliases(expr, alias_map),
-                    );
+                    let substituted = substitute_v2_aliases(expr, alias_map, budget)?;
+                    next_map.insert(measure.alias.clone(), substituted);
                 }
             }
             *alias_map = next_map;
@@ -969,58 +1461,88 @@ fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<St
         QueryNodeV2::Filter { input, .. }
         | QueryNodeV2::Sort { input, .. }
         | QueryNodeV2::Limit { input, .. } => {
-            collect_inner_project_aliases(input, alias_map);
+            collect_inner_project_aliases(input, alias_map, budget)?;
         }
         QueryNodeV2::Join(_) => {}
     }
+    Ok(())
 }
 
-fn substitute_v2_aliases(expr: &ExprV2, alias_map: &BTreeMap<String, ExprV2>) -> ExprV2 {
+fn substitute_v2_aliases(
+    expr: &ExprV2,
+    alias_map: &BTreeMap<String, ExprV2>,
+    budget: &mut usize,
+) -> Result<ExprV2, BridgeExprBudgetExceeded> {
     match expr {
-        ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => alias_map
-            .get(alias)
-            .cloned()
-            .unwrap_or_else(|| expr.clone()),
-        ExprV2::JoinField { .. } | ExprV2::Literal { .. } => expr.clone(),
-        ExprV2::Compare { cmp, left, right } => ExprV2::Compare {
-            cmp: *cmp,
-            left: Box::new(substitute_v2_aliases(left, alias_map)),
-            right: Box::new(substitute_v2_aliases(right, alias_map)),
-        },
-        ExprV2::Boolean { bool_op, args } => ExprV2::Boolean {
-            bool_op: *bool_op,
-            args: args
-                .iter()
-                .map(|a| substitute_v2_aliases(a, alias_map))
-                .collect(),
-        },
-        ExprV2::IsNull { input, negated } => ExprV2::IsNull {
-            input: Box::new(substitute_v2_aliases(input, alias_map)),
-            negated: *negated,
-        },
+        ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => {
+            if let Some(mapped) = alias_map.get(alias) {
+                clone_v2_expr_budgeted(mapped, budget)
+            } else {
+                charge_bridge_node(budget)?;
+                Ok(expr.clone())
+            }
+        }
+        ExprV2::JoinField { .. } | ExprV2::Literal { .. } => {
+            charge_bridge_node(budget)?;
+            Ok(expr.clone())
+        }
+        ExprV2::Compare { cmp, left, right } => {
+            charge_bridge_node(budget)?;
+            Ok(ExprV2::Compare {
+                cmp: *cmp,
+                left: Box::new(substitute_v2_aliases(left, alias_map, budget)?),
+                right: Box::new(substitute_v2_aliases(right, alias_map, budget)?),
+            })
+        }
+        ExprV2::Boolean { bool_op, args } => {
+            charge_bridge_node(budget)?;
+            let mut substituted = Vec::with_capacity(args.len());
+            for arg in args {
+                substituted.push(substitute_v2_aliases(arg, alias_map, budget)?);
+            }
+            Ok(ExprV2::Boolean {
+                bool_op: *bool_op,
+                args: substituted,
+            })
+        }
+        ExprV2::IsNull { input, negated } => {
+            charge_bridge_node(budget)?;
+            Ok(ExprV2::IsNull {
+                input: Box::new(substitute_v2_aliases(input, alias_map, budget)?),
+                negated: *negated,
+            })
+        }
         ExprV2::In {
             input,
             values,
             negated,
-        } => ExprV2::In {
-            input: Box::new(substitute_v2_aliases(input, alias_map)),
-            values: values
-                .iter()
-                .map(|v| substitute_v2_aliases(v, alias_map))
-                .collect(),
-            negated: *negated,
-        },
+        } => {
+            charge_bridge_node(budget)?;
+            let sub_input = Box::new(substitute_v2_aliases(input, alias_map, budget)?);
+            let mut sub_values = Vec::with_capacity(values.len());
+            for val in values {
+                sub_values.push(substitute_v2_aliases(val, alias_map, budget)?);
+            }
+            Ok(ExprV2::In {
+                input: sub_input,
+                values: sub_values,
+                negated: *negated,
+            })
+        }
         ExprV2::Like {
             input,
             pattern,
             case_insensitive,
             negated,
-        } => ExprV2::Like {
-            input: Box::new(substitute_v2_aliases(input, alias_map)),
-            pattern: pattern.clone(),
-            case_insensitive: *case_insensitive,
-            negated: *negated,
-        },
+        } => {
+            charge_bridge_node(budget)?;
+            Ok(ExprV2::Like {
+                input: Box::new(substitute_v2_aliases(input, alias_map, budget)?),
+                pattern: pattern.clone(),
+                case_insensitive: *case_insensitive,
+                negated: *negated,
+            })
+        }
     }
 }
 
@@ -1051,6 +1573,10 @@ fn collect_v2_alias_refs(expr: &ExprV2, out: &mut BTreeSet<String>) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors outer Group keys and measures into a budgeted per-side v1 bridge query"
+)]
 fn build_side_group_root(
     scan: QueryNode,
     side: JoinSide,
@@ -1059,7 +1585,8 @@ fn build_side_group_root(
     alias_map: &BTreeMap<String, ExprV2>,
     surviving_aliases: Option<&BTreeSet<String>>,
     projected_fields: &BTreeSet<String>,
-) -> QueryNode {
+    budget: &mut usize,
+) -> Result<QueryNode, BridgeExprBudgetExceeded> {
     let mut used_aliases = BTreeSet::new();
     let v1_keys = mirror_group_keys_for_side(
         side,
@@ -1068,7 +1595,8 @@ fn build_side_group_root(
         surviving_aliases,
         projected_fields,
         &mut used_aliases,
-    );
+        budget,
+    )?;
     let v1_measures = mirror_measures_for_side(
         side,
         measures,
@@ -1076,20 +1604,21 @@ fn build_side_group_root(
         surviving_aliases,
         projected_fields,
         &mut used_aliases,
-    );
+        budget,
+    )?;
 
     if v1_keys.is_empty() && v1_measures.is_empty() {
-        return QueryNode::Project {
+        return Ok(QueryNode::Project {
             input: Box::new(scan),
             fields: Vec::new(),
-        };
+        });
     }
 
-    QueryNode::Group {
+    Ok(QueryNode::Group {
         input: Box::new(scan),
         keys: v1_keys,
         measures: v1_measures,
-    }
+    })
 }
 
 fn mirror_group_keys_for_side(
@@ -1099,7 +1628,8 @@ fn mirror_group_keys_for_side(
     surviving_aliases: Option<&BTreeSet<String>>,
     projected_fields: &BTreeSet<String>,
     used_aliases: &mut BTreeSet<String>,
-) -> Vec<GroupKey> {
+    budget: &mut usize,
+) -> Result<Vec<GroupKey>, BridgeExprBudgetExceeded> {
     let mut v1_keys = Vec::new();
     for key in keys {
         if surviving_aliases.is_some_and(|set| !set.contains(&key.alias)) {
@@ -1107,7 +1637,7 @@ fn mirror_group_keys_for_side(
         }
         let mut refs = Vec::new();
         let mut visited = BTreeSet::new();
-        collect_expr_side_fields(&key.expr, alias_map, &mut visited, &mut refs);
+        collect_expr_side_fields(&key.expr, alias_map, &mut visited, &mut refs, budget)?;
         let side_fields: Vec<(String, SemanticType)> = refs
             .iter()
             .filter(|(s, f, _)| *s == side && projected_fields.contains(f))
@@ -1121,7 +1651,7 @@ fn mirror_group_keys_for_side(
             .all(|(s, f, _)| *s == side && projected_fields.contains(f));
         if all_same_side
             && let Some(v1_expr) =
-                translate_v2_expr_for_side(&key.expr, side, alias_map, &mut visited)
+                translate_v2_expr_for_side(&key.expr, side, alias_map, &mut visited, budget)?
         {
             let alias = alloc_unique_alias(used_aliases, &key.alias);
             v1_keys.push(GroupKey {
@@ -1141,7 +1671,7 @@ fn mirror_group_keys_for_side(
             }
         }
     }
-    v1_keys
+    Ok(v1_keys)
 }
 
 fn mirror_measures_for_side(
@@ -1151,7 +1681,8 @@ fn mirror_measures_for_side(
     surviving_aliases: Option<&BTreeSet<String>>,
     projected_fields: &BTreeSet<String>,
     used_aliases: &mut BTreeSet<String>,
-) -> Vec<Measure> {
+    budget: &mut usize,
+) -> Result<Vec<Measure>, BridgeExprBudgetExceeded> {
     let mut v1_measures = Vec::new();
     for measure in measures {
         if surviving_aliases.is_some_and(|set| !set.contains(&measure.alias)) {
@@ -1171,11 +1702,11 @@ fn mirror_measures_for_side(
         };
         let mut refs = Vec::new();
         let mut visited = BTreeSet::new();
-        collect_expr_side_fields(expr, alias_map, &mut visited, &mut refs);
+        collect_expr_side_fields(expr, alias_map, &mut visited, &mut refs, budget)?;
         if refs.is_empty() {
             if side == JoinSide::Left
                 && let Some(v1_expr) =
-                    translate_v2_expr_for_side(expr, side, alias_map, &mut visited)
+                    translate_v2_expr_for_side(expr, side, alias_map, &mut visited, budget)?
             {
                 let alias = alloc_unique_alias(used_aliases, &measure.alias);
                 v1_measures.push(Measure {
@@ -1199,7 +1730,8 @@ fn mirror_measures_for_side(
             .iter()
             .all(|(s, f, _)| *s == side && projected_fields.contains(f));
         if all_same_side
-            && let Some(v1_expr) = translate_v2_expr_for_side(expr, side, alias_map, &mut visited)
+            && let Some(v1_expr) =
+                translate_v2_expr_for_side(expr, side, alias_map, &mut visited, budget)?
         {
             let alias = alloc_unique_alias(used_aliases, &measure.alias);
             v1_measures.push(Measure {
@@ -1224,7 +1756,7 @@ fn mirror_measures_for_side(
             }
         }
     }
-    v1_measures
+    Ok(v1_measures)
 }
 
 fn alloc_unique_alias(used: &mut BTreeSet<String>, base: &str) -> String {
@@ -1246,7 +1778,9 @@ fn collect_expr_side_fields(
     alias_map: &BTreeMap<String, ExprV2>,
     visited: &mut BTreeSet<String>,
     out: &mut Vec<(JoinSide, String, SemanticType)>,
-) {
+    budget: &mut usize,
+) -> Result<(), BridgeExprBudgetExceeded> {
+    charge_bridge_node(budget)?;
     match expr {
         ExprV2::JoinField {
             side,
@@ -1255,32 +1789,54 @@ fn collect_expr_side_fields(
         } => out.push((*side, field_id.clone(), *semantic_type)),
         ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => {
             if visited.insert(alias.clone()) {
-                if let Some(mapped) = alias_map.get(alias) {
-                    collect_expr_side_fields(mapped, alias_map, visited, out);
-                }
+                let res = if let Some(mapped) = alias_map.get(alias) {
+                    collect_expr_side_fields(mapped, alias_map, visited, out, budget)
+                } else {
+                    Ok(())
+                };
                 visited.remove(alias);
+                res?;
             }
         }
         ExprV2::Literal { .. } => {}
         ExprV2::Compare { left, right, .. } => {
-            collect_expr_side_fields(left, alias_map, visited, out);
-            collect_expr_side_fields(right, alias_map, visited, out);
+            collect_expr_side_fields(left, alias_map, visited, out, budget)?;
+            collect_expr_side_fields(right, alias_map, visited, out, budget)?;
         }
         ExprV2::Boolean { args, .. } => {
             for arg in args {
-                collect_expr_side_fields(arg, alias_map, visited, out);
+                collect_expr_side_fields(arg, alias_map, visited, out, budget)?;
             }
         }
         ExprV2::IsNull { input, .. } | ExprV2::Like { input, .. } => {
-            collect_expr_side_fields(input, alias_map, visited, out);
+            collect_expr_side_fields(input, alias_map, visited, out, budget)?;
         }
         ExprV2::In { input, values, .. } => {
-            collect_expr_side_fields(input, alias_map, visited, out);
+            collect_expr_side_fields(input, alias_map, visited, out, budget)?;
             for v in values {
-                collect_expr_side_fields(v, alias_map, visited, out);
+                collect_expr_side_fields(v, alias_map, visited, out, budget)?;
             }
         }
     }
+    Ok(())
+}
+
+fn translate_v2_expr_slice(
+    exprs: &[ExprV2],
+    target_side: JoinSide,
+    alias_map: &BTreeMap<String, ExprV2>,
+    visited: &mut BTreeSet<String>,
+    budget: &mut usize,
+) -> Result<Option<Vec<Expr>>, BridgeExprBudgetExceeded> {
+    let mut translated = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        let Some(item) = translate_v2_expr_for_side(expr, target_side, alias_map, visited, budget)?
+        else {
+            return Ok(None);
+        };
+        translated.push(item);
+    }
+    Ok(Some(translated))
 }
 
 fn translate_v2_expr_for_side(
@@ -1288,99 +1844,98 @@ fn translate_v2_expr_for_side(
     target_side: JoinSide,
     alias_map: &BTreeMap<String, ExprV2>,
     visited: &mut BTreeSet<String>,
-) -> Option<Expr> {
+    budget: &mut usize,
+) -> Result<Option<Expr>, BridgeExprBudgetExceeded> {
+    charge_bridge_node(budget)?;
     match expr {
         ExprV2::JoinField {
             side,
             field_id,
             semantic_type,
-        } => (*side == target_side).then(|| Expr::Field {
+        } => Ok((*side == target_side).then(|| Expr::Field {
             field_id: field_id.clone(),
             semantic_type: *semantic_type,
-        }),
+        })),
         ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => {
             if !visited.insert(alias.clone()) {
-                return None;
+                return Ok(None);
             }
-            let translated = alias_map.get(alias).and_then(|mapped| {
-                translate_v2_expr_for_side(mapped, target_side, alias_map, visited)
-            });
+            let translated = if let Some(mapped) = alias_map.get(alias) {
+                translate_v2_expr_for_side(mapped, target_side, alias_map, visited, budget)
+            } else {
+                Ok(None)
+            };
             visited.remove(alias);
             translated
         }
-        ExprV2::Literal { value } => Some(Expr::Literal {
+        ExprV2::Literal { value } => Ok(Some(Expr::Literal {
             value: value.clone(),
-        }),
-        ExprV2::Compare { cmp, left, right } => Some(Expr::Compare {
-            cmp: *cmp,
-            left: Box::new(translate_v2_expr_for_side(
-                left,
-                target_side,
-                alias_map,
-                visited,
-            )?),
-            right: Box::new(translate_v2_expr_for_side(
-                right,
-                target_side,
-                alias_map,
-                visited,
-            )?),
-        }),
-        ExprV2::Boolean { bool_op, args } => {
-            let translated = args
-                .iter()
-                .map(|a| translate_v2_expr_for_side(a, target_side, alias_map, visited))
-                .collect::<Option<Vec<_>>>()?;
-            Some(Expr::Boolean {
-                bool_op: *bool_op,
-                args: translated,
-            })
+        })),
+        ExprV2::Compare { cmp, left, right } => {
+            let (Some(l), Some(r)) = (
+                translate_v2_expr_for_side(left, target_side, alias_map, visited, budget)?,
+                translate_v2_expr_for_side(right, target_side, alias_map, visited, budget)?,
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(Expr::Compare {
+                cmp: *cmp,
+                left: Box::new(l),
+                right: Box::new(r),
+            }))
         }
-        ExprV2::IsNull { input, negated } => Some(Expr::IsNull {
-            input: Box::new(translate_v2_expr_for_side(
-                input,
-                target_side,
-                alias_map,
-                visited,
-            )?),
-            negated: *negated,
-        }),
+        ExprV2::Boolean { bool_op, args } => {
+            Ok(
+                translate_v2_expr_slice(args, target_side, alias_map, visited, budget)?.map(
+                    |translated| Expr::Boolean {
+                        bool_op: *bool_op,
+                        args: translated,
+                    },
+                ),
+            )
+        }
+        ExprV2::IsNull { input, negated } => {
+            Ok(
+                translate_v2_expr_for_side(input, target_side, alias_map, visited, budget)?.map(
+                    |inner| Expr::IsNull {
+                        input: Box::new(inner),
+                        negated: *negated,
+                    },
+                ),
+            )
+        }
         ExprV2::In {
             input,
             values,
             negated,
         } => {
-            let translated_values = values
-                .iter()
-                .map(|v| translate_v2_expr_for_side(v, target_side, alias_map, visited))
-                .collect::<Option<Vec<_>>>()?;
-            Some(Expr::In {
-                input: Box::new(translate_v2_expr_for_side(
-                    input,
-                    target_side,
-                    alias_map,
-                    visited,
-                )?),
+            let (Some(inner), Some(translated_values)) = (
+                translate_v2_expr_for_side(input, target_side, alias_map, visited, budget)?,
+                translate_v2_expr_slice(values, target_side, alias_map, visited, budget)?,
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(Expr::In {
+                input: Box::new(inner),
                 values: translated_values,
                 negated: *negated,
-            })
+            }))
         }
         ExprV2::Like {
             input,
             pattern,
             case_insensitive,
             negated,
-        } => Some(Expr::Like {
-            input: Box::new(translate_v2_expr_for_side(
-                input,
-                target_side,
-                alias_map,
-                visited,
-            )?),
-            pattern: pattern.clone(),
-            case_insensitive: *case_insensitive,
-            negated: *negated,
-        }),
+        } => Ok(
+            translate_v2_expr_for_side(input, target_side, alias_map, visited, budget)?.map(
+                |inner| Expr::Like {
+                    input: Box::new(inner),
+                    pattern: pattern.clone(),
+                    case_insensitive: *case_insensitive,
+                    negated: *negated,
+                },
+            ),
+        ),
     }
 }
 
@@ -1569,7 +2124,8 @@ mod tests {
         };
 
         let projected_left = BTreeSet::from(["public_label".to_owned(), "cents".to_owned()]);
-        let left_bridge = build_side_bridge_root("Order", JoinSide::Left, &root, &projected_left);
+        let left_bridge = build_side_bridge_root("Order", JoinSide::Left, &root, &projected_left)
+            .expect("bridge within budget");
         assert!(
             matches!(
                 &left_bridge,
@@ -1608,12 +2164,20 @@ mod tests {
         };
         let mut refs = Vec::new();
         let mut visited = BTreeSet::new();
-        collect_expr_side_fields(&start, &cyclic_map, &mut visited, &mut refs);
+        let mut budget = MAX_BRIDGE_EXPR_NODES;
+        collect_expr_side_fields(&start, &cyclic_map, &mut visited, &mut refs, &mut budget)
+            .expect("within budget");
         assert_eq!(refs, Vec::new());
         assert_eq!(visited, BTreeSet::new());
         assert_eq!(
-            translate_v2_expr_for_side(&start, JoinSide::Left, &cyclic_map, &mut visited),
-            None
+            translate_v2_expr_for_side(
+                &start,
+                JoinSide::Left,
+                &cyclic_map,
+                &mut visited,
+                &mut budget
+            ),
+            Ok(None)
         );
         assert_eq!(visited, BTreeSet::new());
 
@@ -1637,10 +2201,23 @@ mod tests {
             }),
         };
         let mut diamond_refs = Vec::new();
-        collect_expr_side_fields(&diamond_expr, &diamond_map, &mut visited, &mut diamond_refs);
+        collect_expr_side_fields(
+            &diamond_expr,
+            &diamond_map,
+            &mut visited,
+            &mut diamond_refs,
+            &mut budget,
+        )
+        .expect("within budget");
         assert_eq!(diamond_refs.len(), 2);
-        let translated =
-            translate_v2_expr_for_side(&diamond_expr, JoinSide::Left, &diamond_map, &mut visited);
+        let translated = translate_v2_expr_for_side(
+            &diamond_expr,
+            JoinSide::Left,
+            &diamond_map,
+            &mut visited,
+            &mut budget,
+        )
+        .expect("within budget");
         assert!(
             matches!(
                 translated,
@@ -1715,7 +2292,8 @@ mod tests {
 
         let projected_left = BTreeSet::from(["id".to_owned(), "cents".to_owned()]);
         let direct_bridge =
-            build_side_bridge_root("Order", JoinSide::Left, &direct_root, &projected_left);
+            build_side_bridge_root("Order", JoinSide::Left, &direct_root, &projected_left)
+                .expect("bridge within budget");
         assert!(
             matches!(
                 &direct_bridge,
@@ -1777,7 +2355,8 @@ mod tests {
 
         let projected_left = BTreeSet::from(["id".to_owned(), "cents".to_owned()]);
         let project_bridge =
-            build_side_bridge_root("Order", JoinSide::Left, &via_project_root, &projected_left);
+            build_side_bridge_root("Order", JoinSide::Left, &via_project_root, &projected_left)
+                .expect("bridge within budget");
         assert!(
             matches!(
                 &project_bridge,
@@ -1791,5 +2370,110 @@ mod tests {
             ),
             "expected Order.id key and Order.cents measure in Group(Project(Group)) bridge, got {project_bridge:?}"
         );
+    }
+
+    #[test]
+    fn cr5_keyless_stacked_group_sum_over_aggregate_ref_subtotal_preserves_cents() {
+        let inner = QueryNodeV2::Group {
+            input: Box::new(sample_join()),
+            keys: vec![GroupKeyV2 {
+                alias: "grp_region".to_owned(),
+                expr: ExprV2::JoinField {
+                    side: JoinSide::Right,
+                    field_id: "region".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![MeasureV2 {
+                alias: "subtotal".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(ExprV2::JoinField {
+                    side: JoinSide::Left,
+                    field_id: "cents".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+        let outer = QueryNodeV2::Group {
+            input: Box::new(inner),
+            keys: Vec::new(),
+            measures: vec![MeasureV2 {
+                alias: "total".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(ExprV2::AggregateRef {
+                    alias: "subtotal".to_owned(),
+                    agg: AggregateOp::Sum,
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+
+        let projected_left = BTreeSet::from(["cents".to_owned()]);
+        let left_bridge = build_side_bridge_root("Order", JoinSide::Left, &outer, &projected_left)
+            .expect("bridge within budget");
+        assert!(
+            matches!(
+                &left_bridge,
+                QueryNode::Group { keys, measures, .. }
+                    if keys.is_empty()
+                        && measures.len() == 1
+                        && measures[0].alias == "total"
+                        && measures[0].op == AggregateOp::Sum
+                        && matches!(&measures[0].expr, Some(Expr::Field { field_id, .. }) if field_id == "cents")
+            ),
+            "expected keyless Group(total = Sum(Order.cents)) in left bridge, got {left_bridge:?}"
+        );
+    }
+
+    #[test]
+    fn cr4_doubling_projection_chain_respects_expr_node_budget() {
+        let mut node = QueryNodeV2::Project {
+            input: Box::new(sample_join()),
+            fields: vec![ProjectedFieldV2 {
+                alias: "x".to_owned(),
+                expr: ExprV2::IsNull {
+                    input: Box::new(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "public_label".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    negated: true,
+                },
+                semantic_type: SemanticType::Bool,
+            }],
+        };
+        for _ in 0..20 {
+            node = QueryNodeV2::Project {
+                input: Box::new(node),
+                fields: vec![ProjectedFieldV2 {
+                    alias: "x".to_owned(),
+                    expr: ExprV2::Boolean {
+                        bool_op: ken_compiler::BooleanOp::And,
+                        args: vec![
+                            ExprV2::AliasRef {
+                                alias: "x".to_owned(),
+                                semantic_type: SemanticType::Bool,
+                            },
+                            ExprV2::AliasRef {
+                                alias: "x".to_owned(),
+                                semantic_type: SemanticType::Bool,
+                            },
+                        ],
+                    },
+                    semantic_type: SemanticType::Bool,
+                }],
+            };
+        }
+        let mut alias_map = BTreeMap::new();
+        let mut budget = MAX_BRIDGE_EXPR_NODES;
+        let res = collect_inner_project_aliases(&node, &mut alias_map, &mut budget);
+        assert_eq!(
+            res,
+            Err(BridgeExprBudgetExceeded),
+            "20-stage doubling projection chain must fail closed when node budget is exhausted"
+        );
+        assert_eq!(budget, 0, "budget must be exhausted cleanly at 0");
     }
 }
