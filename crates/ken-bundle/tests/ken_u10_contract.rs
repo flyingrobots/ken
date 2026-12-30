@@ -4419,5 +4419,200 @@ mod ken_u10_contract {
                 assert_eq!(report2.uncommitted_trailing_commits, trailing);
             }
         }
+
+        #[test]
+        fn f5_audit_event_rejects_transfer_kinds_and_non_ambiguous_states_without_bricking_store() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("f5-audit-event-guard");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.f5",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.f5", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store.clone());
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.f5")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "f5-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.f5.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                delivery_intent, ..
+            } = store.evaluate_and_commit(&input_a).expect("commit A")
+            else {
+                panic!("expected CommittedAllow");
+            };
+            let intent_id = delivery_intent.intent_id().to_owned();
+            let byte_len = u64::try_from(delivery_intent.final_byte_len()).unwrap();
+
+            // 1) BlockedAmbiguousCommit MUST be rejected on a Pending intent.
+            let blocked_on_pending = DeliveryAttemptRecord {
+                intent_id: intent_id.clone(),
+                request_id: "req.u10.f5.A".to_owned(),
+                attempt_number: 0,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                destination: fx.destinations.primary.clone(),
+                kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
+                state_before: DeliveryIntentState::Pending,
+                state_after: DeliveryIntentState::Pending,
+                bytes_written_this_attempt: 0,
+                detail: "blocked audit on pending".to_owned(),
+            };
+            assert!(
+                matches!(
+                    store.record_delivery_audit_event(&intent_id, blocked_on_pending),
+                    Err(StoreError::InvalidDeliveryAttempt { .. })
+                ),
+                "BlockedAmbiguousCommit must be rejected on Pending intent"
+            );
+
+            // 2) Move intent to InProgress(attempt_count: 1, bytes_written: 16).
+            let mut sink = InstrumentedSink::with_actions(
+                &fx.destinations.primary,
+                [
+                    SinkFaultAction::InterruptAfterBytes {
+                        bytes_to_write: 16,
+                        detail: "interrupt at 16".to_owned(),
+                    },
+                    SinkFaultAction::AcceptFull,
+                ],
+            );
+            let interrupted = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.f5.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                    },
+                    &mut sink,
+                )
+                .expect("interrupted attempt 1");
+            let in_prog_state = interrupted.intent().state().clone();
+
+            // Calling record_delivery_audit_event with transfer kinds (attempt_number: 2 > 1)
+            // MUST fail with InvalidDeliveryAttempt and NEVER brick store integrity!
+            for (kind, bytes) in [
+                (DeliveryAttemptKind::Started, 0),
+                (DeliveryAttemptKind::PartialTransfer, 16),
+                (DeliveryAttemptKind::AmbiguousSinkOutcome, 16),
+                (DeliveryAttemptKind::Delivered, byte_len),
+            ] {
+                let bad_audit = DeliveryAttemptRecord {
+                    intent_id: intent_id.clone(),
+                    request_id: "req.u10.f5.A".to_owned(),
+                    attempt_number: 2,
+                    recorded_at_epoch_secs: EVAL_EPOCH_SECS + 3,
+                    destination: fx.destinations.primary.clone(),
+                    kind,
+                    state_before: in_prog_state.clone(),
+                    state_after: in_prog_state.clone(),
+                    bytes_written_this_attempt: bytes,
+                    detail: format!("forged {kind:?} audit on InProgress"),
+                };
+                assert!(
+                    matches!(
+                        store.record_delivery_audit_event(&intent_id, bad_audit),
+                        Err(StoreError::InvalidDeliveryAttempt { .. })
+                    ),
+                    "record_delivery_audit_event must reject {kind:?} on InProgress intent"
+                );
+            }
+            let _ = store
+                .verify_integrity()
+                .expect("store integrity must remain clean after rejected InProgress audit events");
+
+            // 3) Complete delivery to Delivered(attempt_count: 2).
+            let delivered = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.f5.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 4,
+                    },
+                    &mut sink,
+                )
+                .expect("delivered attempt 2");
+            let delivered_state = delivered.intent().state().clone();
+
+            // Transfer kinds (attempt_number: 3 > 2) and BlockedAmbiguousCommit MUST be rejected on Delivered!
+            for (kind, attempt_number, bytes) in [
+                (DeliveryAttemptKind::Started, 3, 0),
+                (DeliveryAttemptKind::PartialTransfer, 3, 16),
+                (DeliveryAttemptKind::Delivered, 3, byte_len),
+                (DeliveryAttemptKind::BlockedAmbiguousCommit, 0, 0),
+            ] {
+                let bad_audit = DeliveryAttemptRecord {
+                    intent_id: intent_id.clone(),
+                    request_id: "req.u10.f5.A".to_owned(),
+                    attempt_number,
+                    recorded_at_epoch_secs: EVAL_EPOCH_SECS + 5,
+                    destination: fx.destinations.primary.clone(),
+                    kind,
+                    state_before: delivered_state.clone(),
+                    state_after: delivered_state.clone(),
+                    bytes_written_this_attempt: bytes,
+                    detail: format!("forged {kind:?} audit on Delivered"),
+                };
+                assert!(
+                    matches!(
+                        store.record_delivery_audit_event(&intent_id, bad_audit),
+                        Err(StoreError::InvalidDeliveryAttempt { .. })
+                    ),
+                    "record_delivery_audit_event must reject {kind:?} on Delivered intent"
+                );
+            }
+            let _ = store
+                .verify_integrity()
+                .expect("store integrity must remain clean after rejected Delivered audit events");
+        }
     }
 }

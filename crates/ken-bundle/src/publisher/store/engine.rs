@@ -731,8 +731,9 @@ impl PublisherStore {
     /// Appends a durable [`DeliveryAttemptRecord`] audit event for `intent_id` without
     /// changing the intent's lifecycle state or committed exposures (`U10`, `U12`).
     ///
-    /// Enforces `attempt.state_before == live_intent.state && attempt.state_after == live_intent.state`
-    /// and all identity/numeric invariants on `attempt`.
+    /// Enforces `attempt.state_before == live_intent.state && attempt.state_after == live_intent.state`,
+    /// all identity/numeric invariants on `attempt`, `attempt.kind == DeliveryAttemptKind::BlockedAmbiguousCommit`,
+    /// and that `live_intent.state` is [`DeliveryIntentState::AmbiguousCommit`].
     ///
     /// # Errors
     ///
@@ -2760,6 +2761,24 @@ fn apply_delivery_audit_event_in_state(
         return Err(StoreError::InvalidDeliveryAttempt {
             intent_id: intent_id.to_owned(),
             detail,
+        });
+    }
+    if attempt.kind != DeliveryAttemptKind::BlockedAmbiguousCommit {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail: format!(
+                "record_delivery_audit_event only accepts BlockedAmbiguousCommit, observed {:?}",
+                attempt.kind
+            ),
+        });
+    }
+    if !matches!(intent.state, DeliveryIntentState::AmbiguousCommit { .. }) {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail: format!(
+                "BlockedAmbiguousCommit audit event requires AmbiguousCommit state, observed {:?}",
+                intent.state
+            ),
         });
     }
     let current = intent.clone();
