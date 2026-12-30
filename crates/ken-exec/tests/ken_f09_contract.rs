@@ -58,9 +58,10 @@ mod ken_f09_contract {
         CheckedSufficientStatsResult, CutBoundSufficientStatsStore, ExecContext, ExecError,
         ExecutionMetadata, InMemoryCutProvider, ObservationEquivalenceClaim, Row, ScanSpyProvider,
         SufficientStatsExecBudget, SufficientStatsProvider, SufficientStatsSpyProvider, Value,
-        build_observed_values, compare_observed_values, compare_receipts_values_and_derivation,
-        compare_rows_values_and_derivation, execute_checked, execute_checked_sufficient_stats,
-        execute_query, verify_checked_sufficient_stats_receipt,
+        build_observed_values, canonical_result_digest_hex, compare_observed_values,
+        compare_receipts_values_and_derivation, compare_rows_values_and_derivation,
+        execute_checked, execute_checked_sufficient_stats, execute_query,
+        verify_checked_sufficient_stats_receipt,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID,
@@ -2266,10 +2267,10 @@ mod ken_f09_contract {
         }
 
         #[test]
-        fn ef05_swapped_group_key_aliases_resolve_by_base_field_without_column_swap() {
-            // Oracle: F-9 — GROUP BY grp AS day, day AS grp with base-keyed cohort
-            // {"grp": "alpha", "day": "2026-01-01"} must bind day="alpha" and grp="2026-01-01",
-            // matching direct row evaluation without swapping columns.
+        fn ef05_refuses_ambiguous_swapped_group_key_aliases() {
+            // Oracle: FB-7 — GROUP BY grp AS day, day AS grp makes base_set == alias_set == {"day", "grp"}
+            // while alias != base_field_id, so an untagged cohort key map cannot be unambiguously
+            // interpreted as base-keyed vs alias-keyed and MUST fail closed with RuntimeDivergence.
             let ir = build_grouped_ir(vec![
                 GroupKey {
                     alias: "day".to_owned(),
@@ -2287,8 +2288,58 @@ mod ken_f09_contract {
                 },
             ]);
             let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
-            let mut store =
-                CutBoundSufficientStatsStore::new(PROVIDER_KIND, NAMESPACE, CUT_DIGEST).unwrap();
+            let ambiguous_keys = BTreeMap::from([
+                ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
+                (
+                    "day".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            let err = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(
+                    ambiguous_keys.clone(),
+                    "1",
+                    "4",
+                    "1",
+                )],
+                vec![make_custom_group_stat(ambiguous_keys, "1", "6", "1")],
+            )
+            .expect_err("ambiguous swapped alias/base group keys MUST fail closed");
+            assert!(
+                matches!(
+                    err,
+                    CheckedExecError::RuntimeDivergence { ref detail }
+                    if detail.contains("ambiguous") && detail.contains("swapped")
+                ),
+                "expected RuntimeDivergence citing ambiguous swapped alias/base group keys, got {err:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_disjoint_renamed_group_key_aliases_resolve_base_and_alias_cohorts() {
+            // Oracle: FB-7 — non-ambiguous renamed aliases (grp AS grp_out, day AS day_out)
+            // resolve cleanly without swapping for both base-keyed and alias-keyed cohorts,
+            // matching direct row evaluation.
+            let ir = build_grouped_ir(vec![
+                GroupKey {
+                    alias: "grp_out".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKey {
+                    alias: "day_out".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "day".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ]);
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+
             let base_keys = BTreeMap::from([
                 ("grp".to_owned(), CanonicalValue::String("alpha".to_owned())),
                 (
@@ -2296,47 +2347,48 @@ mod ken_f09_contract {
                     CanonicalValue::String("2026-01-01".to_owned()),
                 ),
             ]);
-            let segs = vec![
-                register_cohort_seg(
-                    &mut store,
-                    make_grouped_cohort(
-                        "seg-c1",
-                        "c1",
-                        vec![make_custom_group_stat(base_keys.clone(), "1", "4", "1")],
-                    ),
-                ),
-                register_cohort_seg(
-                    &mut store,
-                    make_grouped_cohort(
-                        "seg-c2",
-                        "c2",
-                        vec![make_custom_group_stat(base_keys, "1", "6", "1")],
-                    ),
-                ),
-            ];
-            let checked = h
-                .admit(
-                    &ir,
-                    &[ObservationKind::Values],
-                    segs,
-                    SufficientStatsRewritePolicy::Enabled,
-                )
-                .into_admitted()
-                .expect("swapped alias query must admit");
-            let res = h
-                .exec_cohorts(&checked, &ir, &store)
-                .expect("swapped alias cohorts must execute");
-
-            assert_eq!(res.rows.len(), 1);
+            let base_res = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(base_keys.clone(), "1", "4", "1")],
+                vec![make_custom_group_stat(base_keys, "1", "6", "1")],
+            )
+            .expect("base-keyed disjoint renamed cohort must execute");
+            assert_eq!(base_res.rows.len(), 1);
             assert_eq!(
-                res.rows[0].fields["day"],
-                Value::String("alpha".to_owned()),
-                "grp AS day must resolve from base field grp"
+                base_res.rows[0].fields["grp_out"],
+                Value::String("alpha".to_owned())
             );
             assert_eq!(
-                res.rows[0].fields["grp"],
-                Value::String("2026-01-01".to_owned()),
-                "day AS grp must resolve from base field day"
+                base_res.rows[0].fields["day_out"],
+                Value::String("2026-01-01".to_owned())
+            );
+
+            let alias_keys = BTreeMap::from([
+                (
+                    "grp_out".to_owned(),
+                    CanonicalValue::String("alpha".to_owned()),
+                ),
+                (
+                    "day_out".to_owned(),
+                    CanonicalValue::String("2026-01-01".to_owned()),
+                ),
+            ]);
+            let alias_res = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(alias_keys.clone(), "1", "4", "1")],
+                vec![make_custom_group_stat(alias_keys, "1", "6", "1")],
+            )
+            .expect("alias-keyed disjoint renamed cohort must execute");
+            assert_eq!(alias_res.rows.len(), 1);
+            assert_eq!(
+                alias_res.rows[0].fields["grp_out"],
+                Value::String("alpha".to_owned())
+            );
+            assert_eq!(
+                alias_res.rows[0].fields["day_out"],
+                Value::String("2026-01-01".to_owned())
             );
 
             let tracker = ExactTracker::new(ExactBudget::default());
@@ -2354,20 +2406,22 @@ mod ken_f09_contract {
             };
             let direct_rows = run_direct_rows(
                 &ir,
-                checked.query_ir_digest(),
+                &ken_compiler::query_ir_digest_hex(&ir).unwrap(),
                 vec![mk_row("c1", "t1", 4), mk_row("c2", "t2", 6)],
             );
             let schema = derive_query_output_schema(&ir, &h.catalog, &h.field_types).unwrap();
-            let cmp = compare_rows_values_and_derivation(
-                &res.rows,
-                &direct_rows,
-                &schema,
-                OrderSemantics::UnorderedBag,
-                EXACT_PROFILE_ID,
-                DEFAULT_EXECUTION_PROFILE,
-            )
-            .unwrap();
-            assert!(cmp.values_comparison.values_equal);
+            for res in [&base_res, &alias_res] {
+                let cmp = compare_rows_values_and_derivation(
+                    &res.rows,
+                    &direct_rows,
+                    &schema,
+                    OrderSemantics::UnorderedBag,
+                    EXACT_PROFILE_ID,
+                    DEFAULT_EXECUTION_PROFILE,
+                )
+                .unwrap();
+                assert!(cmp.values_comparison.values_equal);
+            }
         }
 
         #[test]
@@ -2897,6 +2951,98 @@ mod ken_f09_contract {
                     Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
                 ),
                 "binary64 observed_values MUST be rejected, got {bad_obs_res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_verify_receipt_rejects_contradictory_rows_and_observed_values() {
+            // Oracle: FB-5 — verify_checked_sufficient_stats_receipt must rebuild observed_values
+            // from rows and reject contradictory rows (SUM=10) vs observed_values (SUM=999),
+            // as well as extra unprojected row columns, even under a freshly self-signed receipt.
+            let ir = parse_sql_to_ir(
+                "SELECT SUM(success) AS sum_s FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+            )
+            .unwrap();
+            let h = Harness::exact(BTreeSet::from([ObservationKind::Values]));
+            let valid = exec_two_cohort_grouped(
+                &h,
+                &ir,
+                vec![make_custom_group_stat(BTreeMap::new(), "1", "4", "1")],
+                vec![make_custom_group_stat(BTreeMap::new(), "1", "6", "1")],
+            )
+            .unwrap();
+            let tracker = ExactTracker::new(ExactBudget::default());
+            assert_eq!(
+                valid.rows[0].fields["sum_s"],
+                Value::ExactInt(ExactBigInt::from_i128(10, &tracker).unwrap())
+            );
+
+            // Construct a valid, self-consistent ObservedValues claiming SUM=999 while rows have SUM=10.
+            let mut contradictory_obs = valid.observed_values.clone();
+            contradictory_obs.rows[0].values[0] =
+                CanonicalValue::ExactInt(ExactInt::parse("999").unwrap());
+            contradictory_obs.observed_values_digest = None;
+            let obs_999_digest = observed_values_digest_hex(&contradictory_obs).unwrap();
+            contradictory_obs.observed_values_digest = Some(obs_999_digest.clone());
+
+            let mut forged_receipt = valid.receipt.clone();
+            forged_receipt.observed_values_digest = obs_999_digest;
+            forged_receipt.cohort_result_digest = canonical_result_digest_hex(&valid.rows).unwrap();
+            resign_sufficient_stats_receipt(&mut forged_receipt);
+
+            let res = verify_checked_sufficient_stats_receipt(
+                &forged_receipt,
+                &valid.rows,
+                &contradictory_obs,
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "contradictory rows (SUM=10) vs observed_values (SUM=999) MUST be rejected, got {res:?}"
+            );
+
+            // Also reject rows containing extra fields absent from observed_values.schema.
+            let mut extra_col_rows = valid.rows.clone();
+            extra_col_rows[0]
+                .fields
+                .insert("rogue_col".to_owned(), Value::String("hidden".to_owned()));
+            let mut extra_col_receipt = valid.receipt.clone();
+            extra_col_receipt.cohort_result_digest =
+                canonical_result_digest_hex(&extra_col_rows).unwrap();
+            resign_sufficient_stats_receipt(&mut extra_col_receipt);
+
+            let extra_res = verify_checked_sufficient_stats_receipt(
+                &extra_col_receipt,
+                &extra_col_rows,
+                &valid.observed_values,
+            );
+            assert!(
+                matches!(
+                    extra_res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "rows with extra columns absent from observed_values.schema MUST be rejected, got {extra_res:?}"
+            );
+        }
+
+        #[test]
+        fn ef05_verify_receipt_rejects_mutated_observed_values_self_digest() {
+            // Oracle: FB-5 — verify_checked_sufficient_stats_receipt must validate observed_values
+            // via validate_observed_values and reject a mutated observed_values_digest.
+            let valid = build_valid_f09_result();
+            let mut mutated_obs = valid.observed_values.clone();
+            mutated_obs.observed_values_digest = Some("0".repeat(64));
+
+            let res =
+                verify_checked_sufficient_stats_receipt(&valid.receipt, &valid.rows, &mutated_obs);
+            assert!(
+                matches!(
+                    res,
+                    Err(CheckedExecError::Exec(ExecError::ReceiptMismatch { .. }))
+                ),
+                "mutated observed_values.observed_values_digest MUST be rejected, got {res:?}"
             );
         }
     }

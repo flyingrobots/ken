@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_canon::domain_digest_hex;
 use ken_compiler::evidence::{
-    CanonicalValue, CompletenessKind, EvidenceSubject, ObservationKind, ObservedValues,
-    PlanStrategy,
+    CanonicalValue, CompletenessKind, EvidenceLimits, EvidenceSubject, ObservationKind,
+    ObservedValues, PlanStrategy, canonical_observed_values_json, observed_values_digest_hex,
+    validate_observed_values,
 };
 use ken_compiler::sufficient_stats::{
     CohortDisjointness, CohortGroupStats, CohortMeasureStat, DEFAULT_MAX_COHORT_GROUPS,
@@ -440,8 +441,10 @@ pub fn execute_checked_sufficient_stats(
 
 /// Independently verifies a [`CheckedSufficientStatsReceipt`] against `rows` and
 /// `observed_values`, checking version, `values_only_claim`, rewrite rule ID, structural
-/// non-empty/NUL-free/strictly-sorted-unique invariants, values-only observations, exact
-/// numeric profile on `observed_values`, lowercase 64-hex SHA-256 on all digest fields,
+/// non-empty/NUL-free/strictly-sorted-unique invariants, values-only observations, full
+/// `ken.observed-values/v1` validation under [`EvidenceLimits::DEFAULT`] (including any
+/// embedded self-digest), exact numeric profile on `observed_values`, lowercase 64-hex SHA-256
+/// on all digest fields, consistency between reconstructed `rows` and `observed_values`,
 /// `ken.observed-values/v1` digest, `ken.derivation-result/v1` digest, and canonical receipt
 /// digest (`F09`).
 ///
@@ -468,19 +471,25 @@ pub fn verify_checked_sufficient_stats_receipt(
         }));
     }
     validate_sufficient_stats_receipt_structure(receipt)?;
+    validate_observed_values(observed_values, &EvidenceLimits::DEFAULT).map_err(|err| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("observed_values failed validation: {err}"),
+        })
+    })?;
     validate_exact_observed_values_profile(observed_values)?;
 
-    let expected_obs = ken_compiler::evidence::observed_values_digest_hex(observed_values)
-        .map_err(|err| {
-            CheckedExecError::Exec(ExecError::ReceiptMismatch {
-                reason: format!("observed-values digest recomputation failed: {err}"),
-            })
-        })?;
+    let expected_obs = observed_values_digest_hex(observed_values).map_err(|err| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("observed-values digest recomputation failed: {err}"),
+        })
+    })?;
     if receipt.observed_values_digest != expected_obs {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
             reason: "observedValuesDigest does not match observed_values".to_owned(),
         }));
     }
+    verify_rows_match_observed_values(rows, observed_values, &receipt.observed_values_digest)?;
+
     let expected_cohort_res = canonical_result_digest_hex(rows)?;
     if receipt.cohort_result_digest != expected_cohort_res {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
@@ -491,6 +500,63 @@ pub fn verify_checked_sufficient_stats_receipt(
     if receipt.receipt_digest != expected_digest {
         return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
             reason: "sufficient-stats receipt digest does not match semantic bindings".to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+fn verify_rows_match_observed_values(
+    rows: &[Row],
+    observed_values: &ObservedValues,
+    expected_obs_digest: &str,
+) -> Result<(), CheckedExecError> {
+    for (idx, row) in rows.iter().enumerate() {
+        if row.fields.len() != observed_values.schema.len() {
+            return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+                reason: format!(
+                    "row[{idx}] has {} fields; expected {} matching observed_values schema",
+                    row.fields.len(),
+                    observed_values.schema.len()
+                ),
+            }));
+        }
+    }
+    let rebuilt = build_observed_values(
+        rows,
+        &observed_values.schema,
+        observed_values.order_semantics,
+        &observed_values.numeric_profile_id,
+        &observed_values.execution_profile,
+    )
+    .map_err(|err| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("rebuilding observed_values from rows failed: {err}"),
+        })
+    })?;
+    let rebuilt_digest = observed_values_digest_hex(&rebuilt).map_err(|err| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("rebuilt observed-values digest failed: {err}"),
+        })
+    })?;
+    if rebuilt_digest != expected_obs_digest {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "rebuilt observed_values from rows does not match observedValuesDigest"
+                .to_owned(),
+        }));
+    }
+    let rebuilt_json = canonical_observed_values_json(&rebuilt).map_err(|err| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("rebuilt observed-values canonicalization failed: {err}"),
+        })
+    })?;
+    let observed_json = canonical_observed_values_json(observed_values).map_err(|err| {
+        CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: format!("observed-values canonicalization failed: {err}"),
+        })
+    })?;
+    if rebuilt_json != observed_json {
+        return Err(CheckedExecError::Exec(ExecError::ReceiptMismatch {
+            reason: "rebuilt observed_values rows do not match observed_values".to_owned(),
         }));
     }
     Ok(())
@@ -989,6 +1055,16 @@ fn resolve_group_key_convention(
     }
     let actual_set: BTreeSet<&str> = group.group_keys.keys().map(String::as_str).collect();
 
+    if actual_set == base_set
+        && actual_set == alias_set
+        && plan.group_keys.iter().any(|k| k.alias != k.base_field_id)
+    {
+        return Err(CheckedExecError::RuntimeDivergence {
+            detail: format!(
+                "cohort {segment_id:?} group[{g_idx}] has ambiguous swapped alias/base group keys"
+            ),
+        });
+    }
     if actual_set == base_set {
         return Ok(GroupKeyConvention::BaseFieldId);
     }
