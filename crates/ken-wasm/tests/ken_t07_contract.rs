@@ -79,10 +79,9 @@ mod ken_t07_contract {
         ExecuteQueryRequest, ExecuteQueryResult, InspectCarrierResult, ListProfilesResult,
         MAX_ABI_BUFFER_BYTES, ReplayScenarioRequest, ReplayScenarioResult, ScenarioCarrierInputs,
         WASM_ABI_VERSION, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmAdmittedPlan,
-        WasmBaseCatalogSpec, WasmBranchRelationSchema, WasmClaimVerificationInput,
-        WasmDeltaStrategy, WasmDisclosurePolicy, WasmErrorCode, WasmFieldMeta, WasmInspectError,
-        WasmLimits, WasmMeasureLaw, WasmOperation, WasmRelationMeta, WasmRequest,
-        WasmRequestBudgetOverrides, WasmResponse, WasmVerifierKey, WasmWitnessProof, WireRowInput,
+        WasmClaimVerificationInput, WasmDeltaStrategy, WasmDisclosurePolicy, WasmErrorCode,
+        WasmInspectError, WasmLimits, WasmOperation, WasmRequest, WasmRequestBudgetOverrides,
+        WasmResponse, WasmVerifierKey, WasmWitnessProof, WireRowInput,
         build_scenario_carrier_v2_base64, decode_base64_bounded, encode_base64,
         execute_request_bytes, execute_request_bytes_with_cancel_arc, inspect_wasm_module,
         ken_wasm_abi_version, ken_wasm_alloc, ken_wasm_dealloc, ken_wasm_execute,
@@ -600,6 +599,8 @@ mod ken_t07_contract {
         query_ir_override: Option<QueryIr>,
         tamper_base_catalog_bytes: Option<Vec<u8>>,
         tamper_evidence_catalog_bytes: Option<Vec<u8>>,
+        resolution_profile_resolver_version: Option<String>,
+        coverage_manifest_resolver_version: Option<String>,
     }
 
     impl Default for CarrierBuildOptions {
@@ -609,6 +610,8 @@ mod ken_t07_contract {
                 query_ir_override: None,
                 tamper_base_catalog_bytes: None,
                 tamper_evidence_catalog_bytes: None,
+                resolution_profile_resolver_version: None,
+                coverage_manifest_resolver_version: None,
             }
         }
     }
@@ -910,7 +913,9 @@ mod ken_t07_contract {
             provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
             namespace: ds.namespace.clone(),
             native_cut_digest: scanned.cut_id.clone(),
-            resolver_version: RESOLVER_VERSION.to_owned(),
+            resolver_version: options
+                .coverage_manifest_resolver_version
+                .unwrap_or_else(|| RESOLVER_VERSION.to_owned()),
             catalog_digest: base_cat_digest,
             evidence_catalog_digest: Some(ev_cat_digest),
             numeric_profile_id: profile.id().to_owned(),
@@ -1100,7 +1105,9 @@ mod ken_t07_contract {
                 })
                 .expect("exec json"),
                 resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
-                    resolver_version: RESOLVER_VERSION.to_owned(),
+                    resolver_version: options
+                        .resolution_profile_resolver_version
+                        .unwrap_or_else(|| RESOLVER_VERSION.to_owned()),
                 })
                 .expect("res json"),
                 coverage_manifest_json: serde_json::to_vec(&cov_manifest).expect("cov json"),
@@ -2331,7 +2338,7 @@ mod ken_t07_contract {
         }
 
         /// Regression (`J-2a`): Tampered `BaseCatalog` content with stale self-reported digests
-        /// (or legacy self-reported `WasmBaseCatalogSpec` payloads) must fail closed.
+        /// (or legacy self-reported base-catalog JSON payloads) must fail closed.
         #[test]
         fn j2_replay_rejects_tampered_base_catalog_with_stale_digest() {
             let fixture = load_fixture();
@@ -2363,35 +2370,30 @@ mod ken_t07_contract {
             let (resp, _) = execute_parity(&req_bytes, false);
             assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
 
-            // 2. Legacy self-reported WasmBaseCatalogSpec payload carrying stale digests is rejected.
-            let legacy_spec = WasmBaseCatalogSpec {
-                catalog_digest: base_digest,
-                evidence_catalog_digest: ev_digest,
-                relations: BTreeMap::from([(
-                    "items".to_owned(),
-                    WasmRelationMeta {
-                        name: "items".to_owned(),
-                        grain: vec!["group".to_owned()],
-                        fields: BTreeMap::from([(
-                            "group".to_owned(),
-                            WasmFieldMeta {
-                                field_id: "group".to_owned(),
-                                quantity_kind: "GroupId".to_owned(),
-                                unit: "dimension".to_owned(),
-                                currency: None,
-                                temporal_role: None,
-                                law: WasmMeasureLaw::NonAdditive,
-                                additive_across: Vec::new(),
-                            },
-                        )]),
-                    },
-                )]),
-                branch_schema: WasmBranchRelationSchema {
-                    relation: "items".to_owned(),
-                    fact_id_field: None,
-                    fields: Vec::new(),
+            // 2. Legacy self-reported base-catalog JSON payload carrying stale digests is rejected.
+            let legacy_spec = json!({
+                "catalogDigest": base_digest,
+                "evidenceCatalogDigest": ev_digest,
+                "relations": {
+                    "items": {
+                        "name": "items",
+                        "grain": ["group"],
+                        "fields": {
+                            "group": {
+                                "fieldId": "group",
+                                "quantityKind": "GroupId",
+                                "unit": "dimension",
+                                "law": "nonAdditive",
+                                "additiveAcross": []
+                            }
+                        }
+                    }
                 },
-            };
+                "branchSchema": {
+                    "relation": "items",
+                    "fields": []
+                }
+            });
             let (_, _, _, legacy_req) = build_restore_10_carrier_with_options(
                 &fixture,
                 NumericProfile::ExactV1,
@@ -2890,6 +2892,80 @@ mod ken_t07_contract {
             .expect("serialize having replay");
             let (having_resp, _) = execute_parity(&having_req_bytes, false);
             assert_error_response(&having_resp, WasmErrorCode::AttributionError);
+        }
+
+        /// Regression (`JB-1`): Replacing `profiles/resolution.json` with an unsupported
+        /// resolver version (`ken.resolver/v999`) must fail closed with `MalformedCarrier`
+        /// instead of stamping `H("ken.resolver/v999")` into an admitted `BranchReceipt`.
+        #[test]
+        fn jb1_replay_rejects_unsupported_resolution_profile_version() {
+            let fixture = load_fixture();
+            let (_, _, _, tampered_res_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    resolution_profile_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(tampered_res_req)),
+            })
+            .expect("serialize unsupported resolution profile replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`JB-1`): A `CoverageManifest.subject.resolverVersion` that disagrees
+        /// with `profiles/resolution.json` (`ken.resolver/v1`) must fail closed with
+        /// `MalformedCarrier` across native, C-ABI, and headless WASM execution.
+        #[test]
+        fn jb1_replay_rejects_coverage_manifest_resolver_version_mismatch() {
+            let fixture = load_fixture();
+            let (_, _, _, mismatched_cov_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    coverage_manifest_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(mismatched_cov_req)),
+            })
+            .expect("serialize mismatched coverage manifest resolverVersion replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`JB-1`): Even when both `profiles/resolution.json` and
+        /// `CoverageManifest.subject.resolverVersion` agree on an unsupported resolver
+        /// version (`ken.resolver/v999`), replay must fail closed with `MalformedCarrier`
+        /// instead of executing `ken.resolver/v1` while stamping `H("ken.resolver/v999")`.
+        #[test]
+        fn jb1_replay_rejects_synchronized_unsupported_resolver_version() {
+            let fixture = load_fixture();
+            let (_, _, _, forged_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    resolution_profile_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    coverage_manifest_resolver_version: Some("ken.resolver/v999".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(forged_req)),
+            })
+            .expect("serialize synchronized unsupported resolver version replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
         }
     }
 }

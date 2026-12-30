@@ -58,9 +58,10 @@ use ken_exec::{
 };
 use ken_history::{
     AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND,
-    build_source_history_inventory_from_cut, compute_assertion_overlay_digest,
-    parse_assertion_overlay_json, parse_authoritative_inventory_json, parse_manifest_json,
-    resolve_verified_cut, scan_verified_cut,
+    PARLEY_RESOLVER_VERSION, build_source_history_inventory_from_cut,
+    compute_assertion_overlay_digest, parse_assertion_overlay_json,
+    parse_authoritative_inventory_json, parse_manifest_json, resolve_verified_cut,
+    scan_verified_cut,
 };
 use ken_numeric::NumericProfile;
 use parley_vous_core::memory::MemoryFilesystem;
@@ -116,7 +117,7 @@ pub struct CarrierExecutionProfileDoc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CarrierResolutionProfileDoc {
-    /// Parley-vous resolver version string (e.g. `ken.resolver/v1`).
+    /// Parley-vous resolver version string (must equal `ken.resolver/v1`).
     pub resolver_version: String,
 }
 
@@ -379,6 +380,7 @@ struct LoadedCarrierInputs {
 struct ValidatedCarrierProfiles {
     numeric_profile: NumericProfile,
     numeric_profile_digest: String,
+    resolver_version: String,
     resolution_profile_digest: String,
 }
 
@@ -415,6 +417,15 @@ fn validate_carrier_profiles(
 
     let res_doc: CarrierResolutionProfileDoc =
         parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::ResolutionProfile)?;
+    if res_doc.resolver_version != PARLEY_RESOLVER_VERSION {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "unsupported resolver version {:?}; expected {PARLEY_RESOLVER_VERSION:?}",
+                res_doc.resolver_version
+            ),
+        ));
+    }
     let resolution_profile_digest =
         canonical_resolution_profile_digest_hex(&res_doc.resolver_version)
             .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
@@ -422,6 +433,7 @@ fn validate_carrier_profiles(
     Ok(ValidatedCarrierProfiles {
         numeric_profile,
         numeric_profile_digest,
+        resolver_version: res_doc.resolver_version,
         resolution_profile_digest,
     })
 }
@@ -597,6 +609,7 @@ fn parse_verified_coverage_manifest(
     files_by_path: &BTreeMap<&str, &[u8]>,
     base_catalog_digest: &str,
     evidence_catalog_digest: &str,
+    expected_resolver_version: &str,
 ) -> Result<CoverageManifest, WasmAdapterError> {
     let coverage_manifest: CoverageManifest =
         parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::CoverageManifest)?;
@@ -616,6 +629,15 @@ fn parse_verified_coverage_manifest(
             format!(
                 "coverage manifest evidenceCatalogDigest {:?} disagrees with computed evidence catalog digest {evidence_catalog_digest:?}",
                 coverage_manifest.subject.evidence_catalog_digest
+            ),
+        ));
+    }
+    if coverage_manifest.subject.resolver_version != expected_resolver_version {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest resolverVersion {:?} disagrees with carrier resolution profile {expected_resolver_version:?}",
+                coverage_manifest.subject.resolver_version
             ),
         ));
     }
@@ -673,6 +695,7 @@ fn load_carrier_inputs(
         &files_by_path,
         &base_catalog_digest,
         &evidence_catalog_digest,
+        &profiles.resolver_version,
     )?;
     let trust_snapshot: TrustSnapshot =
         parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::TrustSnapshot)?;

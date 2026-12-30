@@ -63,9 +63,8 @@ pub use protocol::{
     DEFAULT_MAX_RESPONSE_BYTES, ExecuteQueryRequest, ExecuteQueryResult, InspectCarrierResult,
     ListProfilesResult, ReplayScenarioRequest, ReplayScenarioResult, WASM_REQUEST_DOMAIN,
     WASM_REQUEST_VERSION, WASM_RESPONSE_DOMAIN, WASM_RESPONSE_VERSION, WasmAdapterError,
-    WasmAdmittedPlan, WasmBaseCatalogSpec, WasmBranchRelationSchema, WasmClaimVerificationInput,
-    WasmDeltaStrategy, WasmDisclosurePolicy, WasmErrorCode, WasmFieldMeta, WasmLimits,
-    WasmMeasureLaw, WasmOperation, WasmOrderStatKind, WasmRelationMeta, WasmRequest,
+    WasmAdmittedPlan, WasmClaimVerificationInput, WasmDeltaStrategy, WasmDisclosurePolicy,
+    WasmErrorCode, WasmLimits, WasmOperation, WasmOrderStatKind, WasmRequest,
     WasmRequestBudgetOverrides, WasmResponse, WasmResponseError, WasmVerifierKey, WasmWitnessProof,
 };
 pub use value_codec::{
