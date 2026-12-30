@@ -3,7 +3,7 @@ title: "KEN Managed Publishing Guide"
 summary: "Opt-in setup, version support matrix, staged migration, incident runbook, operator recovery and rollback, and the offline reader boundary for managed KEN publication."
 type: reference
 created: 2026-12-30T00:00:00-08:00
-updated: 2026-12-30T18:35:00-08:00
+updated: 2026-12-30T18:52:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -109,7 +109,7 @@ Table 5 maps the four primary operational failure modes rehearsed by `Z03` ([reh
 | --- | --- | --- |
 | Emergency stop or disabled publisher (`enabled = false` / `publication_enabled = false`) | `ManagedPublicationGate`, `ManagedJoinPublicationGate`, and `ManagedChildPublisher` emit `RELEASE_BLOCKED` and `0` delivered bytes | Run `ken publish rollback`, verify `preservedExposureCount`, confirm legacy v1 bundles remain readable, and re-enable only after root-cause signoff |
 | Withdrawn authority (revoked issuer, expired grant, or superseded policy digest) | Fresh submissions and retries of earlier committed intents block with `RELEASE_BLOCKED` and `0` delivered bytes | Revoke the issuer (`revoke_trusted_issuer`) or supersede the policy (`update_policy`), inspect `ken publish audit`, and re-evaluate under a newly issued policy without altering earlier exposures |
-| Lost domain head, missing ledger partition, missing overlap history, or deleted `tx/` segment | `resolve_history_snapshot` returns `Review` and `PublisherStore` fails closed with `IntegrityViolation` / `RELEASE_BLOCKED` and `0` delivered bytes | Stop publication immediately (`ken publish rollback`), preserve surviving domains and audit logs, restore verified backups against recorded watermarks, and verify integrity before resuming |
+| Lost domain head, missing ledger partition, missing overlap history, or deleted `tx/` segment | `resolve_history_snapshot` returns `Review` and `PublisherStore` fails closed with `IntegrityViolation` / `RELEASE_BLOCKED` and `0` delivered bytes | For intact-store history gaps, run `ken publish rollback` to disable publication while preserving surviving domains and audit logs. For corrupted stores or deleted `tx/` segments (where `ken publish rollback` fails with `STORE_ERROR` because `PublisherStore::open` verifies store integrity first), immediately set `"enabled": false` in `ken.managed-publish-config/v1` so managed workers stay closed during restoration, preserve surviving store files and audit logs, restore verified backups against recorded watermarks, and run `ken publish recover` and `ken publish rollback` once store integrity is restored |
 | Abrupt host crash leaving stale locks (`store.lock` or `locks/intent-*.lock`) | New writers refuse to contend over an active lock; interrupted intents remain recorded as potentially seen | Confirm no writer or delivery worker process remains alive, run `PublisherStore::break_stale_lock`, then run `ken publish recover` to reconcile every pending or ambiguous intent |
 
 _Table 5. Incident response matrix for disabled rollout, withdrawn authority, missing policy or ledger history, and crash recovery (`DC06`, `DC07`, `DC08`, `EF10`, `Z03`). Every failure mode stops new handoff with zero bytes and preserves surviving exposure history._
