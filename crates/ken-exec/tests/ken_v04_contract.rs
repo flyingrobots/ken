@@ -1,0 +1,2257 @@
+//! Contract tests for `V04` (`RFC-11` §J05, §J08; `ADR-0002`; `flyingrobots/ken#123`):
+//! Execute bounded forward `Inner` and `Left` joins with grain preservation,
+//! explicit match state separation from nullable payload fields, paired/unmatched
+//! lineage, duplicate right-key refusal, canonical ordering across permutations,
+//! cooperative cancellation during index build, and resource budgets.
+//!
+//! Structured into `ken_v04_contract::golden` and `ken_v04_contract::boundary`
+//! so `cargo test --test ken_v04_contract`, `cargo test ken_v04_contract::golden`,
+//! and `cargo test ken_v04_contract::boundary` execute the exact acceptance probes.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_v04_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::AtomicBool;
+
+    use ken_canon::ExactInt;
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_compiler::containment::SegmentRow;
+    use ken_compiler::evidence::{
+        AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
+    };
+    use ken_compiler::join_coverage::{
+        CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
+        CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
+        JoinCoverageBudget, JoinCoverageRejectionReason, JoinEvidenceProducerAuth, JoinKeyScalar,
+        JoinKeyTuple, JoinMatchCoverageMode, JoinProducerRequest, JoinProducerSigningMode,
+        JoinSubjectBinding, LeftInputEvidence, OfflineJoinWitnessVerifier, ProducedJoinEvidence,
+        RightMatchEvidence, admit_join_checked, produce_join_evidence,
+    };
+    use ken_compiler::trust::{
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
+        TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
+        trust_snapshot_digest_hex,
+    };
+    use ken_compiler::{
+        AdmittedPlan, AggregateOp, AudienceGrant, CheckedAuthorization, CompareOp,
+        DATA_QUERY_IR_V2_VERSION, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE,
+        DiagnosticDisclosurePolicy, Expr, ExprV2, GroupKeyV2, JOIN_EXECUTION_PROFILE_V2,
+        JoinAuthorizationPolicy, JoinDirection, JoinEqualityPair, JoinKind, JoinNode, JoinOperand,
+        JoinSide, Layer, LiteralValue, MeasureV2, NullsOrder, ProjectedFieldV2, QueryIr, QueryIrV2,
+        QueryNode, QueryNodeV2, RelationRef, SemanticType, SortDirection, SortKeyV2,
+    };
+    use ken_exec::{
+        ExecContext, ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError,
+        ForwardJoinPhase, ForwardJoinResult, ForwardJoinTraceFault, ForwardJoinTracer, GrainKey,
+        GrainScalar, InMemoryCutProvider, JoinMatchState, JoinUnmatchedReason, Row,
+        ScanSpyProvider, Value, execute_forward_join, execute_forward_join_traced, execute_linear,
+    };
+    use ken_numeric::{
+        EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID,
+    };
+    use serde_json::Value as JsonValue;
+
+    const BASE_CATALOG_JSON: &str =
+        include_str!("../../../vectors/evidence_catalog_v1_customer_order_base.json");
+    const COMPANION_CATALOG_JSON: &str =
+        include_str!("../../../vectors/evidence_catalog_v1_customer_order_companion.json");
+    const J05_FIXTURE_JSON: &str =
+        include_str!("../../../fixtures/joins/j05_forward_join_execution_cases.json");
+
+    const CUT_A: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const CUT_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const ADMISSION_POLICY_DIGEST: &str =
+        "6666666666666666666666666666666666666666666666666666666666666666";
+
+    const PROVIDER_KIND: &str = "parley-vous";
+    const NAMESPACE: &str = "storeA";
+    const RESOLVER_VERSION: &str = "ken.resolver/v1";
+    const BRANCH_MAIN: &str = "branch:main";
+
+    const ISSUER_ID: &str = "ken.join-evidence-attester/v1";
+    const VERIFIER_PROFILE_ID: &str = "ken.verifier/v1";
+    const AUDIENCE: &str = "audience:internal-analytics";
+    const POPULATION_SCOPE: &str = "storeA;relations=Customer,Order;layer=silver";
+    const KEY_ID: &str = "key-v04-active-2026";
+    const SECRET_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+    const VALID_FROM: &str = "2026-01-01T00:00:00Z";
+    const CUT_TIME: &str = "2026-06-15T12:00:00Z";
+    const EVAL_TIME: &str = "2026-06-15T12:00:00Z";
+    const DISPATCH_TIME: &str = "2026-06-15T12:05:00Z";
+    const VALID_UNTIL: &str = "2026-12-31T23:59:59Z";
+    const EXPIRED_TIME: &str = "2027-01-01T00:00:00Z";
+
+    fn ts(raw: &str) -> UtcTimestamp {
+        UtcTimestamp::parse(raw).expect("valid UTC timestamp")
+    }
+
+    fn exact_int(v: i128) -> Value {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        Value::ExactInt(ExactBigInt::from_i128(v, &tracker).expect("exact int"))
+    }
+
+    fn seg_int(v: i64) -> CanonicalValue {
+        CanonicalValue::ExactInt(ExactInt::parse(&v.to_string()).expect("exact int"))
+    }
+
+    fn grain_str(field: &str, value: &str) -> GrainKey {
+        GrainKey {
+            fields: vec![field.to_owned()],
+            values: vec![GrainScalar::String(value.to_owned())],
+        }
+    }
+
+    fn key_tuple_str(value: &str) -> JoinKeyTuple {
+        JoinKeyTuple::new(vec![JoinKeyScalar::string(value).expect("valid key")])
+            .expect("valid tuple")
+    }
+
+    fn subject_binding(relation: &str, cut: &str) -> JoinSubjectBinding {
+        JoinSubjectBinding {
+            relation: relation.to_owned(),
+            layer: Layer::Silver,
+            provider_kind: PROVIDER_KIND.to_owned(),
+            namespace: NAMESPACE.to_owned(),
+            native_cut_digest: cut.to_owned(),
+            cut_timestamp: ts(CUT_TIME),
+            resolver_version: RESOLVER_VERSION.to_owned(),
+            branch_id: BRANCH_MAIN.to_owned(),
+        }
+    }
+
+    fn checked_auth() -> CheckedAuthorization {
+        CheckedAuthorization {
+            audience: AUDIENCE.to_owned(),
+            population_scope: POPULATION_SCOPE.to_owned(),
+            grant: AudienceGrant::Entitled,
+            permitted_observations: BTreeSet::from([
+                ObservationKind::Values,
+                ObservationKind::RowMultiplicity,
+                ObservationKind::RowOrder,
+                ObservationKind::Lineage,
+            ]),
+            authorized_relations: BTreeSet::from(["Customer".to_owned(), "Order".to_owned()]),
+            disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+        }
+    }
+
+    fn build_trust_and_verifier() -> (TrustSnapshot, String, OfflineJoinWitnessVerifier) {
+        let mut verifier = OfflineJoinWitnessVerifier::new();
+        let active_key_digest = verifier
+            .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+            .expect("register active key");
+        let scope = AuthorityScope {
+            allowed_authority_kinds: vec![AuthorityKind::Attested, AuthorityKind::Reconstructed],
+            allowed_verifier_profiles: vec![VERIFIER_PROFILE_ID.to_owned()],
+            allowed_providers: vec![PROVIDER_KIND.to_owned()],
+            allowed_namespaces: vec![NAMESPACE.to_owned()],
+            allowed_audiences: vec![AUDIENCE.to_owned()],
+            allowed_layers: vec![Layer::Silver],
+            allowed_relations: vec!["Customer".to_owned(), "Order".to_owned()],
+            allowed_claim_kinds: vec![
+                CompletenessKind::CompleteRelation,
+                CompletenessKind::CompleteKeySet,
+                CompletenessKind::EmptyCompleteRange,
+            ],
+            allowed_scope_digests: Vec::new(),
+        };
+        let snapshot = TrustSnapshot {
+            format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+            snapshot_id: "trust-v04-2026".to_owned(),
+            valid_from: VALID_FROM.to_owned(),
+            valid_until: VALID_UNTIL.to_owned(),
+            freshness_policy: FreshnessPolicy::OfflinePinned,
+            require_pinned_snapshot_digest: true,
+            require_witness_expiry: true,
+            authorities: vec![TrustedAuthority {
+                issuer_id: ISSUER_ID.to_owned(),
+                scope,
+                pinned_keys: vec![TrustedKey {
+                    key_id: KEY_ID.to_owned(),
+                    algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                    key_digest: active_key_digest,
+                    status: KeyStatus::Active,
+                }],
+                valid_from: Some(VALID_FROM.to_owned()),
+                valid_until: Some(VALID_UNTIL.to_owned()),
+                revoked: false,
+            }],
+            revoked_issuers: Vec::new(),
+            revoked_key_ids: Vec::new(),
+            snapshot_digest: None,
+        };
+        let digest = trust_snapshot_digest_hex(&snapshot).expect("trust snapshot digest");
+        (snapshot, digest, verifier)
+    }
+
+    struct V04Harness {
+        pair: CheckedCatalogPair,
+        snapshot: TrustSnapshot,
+        snapshot_digest: String,
+        verifier: OfflineJoinWitnessVerifier,
+        auth: CheckedAuthorization,
+    }
+
+    impl V04Harness {
+        fn new() -> Self {
+            Self::from_catalog_json(BASE_CATALOG_JSON, COMPANION_CATALOG_JSON)
+        }
+
+        fn with_nullable_customer_region() -> Self {
+            let mut companion: JsonValue =
+                serde_json::from_str(COMPANION_CATALOG_JSON).expect("parse companion");
+            companion["relations"]["Customer"]["fields"]["region"]["nullable"] =
+                JsonValue::Bool(true);
+            let companion_str = serde_json::to_string(&companion).expect("serialize companion");
+            Self::from_catalog_json(BASE_CATALOG_JSON, &companion_str)
+        }
+
+        fn from_catalog_json(base_json: &str, companion_json: &str) -> Self {
+            let pair = load_checked_catalog_pair_json(base_json, companion_json)
+                .expect("catalog pair must validate");
+            let (snapshot, snapshot_digest, verifier) = build_trust_and_verifier();
+            Self {
+                pair,
+                snapshot,
+                snapshot_digest,
+                verifier,
+                auth: checked_auth(),
+            }
+        }
+
+        fn pinned_pair(&self) -> PinnedCatalogPair {
+            PinnedCatalogPair::new(self.pair.base_digest(), self.pair.companion_digest())
+                .expect("pinned catalog pair")
+        }
+
+        fn producer_auth(&self) -> JoinEvidenceProducerAuth {
+            JoinEvidenceProducerAuth {
+                issuer_id: ISSUER_ID.to_owned(),
+                verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                trust_snapshot_digest: self.snapshot_digest.clone(),
+                valid_from: ts(VALID_FROM),
+                valid_until: ts(VALID_UNTIL),
+                signing_mode: JoinProducerSigningMode::Attested {
+                    key_id: KEY_ID.to_owned(),
+                    algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                    secret_hex: SECRET_HEX.to_owned(),
+                },
+            }
+        }
+
+        fn produce_and_admit(
+            &self,
+            ir: &QueryIrV2,
+            left_rel: &str,
+            right_rel: &str,
+            orders_seg: Vec<SegmentRow>,
+            customers_seg: Vec<SegmentRow>,
+            desired_mode: JoinMatchCoverageMode,
+        ) -> CheckedJoinAdmissionOutcome {
+            let mut seg_provider = CutBoundJoinProvider::new(
+                PROVIDER_KIND,
+                NAMESPACE,
+                CUT_A,
+                ts(CUT_TIME),
+                RESOLVER_VERSION,
+                BRANCH_MAIN,
+            )
+            .expect("cut bound provider");
+            seg_provider
+                .insert_relation("Order", orders_seg)
+                .expect("insert Order");
+            seg_provider
+                .insert_relation("Customer", customers_seg)
+                .expect("insert Customer");
+            let spy = CountingJoinProvider::new(&seg_provider);
+            let left_subject = subject_binding(left_rel, CUT_A);
+            let right_subject = subject_binding(right_rel, CUT_A);
+            let join = ir.join_node();
+            let join_auth =
+                JoinAuthorizationPolicy::allow(&join.relationship, join.kind, join.direction);
+            let prod_auth = self.producer_auth();
+            let cancelled = AtomicBool::new(false);
+            let produced: ProducedJoinEvidence = produce_join_evidence(
+                &JoinProducerRequest {
+                    ir,
+                    catalog_pair: &self.pair,
+                    left_subject: &left_subject,
+                    right_subject: &right_subject,
+                    join_authorization: &join_auth,
+                    checked_authorization: &self.auth,
+                    desired_mode,
+                    budget: JoinCoverageBudget::DEFAULT,
+                    producer_auth: &prod_auth,
+                    cancelled: &cancelled,
+                },
+                &spy,
+            )
+            .expect("authorized evidence producer must succeed");
+
+            let right_full = produced.right_full_witness.as_ref().map(|(w, p)| (w, p));
+            admit_join_checked(
+                &CheckedJoinAdmissionRequest {
+                    ir,
+                    catalog_pair: &self.pair,
+                    left_subject: &left_subject,
+                    right_subject: &right_subject,
+                    join_authorization: &join_auth,
+                    checked_authorization: &self.auth,
+                    trust_snapshot: &self.snapshot,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    evaluation_time: ts(EVAL_TIME),
+                    live_revocation_verified: false,
+                    left_evidence: Some(LeftInputEvidence {
+                        witness: &produced.left_witness,
+                        proof: &produced.left_proof,
+                        rows: &produced.left_rows,
+                    }),
+                    right_evidence: RightMatchEvidence::Witnessed {
+                        witness: &produced.match_witness,
+                        proof: &produced.match_proof,
+                        full_right_coverage: right_full,
+                    },
+                    budget: JoinCoverageBudget::DEFAULT,
+                },
+                &self.verifier,
+                &self.verifier,
+            )
+        }
+
+        fn admit_forward(
+            &self,
+            ir: &QueryIrV2,
+            orders_seg: Vec<SegmentRow>,
+            customers_seg: Vec<SegmentRow>,
+            desired_mode: JoinMatchCoverageMode,
+        ) -> CheckedJoinExecutionContext {
+            let outcome = self.produce_and_admit(
+                ir,
+                "Order",
+                "Customer",
+                orders_seg,
+                customers_seg,
+                desired_mode,
+            );
+            match outcome {
+                CheckedJoinAdmissionOutcome::Admitted(ctx) => *ctx,
+                other => panic!("expected Admitted, got {other:?}"),
+            }
+        }
+
+        fn execute_forward(
+            &self,
+            checked: &CheckedJoinExecutionContext,
+            ir: &QueryIrV2,
+            provider: &dyn ken_exec::CutProvider,
+            budget: ForwardJoinBudget,
+        ) -> Result<ForwardJoinResult, ForwardJoinError> {
+            let left_subject = subject_binding("Order", CUT_A);
+            let right_subject = subject_binding("Customer", CUT_A);
+            let pinned = self.pinned_pair();
+            let join = ir.join_node();
+            let join_auth =
+                JoinAuthorizationPolicy::allow(&join.relationship, join.kind, join.direction);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_subject,
+                right_subject: &right_subject,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &self.auth,
+                trust_snapshot_digest: &self.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let request = ForwardJoinDispatchRequest {
+                checked,
+                ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget,
+            };
+            execute_forward_join(&request, provider)
+        }
+    }
+
+    fn order_row(id: &str, buyer: Option<&str>, cents: i128, ev: &str) -> Row {
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_owned(), Value::String(id.to_owned()));
+        fields.insert(
+            "buyer".to_owned(),
+            buyer.map_or(Value::Null, |b| Value::String(b.to_owned())),
+        );
+        fields.insert("cents".to_owned(), exact_int(cents));
+        Row::with_evidence(fields, vec![ev.to_owned()])
+    }
+
+    fn order_seg(id: &str, buyer: Option<&str>, cents: i64) -> SegmentRow {
+        let mut values = BTreeMap::new();
+        values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
+        values.insert(
+            "buyer".to_owned(),
+            buyer.map_or(CanonicalValue::Null, |b| {
+                CanonicalValue::String(b.to_owned())
+            }),
+        );
+        values.insert("cents".to_owned(), seg_int(cents));
+        SegmentRow { values }
+    }
+
+    fn customer_row(id: &str, region: Option<&str>, ev: &str) -> Row {
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_owned(), Value::String(id.to_owned()));
+        fields.insert(
+            "region".to_owned(),
+            region.map_or(Value::Null, |r| Value::String(r.to_owned())),
+        );
+        Row::with_evidence(fields, vec![ev.to_owned()])
+    }
+
+    fn customer_seg(id: &str, region: Option<&str>) -> SegmentRow {
+        let mut values = BTreeMap::new();
+        values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
+        values.insert(
+            "region".to_owned(),
+            region.map_or(CanonicalValue::Null, |r| {
+                CanonicalValue::String(r.to_owned())
+            }),
+        );
+        SegmentRow { values }
+    }
+
+    fn canonical_orders() -> (Vec<Row>, Vec<SegmentRow>) {
+        (
+            vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("2", Some("A"), 200, "ev:order:2"),
+                order_row("3", None, 300, "ev:order:3"),
+            ],
+            vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("2", Some("A"), 200),
+                order_seg("3", None, 300),
+            ],
+        )
+    }
+
+    fn canonical_customers() -> (Vec<Row>, Vec<SegmentRow>) {
+        (
+            vec![
+                customer_row("A", Some("us-east"), "ev:customer:A"),
+                customer_row("B", Some("us-west"), "ev:customer:B"),
+                customer_row("C", Some("eu-west"), "ev:customer:C"),
+            ],
+            vec![
+                customer_seg("A", Some("us-east")),
+                customer_seg("B", Some("us-west")),
+                customer_seg("C", Some("eu-west")),
+            ],
+        )
+    }
+
+    fn make_provider(orders: Vec<Row>, customers: Vec<Row>) -> InMemoryCutProvider {
+        let mut provider = InMemoryCutProvider::new();
+        provider.insert(CUT_A, "Order", orders);
+        provider.insert(CUT_A, "Customer", customers);
+        provider
+    }
+
+    fn base_forward_join_node(kind: JoinKind) -> JoinNode {
+        JoinNode {
+            kind,
+            relationship: "purchase".to_owned(),
+            direction: JoinDirection::Forward,
+            left: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Order".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            right: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Customer".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            equality_pairs: vec![JoinEqualityPair {
+                left_field: "buyer".to_owned(),
+                right_field: "id".to_owned(),
+            }],
+        }
+    }
+
+    fn wrap_ir(companion_digest: &str, root: QueryNodeV2) -> QueryIrV2 {
+        QueryIrV2 {
+            version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+            companion_digest: companion_digest.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+            parameters: BTreeMap::new(),
+            root,
+        }
+    }
+
+    fn project_order_and_region(join: JoinNode) -> QueryNodeV2 {
+        QueryNodeV2::Project {
+            input: Box::new(QueryNodeV2::Join(join)),
+            fields: vec![
+                ProjectedFieldV2 {
+                    alias: "order_id".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "id".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedFieldV2 {
+                    alias: "buyer_id".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "buyer".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedFieldV2 {
+                    alias: "customer_region".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Right,
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedFieldV2 {
+                    alias: "order_cents".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        }
+    }
+
+    fn group_sum_cents(input: QueryNodeV2) -> QueryNodeV2 {
+        QueryNodeV2::Group {
+            input: Box::new(input),
+            keys: Vec::new(),
+            measures: vec![
+                MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                MeasureV2 {
+                    alias: "order_count".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        }
+    }
+
+    fn shuffle_seeded<T>(slice: &mut [T], seed: &mut u64) {
+        for i in (1..slice.len()).rev() {
+            *seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j =
+                usize::try_from((*seed >> 33) % u64::try_from(i + 1).expect("u64")).expect("usize");
+            slice.swap(i, j);
+        }
+    }
+
+    fn rows_to_oracle_tuples(
+        rows: &[ken_exec::ForwardJoinOutputRow],
+    ) -> Vec<(String, Value, Value, Value, bool, Option<String>)> {
+        rows.iter()
+            .map(|row| {
+                let Value::String(oid) = row.fields.get("order_id").expect("order_id") else {
+                    panic!("order_id string");
+                };
+                let (is_matched, right_id) = match &row.match_state {
+                    Some(JoinMatchState::Matched { right_grain }) => {
+                        let GrainScalar::String(cid) = &right_grain.values[0] else {
+                            panic!("right grain string");
+                        };
+                        (true, Some(cid.clone()))
+                    }
+                    Some(JoinMatchState::Unmatched { .. }) => (false, None),
+                    None => panic!("ungrouped row must carry match_state"),
+                };
+                (
+                    oid.clone(),
+                    row.fields.get("buyer_id").expect("buyer").clone(),
+                    row.fields.get("customer_region").expect("region").clone(),
+                    row.fields.get("order_cents").expect("cents").clone(),
+                    is_matched,
+                    right_id,
+                )
+            })
+            .collect()
+    }
+
+    fn project_equal_buyer_region_cents() -> QueryNodeV2 {
+        QueryNodeV2::Project {
+            input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+            fields: vec![
+                ProjectedFieldV2 {
+                    alias: "buyer_id".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "buyer".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedFieldV2 {
+                    alias: "customer_region".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Right,
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedFieldV2 {
+                    alias: "amount_cents".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        }
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let picked = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                let mut seq = Vec::with_capacity(items.len());
+                seq.push(picked.clone());
+                seq.append(&mut tail);
+                out.push(seq);
+            }
+        }
+        out
+    }
+
+    /// Independent nested-loop reference oracle for J05 forward Inner/Left joins (`RFC-11` §J05, §J08).
+    /// Returns `(order_id, buyer, right_region, cents, is_matched, right_id)` sorted by `order_id`.
+    fn nested_loop_oracle(
+        kind: JoinKind,
+        orders: &[Row],
+        customers: &[Row],
+    ) -> Vec<(String, Value, Value, Value, bool, Option<String>)> {
+        let mut out = Vec::new();
+        for order in orders {
+            let Value::String(order_id) = order.fields.get("id").expect("id") else {
+                panic!("order id must be string");
+            };
+            let buyer = order.fields.get("buyer").expect("buyer").clone();
+            let cents = order.fields.get("cents").expect("cents").clone();
+
+            let matched_right = match &buyer {
+                Value::Null => None,
+                Value::String(b) => customers
+                    .iter()
+                    .find(|c| matches!(c.fields.get("id"), Some(Value::String(cid)) if cid == b)),
+                other => panic!("unexpected buyer {other:?}"),
+            };
+
+            match (kind, matched_right) {
+                (_, Some(cust)) => {
+                    let Value::String(cid) = cust.fields.get("id").expect("cid") else {
+                        panic!("cid must be string");
+                    };
+                    let region = cust.fields.get("region").expect("region").clone();
+                    out.push((
+                        order_id.clone(),
+                        buyer,
+                        region,
+                        cents,
+                        true,
+                        Some(cid.clone()),
+                    ));
+                }
+                (JoinKind::Inner, None) => {}
+                (JoinKind::Left, None) => {
+                    out.push((order_id.clone(), buyer, Value::Null, cents, false, None));
+                }
+                (JoinKind::Anti, _) => panic!("oracle only covers forward Inner/Left"),
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    mod golden {
+        use super::*;
+
+        #[test]
+        fn j05_fixture_file_matches_catalog_digests_and_case_inventory() {
+            // Oracle: fixtures/joins/j05_forward_join_execution_cases.json & RFC-11 §J05.
+            let fixture: JsonValue =
+                serde_json::from_str(J05_FIXTURE_JSON).expect("parse J05 fixture");
+            assert_eq!(fixture["probe"], "J05");
+            assert_eq!(fixture["issue"], "flyingrobots/ken#123");
+            let pair = load_checked_catalog_pair_json(BASE_CATALOG_JSON, COMPANION_CATALOG_JSON)
+                .expect("catalog pair");
+            assert_eq!(fixture["catalogs"]["baseDigest"], pair.base_digest());
+            assert_eq!(
+                fixture["catalogs"]["companionDigest"],
+                pair.companion_digest()
+            );
+            assert!(
+                fixture["goldenCases"]
+                    .as_array()
+                    .expect("goldenCases")
+                    .len()
+                    >= 5
+            );
+            assert!(
+                fixture["boundaryCases"]
+                    .as_array()
+                    .expect("boundaryCases")
+                    .len()
+                    >= 5
+            );
+        }
+
+        #[test]
+        fn j05_forward_inner_emits_orders_1_and_2_with_sum_300() {
+            // Oracle: RFC-11 §J05 & flyingrobots/ken#123 acceptance criterion.
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(orders, customers);
+
+            // 1. Row-level forward inner join.
+            let row_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Inner)),
+            );
+            let checked_rows = harness.admit_forward(
+                &row_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let spy = ScanSpyProvider::new(provider.clone());
+            let row_res = harness
+                .execute_forward(&checked_rows, &row_ir, &spy, ForwardJoinBudget::DEFAULT)
+                .expect("forward inner rows must succeed");
+
+            assert_eq!(spy.scan_count(), 2);
+            assert_eq!(row_res.usage.left_scans, 1);
+            assert_eq!(row_res.usage.right_scans, 1);
+            assert_eq!(row_res.rows.len(), 2);
+            assert_eq!(
+                row_res.rows[0].fields.get("order_id"),
+                Some(&Value::String("1".to_owned()))
+            );
+            assert_eq!(
+                row_res.rows[0].fields.get("customer_region"),
+                Some(&Value::String("us-east".to_owned()))
+            );
+            assert_eq!(
+                row_res.rows[0].preserved_left_grains,
+                vec![grain_str("id", "1")]
+            );
+            assert_eq!(
+                row_res.rows[0].match_state,
+                Some(JoinMatchState::Matched {
+                    right_grain: grain_str("id", "A"),
+                })
+            );
+            assert_eq!(
+                row_res.rows[0].evidence_refs,
+                vec!["ev:customer:A".to_owned(), "ev:order:1".to_owned()]
+            );
+
+            assert_eq!(
+                row_res.rows[1].fields.get("order_id"),
+                Some(&Value::String("2".to_owned()))
+            );
+            assert_eq!(
+                row_res.rows[1].preserved_left_grains,
+                vec![grain_str("id", "2")]
+            );
+            assert_eq!(
+                row_res.rows[1].match_state,
+                Some(JoinMatchState::Matched {
+                    right_grain: grain_str("id", "A"),
+                })
+            );
+            assert_eq!(
+                row_res.rows[1].evidence_refs,
+                vec!["ev:customer:A".to_owned(), "ev:order:2".to_owned()]
+            );
+
+            // 2. Aggregated forward inner join: SUM(cents) = 300, COUNT(*) = 2, preserving both grains.
+            let agg_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+            );
+            let checked_agg = harness.admit_forward(
+                &agg_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+            let agg_res = harness
+                .execute_forward(&checked_agg, &agg_ir, &provider, ForwardJoinBudget::DEFAULT)
+                .expect("forward inner sum must succeed");
+
+            assert_eq!(agg_res.rows.len(), 1);
+            assert_eq!(
+                agg_res.rows[0].fields.get("total_cents"),
+                Some(&exact_int(300))
+            );
+            assert_eq!(
+                agg_res.rows[0].fields.get("order_count"),
+                Some(&exact_int(2))
+            );
+            assert_eq!(
+                agg_res.rows[0].preserved_left_grains,
+                vec![grain_str("id", "1"), grain_str("id", "2")]
+            );
+            assert_eq!(agg_res.rows[0].lineage.len(), 2);
+            assert_eq!(
+                agg_res.rows[0].evidence_refs,
+                vec![
+                    "ev:customer:A".to_owned(),
+                    "ev:order:1".to_owned(),
+                    "ev:order:2".to_owned(),
+                ]
+            );
+        }
+
+        #[test]
+        fn j05_forward_left_emits_orders_1_2_3_with_sum_600() {
+            // Oracle: RFC-11 §J05 & flyingrobots/ken#123 acceptance criterion.
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(orders, customers);
+
+            // 1. Row-level forward left join.
+            let row_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked_rows = harness.admit_forward(
+                &row_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let row_res = harness
+                .execute_forward(
+                    &checked_rows,
+                    &row_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("forward left rows must succeed");
+
+            assert_eq!(row_res.rows.len(), 3);
+            let ids: Vec<Option<&Value>> = row_res
+                .rows
+                .iter()
+                .map(|r| r.fields.get("order_id"))
+                .collect();
+            assert_eq!(
+                ids,
+                vec![
+                    Some(&Value::String("1".to_owned())),
+                    Some(&Value::String("2".to_owned())),
+                    Some(&Value::String("3".to_owned())),
+                ]
+            );
+            assert_eq!(
+                row_res.rows[2].fields.get("customer_region"),
+                Some(&Value::Null)
+            );
+            assert_eq!(
+                row_res.rows[2].match_state,
+                Some(JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::NullJoinKey {
+                        null_fields: vec!["buyer".to_owned()],
+                    },
+                })
+            );
+            assert_eq!(row_res.rows[2].evidence_refs, vec!["ev:order:3".to_owned()]);
+
+            // 2. Aggregated forward left join: SUM(cents) = 600, COUNT(*) = 3, preserving grains 1, 2, 3.
+            let agg_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+            );
+            let checked_agg = harness.admit_forward(
+                &agg_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let agg_res = harness
+                .execute_forward(&checked_agg, &agg_ir, &provider, ForwardJoinBudget::DEFAULT)
+                .expect("forward left sum must succeed");
+
+            assert_eq!(agg_res.rows.len(), 1);
+            assert_eq!(
+                agg_res.rows[0].fields.get("total_cents"),
+                Some(&exact_int(600))
+            );
+            assert_eq!(
+                agg_res.rows[0].fields.get("order_count"),
+                Some(&exact_int(3))
+            );
+            assert_eq!(
+                agg_res.rows[0].preserved_left_grains,
+                vec![
+                    grain_str("id", "1"),
+                    grain_str("id", "2"),
+                    grain_str("id", "3"),
+                ]
+            );
+            assert_eq!(agg_res.rows[0].lineage.len(), 3);
+            assert_eq!(
+                agg_res.rows[0].lineage[2].match_state,
+                JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::NullJoinKey {
+                        null_fields: vec!["buyer".to_owned()],
+                    },
+                }
+            );
+        }
+
+        #[test]
+        fn j05_equal_projected_values_preserve_both_order_grains() {
+            // Oracle: RFC-11 §J05 & flyingrobots/ken#123 ("Equal projected values preserve both order grains").
+            let harness = V04Harness::new();
+            let orders = vec![
+                order_row("1", Some("A"), 150, "ev:order:1"),
+                order_row("2", Some("A"), 150, "ev:order:2"),
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let orders_seg = vec![
+                order_seg("1", Some("A"), 150),
+                order_seg("2", Some("A"), 150),
+                order_seg("3", None, 300),
+            ];
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(orders, customers);
+
+            // Project ONLY buyer, region, and cents (hiding Order.id completely).
+            let proj_node = project_equal_buyer_region_cents();
+            let proj_ir = wrap_ir(harness.pair.companion_digest(), proj_node.clone());
+            let checked = harness.admit_forward(
+                &proj_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res = harness
+                .execute_forward(&checked, &proj_ir, &provider, ForwardJoinBudget::DEFAULT)
+                .expect("projected equal rows must preserve multiplicity and grains");
+
+            // Both rows have 100% identical projected fields, yet both survive with distinct grains & lineage.
+            assert_eq!(res.rows.len(), 2);
+            assert_eq!(res.rows[0].fields, res.rows[1].fields);
+            assert_eq!(
+                res.rows[0].preserved_left_grains,
+                vec![grain_str("id", "1")]
+            );
+            assert_eq!(
+                res.rows[1].preserved_left_grains,
+                vec![grain_str("id", "2")]
+            );
+            assert_ne!(
+                res.rows[0].lineage[0].left_evidence_refs,
+                res.rows[1].lineage[0].left_evidence_refs
+            );
+
+            // Aggregating over the equal projected values sums BOTH orders (150 + 150 = 300).
+            let grouped_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(proj_node),
+                    keys: vec![GroupKeyV2 {
+                        alias: "customer_region".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "customer_region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![
+                        MeasureV2 {
+                            alias: "sum_cents".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(ExprV2::AliasRef {
+                                alias: "amount_cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        MeasureV2 {
+                            alias: "cnt".to_owned(),
+                            op: AggregateOp::Count,
+                            expr: None,
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                },
+            );
+            let checked_grp = harness.admit_forward(
+                &grouped_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let grp_res = harness
+                .execute_forward(
+                    &checked_grp,
+                    &grouped_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("grouped equal projections must preserve both order grains");
+
+            assert_eq!(grp_res.rows.len(), 1);
+            assert_eq!(
+                grp_res.rows[0].fields.get("sum_cents"),
+                Some(&exact_int(300))
+            );
+            assert_eq!(grp_res.rows[0].fields.get("cnt"), Some(&exact_int(2)));
+            assert_eq!(
+                grp_res.rows[0].preserved_left_grains,
+                vec![grain_str("id", "1"), grain_str("id", "2")]
+            );
+        }
+
+        #[test]
+        fn j05_left_unmatched_verified_absence_carries_witness_digest() {
+            // Oracle: RFC-11 §J05 (unmatched non-null key binds verified absence witness).
+            let harness = V04Harness::new();
+            let orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("3", None, 300, "ev:order:3"),
+                order_row("4", Some("D"), 400, "ev:order:4"),
+            ];
+            let orders_seg = vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("3", None, 300),
+                order_seg("4", Some("D"), 400),
+            ];
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(orders, customers);
+
+            let left_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &left_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+            let res = harness
+                .execute_forward(&checked, &left_ir, &provider, ForwardJoinBudget::DEFAULT)
+                .expect("forward left with verified absence must succeed");
+
+            assert_eq!(res.rows.len(), 3);
+            assert_eq!(
+                res.rows[0].match_state,
+                Some(JoinMatchState::Matched {
+                    right_grain: grain_str("id", "A"),
+                })
+            );
+            assert_eq!(
+                res.rows[1].match_state,
+                Some(JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::NullJoinKey {
+                        null_fields: vec!["buyer".to_owned()],
+                    },
+                })
+            );
+            assert_eq!(
+                res.rows[2].match_state,
+                Some(JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::VerifiedAbsence {
+                        demanded_key: key_tuple_str("D"),
+                        match_witness_digest: checked.match_witness_digest().to_owned(),
+                    },
+                })
+            );
+
+            // Inner drops both order 3 (null key) and order 4 (verified absence).
+            let inner_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Inner)),
+            );
+            let checked_inner = harness.admit_forward(
+                &inner_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+            let inner_res = harness
+                .execute_forward(
+                    &checked_inner,
+                    &inner_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("inner join drops absent and null keys");
+            assert_eq!(inner_res.rows.len(), 1);
+            assert_eq!(
+                inner_res.rows[0].preserved_left_grains,
+                vec![grain_str("id", "1")]
+            );
+        }
+
+        #[test]
+        fn j05_proven_empty_left_executes_zero_right_scans() {
+            // Oracle: RFC-11 §J04 (proven empty left requires zero right scans).
+            let harness = V04Harness::new();
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(Vec::new(), customers);
+            let spy = ScanSpyProvider::new(provider);
+
+            let agg_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+            );
+            let checked = harness.admit_forward(
+                &agg_ir,
+                Vec::new(),
+                customers_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let res = harness
+                .execute_forward(&checked, &agg_ir, &spy, ForwardJoinBudget::DEFAULT)
+                .expect("empty left join must succeed with zero right scans");
+
+            assert_eq!(spy.scan_count(), 1);
+            assert_eq!(res.usage.left_scans, 1);
+            assert_eq!(res.usage.right_scans, 0);
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.rows[0].fields.get("order_count"), Some(&exact_int(0)));
+            assert_eq!(res.rows[0].fields.get("total_cents"), Some(&Value::Null));
+            assert_eq!(res.rows[0].preserved_left_grains, Vec::new());
+        }
+
+        #[test]
+        fn j05_local_right_filter_vs_post_join_filter_preserves_unmatched_order() {
+            // Oracle: flyingrobots/ken#123 Known failure mode & RFC-11 §J03.
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(orders, customers);
+
+            // 1. Local filter inside right operand (`Customer.region = 'us-west'`):
+            //    Customer A ('us-east') is filtered out BEFORE index build, so in a LEFT join
+            //    orders 1, 2, 3 ALL survive (1 & 2 via VerifiedAbsence, 3 via NullJoinKey) totaling 600.
+            let mut local_filtered_join = base_forward_join_node(JoinKind::Left);
+            local_filtered_join.right = JoinOperand::Filter {
+                input: Box::new(local_filtered_join.right),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Eq,
+                    left: Box::new(Expr::Field {
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::String("us-west".to_owned()),
+                    }),
+                },
+            };
+            let local_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(local_filtered_join)),
+            );
+            let checked_local = harness.admit_forward(
+                &local_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let local_res = harness
+                .execute_forward(
+                    &checked_local,
+                    &local_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("local right filter must preserve unmatched left rows");
+            assert_eq!(
+                local_res.rows[0].fields.get("total_cents"),
+                Some(&exact_int(600))
+            );
+            assert_eq!(
+                local_res.rows[0].fields.get("order_count"),
+                Some(&exact_int(3))
+            );
+            assert_eq!(
+                local_res.rows[0].preserved_left_grains,
+                vec![
+                    grain_str("id", "1"),
+                    grain_str("id", "2"),
+                    grain_str("id", "3"),
+                ]
+            );
+            assert!(matches!(
+                local_res.rows[0].lineage[0].match_state,
+                JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::VerifiedAbsence { .. }
+                }
+            ));
+
+            // 2. Post-join filter (`right.region = 'us-west'`) AFTER null extension:
+            //    Orders 1 & 2 match A ('us-east') -> false; Order 3 is null-extended (NULL) -> unknown.
+            //    All 3 orders are erased!
+            let post_filter_node = QueryNodeV2::Filter {
+                input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+                predicate: ExprV2::Compare {
+                    cmp: CompareOp::Eq,
+                    left: Box::new(ExprV2::JoinField {
+                        side: JoinSide::Right,
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    right: Box::new(ExprV2::Literal {
+                        value: LiteralValue::String("us-west".to_owned()),
+                    }),
+                },
+            };
+            let post_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(post_filter_node),
+            );
+            let checked_post = harness.admit_forward(
+                &post_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let post_res = harness
+                .execute_forward(
+                    &checked_post,
+                    &post_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("post-join filter must run cleanly");
+            assert_eq!(
+                post_res.rows[0].fields.get("order_count"),
+                Some(&exact_int(0))
+            );
+            assert_eq!(
+                post_res.rows[0].fields.get("total_cents"),
+                Some(&Value::Null)
+            );
+        }
+
+        #[test]
+        fn j05_all_36_input_permutations_match_independent_nested_loop_oracle() {
+            // Oracle: RFC-11 §J05 & §J08 (36 fixture permutations agree with nested-loop oracle).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let order_perms = permutations(&orders);
+            let cust_perms = permutations(&customers);
+            assert_eq!(order_perms.len() * cust_perms.len(), 36);
+
+            for kind in [JoinKind::Inner, JoinKind::Left] {
+                let expected_oracle = nested_loop_oracle(kind, &orders, &customers);
+                let ir = wrap_ir(
+                    harness.pair.companion_digest(),
+                    project_order_and_region(base_forward_join_node(kind)),
+                );
+                let checked = harness.admit_forward(
+                    &ir,
+                    orders_seg.clone(),
+                    customers_seg.clone(),
+                    JoinMatchCoverageMode::FullRightRelation,
+                );
+
+                let mut baseline_rows = None;
+                for o_perm in &order_perms {
+                    for c_perm in &cust_perms {
+                        let provider = make_provider(o_perm.clone(), c_perm.clone());
+                        let res = harness
+                            .execute_forward(&checked, &ir, &provider, ForwardJoinBudget::DEFAULT)
+                            .expect("permuted forward join must succeed");
+
+                        // Compare against independent nested-loop oracle.
+                        let observed: Vec<(String, Value, Value, Value, bool, Option<String>)> =
+                            res.rows
+                                .iter()
+                                .map(|row| {
+                                    let Value::String(oid) =
+                                        row.fields.get("order_id").expect("order_id")
+                                    else {
+                                        panic!("order_id string");
+                                    };
+                                    let (is_matched, right_id) = match &row.match_state {
+                                        Some(JoinMatchState::Matched { right_grain }) => {
+                                            let GrainScalar::String(cid) = &right_grain.values[0]
+                                            else {
+                                                panic!("right grain string");
+                                            };
+                                            (true, Some(cid.clone()))
+                                        }
+                                        Some(JoinMatchState::Unmatched { .. }) => (false, None),
+                                        None => panic!("ungrouped row must carry match_state"),
+                                    };
+                                    (
+                                        oid.clone(),
+                                        row.fields.get("buyer_id").expect("buyer").clone(),
+                                        row.fields.get("customer_region").expect("region").clone(),
+                                        row.fields.get("order_cents").expect("cents").clone(),
+                                        is_matched,
+                                        right_id,
+                                    )
+                                })
+                                .collect();
+                        assert_eq!(observed, expected_oracle);
+
+                        // Assert byte-for-byte identical output rows, grains, match_state, and lineage across all 36 perms.
+                        if let Some(ref base) = baseline_rows {
+                            assert_eq!(&res.rows, base);
+                        } else {
+                            baseline_rows = Some(res.rows);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn j05_sort_and_limit_use_canonical_left_grain_tie_break() {
+            // Oracle: RFC-11 §J05 (deterministic tie-break using canonical left grain before limit).
+            let harness = V04Harness::new();
+            let orders_a = vec![
+                order_row("2", Some("A"), 100, "ev:order:2"),
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let orders_b = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("2", Some("A"), 100, "ev:order:2"),
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let orders_seg = vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("2", Some("A"), 100),
+                order_seg("3", None, 300),
+            ];
+            let (customers, customers_seg) = canonical_customers();
+
+            // Sort by cents ASC (ties between Order 1 and Order 2 both at 100) then LIMIT 1.
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Limit {
+                    count: 1,
+                    input: Box::new(QueryNodeV2::Sort {
+                        input: Box::new(project_order_and_region(base_forward_join_node(
+                            JoinKind::Left,
+                        ))),
+                        keys: vec![SortKeyV2 {
+                            expr: ExprV2::AliasRef {
+                                alias: "order_cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            direction: SortDirection::Asc,
+                            nulls: NullsOrder::Last,
+                        }],
+                    }),
+                },
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_a = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(orders_a, customers.clone()),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("sort+limit A");
+            let res_b = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(orders_b, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("sort+limit B");
+
+            assert_eq!(res_a.rows, res_b.rows);
+            assert_eq!(res_a.rows.len(), 1);
+            assert_eq!(
+                res_a.rows[0].preserved_left_grains,
+                vec![grain_str("id", "1")]
+            );
+        }
+
+        #[test]
+        fn j05_v1_linear_scans_and_wire_rows_remain_compatible() {
+            // Oracle: flyingrobots/ken#123 Contracts touched ("V1 scans and wire rows remain compatible").
+            let mut provider = InMemoryCutProvider::new();
+            provider.insert(
+                CUT_A,
+                "Order",
+                vec![order_row("1", Some("A"), 100, "ev:order:1")],
+            );
+            let ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "Order".to_owned(),
+                        schema_digest: None,
+                    },
+                },
+            };
+            let plan = AdmittedPlan {
+                query_ir_digest: "0".repeat(64),
+                cut_digest: CUT_A.to_owned(),
+                catalog_digest: "1".repeat(64),
+                obligations: Vec::new(),
+            };
+            let ctx = ExecContext::with_scopes(["Order"]);
+            let rows = execute_linear(&plan, &ir, &provider, &ctx).expect("v1 scan must succeed");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].fields.get("id"),
+                Some(&Value::String("1".to_owned()))
+            );
+            assert_eq!(rows[0].evidence_refs, vec!["ev:order:1".to_owned()]);
+        }
+
+        #[test]
+        fn j05_binary64_profile_forward_join_executes_deterministically() {
+            // Oracle: RFC-02 & RFC-11 §J05 (ken.binary64.finite/v1 supported under v2 forward join).
+            let harness = V04Harness::new();
+            let orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("2", Some("A"), 200, "ev:order:2"),
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let orders_seg = vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("2", Some("A"), 200),
+                order_seg("3", None, 300),
+            ];
+            let (customers, customers_seg) = canonical_customers();
+            let mut ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            ir.numeric_profile = KEN_BINARY64_PROFILE_ID.to_owned();
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("binary64 profile forward join must succeed");
+            assert_eq!(res.rows.len(), 3);
+        }
+
+        #[test]
+        fn j05_raw_join_output_and_v1_row_projection_and_exact_int_grain_ordering() {
+            // Oracle: RFC-11 §J05 (raw join emits side-qualified fields, to_v1_row preserves wire compat,
+            // and ExactInt grain scalars order numerically rather than lexicographically).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let raw_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &raw_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res = harness
+                .execute_forward(
+                    &checked,
+                    &raw_ir,
+                    &make_provider(orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("raw forward left join must succeed");
+            assert_eq!(res.rows.len(), 3);
+            assert_eq!(
+                res.rows[0].fields.get("left.id"),
+                Some(&Value::String("1".to_owned()))
+            );
+            assert_eq!(
+                res.rows[0].fields.get("right.region"),
+                Some(&Value::String("us-east".to_owned()))
+            );
+            assert_eq!(res.rows[2].fields.get("right.region"), Some(&Value::Null));
+            let v1_row = res.rows[0].to_v1_row();
+            assert_eq!(v1_row.fields, res.rows[0].fields);
+            assert_eq!(v1_row.evidence_refs, res.rows[0].evidence_refs);
+
+            // ExactInt grain ordering must be numeric (-10 < -2 < 2 < 10), not lexicographic.
+            let mut scalars = vec![
+                GrainScalar::ExactInt("10".to_owned()),
+                GrainScalar::ExactInt("-2".to_owned()),
+                GrainScalar::ExactInt("2".to_owned()),
+                GrainScalar::ExactInt("-10".to_owned()),
+            ];
+            scalars.sort();
+            assert_eq!(
+                scalars,
+                vec![
+                    GrainScalar::ExactInt("-10".to_owned()),
+                    GrainScalar::ExactInt("-2".to_owned()),
+                    GrainScalar::ExactInt("2".to_owned()),
+                    GrainScalar::ExactInt("10".to_owned()),
+                ]
+            );
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        #[test]
+        fn j05_duplicate_right_key_blocks_aggregation_at_admission_and_runtime() {
+            // Oracle: RFC-11 §J05 & flyingrobots/ken#123 ("An extra right row for A blocks aggregation").
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (_, clean_customers_seg) = canonical_customers();
+
+            let agg_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+            );
+
+            // (a) V03 admission gate rejects duplicate Customer A before any execution occurs.
+            let dup_customers_seg = vec![
+                customer_seg("A", Some("us-east")),
+                customer_seg("A", Some("us-west")),
+                customer_seg("B", Some("us-west")),
+                customer_seg("C", Some("eu-west")),
+            ];
+            let outcome = harness.produce_and_admit(
+                &agg_ir,
+                "Order",
+                "Customer",
+                orders_seg.clone(),
+                dup_customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            match outcome {
+                CheckedJoinAdmissionOutcome::Rejected { reasons, .. } => {
+                    assert!(reasons.iter().any(|r| matches!(
+                        r,
+                        JoinCoverageRejectionReason::ForwardCardinalityViolation {
+                            observed_multiplicity: 2,
+                            ..
+                        }
+                    )));
+                }
+                other => panic!("expected Rejected(ForwardCardinalityViolation), got {other:?}"),
+            }
+
+            // (b) Defense-in-depth at V04 runtime: even with an admitted clean context, if the
+            //     runtime provider serves an extra right row for A, index build fails closed
+            //     BEFORE probing or aggregation with DuplicateRightKey.
+            let checked = harness.admit_forward(
+                &agg_ir,
+                orders_seg,
+                clean_customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let dup_customers_runtime = vec![
+                customer_row("A", Some("us-east"), "ev:customer:A:1"),
+                customer_row("A", Some("us-west"), "ev:customer:A:2"),
+                customer_row("B", Some("us-west"), "ev:customer:B"),
+                customer_row("C", Some("eu-west"), "ev:customer:C"),
+            ];
+            let err = harness
+                .execute_forward(
+                    &checked,
+                    &agg_ir,
+                    &make_provider(orders, dup_customers_runtime),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("duplicate right key at runtime must block aggregation");
+
+            assert_eq!(err.error_code(), "DUPLICATE_RIGHT_KEY");
+            assert!(matches!(
+                err,
+                ForwardJoinError::DuplicateRightKey {
+                    observed_count: 2,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn j05_matched_null_payload_field_stays_distinct_from_unmatched_row() {
+            // Oracle: RFC-11 §J05 & flyingrobots/ken#123
+            // ("An actual match carrying a NULL field stays distinct from an unmatched left row").
+            let harness = V04Harness::with_nullable_customer_region();
+            let orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("3", None, 300, "ev:order:3"),
+                order_row("4", Some("D"), 400, "ev:order:4"),
+            ];
+            let orders_seg = vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("3", None, 300),
+                order_seg("4", Some("D"), 400),
+            ];
+            let customers = vec![
+                customer_row("A", None, "ev:customer:A:null-region"),
+                customer_row("B", Some("us-west"), "ev:customer:B"),
+                customer_row("C", Some("eu-west"), "ev:customer:C"),
+            ];
+            let customers_seg = vec![
+                customer_seg("A", None),
+                customer_seg("B", Some("us-west")),
+                customer_seg("C", Some("eu-west")),
+            ];
+
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("left join with nullable matched right payload must succeed");
+
+            assert_eq!(res.rows.len(), 3);
+            // ALL THREE rows have customer_region == Value::Null!
+            for row in &res.rows {
+                assert_eq!(row.fields.get("customer_region"), Some(&Value::Null));
+            }
+            // Yet their match_state and lineage are pairwise distinct:
+            assert_eq!(
+                res.rows[0].match_state,
+                Some(JoinMatchState::Matched {
+                    right_grain: grain_str("id", "A"),
+                })
+            );
+            assert_eq!(
+                res.rows[0].lineage[0].right_evidence_refs,
+                vec!["ev:customer:A:null-region".to_owned()]
+            );
+
+            assert_eq!(
+                res.rows[1].match_state,
+                Some(JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::NullJoinKey {
+                        null_fields: vec!["buyer".to_owned()],
+                    },
+                })
+            );
+            assert_eq!(
+                res.rows[1].lineage[0].right_evidence_refs,
+                Vec::<String>::new()
+            );
+
+            assert_eq!(
+                res.rows[2].match_state,
+                Some(JoinMatchState::Unmatched {
+                    reason: JoinUnmatchedReason::VerifiedAbsence {
+                        demanded_key: key_tuple_str("D"),
+                        match_witness_digest: checked.match_witness_digest().to_owned(),
+                    },
+                })
+            );
+            assert_eq!(
+                res.rows[2].lineage[0].right_evidence_refs,
+                Vec::<String>::new()
+            );
+
+            assert_ne!(res.rows[0].match_state, res.rows[1].match_state);
+            assert_ne!(res.rows[0].match_state, res.rows[2].match_state);
+            assert_ne!(res.rows[1].match_state, res.rows[2].match_state);
+        }
+
+        #[test]
+        fn j05_anti_join_and_reverse_direction_refused_with_zero_scans() {
+            // Oracle: flyingrobots/ken#123 Out of scope ("Anti-joins belong to flyingrobots/ken#124").
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let spy = ScanSpyProvider::new(make_provider(orders, customers));
+
+            let reverse_anti_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Anti,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Reverse,
+                    left: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Customer".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    right: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Order".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    equality_pairs: vec![JoinEqualityPair {
+                        left_field: "id".to_owned(),
+                        right_field: "buyer".to_owned(),
+                    }],
+                }),
+            );
+            let outcome = harness.produce_and_admit(
+                &reverse_anti_ir,
+                "Customer",
+                "Order",
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let CheckedJoinAdmissionOutcome::Admitted(checked) = outcome else {
+                panic!("reverse anti should admit under V03");
+            };
+
+            let left_subject = subject_binding("Customer", CUT_A);
+            let right_subject = subject_binding("Order", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Reverse);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_subject,
+                right_subject: &right_subject,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let req = ForwardJoinDispatchRequest {
+                checked: &checked,
+                ir: &reverse_anti_ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget: ForwardJoinBudget::DEFAULT,
+            };
+            let err = execute_forward_join(&req, &spy)
+                .expect_err("V04 must refuse anti-joins with zero scans");
+            assert_eq!(err.error_code(), "UNSUPPORTED_JOIN_MODE");
+            assert_eq!(spy.scan_count(), 0);
+        }
+
+        #[test]
+        fn j05_pre_scan_dispatch_refusals_perform_zero_scans() {
+            // Oracle: RFC-11 §J04 (dispatch boundary rechecks every binding before scanning).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let base_provider = make_provider(orders, customers);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+
+            let check_refusal = |cut: &str,
+                                 dispatch_time: &str,
+                                 scopes: &[&str],
+                                 cancel: bool,
+                                 expected_code: &str| {
+                let spy = ScanSpyProvider::new(base_provider.clone());
+                let left_sub = subject_binding("Order", cut);
+                let right_sub = subject_binding("Customer", cut);
+                let exec_ctx = ExecContext::with_scopes(scopes.iter().copied());
+                if cancel {
+                    exec_ctx.cancel();
+                }
+                let contracts = CheckedJoinDispatchContracts {
+                    left_subject: &left_sub,
+                    right_subject: &right_sub,
+                    catalog_pair: &pinned,
+                    join_authorization: &join_auth,
+                    checked_authorization: &harness.auth,
+                    trust_snapshot_digest: &harness.snapshot_digest,
+                    admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                    dispatch_time: ts(dispatch_time),
+                    cancelled: &exec_ctx.cancelled,
+                };
+                let err = execute_forward_join(
+                    &ForwardJoinDispatchRequest {
+                        checked: &checked,
+                        ir: &ir,
+                        contracts: &contracts,
+                        exec_ctx: &exec_ctx,
+                        budget: ForwardJoinBudget::DEFAULT,
+                    },
+                    &spy,
+                )
+                .expect_err("invalid dispatch must be refused");
+                assert_eq!(err.error_code(), expected_code);
+                assert_eq!(spy.scan_count(), 0);
+            };
+
+            check_refusal(
+                CUT_B,
+                DISPATCH_TIME,
+                &["Customer", "Order"],
+                false,
+                "DISPATCH_REFUSED",
+            );
+            check_refusal(
+                CUT_A,
+                EXPIRED_TIME,
+                &["Customer", "Order"],
+                false,
+                "DISPATCH_REFUSED",
+            );
+            check_refusal(CUT_A, DISPATCH_TIME, &["Order"], false, "SCOPE_MISMATCH");
+            check_refusal(
+                CUT_A,
+                DISPATCH_TIME,
+                &["Customer", "Order"],
+                true,
+                "CANCELLED",
+            );
+        }
+
+        #[test]
+        fn j05_withheld_key_column_fails_closed_never_treated_as_null() {
+            // Oracle: RFC-11 §J05 ("A missing value due to redaction is unavailable evidence, never SQL null").
+            let harness = V04Harness::new();
+            let (_, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            // Omit "buyer" entirely from order 3 (simulating redacted/withheld key column).
+            let mut redacted_order_3 = BTreeMap::new();
+            redacted_order_3.insert("id".to_owned(), Value::String("3".to_owned()));
+            redacted_order_3.insert("cents".to_owned(), exact_int(300));
+            let runtime_orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("2", Some("A"), 200, "ev:order:2"),
+                Row::with_evidence(redacted_order_3, vec!["ev:order:3".to_owned()]),
+            ];
+
+            let err = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(runtime_orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("withheld key field must fail closed, never become SQL NULL");
+            assert_eq!(err.error_code(), "WITHHELD_KEY_FIELD");
+            assert!(matches!(
+                err,
+                ForwardJoinError::WithheldKeyField {
+                    side: JoinSide::Left,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn j05_runtime_provider_divergence_fails_closed() {
+            // Oracle: RFC-11 §J04 (runtime rows disagreeing with admitted witness fail closed).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            // 1. Runtime right drops Customer A (contradicting admitted multiplicity A -> 1).
+            let missing_a_customers = vec![
+                customer_row("B", Some("us-west"), "ev:customer:B"),
+                customer_row("C", Some("eu-west"), "ev:customer:C"),
+            ];
+            let err_right = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(orders.clone(), missing_a_customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("right divergence from admitted multiplicity must fail closed");
+            assert_eq!(err_right.error_code(), "RUNTIME_DIVERGENCE");
+
+            // 2. Runtime left substitutes uncovered buyer "Z" (not in admitted demanded_keys K).
+            let altered_orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("2", Some("Z"), 200, "ev:order:2"),
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let err_left = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(altered_orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("uncovered runtime left key must fail closed");
+            assert_eq!(err_left.error_code(), "UNCOVERED_DEMANDED_KEY");
+        }
+
+        #[test]
+        fn j05_cancel_during_index_build_emits_no_complete_result_and_records_trace() {
+            // Oracle: RFC-11 §J08 & flyingrobots/ken#123 ("cancel during index build ... No incomplete run emits a complete result").
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let provider = make_provider(orders, customers);
+
+            let left_subject = subject_binding("Order", CUT_A);
+            let right_subject = subject_binding("Customer", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_subject,
+                right_subject: &right_subject,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let req = ForwardJoinDispatchRequest {
+                checked: &checked,
+                ir: &ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget: ForwardJoinBudget::DEFAULT,
+            };
+
+            let tracer =
+                ForwardJoinTracer::with_fault(ForwardJoinTraceFault::CancelDuringIndexBuild {
+                    after_inserts: 1,
+                });
+            let err = execute_forward_join_traced(&req, &provider, &tracer)
+                .expect_err("cancellation during right index build must emit no complete result");
+
+            assert_eq!(
+                err,
+                ForwardJoinError::Cancelled {
+                    phase: ForwardJoinPhase::RightIndexBuild,
+                }
+            );
+            assert!(exec_ctx.is_cancelled());
+
+            let trace = tracer.events();
+            assert!(
+                trace
+                    .iter()
+                    .any(|e| e.phase == ForwardJoinPhase::PreScanRevalidation)
+            );
+            assert!(
+                trace
+                    .iter()
+                    .any(|e| e.phase == ForwardJoinPhase::RightIndexBuild && e.cancelled)
+            );
+            assert!(!trace.iter().any(|e| e.phase == ForwardJoinPhase::Probe));
+            assert!(!trace.iter().any(|e| e.phase == ForwardJoinPhase::Completed));
+
+            // Also verify redacted consumer diagnostic hides internal details under RedactedGeneric.
+            let redacted = err.consumer_diagnostic(DiagnosticDisclosurePolicy::RedactedGeneric);
+            assert_eq!(redacted.code, "UNAVAILABLE");
+        }
+
+        #[test]
+        fn j05_budget_exhaustion_bounds_fail_closed_with_no_complete_result() {
+            // Oracle: RFC-11 §J08 & flyingrobots/ken#123 ("cross memory and output bounds. No incomplete run emits a complete result").
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(orders, customers);
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                project_order_and_region(base_forward_join_node(JoinKind::Left)),
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            let budget_cases: &[(&str, ForwardJoinBudget)] = &[
+                (
+                    "maxDistinctKeys",
+                    ForwardJoinBudget {
+                        max_distinct_keys: 2,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                ),
+                (
+                    "maxWorkingMemoryBytes",
+                    ForwardJoinBudget {
+                        max_working_memory_bytes: 32,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                ),
+                (
+                    "maxOutputRows",
+                    ForwardJoinBudget {
+                        max_output_rows: 2,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                ),
+                (
+                    "maxLeftScanRows",
+                    ForwardJoinBudget {
+                        max_left_scan_rows: 2,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                ),
+                (
+                    "maxRightScanRows",
+                    ForwardJoinBudget {
+                        max_right_scan_rows: 2,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                ),
+                (
+                    "maxComparisons",
+                    ForwardJoinBudget {
+                        max_comparisons: 1,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                ),
+            ];
+            for &(expected_limit, budget) in budget_cases {
+                let err = harness
+                    .execute_forward(&checked, &ir, &provider, budget)
+                    .expect_err("tight budget must fail closed");
+                assert!(
+                    matches!(
+                        err,
+                        ForwardJoinError::BudgetExceeded { limit, .. } if limit == expected_limit
+                    ),
+                    "expected BudgetExceeded({expected_limit}), got {err:?}"
+                );
+            }
+
+            // Exact numeric budget exceeded during post-join aggregation.
+            let agg_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+            );
+            let checked_agg = harness.admit_forward(
+                &agg_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let err_exact = harness
+                .execute_forward(
+                    &checked_agg,
+                    &agg_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        exact_budget: ExactBudget {
+                            max_ops: 1,
+                            ..ExactBudget::default()
+                        },
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("tight exact_budget must fail aggregation");
+            assert_eq!(err_exact.error_code(), "EXEC_ERROR");
+            assert!(matches!(
+                err_exact,
+                ForwardJoinError::Exec(ken_exec::ExecError::Exact(_))
+            ));
+        }
+
+        #[test]
+        fn j05_seeded_shuffled_fuzz_runs_agree_with_nested_loop_oracle() {
+            // Oracle: RFC-11 §J08 metamorphic shuffle invariance + nested-loop reference oracle.
+            // Deterministic LCG PRNG with explicit logged seed (zero ambient randomness).
+            let harness = V04Harness::with_nullable_customer_region();
+            let base_customers = vec![
+                customer_row("A", Some("us-east"), "ev:c:A"),
+                customer_row("B", None, "ev:c:B"),
+                customer_row("C", Some("eu-west"), "ev:c:C"),
+                customer_row("E", Some("ap-south"), "ev:c:E"),
+            ];
+            let base_customers_seg = vec![
+                customer_seg("A", Some("us-east")),
+                customer_seg("B", None),
+                customer_seg("C", Some("eu-west")),
+                customer_seg("E", Some("ap-south")),
+            ];
+            let base_orders = vec![
+                order_row("o1", Some("A"), 100, "ev:o:1"),
+                order_row("o2", Some("A"), 200, "ev:o:2"),
+                order_row("o3", None, 300, "ev:o:3"),
+                order_row("o4", Some("B"), 150, "ev:o:4"),
+                order_row("o5", Some("D"), 250, "ev:o:5"),
+                order_row("o6", Some("B"), 50, "ev:o:6"),
+            ];
+            let base_orders_seg = vec![
+                order_seg("o1", Some("A"), 100),
+                order_seg("o2", Some("A"), 200),
+                order_seg("o3", None, 300),
+                order_seg("o4", Some("B"), 150),
+                order_seg("o5", Some("D"), 250),
+                order_seg("o6", Some("B"), 50),
+            ];
+
+            for kind in [JoinKind::Inner, JoinKind::Left] {
+                let expected_oracle = nested_loop_oracle(kind, &base_orders, &base_customers);
+                let ir = wrap_ir(
+                    harness.pair.companion_digest(),
+                    project_order_and_region(base_forward_join_node(kind)),
+                );
+                let checked = harness.admit_forward(
+                    &ir,
+                    base_orders_seg.clone(),
+                    base_customers_seg.clone(),
+                    JoinMatchCoverageMode::FullRightRelation,
+                );
+
+                let mut baseline = None;
+                let mut state: u64 = 0x5EED_0004_2026_1230;
+                for iteration in 0..24 {
+                    let mut orders = base_orders.clone();
+                    let mut customers = base_customers.clone();
+                    shuffle_seeded(&mut orders, &mut state);
+                    shuffle_seeded(&mut customers, &mut state);
+
+                    let res = harness
+                        .execute_forward(
+                            &checked,
+                            &ir,
+                            &make_provider(orders, customers),
+                            ForwardJoinBudget::DEFAULT,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("seed iteration {iteration} failed for {kind:?}: {e}")
+                        });
+
+                    assert_eq!(
+                        rows_to_oracle_tuples(&res.rows),
+                        expected_oracle,
+                        "oracle mismatch on seed iteration {iteration} ({kind:?})"
+                    );
+                    if let Some(ref first) = baseline {
+                        assert_eq!(
+                            &res.rows, first,
+                            "canonical output drifted on seed iteration {iteration}"
+                        );
+                    } else {
+                        baseline = Some(res.rows);
+                    }
+                }
+            }
+        }
+    }
+}

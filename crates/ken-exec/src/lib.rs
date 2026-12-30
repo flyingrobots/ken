@@ -53,6 +53,7 @@
 pub mod aggregate;
 pub mod checked;
 pub mod exec;
+pub mod forward_join;
 pub mod observed_values;
 pub mod receipt;
 pub mod rehearsal;
@@ -67,6 +68,15 @@ pub use checked::{
 };
 pub use exec::{
     CutProvider, ExecContext, ExecError, InMemoryCutProvider, Row, Value, execute_linear,
+};
+pub use forward_join::{
+    DEFAULT_MAX_FORWARD_COMPARISONS, DEFAULT_MAX_FORWARD_DISTINCT_KEYS,
+    DEFAULT_MAX_FORWARD_LEFT_SCAN_ROWS, DEFAULT_MAX_FORWARD_OUTPUT_ROWS,
+    DEFAULT_MAX_FORWARD_RIGHT_SCAN_ROWS, DEFAULT_MAX_FORWARD_WORKING_MEMORY_BYTES,
+    ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError, ForwardJoinOutputRow,
+    ForwardJoinPhase, ForwardJoinResult, ForwardJoinTraceEvent, ForwardJoinTraceFault,
+    ForwardJoinTracer, ForwardJoinUsage, GrainKey, GrainScalar, JoinMatchState, JoinRowLineage,
+    JoinUnmatchedReason, execute_forward_join, execute_forward_join_traced,
 };
 pub use observed_values::{
     ObservationEquivalenceClaim, ObservedValueDiff, ObservedValuesComparison,
