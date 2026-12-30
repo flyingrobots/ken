@@ -1489,6 +1489,24 @@ impl<'a> JoinInventoryBuilder<'a> {
                 .entry((location.clone(), hidden_src.clone()))
                 .or_default()
                 .extend(dep_channels.iter().copied());
+
+            let non_join_channels = filter_non_join_hidden_channels(
+                &hidden_ctx.join_absence_keys,
+                &hidden_ctx.filter_predicate_sources,
+                hidden_src,
+                dep_channels,
+            );
+            let is_pure_public = domain.is_none()
+                && class == FieldClassification::Public
+                && roles.iter().all(|r| *r == EvidenceRole::Public);
+            if !is_pure_public && !non_join_channels.is_empty() {
+                self.record_hidden_assoc(
+                    "presence_context",
+                    &BTreeSet::new(),
+                    hidden_src,
+                    &non_join_channels,
+                );
+            }
         }
 
         self.entries.insert(
@@ -1575,7 +1593,12 @@ impl<'a> JoinInventoryBuilder<'a> {
                 .or_default()
                 .extend(dep_channels.iter().copied());
 
-            let non_join_channels = filter_non_join_hidden_channels(col, hidden_src, dep_channels);
+            let non_join_channels = filter_non_join_hidden_channels(
+                &col.join_absence_keys,
+                &col.filter_predicate_sources,
+                hidden_src,
+                dep_channels,
+            );
             let is_pure_public = domain.is_none()
                 && class == FieldClassification::Public
                 && roles.iter().all(|r| *r == EvidenceRole::Public);
@@ -2143,12 +2166,13 @@ fn classify_extra_roles(roles: &BTreeSet<EvidenceRole>) -> FieldClassification {
 }
 
 fn filter_non_join_hidden_channels(
-    col: &ColumnState,
+    join_absence_keys: &BTreeSet<SourceFieldRef>,
+    filter_predicate_sources: &BTreeSet<SourceFieldRef>,
     hidden_src: &SourceFieldRef,
     dep_channels: &BTreeSet<DependencyChannel>,
 ) -> BTreeSet<DependencyChannel> {
-    let is_join_absence_only = col.join_absence_keys.contains(hidden_src)
-        && !col.filter_predicate_sources.contains(hidden_src);
+    let is_join_absence_only =
+        join_absence_keys.contains(hidden_src) && !filter_predicate_sources.contains(hidden_src);
     dep_channels
         .iter()
         .copied()

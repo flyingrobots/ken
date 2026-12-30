@@ -943,7 +943,11 @@ fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<St
             }
             *alias_map = next_map;
         }
-        QueryNodeV2::Group { input, keys, .. } => {
+        QueryNodeV2::Group {
+            input,
+            keys,
+            measures,
+        } => {
             collect_inner_project_aliases(input, alias_map);
             let mut next_map = BTreeMap::new();
             for key in keys {
@@ -951,6 +955,14 @@ fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<St
                     key.alias.clone(),
                     substitute_v2_aliases(&key.expr, alias_map),
                 );
+            }
+            for measure in measures {
+                if let Some(expr) = &measure.expr {
+                    next_map.insert(
+                        measure.alias.clone(),
+                        substitute_v2_aliases(expr, alias_map),
+                    );
+                }
             }
             *alias_map = next_map;
         }
@@ -965,13 +977,11 @@ fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<St
 
 fn substitute_v2_aliases(expr: &ExprV2, alias_map: &BTreeMap<String, ExprV2>) -> ExprV2 {
     match expr {
-        ExprV2::AliasRef { alias, .. } => alias_map
+        ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => alias_map
             .get(alias)
             .cloned()
             .unwrap_or_else(|| expr.clone()),
-        ExprV2::JoinField { .. } | ExprV2::Literal { .. } | ExprV2::AggregateRef { .. } => {
-            expr.clone()
-        }
+        ExprV2::JoinField { .. } | ExprV2::Literal { .. } => expr.clone(),
         ExprV2::Compare { cmp, left, right } => ExprV2::Compare {
             cmp: *cmp,
             left: Box::new(substitute_v2_aliases(left, alias_map)),
@@ -1243,7 +1253,7 @@ fn collect_expr_side_fields(
             field_id,
             semantic_type,
         } => out.push((*side, field_id.clone(), *semantic_type)),
-        ExprV2::AliasRef { alias, .. } => {
+        ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => {
             if visited.insert(alias.clone()) {
                 if let Some(mapped) = alias_map.get(alias) {
                     collect_expr_side_fields(mapped, alias_map, visited, out);
@@ -1251,7 +1261,7 @@ fn collect_expr_side_fields(
                 visited.remove(alias);
             }
         }
-        ExprV2::AggregateRef { .. } | ExprV2::Literal { .. } => {}
+        ExprV2::Literal { .. } => {}
         ExprV2::Compare { left, right, .. } => {
             collect_expr_side_fields(left, alias_map, visited, out);
             collect_expr_side_fields(right, alias_map, visited, out);
@@ -1288,7 +1298,7 @@ fn translate_v2_expr_for_side(
             field_id: field_id.clone(),
             semantic_type: *semantic_type,
         }),
-        ExprV2::AliasRef { alias, .. } => {
+        ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => {
             if !visited.insert(alias.clone()) {
                 return None;
             }
@@ -1298,7 +1308,6 @@ fn translate_v2_expr_for_side(
             visited.remove(alias);
             translated
         }
-        ExprV2::AggregateRef { .. } => None,
         ExprV2::Literal { value } => Some(Expr::Literal {
             value: value.clone(),
         }),
@@ -1641,6 +1650,146 @@ mod tests {
                 })
             ),
             "diamond alias reuse must translate both operands cleanly, got {translated:?}"
+        );
+    }
+
+    fn sample_inner_group() -> QueryNodeV2 {
+        QueryNodeV2::Group {
+            input: Box::new(sample_join()),
+            keys: vec![GroupKeyV2 {
+                alias: "grp_region".to_owned(),
+                expr: ExprV2::JoinField {
+                    side: JoinSide::Right,
+                    field_id: "region".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![
+                MeasureV2 {
+                    alias: "max_order_id".to_owned(),
+                    op: AggregateOp::Max,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "id".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    semantic_type: SemanticType::String,
+                },
+                MeasureV2 {
+                    alias: "region_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn stacked_group_over_group_resolves_aggregate_ref_measures() {
+        let direct_root = QueryNodeV2::Group {
+            input: Box::new(sample_inner_group()),
+            keys: vec![GroupKeyV2 {
+                alias: "order_bucket".to_owned(),
+                expr: ExprV2::AggregateRef {
+                    alias: "max_order_id".to_owned(),
+                    agg: AggregateOp::Max,
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![MeasureV2 {
+                alias: "grand_cents".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(ExprV2::AggregateRef {
+                    alias: "region_cents".to_owned(),
+                    agg: AggregateOp::Sum,
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+
+        let projected_left = BTreeSet::from(["id".to_owned(), "cents".to_owned()]);
+        let direct_bridge =
+            build_side_bridge_root("Order", JoinSide::Left, &direct_root, &projected_left);
+        assert!(
+            matches!(
+                &direct_bridge,
+                QueryNode::Group { keys, measures, .. }
+                    if keys.len() == 1
+                        && keys[0].alias == "order_bucket"
+                        && matches!(&keys[0].expr, Expr::Field { field_id, .. } if field_id == "id")
+                        && measures.len() == 1
+                        && measures[0].alias == "grand_cents"
+                        && matches!(&measures[0].expr, Some(Expr::Field { field_id, .. }) if field_id == "cents")
+            ),
+            "expected Order.id key and Order.cents measure in stacked Group bridge, got {direct_bridge:?}"
+        );
+    }
+
+    #[test]
+    fn stacked_group_over_project_over_group_resolves_realiased_aggregate_refs() {
+        let via_project_root = QueryNodeV2::Group {
+            input: Box::new(QueryNodeV2::Project {
+                input: Box::new(sample_inner_group()),
+                fields: vec![
+                    ProjectedFieldV2 {
+                        alias: "mid_id".to_owned(),
+                        expr: ExprV2::AggregateRef {
+                            alias: "max_order_id".to_owned(),
+                            agg: AggregateOp::Max,
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "mid_cents".to_owned(),
+                        expr: ExprV2::AggregateRef {
+                            alias: "region_cents".to_owned(),
+                            agg: AggregateOp::Sum,
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                ],
+            }),
+            keys: vec![GroupKeyV2 {
+                alias: "order_bucket".to_owned(),
+                expr: ExprV2::AliasRef {
+                    alias: "mid_id".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![MeasureV2 {
+                alias: "grand_cents".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(ExprV2::AliasRef {
+                    alias: "mid_cents".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+
+        let projected_left = BTreeSet::from(["id".to_owned(), "cents".to_owned()]);
+        let project_bridge =
+            build_side_bridge_root("Order", JoinSide::Left, &via_project_root, &projected_left);
+        assert!(
+            matches!(
+                &project_bridge,
+                QueryNode::Group { keys, measures, .. }
+                    if keys.len() == 1
+                        && keys[0].alias == "order_bucket"
+                        && matches!(&keys[0].expr, Expr::Field { field_id, .. } if field_id == "id")
+                        && measures.len() == 1
+                        && measures[0].alias == "grand_cents"
+                        && matches!(&measures[0].expr, Some(Expr::Field { field_id, .. }) if field_id == "cents")
+            ),
+            "expected Order.id key and Order.cents measure in Group(Project(Group)) bridge, got {project_bridge:?}"
         );
     }
 }
