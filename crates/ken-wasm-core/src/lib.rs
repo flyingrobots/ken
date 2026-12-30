@@ -36,6 +36,7 @@ mod expected_result_json;
 pub mod inspect;
 pub mod profiles;
 pub mod protocol;
+pub mod reader_ops;
 pub mod value_codec;
 
 pub use adapter::{
@@ -46,8 +47,10 @@ pub use base64::{decode_base64_bounded, encode_base64};
 pub use carrier_replay::{
     BaselineCarrierInputs, CARRIER_CLAIMS_PATH, CARRIER_CUT_FILES_PREFIX,
     CARRIER_CUT_INVENTORY_PATH, CARRIER_CUT_MANIFEST_PATH, CARRIER_SEGMENTS_PATH,
-    CarrierExecutionProfileDoc, CarrierNumericProfileDoc, CarrierResolutionProfileDoc,
-    CarrierSegmentRowsDoc, ScenarioCarrierInputs, build_baseline_investigation_carrier_v2_base64,
+    CARRIER_SOURCE_HISTORY_PATH, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
+    CarrierResolutionProfileDoc, CarrierSegmentRowsDoc, ScenarioCarrierInputs,
+    build_baseline_investigation_carrier_v2_base64,
+    build_baseline_investigation_carrier_v2_with_pinned_inputs_base64,
     build_scenario_carrier_v2_base64, decode_base64_carrier_v2, inspect_carrier_in_memory,
     replay_investigation_from_carrier, replay_investigation_from_carrier_with_cancel_arc,
     replay_scenario_from_carrier, replay_scenario_from_carrier_with_cancel_arc,
@@ -62,13 +65,18 @@ pub use profiles::{
 };
 pub use protocol::{
     DEFAULT_MAX_CUT_FILES, DEFAULT_MAX_INLINE_ROWS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_MAX_RESPONSE_BYTES, ExecuteQueryRequest, ExecuteQueryResult, InspectCarrierResult,
-    ListProfilesResult, ReplayInvestigationRequest, ReplayInvestigationResult, ReplayMatchStatus,
-    ReplayScenarioRequest, ReplayScenarioResult, WASM_REQUEST_DOMAIN, WASM_REQUEST_VERSION,
-    WASM_RESPONSE_DOMAIN, WASM_RESPONSE_VERSION, WasmAdapterError, WasmAdmittedPlan,
-    WasmClaimVerificationInput, WasmDeltaStrategy, WasmDisclosurePolicy, WasmErrorCode, WasmLimits,
-    WasmOperation, WasmOrderStatKind, WasmRequest, WasmRequestBudgetOverrides, WasmResponse,
-    WasmResponseError, WasmVerifierKey, WasmWitnessProof,
+    DEFAULT_MAX_RESPONSE_BYTES, EvaluateReaderOperationRequest, EvaluateReaderOperationResult,
+    ExecuteQueryRequest, ExecuteQueryResult, InspectCarrierResult, ListProfilesResult,
+    ReaderActionRequest, ReaderCoverageStatus, ReaderGroupDelta, ReaderOperationCapability,
+    ReaderRetractionTarget, ReaderVisibleTarget, ReplayInvestigationRequest,
+    ReplayInvestigationResult, ReplayMatchStatus, ReplayScenarioRequest, ReplayScenarioResult,
+    WASM_REQUEST_DOMAIN, WASM_REQUEST_VERSION, WASM_RESPONSE_DOMAIN, WASM_RESPONSE_VERSION,
+    WasmAdapterError, WasmAdmittedPlan, WasmClaimVerificationInput, WasmDeltaStrategy,
+    WasmDisclosurePolicy, WasmErrorCode, WasmLimits, WasmOperation, WasmOrderStatKind, WasmRequest,
+    WasmRequestBudgetOverrides, WasmResponse, WasmResponseError, WasmVerifierKey, WasmWitnessProof,
+};
+pub use reader_ops::{
+    evaluate_reader_operation_from_carrier, evaluate_reader_operation_from_carrier_with_cancel_arc,
 };
 pub use value_codec::{
     WIRE_BINARY64_TAG, WireRowInput, WireRowOutput, decode_row_from_wire, encode_row_to_wire,

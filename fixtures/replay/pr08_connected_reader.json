@@ -1,0 +1,100 @@
+{
+  "format": "ken.test-fixture.t13-connected-reader/v1",
+  "probe": "PR08",
+  "issue": "flyingrobots/ken#105",
+  "description": "Connected trusted-reader integration fixtures for T13 (PR08): verifies data-only carrier import without viewer script execution, local Parley-vous provider comparison across matched/advanced/denied/disconnected/diverged states, zero private source coordinate disclosure on denial, zero credential markers in exported data, and strict preservation of original artifact identity.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "resolverVersion": "ken.resolver/v1",
+  "audience": "audience:pr08-trusted-reader",
+  "issuerId": "ken.pr08-attester/v1",
+  "verifierProfileId": "ken.verifier/v1",
+  "localReconstructorId": "ken.pr08-local-reconstructor/v1",
+  "pinnedKey": {
+    "keyId": "key-pr08-v1",
+    "algorithm": "ken-hmac-sha256/v1",
+    "secretHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+  },
+  "evaluationTime": "2026-09-15T12:00:00Z",
+  "privateMarkers": {
+    "rootSegment": "vault-omega-991-private-store",
+    "providerId": "provider-omega-991-secret-id",
+    "principal": "analyst-omega-991@private.internal",
+    "credential": "KEN_LOCAL_SECRET_CREDENTIAL_MARKER_9F8E7D6C5B4A",
+    "liveOnlyFile": "history/99_private_live_only.jsonl",
+    "liveOnlyFactId": "fact-omega-991-private-live"
+  },
+  "hostileRedirectMarkers": {
+    "evilEndpointUrl": "https://evil-redirect.invalid/parley-vous",
+    "evilRootSegment": "evil-redirect-parley-store",
+    "scriptSentinel": "KEN_FORBIDDEN_VIEWER_SCRIPT_EXECUTED_SENTINEL"
+  },
+  "datasets": {
+    "rankedAdvance": {
+      "namespace": "pr08-ranked-live",
+      "relation": "items",
+      "authorizationScope": "scope:pr08:ranked-complete",
+      "pinnedFiles": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+            "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+            "{\"run\":\"run-a\",\"seq\":4,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":15}}"
+          ]
+        }
+      ],
+      "appendedLinesOnSecondFile": [
+        "{\"run\":\"run-a\",\"seq\":5,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":30,\"payload\":{\"group\":\"g2\",\"value\":25}}"
+      ],
+      "secondAdvanceLinesOnSecondFile": [
+        "{\"run\":\"run-a\",\"seq\":6,\"fact_id\":\"r4\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":40,\"payload\":{\"group\":\"g4\",\"value\":30}}"
+      ],
+      "expectedPinnedLeader": {
+        "group": "g1",
+        "total": "15"
+      },
+      "expectedFirstAdvanceLeader": {
+        "group": "g2",
+        "total": "25"
+      },
+      "expectedSecondAdvanceLeader": {
+        "group": "g4",
+        "total": "30"
+      }
+    },
+    "evidenceOnlyAdvance": {
+      "namespace": "pr08-e19-live",
+      "relation": "metrics",
+      "authorizationScope": "scope:pr08:e19-complete",
+      "pinnedFiles": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        }
+      ],
+      "appendedLinesOnFirstFile": [
+        "{\"run\":\"run-e19\",\"seq\":2,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+      ],
+      "expectedPinnedLeader": {
+        "group": "g_e19",
+        "total": "150"
+      },
+      "expectedAdvanceLeader": {
+        "group": "g_e19",
+        "total": "150"
+      }
+    }
+  }
+}

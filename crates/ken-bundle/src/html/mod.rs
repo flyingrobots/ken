@@ -16,6 +16,13 @@ mod base64;
 mod parser;
 mod reader;
 
+pub(crate) use self::base64::decode_base64_bounded;
+pub(crate) use self::reader::offline_reader_asset_digests;
+
+/// Encodes a fixed-size SHA-256 digest into standard RFC 4648 base64 for CSP pin checks.
+pub(crate) fn base64_encode_digest(digest: &[u8]) -> String {
+    self::base64::encode_base64_standard(digest, 64).unwrap_or_default()
+}
 pub use self::reader::{
     HTML_OFFLINE_READER_SHELL_VERSION, HTML_WASM_ELEMENT_ID, HTML_WASM_MIME_TYPE,
     HTML_WASM_SHA256_ATTR, HTML_WORKER_SOURCE_ELEMENT_ID, HTML_WORKER_SOURCE_MIME_TYPE,
@@ -35,7 +42,7 @@ use thiserror::Error;
 use crate::carrier::{decode_carrier_v2, encode_carrier_v2};
 use crate::v2::{BundleLimitsV2, BundleV2Error, PortableBundleV2, sha256_hex};
 
-use self::base64::{decode_base64_bounded, encode_base64_standard};
+use self::base64::encode_base64_standard;
 use self::parser::locate_single_inert_payload;
 
 /// Wire identifier for the v1 inert HTML carrier embedding profile (`RFC 13` §4, `PR04`).
