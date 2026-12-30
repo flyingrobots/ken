@@ -815,8 +815,8 @@ fn eval_project_v2(
             alias_fields.insert(pf.alias.clone(), val);
         }
         projected.push(NestedLoopRow {
-            left_fields: row.left_fields,
-            right_fields: row.right_fields,
+            left_fields: BTreeMap::new(),
+            right_fields: BTreeMap::new(),
             alias_fields,
             raw_join_in_scope: false,
             is_anti: row.is_anti,
@@ -835,6 +835,28 @@ fn eval_group_v2(
     keys: &[ken_compiler::GroupKeyV2],
     measures: &[ken_compiler::MeasureV2],
 ) -> Result<Vec<NestedLoopRow>, JoinOracleRefusal> {
+    if rows.is_empty() {
+        if !keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut alias_fields = BTreeMap::new();
+        for m in measures {
+            let agg_val = eval_aggregate(m.op, m.expr.as_ref(), &[])?;
+            alias_fields.insert(m.alias.clone(), agg_val);
+        }
+        return Ok(vec![NestedLoopRow {
+            left_fields: BTreeMap::new(),
+            right_fields: BTreeMap::new(),
+            alias_fields,
+            raw_join_in_scope: false,
+            is_anti: false,
+            preserved_left_grains: Vec::new(),
+            match_state: None,
+            contributor_states: Vec::new(),
+            left_evidence_refs: Vec::new(),
+            right_evidence_refs: Vec::new(),
+        }]);
+    }
     let mut buckets: BTreeMap<Vec<JoinOracleScalar>, Vec<NestedLoopRow>> = BTreeMap::new();
     for row in rows {
         let mut group_key = Vec::with_capacity(keys.len());
@@ -1594,16 +1616,38 @@ fn compare_receipt_row(
         });
     }
 
+    compare_receipt_row_lineage(idx, join_kind, exp, r_lin)
+}
+
+fn compare_receipt_row_lineage(
+    idx: usize,
+    join_kind: JoinKind,
+    exp: &JoinOracleOutputRow,
+    r_lin: &ken_exec::JoinReceiptRowLineage,
+) -> Result<(), JoinDisagreement> {
+    let exp_grouped = exp.match_state.is_none();
+    if r_lin.grouped != exp_grouped {
+        return Err(JoinDisagreement {
+            first_difference: format!(
+                "receipt row[{idx}] grouped flag mismatch: oracle={exp_grouped}, receipt={}",
+                r_lin.grouped
+            ),
+        });
+    }
+
     let mut act_left_ev = BTreeSet::new();
     let mut act_right_ev = BTreeSet::new();
     let mut act_grains = Vec::with_capacity(r_lin.contributors.len());
+    let mut act_contrib = Vec::with_capacity(r_lin.contributors.len());
     for c in &r_lin.contributors {
         let Some(lg) = JoinOracleGrain::from_grain_key(&c.left_grain) else {
             return Err(JoinDisagreement {
                 first_difference: format!("receipt row[{idx}] invalid contributor left_grain"),
             });
         };
-        act_grains.push(lg);
+        let st = convert_receipt_evidence_state(join_kind, &c.evidence)?;
+        act_grains.push(lg.clone());
+        act_contrib.push((lg, st));
         act_left_ev.extend(c.left_evidence_refs.iter().cloned());
         act_right_ev.extend(c.right_evidence_refs.iter().cloned());
         if join_kind == JoinKind::Anti && !c.right_evidence_refs.is_empty() {
@@ -1635,6 +1679,14 @@ fn compare_receipt_row(
             ),
         });
     }
+    if exp.contributor_states != act_contrib {
+        return Err(JoinDisagreement {
+            first_difference: format!(
+                "receipt row[{idx}] contributor evidence states mismatch: oracle={:?}, receipt={:?}",
+                exp.contributor_states, act_contrib
+            ),
+        });
+    }
     let act_left_vec: Vec<String> = act_left_ev.into_iter().collect();
     let act_right_vec: Vec<String> = act_right_ev.into_iter().collect();
     if exp.left_evidence_refs != act_left_vec || exp.right_evidence_refs != act_right_vec {
@@ -1654,6 +1706,61 @@ fn compare_receipt_row(
         });
     }
     Ok(())
+}
+
+fn convert_receipt_evidence_state(
+    join_kind: JoinKind,
+    state: &JoinReceiptEvidenceState,
+) -> Result<JoinOracleMatchState, JoinDisagreement> {
+    match state {
+        JoinReceiptEvidenceState::Matched { right_grain } => {
+            if join_kind == JoinKind::Anti {
+                return Err(JoinDisagreement {
+                    first_difference: "receipt carried Matched evidence state on Anti join"
+                        .to_owned(),
+                });
+            }
+            let Some(rg) = JoinOracleGrain::from_grain_key(right_grain) else {
+                return Err(JoinDisagreement {
+                    first_difference: "invalid right_grain scalar in receipt Matched state"
+                        .to_owned(),
+                });
+            };
+            Ok(JoinOracleMatchState::Matched { right_grain: rg })
+        }
+        JoinReceiptEvidenceState::VerifiedAbsence { demanded_key, .. } => {
+            let mut key = Vec::with_capacity(demanded_key.components.len());
+            for comp in &demanded_key.components {
+                let Some(sv) = JoinOracleScalar::from_join_key_scalar(comp) else {
+                    return Err(JoinDisagreement {
+                        first_difference:
+                            "unsupported demanded_key scalar in receipt VerifiedAbsence".to_owned(),
+                    });
+                };
+                key.push(sv);
+            }
+            match join_kind {
+                JoinKind::Left => Ok(JoinOracleMatchState::VerifiedAbsence { demanded_key: key }),
+                JoinKind::Anti => Ok(JoinOracleMatchState::WitnessedAbsence { demanded_key: key }),
+                JoinKind::Inner => Err(JoinDisagreement {
+                    first_difference:
+                        "receipt carried VerifiedAbsence evidence state on Inner join".to_owned(),
+                }),
+            }
+        }
+        JoinReceiptEvidenceState::NullJoinKey { null_key_fields } => match join_kind {
+            JoinKind::Left => Ok(JoinOracleMatchState::NullJoinKey {
+                null_key_fields: null_key_fields.clone(),
+            }),
+            JoinKind::Anti => Ok(JoinOracleMatchState::NullKeyAbsence {
+                null_key_fields: null_key_fields.clone(),
+            }),
+            JoinKind::Inner => Err(JoinDisagreement {
+                first_difference: "receipt carried NullJoinKey evidence state on Inner join"
+                    .to_owned(),
+            }),
+        },
+    }
 }
 
 fn convert_forward_match_state(
@@ -1688,5 +1795,540 @@ fn convert_forward_match_state(
             }
             Ok(JoinOracleMatchState::VerifiedAbsence { demanded_key: key })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::join_conformance::harness::{
+        admit_customer_order_fixture, build_dispatch_contracts, build_purchase_join_ir,
+        default_metadata, load_rfc11_catalog_pair, make_customer_row, make_order_row, parse_ts,
+    };
+    use ken_compiler::{
+        DATA_QUERY_IR_V2_VERSION, GroupKeyV2, JOIN_EXECUTION_PROFILE_V2, JoinEqualityPair,
+        JoinNode, Layer, MeasureV2, ProjectedFieldV2, RelationRef, SemanticType,
+    };
+    use ken_exec::{
+        AntiJoinDispatchRequest, ForwardJoinBudget, ForwardJoinDispatchRequest,
+        emit_anti_join_receipt, emit_forward_join_receipt, execute_anti_join, execute_forward_join,
+        verify_join_receipt,
+    };
+    use ken_numeric::EXACT_PROFILE_ID;
+
+    const TEST_CUT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const TEST_DISPATCH_TIME: &str = "2026-06-15T12:05:00Z";
+
+    fn run_forward_with_receipt(
+        ir: &QueryIrV2,
+        customers: &[JoinOracleRow],
+        orders: &[JoinOracleRow],
+    ) -> (JoinOracleOutcome, ForwardJoinResult, JoinReceipt) {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let oracle = evaluate_nested_loop_join(
+            ir,
+            orders,
+            customers,
+            &["id".to_owned()],
+            &["id".to_owned()],
+            &["id".to_owned(), "region".to_owned()],
+        );
+        let fixture =
+            admit_customer_order_fixture(&pair, ir, customers, orders, TEST_CUT, TEST_CUT, true)
+                .expect("admit harness")
+                .expect("admitted fixture");
+        let dispatch_time = parse_ts(TEST_DISPATCH_TIME).expect("dispatch ts");
+        let contracts = build_dispatch_contracts(&fixture, dispatch_time);
+        let result = execute_forward_join(
+            &ForwardJoinDispatchRequest {
+                checked: &fixture.checked,
+                match_witness: &fixture.produced.match_witness,
+                catalog_pair: &pair,
+                ir,
+                contracts: &contracts,
+                exec_ctx: &fixture.exec_ctx,
+                budget: ForwardJoinBudget::DEFAULT,
+            },
+            &fixture.provider,
+        )
+        .expect("execute_forward_join");
+        let receipt = emit_forward_join_receipt(
+            &fixture.checked,
+            &fixture.produced.match_witness,
+            ir,
+            &fixture.exec_ctx,
+            &result,
+            default_metadata("oracle-test-fwd"),
+        )
+        .expect("emit_forward_join_receipt");
+        verify_join_receipt(&receipt).expect("verify_join_receipt");
+        (oracle, result, receipt)
+    }
+
+    fn run_anti_with_receipt(
+        ir: &QueryIrV2,
+        customers: &[JoinOracleRow],
+        orders: &[JoinOracleRow],
+    ) -> (JoinOracleOutcome, AntiJoinOutcome, JoinReceipt) {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let oracle = evaluate_nested_loop_join(
+            ir,
+            orders,
+            customers,
+            &["id".to_owned()],
+            &["id".to_owned()],
+            &["id".to_owned(), "region".to_owned()],
+        );
+        let fixture =
+            admit_customer_order_fixture(&pair, ir, customers, orders, TEST_CUT, TEST_CUT, true)
+                .expect("admit harness")
+                .expect("admitted fixture");
+        let dispatch_time = parse_ts(TEST_DISPATCH_TIME).expect("dispatch ts");
+        let contracts = build_dispatch_contracts(&fixture, dispatch_time);
+        let outcome = execute_anti_join(
+            &AntiJoinDispatchRequest::with_default_budget(
+                &fixture.checked,
+                &fixture.produced.match_witness,
+                ir,
+                &contracts,
+                &fixture.exec_ctx,
+            ),
+            &fixture.provider,
+        )
+        .expect("execute_anti_join");
+        let receipt = emit_anti_join_receipt(
+            &fixture.checked,
+            &fixture.produced.match_witness,
+            ir,
+            &fixture.exec_ctx,
+            &outcome,
+            default_metadata("oracle-test-anti"),
+        )
+        .expect("emit_anti_join_receipt");
+        verify_join_receipt(&receipt).expect("verify_join_receipt");
+        (oracle, outcome, receipt)
+    }
+
+    fn build_purchase_group_ir(
+        kind: JoinKind,
+        keys: Vec<GroupKeyV2>,
+        measures: Vec<MeasureV2>,
+    ) -> QueryIrV2 {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let join_node = JoinNode {
+            kind,
+            relationship: "purchase".to_owned(),
+            direction: JoinDirection::Forward,
+            left: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Order".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            right: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Customer".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            equality_pairs: vec![JoinEqualityPair {
+                left_field: "buyer".to_owned(),
+                right_field: "id".to_owned(),
+            }],
+        };
+        QueryIrV2 {
+            version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+            companion_digest: pair.companion_digest().to_owned(),
+            root: QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Join(join_node)),
+                keys,
+                measures,
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+        }
+    }
+
+    #[test]
+    fn receipt_comparison_rejects_left_contributor_mutated_from_verified_absence_to_null_join_key()
+    {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let ir = build_purchase_join_ir(&pair, JoinKind::Left, JoinDirection::Forward, false);
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        let orders = vec![make_order_row("1", Some("Z"), 100, "ev:order:1")];
+
+        let (oracle, _result, mut receipt) = run_forward_with_receipt(&ir, &customers, &orders);
+        compare_join_receipt_with_oracle(&oracle, &receipt).expect("unmutated left receipt passes");
+
+        assert!(matches!(
+            receipt.row_lineages[0].contributors[0].evidence,
+            JoinReceiptEvidenceState::VerifiedAbsence { .. }
+        ));
+        receipt.row_lineages[0].contributors[0].evidence = JoinReceiptEvidenceState::NullJoinKey {
+            null_key_fields: vec!["buyer".to_owned()],
+        };
+
+        let err = compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect_err("mutating VerifiedAbsence to NullJoinKey on Left receipt must disagree");
+        assert!(
+            err.first_difference.contains("contributor")
+                || err.first_difference.contains("evidence")
+                || err.first_difference.contains("state"),
+            "unexpected disagreement message: {}",
+            err.first_difference
+        );
+    }
+
+    #[test]
+    fn receipt_comparison_rejects_anti_contributor_mutated_from_verified_absence_to_null_join_key()
+    {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let ir = build_purchase_join_ir(&pair, JoinKind::Anti, JoinDirection::Forward, false);
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        let orders = vec![make_order_row("1", Some("Z"), 100, "ev:order:1")];
+
+        let (oracle, _outcome, mut receipt) = run_anti_with_receipt(&ir, &customers, &orders);
+        compare_join_receipt_with_oracle(&oracle, &receipt).expect("unmutated anti receipt passes");
+
+        assert!(matches!(
+            receipt.row_lineages[0].contributors[0].evidence,
+            JoinReceiptEvidenceState::VerifiedAbsence { .. }
+        ));
+        receipt.row_lineages[0].contributors[0].evidence = JoinReceiptEvidenceState::NullJoinKey {
+            null_key_fields: vec!["buyer".to_owned()],
+        };
+
+        let err = compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect_err("mutating VerifiedAbsence to NullJoinKey on Anti receipt must disagree");
+        assert!(
+            err.first_difference.contains("contributor")
+                || err.first_difference.contains("evidence")
+                || err.first_difference.contains("state"),
+            "unexpected disagreement message: {}",
+            err.first_difference
+        );
+    }
+
+    #[test]
+    fn receipt_comparison_rejects_matched_contributor_with_wrong_right_grain() {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let ir = build_purchase_join_ir(&pair, JoinKind::Inner, JoinDirection::Forward, false);
+        let customers = vec![
+            make_customer_row("A", Some("us-east"), "ev:customer:A"),
+            make_customer_row("B", Some("us-west"), "ev:customer:B"),
+        ];
+        let orders = vec![make_order_row("1", Some("A"), 100, "ev:order:1")];
+
+        let (oracle, _result, mut receipt) = run_forward_with_receipt(&ir, &customers, &orders);
+        compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect("unmutated inner receipt passes");
+
+        receipt.row_lineages[0].contributors[0].evidence = JoinReceiptEvidenceState::Matched {
+            right_grain: GrainKey {
+                fields: vec!["id".to_owned()],
+                values: vec![GrainScalar::String("B".to_owned())],
+            },
+        };
+
+        let err = compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect_err("mutating Matched right_grain to wrong grain must disagree");
+        assert!(
+            err.first_difference.contains("contributor")
+                || err.first_difference.contains("evidence")
+                || err.first_difference.contains("state"),
+            "unexpected disagreement message: {}",
+            err.first_difference
+        );
+    }
+
+    #[test]
+    fn receipt_comparison_rejects_flipped_grouped_flag() {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        let orders = vec![make_order_row("1", Some("A"), 100, "ev:order:1")];
+
+        // Ungrouped receipt flipped to grouped = true
+        let ir_ungrouped =
+            build_purchase_join_ir(&pair, JoinKind::Inner, JoinDirection::Forward, false);
+        let (oracle_u, _res_u, mut receipt_u) =
+            run_forward_with_receipt(&ir_ungrouped, &customers, &orders);
+        assert!(!receipt_u.row_lineages[0].grouped);
+        receipt_u.row_lineages[0].grouped = true;
+        let err_u = compare_join_receipt_with_oracle(&oracle_u, &receipt_u)
+            .expect_err("flipping ungrouped receipt grouped=true must disagree");
+        assert!(
+            err_u.first_difference.contains("grouped"),
+            "unexpected disagreement message: {}",
+            err_u.first_difference
+        );
+
+        // Grouped receipt flipped to grouped = false
+        let ir_grouped =
+            build_purchase_join_ir(&pair, JoinKind::Left, JoinDirection::Forward, true);
+        let (oracle_g, _res_g, mut receipt_g) =
+            run_forward_with_receipt(&ir_grouped, &customers, &orders);
+        assert!(receipt_g.row_lineages[0].grouped);
+        receipt_g.row_lineages[0].grouped = false;
+        let err_g = compare_join_receipt_with_oracle(&oracle_g, &receipt_g)
+            .expect_err("flipping grouped receipt grouped=false must disagree");
+        assert!(
+            err_g.first_difference.contains("grouped"),
+            "unexpected disagreement message: {}",
+            err_g.first_difference
+        );
+    }
+
+    #[test]
+    fn oracle_empty_input_ungrouped_group_over_inner_join_matches_forward_exec() {
+        let ir = build_purchase_group_ir(
+            JoinKind::Inner,
+            Vec::new(),
+            vec![
+                MeasureV2 {
+                    alias: "row_count".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                },
+                MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        );
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        let orders = vec![make_order_row("1", Some("Z"), 100, "ev:order:1")];
+
+        let (oracle, result, receipt) = run_forward_with_receipt(&ir, &customers, &orders);
+
+        let JoinOracleOutcome::Rows(rows) = &oracle else {
+            panic!("expected Rows from oracle, got {oracle:?}");
+        };
+        assert_eq!(rows.len(), 1, "empty-input ungrouped Group must emit 1 row");
+        assert_eq!(
+            rows[0].fields.get("row_count"),
+            Some(&JoinOracleScalar::Int(0))
+        );
+        assert_eq!(
+            rows[0].fields.get("total_cents"),
+            Some(&JoinOracleScalar::Null)
+        );
+        assert_eq!(rows[0].preserved_left_grains, Vec::new());
+        assert_eq!(rows[0].match_state, None);
+        assert_eq!(rows[0].contributor_states, Vec::new());
+        assert_eq!(rows[0].evidence_refs, Vec::<String>::new());
+
+        compare_forward_result_with_oracle(&oracle, &result)
+            .expect("oracle must agree with execute_forward_join on empty ungrouped Group");
+        compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect("oracle must agree with forward JoinReceipt on empty ungrouped Group");
+    }
+
+    #[test]
+    fn oracle_empty_input_ungrouped_group_over_anti_join_matches_anti_exec() {
+        let ir = build_purchase_group_ir(
+            JoinKind::Anti,
+            Vec::new(),
+            vec![
+                MeasureV2 {
+                    alias: "row_count".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                },
+                MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        );
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        // Order matches customer A, so Anti join emits 0 rows into Group.
+        let orders = vec![make_order_row("1", Some("A"), 100, "ev:order:1")];
+
+        let (oracle, outcome, receipt) = run_anti_with_receipt(&ir, &customers, &orders);
+
+        let JoinOracleOutcome::Rows(rows) = &oracle else {
+            panic!("expected Rows from oracle, got {oracle:?}");
+        };
+        assert_eq!(rows.len(), 1, "empty-input ungrouped Group must emit 1 row");
+        assert_eq!(
+            rows[0].fields.get("row_count"),
+            Some(&JoinOracleScalar::Int(0))
+        );
+        assert_eq!(
+            rows[0].fields.get("total_cents"),
+            Some(&JoinOracleScalar::Null)
+        );
+        assert_eq!(rows[0].preserved_left_grains, Vec::new());
+        assert_eq!(rows[0].match_state, None);
+        assert_eq!(rows[0].contributor_states, Vec::new());
+        assert_eq!(rows[0].evidence_refs, Vec::<String>::new());
+
+        compare_anti_outcome_with_oracle(&oracle, &outcome)
+            .expect("oracle must agree with execute_anti_join on empty ungrouped Group");
+        compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect("oracle must agree with anti JoinReceipt on empty ungrouped Group");
+    }
+
+    #[test]
+    fn oracle_empty_input_keyed_group_emits_zero_rows_matching_forward_exec() {
+        let ir = build_purchase_group_ir(
+            JoinKind::Inner,
+            vec![GroupKeyV2 {
+                alias: "buyer".to_owned(),
+                expr: ExprV2::JoinField {
+                    side: JoinSide::Left,
+                    field_id: "buyer".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            vec![MeasureV2 {
+                alias: "row_count".to_owned(),
+                op: AggregateOp::Count,
+                expr: None,
+                semantic_type: SemanticType::ExactInt,
+            }],
+        );
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        let orders = vec![make_order_row("1", Some("Z"), 100, "ev:order:1")];
+
+        let (oracle, result, receipt) = run_forward_with_receipt(&ir, &customers, &orders);
+        let JoinOracleOutcome::Rows(rows) = &oracle else {
+            panic!("expected Rows from oracle, got {oracle:?}");
+        };
+        assert!(rows.is_empty(), "empty-input keyed Group must emit 0 rows");
+        compare_forward_result_with_oracle(&oracle, &result)
+            .expect("oracle must agree with execute_forward_join on empty keyed Group");
+        compare_join_receipt_with_oracle(&oracle, &receipt)
+            .expect("oracle must agree with JoinReceipt on empty keyed Group");
+    }
+
+    #[test]
+    fn oracle_project_clears_raw_join_fields_from_post_project_scope() {
+        let pair = load_rfc11_catalog_pair().expect("catalog pair");
+        let base_ir = build_purchase_join_ir(&pair, JoinKind::Inner, JoinDirection::Forward, false);
+        let projected = QueryNodeV2::Project {
+            input: Box::new(base_ir.root),
+            fields: vec![ProjectedFieldV2 {
+                alias: "order_id".to_owned(),
+                expr: ExprV2::JoinField {
+                    side: JoinSide::Left,
+                    field_id: "id".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+                semantic_type: SemanticType::String,
+            }],
+        };
+        let outer_using_raw_join_field = QueryNodeV2::Project {
+            input: Box::new(projected),
+            fields: vec![ProjectedFieldV2 {
+                alias: "leaked_cents".to_owned(),
+                expr: ExprV2::JoinField {
+                    side: JoinSide::Left,
+                    field_id: "cents".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+        let ir = QueryIrV2 {
+            root: outer_using_raw_join_field,
+            ..base_ir
+        };
+        let customers = vec![make_customer_row("A", Some("us-east"), "ev:customer:A")];
+        let orders = vec![make_order_row("1", Some("A"), 100, "ev:order:1")];
+
+        let outcome = evaluate_nested_loop_join(
+            &ir,
+            &orders,
+            &customers,
+            &["id".to_owned()],
+            &["id".to_owned()],
+            &["id".to_owned(), "region".to_owned()],
+        );
+        assert!(
+            matches!(
+                outcome,
+                JoinOracleOutcome::Refused(JoinOracleRefusal::InvalidExpression { .. })
+            ),
+            "post-Project access to raw JoinField must be refused, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn convert_receipt_evidence_state_enforces_join_kind_invariants() {
+        let matched = JoinReceiptEvidenceState::Matched {
+            right_grain: GrainKey {
+                fields: vec!["id".to_owned()],
+                values: vec![GrainScalar::String("A".to_owned())],
+            },
+        };
+        let verified_absence = JoinReceiptEvidenceState::VerifiedAbsence {
+            demanded_key: ken_compiler::join_coverage::JoinKeyTuple {
+                components: vec![JoinKeyScalar::String("Z".to_owned())],
+            },
+            match_witness_digest: "0".repeat(64),
+            empty_right_bag_digest: "1".repeat(64),
+        };
+        let null_key = JoinReceiptEvidenceState::NullJoinKey {
+            null_key_fields: vec!["buyer".to_owned()],
+        };
+
+        assert!(convert_receipt_evidence_state(JoinKind::Inner, &matched).is_ok());
+        assert!(convert_receipt_evidence_state(JoinKind::Left, &matched).is_ok());
+        assert!(
+            convert_receipt_evidence_state(JoinKind::Anti, &matched).is_err(),
+            "Anti join cannot carry Matched evidence state"
+        );
+
+        assert_eq!(
+            convert_receipt_evidence_state(JoinKind::Left, &verified_absence),
+            Ok(JoinOracleMatchState::VerifiedAbsence {
+                demanded_key: vec![JoinOracleScalar::String("Z".to_owned())],
+            })
+        );
+        assert_eq!(
+            convert_receipt_evidence_state(JoinKind::Anti, &verified_absence),
+            Ok(JoinOracleMatchState::WitnessedAbsence {
+                demanded_key: vec![JoinOracleScalar::String("Z".to_owned())],
+            })
+        );
+        assert!(
+            convert_receipt_evidence_state(JoinKind::Inner, &verified_absence).is_err(),
+            "Inner join cannot carry VerifiedAbsence evidence state"
+        );
+
+        assert_eq!(
+            convert_receipt_evidence_state(JoinKind::Left, &null_key),
+            Ok(JoinOracleMatchState::NullJoinKey {
+                null_key_fields: vec!["buyer".to_owned()],
+            })
+        );
+        assert_eq!(
+            convert_receipt_evidence_state(JoinKind::Anti, &null_key),
+            Ok(JoinOracleMatchState::NullKeyAbsence {
+                null_key_fields: vec!["buyer".to_owned()],
+            })
+        );
+        assert!(
+            convert_receipt_evidence_state(JoinKind::Inner, &null_key).is_err(),
+            "Inner join cannot carry NullJoinKey evidence state"
+        );
     }
 }
