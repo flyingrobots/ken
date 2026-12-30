@@ -1,8 +1,9 @@
-//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), and `verify` (`PR05`, `T09`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), `verify` (`PR05`, `T09`), and `reader` (`PR08`, `T13`).
 
 #![forbid(unsafe_code)]
 
 mod cross_policy_cli;
+mod reader_cmd;
 mod rehearsal_cmd;
 mod sql_cmd;
 mod verify_cmd;
@@ -79,6 +80,26 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("reader") {
+        return match reader_cmd::run_reader(&args[1..]) {
+            Ok(outcome) => {
+                println!("{}", outcome.stdout_json);
+                if outcome.success {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err((code, msg)) => {
+                let err_json = json!({
+                    "error": code,
+                    "message": msg,
+                });
+                eprintln!("{err_json}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(&args) {
         Ok(json_out) => {
             println!("{json_out}");
@@ -100,14 +121,14 @@ fn run(args: &[String]) -> Result<String, (&'static str, String)> {
     let Some(cmd) = args.first() else {
         return Err((
             "USAGE",
-            "usage: ken <explain-delta|check-sql|rehearse|why|verify> ... (run `ken --help` for commands)"
+            "usage: ken <explain-delta|check-sql|rehearse|why|verify|reader> ... (run `ken --help` for commands)"
                 .to_owned(),
         ));
     };
     if cmd == "--help" || cmd == "-h" {
         return Ok(json!({
-            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ... | ken verify --carrier <PATH> --policy <POLICY_JSON> [--format auto|ken|html] [--require-historical-trust]",
-            "commands": ["explain-delta", "check-sql", "rehearse", "why", "verify"],
+            "usage": "ken explain-delta --from <CUT_A> --to <CUT_B> --query <QUERY> [--allow-cross-policy] | ken check-sql --sql <SQL> [--catalog <CATALOG_JSON>] | ken rehearse --cut <CUT> --overlay <OVERLAY> | ken why ... | ken verify --carrier <PATH> --policy <POLICY_JSON> [--format auto|ken|html] [--require-historical-trust] | ken reader --carrier <PATH> --policy <POLICY_JSON> [--provider-config <CONFIG_JSON>] [--format auto|ken|html] [--export-fresh <OUT_KEN_PATH>] [--require-historical-trust]",
+            "commands": ["explain-delta", "check-sql", "rehearse", "why", "verify", "reader"],
             "commandOperations": {
                 "rehearse": {
                     "operationKind": RESULT_FILTER_OPERATION_LABEL,

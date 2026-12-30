@@ -2034,7 +2034,7 @@ pub(crate) fn field_types_from_catalog(
         .collect())
 }
 
-fn relation_schema_from_catalog(
+pub(crate) fn relation_schema_from_catalog(
     catalog: &CatalogV2,
     relation: &str,
 ) -> Result<BranchRelationSchema, String> {
@@ -2087,7 +2087,7 @@ fn parse_physical_type(raw: &str) -> Result<SemanticType, String> {
     }
 }
 
-fn rows_to_segment_rows(rows: &[Row]) -> Result<Vec<SegmentRow>, String> {
+pub(crate) fn rows_to_segment_rows(rows: &[Row]) -> Result<Vec<SegmentRow>, String> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let mut values = BTreeMap::new();
