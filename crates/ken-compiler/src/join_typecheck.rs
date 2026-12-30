@@ -1951,6 +1951,7 @@ struct AliasInfo {
     meta: Option<FieldMeta>,
     origin_sides: BTreeSet<JoinSide>,
     origin_field: Option<(JoinSide, String, String)>,
+    grain_dim: Option<GrainDim>,
     aggregate_op: Option<AggregateOp>,
 }
 
@@ -1958,15 +1959,21 @@ struct AliasInfo {
 enum GrainDim {
     /// Original left-relation catalog field name (eligible to match `additive_across`).
     LeftCatalogField(String),
-    /// Derived or non-left group key alias (can never spoof an original catalog
+    /// Original right-relation catalog field name (can never spoof a left catalog
     /// dimension in `additive_across`).
-    DerivedKey(String),
+    RightCatalogField(String),
+    /// Derived group key with unique creation identity (can never spoof an original
+    /// catalog dimension in `additive_across`, and can never be spoofed by a later
+    /// group key that merely reuses the same output alias text).
+    DerivedKey { id: u64, alias: String },
 }
 
 impl GrainDim {
     fn as_str(&self) -> &str {
         match self {
-            Self::LeftCatalogField(name) | Self::DerivedKey(name) => name.as_str(),
+            Self::LeftCatalogField(name)
+            | Self::RightCatalogField(name)
+            | Self::DerivedKey { alias: name, .. } => name.as_str(),
         }
     }
 }
@@ -1977,6 +1984,7 @@ struct JoinEnv {
     left_relation: String,
     right_relation: String,
     left_grain: Vec<GrainDim>,
+    next_derived_key_id: u64,
     raw_join_in_scope: bool,
     left_fields: BTreeMap<String, ColumnInfo>,
     right_fields: BTreeMap<String, ColumnInfo>,
@@ -1989,6 +1997,7 @@ struct ExprV2Info {
     meta: Option<FieldMeta>,
     origin_sides: BTreeSet<JoinSide>,
     origin_field: Option<(JoinSide, String, String)>,
+    grain_dim: Option<GrainDim>,
 }
 
 fn build_initial_join_env(
@@ -2041,6 +2050,7 @@ fn build_initial_join_env(
             .cloned()
             .map(GrainDim::LeftCatalogField)
             .collect(),
+        next_derived_key_id: 0,
         raw_join_in_scope: true,
         left_fields,
         right_fields,
@@ -2100,6 +2110,7 @@ fn check_group_node_v2(
     let mut grouped_dims = BTreeSet::new();
     let mut out_aliases = BTreeMap::new();
     let mut out_grain = Vec::new();
+    let mut next_derived_key_id = env.next_derived_key_id;
 
     for key in keys {
         register_unique_alias(&key.alias, "group", &mut seen_aliases)?;
@@ -2109,12 +2120,16 @@ fn check_group_node_v2(
                 context: format!("group.key.{}", key.alias),
             });
         }
-        let grain_dim = if let Some((JoinSide::Left, _, ref field_id)) = info.origin_field {
-            let dim = GrainDim::LeftCatalogField(field_id.clone());
+        let grain_dim = if let Some(dim) = info.grain_dim {
             grouped_dims.insert(dim.clone());
             dim
         } else {
-            GrainDim::DerivedKey(key.alias.clone())
+            let id = next_derived_key_id;
+            next_derived_key_id = next_derived_key_id.saturating_add(1);
+            GrainDim::DerivedKey {
+                id,
+                alias: key.alias.clone(),
+            }
         };
         out_aliases.insert(
             key.alias.clone(),
@@ -2126,6 +2141,7 @@ fn check_group_node_v2(
                 }),
                 origin_sides: info.origin_sides,
                 origin_field: info.origin_field,
+                grain_dim: Some(grain_dim.clone()),
                 aggregate_op: None,
             },
         );
@@ -2161,6 +2177,7 @@ fn check_group_node_v2(
         left_relation: env.left_relation.clone(),
         right_relation: env.right_relation.clone(),
         left_grain: out_grain,
+        next_derived_key_id,
         raw_join_in_scope: false,
         left_fields: BTreeMap::new(),
         right_fields: BTreeMap::new(),
@@ -2208,6 +2225,7 @@ fn check_measure_v2(
                 meta: None,
                 origin_sides: expr_info.map(|i| i.origin_sides).unwrap_or_default(),
                 origin_field: None,
+                grain_dim: None,
                 aggregate_op: Some(measure.op),
             })
         }
@@ -2261,16 +2279,27 @@ fn check_sum_measure_v2(
             },
         ));
     };
-    check_exact_non_null_semantic_type(
-        &format!("group.measure.{}", measure.alias),
-        info.semantic_type,
-        measure.semantic_type,
-    )?;
+    let context = format!("group.measure.{}", measure.alias);
+    let expected_output = match info.semantic_type {
+        SemanticType::ExactInt | SemanticType::ExactRational | SemanticType::Binary64Finite => {
+            info.semantic_type
+        }
+        other => {
+            return Err(JoinTypeCheckError::ImplicitCastNotAllowed {
+                context,
+                expected: SemanticType::ExactInt,
+                found: other,
+            });
+        }
+    };
+    check_exact_non_null_semantic_type(&context, expected_output, measure.semantic_type)?;
     let disallowed: Vec<String> = collapsed_left_grain
         .iter()
         .filter_map(|dim| match dim {
             GrainDim::LeftCatalogField(name) if meta.additive_across.contains(name) => None,
-            GrainDim::LeftCatalogField(name) | GrainDim::DerivedKey(name) => Some(name.clone()),
+            GrainDim::LeftCatalogField(_)
+            | GrainDim::RightCatalogField(_)
+            | GrainDim::DerivedKey { .. } => Some(dim.as_str().to_owned()),
         })
         .collect();
     if !disallowed.is_empty() {
@@ -2290,6 +2319,7 @@ fn check_sum_measure_v2(
         }),
         origin_sides: info.origin_sides,
         origin_field: None,
+        grain_dim: None,
         aggregate_op: Some(measure.op),
     })
 }
@@ -2338,6 +2368,7 @@ fn check_other_measure_v2(
         }),
         origin_sides: info.origin_sides,
         origin_field: None,
+        grain_dim: None,
         aggregate_op: Some(measure.op),
     })
 }
@@ -2364,6 +2395,7 @@ fn check_project_node_v2(
                 meta: info.meta,
                 origin_sides: info.origin_sides,
                 origin_field: info.origin_field,
+                grain_dim: info.grain_dim,
                 aggregate_op: None,
             },
         );
@@ -2374,6 +2406,7 @@ fn check_project_node_v2(
         left_relation: env.left_relation.clone(),
         right_relation: env.right_relation.clone(),
         left_grain: env.left_grain.clone(),
+        next_derived_key_id: env.next_derived_key_id,
         raw_join_in_scope: false,
         left_fields: BTreeMap::new(),
         right_fields: BTreeMap::new(),
@@ -2417,6 +2450,7 @@ fn check_expr_v2(expr: &ExprV2, env: &JoinEnv) -> Result<ExprV2Info, JoinTypeChe
             meta: None,
             origin_sides: BTreeSet::new(),
             origin_field: None,
+            grain_dim: None,
         }),
         ExprV2::Compare { cmp, left, right } => check_compare_v2(*cmp, left, right, env),
         ExprV2::Boolean { args, .. } => {
@@ -2435,6 +2469,7 @@ fn check_expr_v2(expr: &ExprV2, env: &JoinEnv) -> Result<ExprV2Info, JoinTypeChe
                 meta: None,
                 origin_sides: sides,
                 origin_field: None,
+                grain_dim: None,
             })
         }
         ExprV2::IsNull { input, .. } => {
@@ -2444,6 +2479,7 @@ fn check_expr_v2(expr: &ExprV2, env: &JoinEnv) -> Result<ExprV2Info, JoinTypeChe
                 meta: None,
                 origin_sides: inner.origin_sides,
                 origin_field: None,
+                grain_dim: None,
             })
         }
         ExprV2::Like {
@@ -2467,6 +2503,7 @@ fn check_expr_v2(expr: &ExprV2, env: &JoinEnv) -> Result<ExprV2Info, JoinTypeChe
                 meta: None,
                 origin_sides: inner.origin_sides,
                 origin_field: None,
+                grain_dim: None,
             })
         }
         ExprV2::In { input, values, .. } => check_in_v2(input, values, env),
@@ -2508,6 +2545,7 @@ fn check_compare_v2(
         meta: None,
         origin_sides: sides,
         origin_field: None,
+        grain_dim: None,
     })
 }
 
@@ -2541,6 +2579,7 @@ fn check_in_v2(
         meta: None,
         origin_sides: sides,
         origin_field: None,
+        grain_dim: None,
     })
 }
 
@@ -2577,11 +2616,16 @@ fn resolve_join_field_expr(
         &col.physical_type,
         semantic_type,
     )?;
+    let grain_dim = match side {
+        JoinSide::Left => GrainDim::LeftCatalogField(field_id.to_owned()),
+        JoinSide::Right => GrainDim::RightCatalogField(field_id.to_owned()),
+    };
     Ok(ExprV2Info {
         semantic_type,
         meta: Some(col.meta.clone()),
         origin_sides: BTreeSet::from([side]),
         origin_field: Some((side, relation.clone(), field_id.to_owned())),
+        grain_dim: Some(grain_dim),
     })
 }
 
@@ -2606,6 +2650,7 @@ fn resolve_alias_ref_expr(
         meta: info.meta.clone(),
         origin_sides: info.origin_sides.clone(),
         origin_field: info.origin_field.clone(),
+        grain_dim: info.grain_dim.clone(),
     })
 }
 
@@ -2636,6 +2681,7 @@ fn resolve_aggregate_ref_expr(
         meta: info.meta.clone(),
         origin_sides: info.origin_sides.clone(),
         origin_field: None,
+        grain_dim: None,
     })
 }
 
