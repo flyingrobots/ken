@@ -10,16 +10,50 @@ use ken_compiler::{BooleanOp, CompareOp, Expr, LiteralValue, QueryNode};
 use ken_exec::{Row, Value};
 use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget, ExactTracker};
 
+/// Typed refusal reason when a query's `WHERE` / `LIMIT` structure cannot be
+/// represented as a Silver-row predicate for delta attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SilverPredicateError {
+    /// Post-group `HAVING` or post-projection filter.
+    UnsupportedPredicate(String),
+    /// Pre-group or ungrouped `LIMIT` restricting input rows.
+    UnsupportedLimit(String),
+}
+
+impl SilverPredicateError {
+    /// Stable machine-readable failure code for verification reports.
+    #[must_use]
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedPredicate(_) => "EXPECTED_EXPLANATION_UNSUPPORTED_PREDICATE",
+            Self::UnsupportedLimit(_) => "EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT",
+        }
+    }
+
+    /// Consumes the error and returns its internal diagnostic detail string.
+    #[must_use]
+    pub(crate) fn into_detail(self) -> String {
+        match self {
+            Self::UnsupportedPredicate(detail) | Self::UnsupportedLimit(detail) => detail,
+        }
+    }
+}
+
 /// Extracts all Silver-level `WHERE` filter predicates from `root`.
 ///
-/// Fails closed if a [`QueryNode::Filter`] sits above [`QueryNode::Group`] (`HAVING`)
-/// or above [`QueryNode::Project`] (operating on projected aliases rather than Silver rows).
+/// Fails closed if:
+/// - a [`QueryNode::Filter`] sits above [`QueryNode::Group`] (`HAVING`) or above
+///   [`QueryNode::Project`] (operating on projected aliases rather than Silver rows), OR
+/// - a [`QueryNode::Limit`] sits below [`QueryNode::Group`] or in an ungrouped query
+///   where it restricts Silver input rows before aggregation.
 ///
 /// # Errors
 ///
-/// Returns an actionable error string when a query filter cannot be represented as a
-/// Silver-row predicate.
-pub(crate) fn extract_silver_where_predicates(root: &QueryNode) -> Result<Vec<&Expr>, String> {
+/// Returns [`SilverPredicateError`] when a query filter or input limit cannot be
+/// represented as a Silver-row predicate.
+pub(crate) fn extract_silver_where_predicates(
+    root: &QueryNode,
+) -> Result<Vec<&Expr>, SilverPredicateError> {
     let has_group = tree_contains_group(root);
     let mut predicates = Vec::new();
     collect_predicates(root, has_group, false, &mut predicates)?;
@@ -101,29 +135,38 @@ fn collect_predicates<'a>(
     has_group: bool,
     below_group: bool,
     out: &mut Vec<&'a Expr>,
-) -> Result<(), String> {
+) -> Result<(), SilverPredicateError> {
     match node {
         QueryNode::Scan { .. } => Ok(()),
         QueryNode::Group { input, .. } => collect_predicates(input, has_group, true, out),
         QueryNode::Filter { input, predicate } => {
             if has_group && !below_group {
-                return Err(
+                return Err(SilverPredicateError::UnsupportedPredicate(
                     "post-group HAVING filter cannot be represented as a Silver row WHERE predicate"
                         .to_owned(),
-                );
+                ));
             }
             if tree_contains_project(input) {
-                return Err(
+                return Err(SilverPredicateError::UnsupportedPredicate(
                     "post-projection filter cannot be represented as a Silver row WHERE predicate"
                         .to_owned(),
-                );
+                ));
             }
             out.push(predicate);
             collect_predicates(input, has_group, below_group, out)
         }
-        QueryNode::Project { input, .. }
-        | QueryNode::Sort { input, .. }
-        | QueryNode::Limit { input, .. } => collect_predicates(input, has_group, below_group, out),
+        QueryNode::Limit { input, .. } => {
+            if below_group || !has_group {
+                return Err(SilverPredicateError::UnsupportedLimit(
+                    "pre-group or ungrouped LIMIT cannot be represented as a Silver row WHERE predicate"
+                        .to_owned(),
+                ));
+            }
+            collect_predicates(input, has_group, below_group, out)
+        }
+        QueryNode::Project { input, .. } | QueryNode::Sort { input, .. } => {
+            collect_predicates(input, has_group, below_group, out)
+        }
     }
 }
 
@@ -482,7 +525,8 @@ mod tests {
             }),
             predicate: p2,
         };
-        let preds = extract_silver_where_predicates(&root)?;
+        let preds =
+            extract_silver_where_predicates(&root).map_err(SilverPredicateError::into_detail)?;
         assert_eq!(preds.len(), 2);
 
         let budget = ExactBudget::default();
@@ -515,5 +559,50 @@ mod tests {
         assert!(!eval_silver_predicates(&preds, &null_row, budget)?);
         assert!(!eval_silver_predicates(&preds, &other_group, budget)?);
         Ok(())
+    }
+
+    #[test]
+    fn cr7_inner_limit_below_group_is_rejected() {
+        let limited_scan = QueryNode::Limit {
+            input: Box::new(scan_node()),
+            count: 2,
+        };
+        let grouped = QueryNode::Group {
+            input: Box::new(limited_scan),
+            keys: vec![GroupKey {
+                alias: "group".to_owned(),
+                expr: Expr::Field {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![Measure {
+                alias: "total".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+        let err = extract_silver_where_predicates(&grouped);
+        assert!(
+            err.is_err(),
+            "CR-7: inner Limit below Group MUST be rejected fail-closed"
+        );
+    }
+
+    #[test]
+    fn cr7_ungrouped_limit_is_rejected() {
+        let limited = QueryNode::Limit {
+            input: Box::new(scan_node()),
+            count: 1,
+        };
+        let err = extract_silver_where_predicates(&limited);
+        assert!(
+            err.is_err(),
+            "CR-7: ungrouped Limit restricting input rows MUST be rejected fail-closed"
+        );
     }
 }

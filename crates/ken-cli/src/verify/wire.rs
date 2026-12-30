@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::{
-    EXACT_INT_TAG, EXACT_RATIONAL_TAG, ExactInt, MAX_SAFE_INT, MIN_SAFE_INT, decode_exact_int,
-    decode_exact_rational, decode_strict_json, encode_exact_int,
+    EXACT_INT_TAG, EXACT_RATIONAL_TAG, ExactInt, MAX_SAFE_INT, MIN_SAFE_INT,
+    canonicalize_value_jcs, decode_exact_int, decode_exact_rational, decode_strict_json,
+    encode_exact_int,
 };
 use ken_compiler::DiagnosticDisclosurePolicy;
 use ken_compiler::evidence::{CoverageWitness, ObservationKind};
@@ -15,9 +16,9 @@ use ken_compiler::trust::{
 };
 use ken_exec::{Row, Value, canonical_result_digest_hex};
 use ken_history::{AuthoritativeInventory, CutManifest, ScenarioResolutionBudget};
-use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget, ExactTracker};
+use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget, ExactTracker, NumericProfile};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value as JsonValue, json};
+use serde_json::{Map, Number, Value as JsonValue, json};
 
 use crate::verify::{
     DEFAULT_VERIFY_ADMISSION_POLICY_DIGEST, HistoricalTrustMode, HistoricalTrustPolicy,
@@ -211,7 +212,9 @@ pub fn encode_rows_to_expected_result(rows: &[Row]) -> Result<ExpectedResultEntr
     })
 }
 
-/// Strictly decodes an [`ExpectedResultEntry`] JSON payload and parses its rows into typed [`Row`]s.
+/// Strictly decodes an [`ExpectedResultEntry`] JSON payload under [`NumericProfile::ExactV1`]
+/// (rejecting all bare integers outside `[MIN_SAFE_INT, MAX_SAFE_INT]` everywhere) and parses
+/// its rows into typed [`Row`]s.
 ///
 /// # Errors
 ///
@@ -221,7 +224,37 @@ pub fn decode_expected_result_json(
     bytes: &[u8],
     budget: ExactBudget,
 ) -> Result<(ExpectedResultEntry, Vec<Row>, String), String> {
-    let value = decode_strict_json(bytes).map_err(|e| format!("strict JSON decode failed: {e}"))?;
+    decode_expected_result_json_for_profile(bytes, NumericProfile::ExactV1, budget)
+}
+
+/// Strictly decodes an [`ExpectedResultEntry`] JSON payload under `numeric_profile` and
+/// parses its rows into typed [`Row`]s.
+///
+/// Enforces all strict JSON checks (UTF-8, no trailing bytes, bounded depth, no duplicate
+/// keys, no NUL/control bytes, no lone surrogates, safe-range integers in metadata fields
+/// such as `rowCount`). Under [`NumericProfile::Binary64FiniteV1`], canonical RFC 8785
+/// positional binary64 numbers above `2^53 - 1` (e.g. `10000000000000000` for `1e16` up to
+/// `100000000000000000000` for `1e20`) are accepted inside `$.rows[*].fields.<key>` when
+/// they round-trip losslessly through IEEE-754 `f64` and RFC 8785 JCS; under
+/// [`NumericProfile::ExactV1`], untagged integers outside `[MIN_SAFE_INT, MAX_SAFE_INT]`
+/// remain strictly rejected everywhere.
+///
+/// # Errors
+///
+/// Returns an actionable error description string if strict JSON decoding, version check,
+/// row count, value decoding, or internal `resultDigest` recomputation fails.
+pub fn decode_expected_result_json_for_profile(
+    bytes: &[u8],
+    numeric_profile: NumericProfile,
+    budget: ExactBudget,
+) -> Result<(ExpectedResultEntry, Vec<Row>, String), String> {
+    let value = match numeric_profile {
+        NumericProfile::ExactV1 => {
+            decode_strict_json(bytes).map_err(|e| format!("strict JSON decode failed: {e}"))?
+        }
+        NumericProfile::Binary64FiniteV1 => decode_expected_result_strict_binary64(bytes)
+            .map_err(|e| format!("strict JSON decode failed: {e}"))?,
+    };
     let entry: ExpectedResultEntry =
         serde_json::from_value(value).map_err(|e| format!("invalid expectedResult schema: {e}"))?;
     if entry.version != EXPECTED_RESULT_VERSION {
@@ -251,6 +284,377 @@ pub fn decode_expected_result_json(
     let recomputed_digest = canonical_result_digest_hex(&rows)
         .map_err(|e| format!("failed to recompute expectedResult digest: {e}"))?;
     Ok((entry, rows, recomputed_digest))
+}
+
+/// Maximum allowed JSON container nesting depth (mirrors `ken-canon`).
+const STRICT_JSON_MAX_DEPTH: usize = 64;
+
+/// Structural position inside an `ExpectedResult` JSON document so canonical RFC 8785
+/// binary64 numbers above `2^53 - 1` are permitted ONLY directly at `$.rows[*].fields.<key>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedResultJsonPos {
+    Root,
+    RowsArray,
+    RowObject,
+    RowFieldsObject,
+    RowFieldValue,
+    Strict,
+}
+
+fn decode_expected_result_strict_binary64(bytes: &[u8]) -> Result<JsonValue, String> {
+    let text = std::str::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))?;
+    let mut parser = StrictExpectedResultParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    parser.skip_ws();
+    let value = parser.parse_value("$", 0, ExpectedResultJsonPos::Root)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("trailing byte at offset {}", parser.pos));
+    }
+    Ok(value)
+}
+
+struct StrictExpectedResultParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl StrictExpectedResultParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self, path: &str) -> Result<u8, String> {
+        let byte = self
+            .peek()
+            .ok_or_else(|| format!("unexpected end of input at {path}"))?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(
+        &mut self,
+        path: &str,
+        depth: usize,
+        ctx: ExpectedResultJsonPos,
+    ) -> Result<JsonValue, String> {
+        if depth > STRICT_JSON_MAX_DEPTH {
+            return Err(format!(
+                "nesting depth exceeds {STRICT_JSON_MAX_DEPTH} at {path}"
+            ));
+        }
+        match self.peek() {
+            Some(b'{') => self.parse_object(path, depth, ctx),
+            Some(b'[') => self.parse_array(path, depth, ctx),
+            Some(b'"') => self.parse_string(path).map(JsonValue::String),
+            Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true), path),
+            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false), path),
+            Some(b'n') => self.parse_literal(b"null", JsonValue::Null, path),
+            Some(b'-' | b'0'..=b'9') => {
+                self.parse_number(path, ctx == ExpectedResultJsonPos::RowFieldValue)
+            }
+            Some(b) => Err(format!("unexpected byte 0x{b:02x} at {path}")),
+            None => Err(format!("unexpected end of input at {path}")),
+        }
+    }
+
+    fn parse_literal(
+        &mut self,
+        expected: &[u8],
+        val: JsonValue,
+        path: &str,
+    ) -> Result<JsonValue, String> {
+        let end = self.pos.saturating_add(expected.len());
+        if self.bytes.get(self.pos..end) == Some(expected) {
+            self.pos = end;
+            Ok(val)
+        } else {
+            Err(format!("invalid literal token at {path}"))
+        }
+    }
+
+    fn parse_object(
+        &mut self,
+        path: &str,
+        depth: usize,
+        ctx: ExpectedResultJsonPos,
+    ) -> Result<JsonValue, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = Map::new();
+        let mut seen = BTreeSet::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected object key string at {path}"));
+            }
+            let key = self.parse_string(path)?;
+            if !seen.insert(key.clone()) {
+                return Err(format!("duplicate key {key:?} at {path}"));
+            }
+            self.skip_ws();
+            if self.next_byte(path)? != b':' {
+                return Err(format!("expected ':' after object key at {path}"));
+            }
+            self.skip_ws();
+            let child_ctx = match (ctx, key.as_str()) {
+                (ExpectedResultJsonPos::Root, "rows") => ExpectedResultJsonPos::RowsArray,
+                (ExpectedResultJsonPos::RowObject, "fields") => {
+                    ExpectedResultJsonPos::RowFieldsObject
+                }
+                (ExpectedResultJsonPos::RowFieldsObject, _) => ExpectedResultJsonPos::RowFieldValue,
+                _ => ExpectedResultJsonPos::Strict,
+            };
+            let child_path = format!("{path}.{key}");
+            let value = self.parse_value(&child_path, depth + 1, child_ctx)?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.next_byte(path)? {
+                b',' => {}
+                b'}' => return Ok(JsonValue::Object(map)),
+                other => {
+                    return Err(format!(
+                        "expected ',' or '}}', found 0x{other:02x} at {path}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_array(
+        &mut self,
+        path: &str,
+        depth: usize,
+        ctx: ExpectedResultJsonPos,
+    ) -> Result<JsonValue, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        let elem_ctx = match ctx {
+            ExpectedResultJsonPos::RowsArray => ExpectedResultJsonPos::RowObject,
+            _ => ExpectedResultJsonPos::Strict,
+        };
+        let mut idx = 0usize;
+        loop {
+            self.skip_ws();
+            let child_path = format!("{path}[{idx}]");
+            items.push(self.parse_value(&child_path, depth + 1, elem_ctx)?);
+            idx += 1;
+            self.skip_ws();
+            match self.next_byte(path)? {
+                b',' => {}
+                b']' => return Ok(JsonValue::Array(items)),
+                other => {
+                    return Err(format!(
+                        "expected ',' or ']', found 0x{other:02x} at {path}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_string(&mut self, path: &str) -> Result<String, String> {
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let byte = self.next_byte(path)?;
+            match byte {
+                b'"' => return Ok(out),
+                0x00 => return Err(format!("NUL byte is forbidden at {path}")),
+                0x01..=0x1F => {
+                    return Err(format!(
+                        "unescaped control character 0x{byte:02x} at {path}"
+                    ));
+                }
+                b'\\' => self.parse_escape(path, &mut out)?,
+                0x20..=0x7F => out.push(char::from(byte)),
+                _ => {
+                    let start = self.pos.saturating_sub(1);
+                    let tail = self
+                        .bytes
+                        .get(start..)
+                        .ok_or_else(|| format!("invalid UTF-8 slice at {path}"))?;
+                    let ch = std::str::from_utf8(tail)
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                        .ok_or_else(|| format!("invalid multibyte UTF-8 sequence at {path}"))?;
+                    self.pos = start.saturating_add(ch.len_utf8());
+                    out.push(ch);
+                }
+            }
+        }
+    }
+
+    fn parse_escape(&mut self, path: &str, out: &mut String) -> Result<(), String> {
+        match self.next_byte(path)? {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let code = self.parse_hex4(path)?;
+                if code == 0 {
+                    return Err(format!("NUL escape \\u0000 is forbidden at {path}"));
+                }
+                if (0xD800..=0xDBFF).contains(&code) {
+                    let esc_end = self.pos.saturating_add(2);
+                    if self.bytes.get(self.pos..esc_end) != Some(b"\\u") {
+                        return Err(format!("unpaired high surrogate at {path}"));
+                    }
+                    self.pos = esc_end;
+                    let low = self.parse_hex4(path)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(format!("invalid low surrogate at {path}"));
+                    }
+                    let scalar =
+                        0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                    let ch = char::from_u32(scalar)
+                        .ok_or_else(|| format!("invalid surrogate pair at {path}"))?;
+                    out.push(ch);
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    return Err(format!("unpaired low surrogate at {path}"));
+                } else {
+                    let ch = char::from_u32(u32::from(code))
+                        .ok_or_else(|| format!("invalid Unicode scalar at {path}"))?;
+                    out.push(ch);
+                }
+            }
+            other => {
+                return Err(format!("invalid escape \\{} at {path}", char::from(other)));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_hex4(&mut self, path: &str) -> Result<u16, String> {
+        let end = self.pos.saturating_add(4);
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| format!("truncated \\u escape at {path}"))?;
+        let text = std::str::from_utf8(slice)
+            .map_err(|_| format!("invalid \\u escape bytes at {path}"))?;
+        let val = u16::from_str_radix(text, 16)
+            .map_err(|_| format!("invalid hex escape \\u{text} at {path}"))?;
+        self.pos = end;
+        Ok(val)
+    }
+
+    fn parse_number(
+        &mut self,
+        path: &str,
+        allow_canonical_binary64_int: bool,
+    ) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("missing integer digits at {path}")),
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("missing fractional digits at {path}"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("missing exponent digits at {path}"));
+            }
+        }
+        let slice = self
+            .bytes
+            .get(start..self.pos)
+            .ok_or_else(|| format!("invalid number slice at {path}"))?;
+        let raw =
+            std::str::from_utf8(slice).map_err(|err| format!("invalid UTF-8 number: {err}"))?;
+        if is_float {
+            let parsed: f64 = raw
+                .parse()
+                .map_err(|_| format!("invalid float token {raw} at {path}"))?;
+            if !parsed.is_finite() {
+                return Err(format!("nonfinite float token {raw} at {path}"));
+            }
+            let normalized = if parsed == 0.0 { 0.0 } else { parsed };
+            let num = Number::from_f64(normalized)
+                .ok_or_else(|| format!("nonfinite float token {raw} at {path}"))?;
+            return Ok(JsonValue::Number(num));
+        }
+
+        if let Ok(parsed) = raw.parse::<i64>()
+            && (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&parsed)
+        {
+            return Ok(JsonValue::Number(Number::from(parsed)));
+        }
+
+        if !allow_canonical_binary64_int {
+            return Err(format!(
+                "unsafe untagged integer {raw} at {path}; use tagged exact integer encoding"
+            ));
+        }
+
+        let parsed: f64 = raw
+            .parse()
+            .map_err(|_| format!("invalid binary64 token {raw} at {path}"))?;
+        if !parsed.is_finite() {
+            return Err(format!("nonfinite binary64 token {raw} at {path}"));
+        }
+        let normalized = if parsed == 0.0 { 0.0 } else { parsed };
+        let num = Number::from_f64(normalized)
+            .ok_or_else(|| format!("nonfinite binary64 token {raw} at {path}"))?;
+        let canonical = canonicalize_value_jcs(&JsonValue::Number(num.clone())).map_err(|e| {
+            format!("failed to verify canonical binary64 token {raw} at {path}: {e}")
+        })?;
+        if canonical.as_slice() != raw.as_bytes() {
+            return Err(format!(
+                "unsafe non-canonical integer {raw} at {path}; outside IEEE-754 safe range"
+            ));
+        }
+        Ok(JsonValue::Number(num))
+    }
 }
 
 fn encode_row_value(value: &Value) -> Result<JsonValue, VerifyError> {
@@ -553,4 +957,93 @@ fn parse_hex64_digest_set(
         out.insert(d);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests fail loudly on invariant violations"
+)]
+mod tests {
+    use super::*;
+
+    fn binary64_expected_result_jcs(val: f64) -> Vec<u8> {
+        let row = Row::with_evidence(
+            BTreeMap::from([
+                ("group".to_owned(), Value::String("g1".to_owned())),
+                ("total".to_owned(), Value::Binary64Finite(val)),
+            ]),
+            Vec::new(),
+        );
+        let entry = encode_rows_to_expected_result(&[row]).expect("encode expected result");
+        let json_val = serde_json::to_value(&entry).expect("to json value");
+        canonicalize_value_jcs(&json_val).expect("canonicalize jcs")
+    }
+
+    #[test]
+    fn cr8_exact_v1_rejects_untagged_unsafe_integer_everywhere() {
+        let jcs_1e16 = binary64_expected_result_jcs(1e16);
+        let text = std::str::from_utf8(&jcs_1e16).expect("utf8");
+        assert!(text.contains("10000000000000000"));
+
+        let err = decode_expected_result_json(&jcs_1e16, ExactBudget::default())
+            .expect_err("ExactV1 MUST reject bare 10000000000000000");
+        assert!(
+            err.contains("unsafe untagged integer"),
+            "expected unsafe untagged integer error, got {err}"
+        );
+    }
+
+    #[test]
+    fn cr8_binary64_accepts_canonical_large_ints_and_rejects_lossy_or_metadata_unsafe_ints() {
+        for val in [1e16_f64, -1e16_f64, 1e20_f64, 9_007_199_254_740_992.0_f64] {
+            let bytes = binary64_expected_result_jcs(val);
+            let (entry, rows, digest) = decode_expected_result_json_for_profile(
+                &bytes,
+                NumericProfile::Binary64FiniteV1,
+                ExactBudget::default(),
+            )
+            .expect("canonical RFC 8785 binary64 ExpectedResult must decode");
+            assert_eq!(entry.result_digest, digest);
+            assert_eq!(
+                rows[0].fields.get("total"),
+                Some(&Value::Binary64Finite(val))
+            );
+        }
+
+        // Lossy / non-canonical integer `10000000000000001` (silently rounds to 1e16 in f64) MUST be rejected.
+        let jcs_1e16 = String::from_utf8(binary64_expected_result_jcs(1e16)).expect("utf8");
+        let lossy = jcs_1e16.replace("10000000000000000", "10000000000000001");
+        let err_lossy = decode_expected_result_json_for_profile(
+            lossy.as_bytes(),
+            NumericProfile::Binary64FiniteV1,
+            ExactBudget::default(),
+        )
+        .expect_err("non-canonical precision-losing integer MUST be rejected");
+        assert!(err_lossy.contains("non-canonical"), "got {err_lossy}");
+
+        // Unsafe integer in metadata (`rowCount`) MUST still be rejected even under Binary64FiniteV1.
+        let bad_row_count = jcs_1e16.replace("\"rowCount\":1", "\"rowCount\":10000000000000000");
+        let err_meta = decode_expected_result_json_for_profile(
+            bad_row_count.as_bytes(),
+            NumericProfile::Binary64FiniteV1,
+            ExactBudget::default(),
+        )
+        .expect_err("unsafe integer in rowCount metadata MUST be rejected");
+        assert!(
+            err_meta.contains("unsafe untagged integer"),
+            "got {err_meta}"
+        );
+
+        // Duplicate keys MUST still be rejected under Binary64FiniteV1.
+        let dup_key = r#"{"version":"ken.expected-result/v1","version":"ken.expected-result/v1","resultDigest":"00","rowCount":0,"rows":[]}"#;
+        let err_dup = decode_expected_result_json_for_profile(
+            dup_key.as_bytes(),
+            NumericProfile::Binary64FiniteV1,
+            ExactBudget::default(),
+        )
+        .expect_err("duplicate keys MUST be rejected");
+        assert!(err_dup.contains("duplicate key"), "got {err_dup}");
+    }
 }
