@@ -24,14 +24,15 @@ mod ken_t07_contract {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, OnceLock};
+    use std::time::Duration;
 
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, EntryAvailabilityV2,
         ParentRefV2, encode_carrier_v2, export_bundle_v2,
     };
-    use ken_canon::ExactInt;
+    use ken_canon::{ExactInt, domain_digest_hex};
     use ken_compiler::containment::{CutBoundSegmentStore, SegmentRow};
     use ken_compiler::evidence::{
         AuthorityKind, AuthorityRef, COVERAGE_MANIFEST_DOMAIN, COVERAGE_WITNESS_DOMAIN,
@@ -46,12 +47,14 @@ mod ken_t07_contract {
         trust_snapshot_digest_hex,
     };
     use ken_compiler::{
-        AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr,
-        GroupKey, Layer, Measure, NullsOrder, ProjectedField, QueryIr, QueryNode, RelationRef,
-        SemanticType, SortDirection, SortKey, query_ir_digest_hex,
+        AdmittedPlan, AggregateOp, CompareOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE,
+        Expr, GroupKey, Layer, LiteralValue, Measure, NullsOrder, ProjectedField, QueryIr,
+        QueryNode, RelationRef, SemanticType, SortDirection, SortKey, query_ir_digest_hex,
     };
     use ken_delta::{
-        BranchDeltaStatus, BranchReceipt, BranchReceiptDigest,
+        BRANCH_DELTA_VERSION, BranchDeltaExplanation, BranchDeltaStatus, BranchMeasureAttribution,
+        BranchReceipt, BranchReceiptDigest, BranchSilverTransition, BranchTransitionKind,
+        CanonicalAdditiveDelta, compute_branch_delta_digest_hex,
         verify_branch_receipt_with_expected_digest,
     };
     use ken_exec::{
@@ -81,10 +84,11 @@ mod ken_t07_contract {
         WasmLimits, WasmMeasureLaw, WasmOperation, WasmRelationMeta, WasmRequest,
         WasmRequestBudgetOverrides, WasmResponse, WasmVerifierKey, WasmWitnessProof, WireRowInput,
         build_scenario_carrier_v2_base64, decode_base64_bounded, encode_base64,
-        execute_request_bytes, inspect_wasm_module, ken_wasm_abi_version, ken_wasm_alloc,
-        ken_wasm_dealloc, ken_wasm_execute, ken_wasm_live_allocations, ken_wasm_live_bytes,
-        ken_wasm_response_free, ken_wasm_response_len, ken_wasm_response_ptr, safe_abi_roundtrip,
-        tagged_binary64_json, tagged_int_json, verify_zero_host_imports,
+        execute_request_bytes, execute_request_bytes_with_cancel_arc, inspect_wasm_module,
+        ken_wasm_abi_version, ken_wasm_alloc, ken_wasm_dealloc, ken_wasm_execute,
+        ken_wasm_live_allocations, ken_wasm_live_bytes, ken_wasm_response_free,
+        ken_wasm_response_len, ken_wasm_response_ptr, replay_scenario_from_carrier_with_cancel_arc,
+        safe_abi_roundtrip, tagged_binary64_json, tagged_int_json, verify_zero_host_imports,
     };
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
@@ -99,8 +103,6 @@ mod ken_t07_contract {
         "895a199081f1bc2607f066584ca22bfbdc5430a95e9a6080ba2806c0e6a52b11";
     const BASE_CATALOG_DIGEST: &str =
         "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a";
-    const EVIDENCE_CATALOG_DIGEST: &str =
-        "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39";
     const KEY_ID: &str = "key-t07-offline";
     const KEY_SECRET_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
 
@@ -593,19 +595,133 @@ mod ken_t07_contract {
         }
     }
 
+    struct CarrierBuildOptions {
+        bronze_segment_id: Option<String>,
+        query_ir_override: Option<QueryIr>,
+        tamper_base_catalog_bytes: Option<Vec<u8>>,
+        tamper_evidence_catalog_bytes: Option<Vec<u8>>,
+    }
+
+    impl Default for CarrierBuildOptions {
+        fn default() -> Self {
+            Self {
+                bronze_segment_id: Some("seg-bronze".to_owned()),
+                query_ir_override: None,
+                tamper_base_catalog_bytes: None,
+                tamper_evidence_catalog_bytes: None,
+            }
+        }
+    }
+
+    fn build_canonical_catalog_pair_json(
+        relation: &str,
+        profile: NumericProfile,
+    ) -> (Vec<u8>, Vec<u8>, String, String) {
+        let value_physical_type = match profile {
+            NumericProfile::ExactV1 => "Int64",
+            NumericProfile::Binary64FiniteV1 => "Float64",
+        };
+        let base_catalog_val = json!({
+            "format": "wesley-data-catalog/v2",
+            "semanticProfile": "ken.semantic/v1",
+            "numericProfiles": [EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID],
+            "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+            "relations": [
+                {
+                    "name": relation,
+                    "layer": "silver",
+                    "grain": ["group"],
+                    "fields": [
+                        {
+                            "id": "group",
+                            "physicalType": "String",
+                            "semanticType": {
+                                "quantityKind": "GroupId",
+                                "unit": "dimension",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "NON_ADDITIVE",
+                                "additiveAcross": [],
+                                "zeroDenominator": null
+                            }
+                        },
+                        {
+                            "id": "value",
+                            "physicalType": value_physical_type,
+                            "semanticType": {
+                                "quantityKind": "MetricValue",
+                                "unit": "count",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "SUM",
+                                "additiveAcross": ["group"],
+                                "zeroDenominator": null
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog_val)
+            .expect("base catalog digest");
+
+        let evidence_catalog_val = json!({
+            "format": "ken.evidence-catalog/v1",
+            "baseCatalogDigest": base_digest,
+            "relations": {
+                relation: {
+                    "privacyUnit": null,
+                    "fields": {
+                        "group": {
+                            "nullable": false,
+                            "domain": null,
+                            "roles": ["public"]
+                        },
+                        "value": {
+                            "nullable": false,
+                            "domain": null,
+                            "roles": ["public"]
+                        }
+                    }
+                }
+            },
+            "relationships": {}
+        });
+        let evidence_digest = domain_digest_hex("ken.evidence-catalog/v1", &evidence_catalog_val)
+            .expect("evidence catalog digest");
+
+        (
+            serde_json::to_vec(&base_catalog_val).expect("base catalog json"),
+            serde_json::to_vec(&evidence_catalog_val).expect("evidence catalog json"),
+            base_digest,
+            evidence_digest,
+        )
+    }
+
     /// Packages the PR06 baseline-15 / restore-10 dataset into a complete, offline-verified
     /// `.ken` v2 binary carrier for the given `NumericProfile`, returning
     /// `(artifact_digest, carrier_bytes, carrier_base64, ReplayScenarioRequest)`.
-    #[allow(clippy::too_many_lines)]
     fn build_restore_10_carrier(
         fixture: &Pr06Fixture,
         profile: NumericProfile,
+    ) -> (String, Vec<u8>, String, ReplayScenarioRequest) {
+        build_restore_10_carrier_with_options(fixture, profile, CarrierBuildOptions::default())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_restore_10_carrier_with_options(
+        fixture: &Pr06Fixture,
+        profile: NumericProfile,
+        options: CarrierBuildOptions,
     ) -> (String, Vec<u8>, String, ReplayScenarioRequest) {
         let ds = &fixture.baseline_restore_10;
         let val_ty = match profile {
             NumericProfile::ExactV1 => SemanticType::ExactInt,
             NumericProfile::Binary64FiniteV1 => SemanticType::Binary64Finite,
         };
+
+        let (base_cat_json_valid, ev_cat_json_valid, base_cat_digest, ev_cat_digest) =
+            build_canonical_catalog_pair_json(&ds.relation, profile);
 
         let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
         let root = "/cut";
@@ -670,7 +786,9 @@ mod ken_t07_contract {
         )
         .expect("assertion overlay");
 
-        let query_ir = build_grouped_sum_ir(&ds.relation, profile);
+        let query_ir = options
+            .query_ir_override
+            .unwrap_or_else(|| build_grouped_sum_ir(&ds.relation, profile));
         let query_ir_digest = query_ir_digest_hex(&query_ir).expect("ir digest");
         let num_digest = profile_digest_hex(profile).expect("profile digest");
 
@@ -712,7 +830,7 @@ mod ken_t07_contract {
         let plan = AdmittedPlan {
             query_ir_digest,
             cut_digest: scanned.cut_id.clone(),
-            catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+            catalog_digest: base_cat_digest.clone(),
             obligations: Vec::new(),
         };
         let baseline_rows = execute_with_budget(
@@ -793,8 +911,8 @@ mod ken_t07_contract {
             namespace: ds.namespace.clone(),
             native_cut_digest: scanned.cut_id.clone(),
             resolver_version: RESOLVER_VERSION.to_owned(),
-            catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
-            evidence_catalog_digest: Some(EVIDENCE_CATALOG_DIGEST.to_owned()),
+            catalog_digest: base_cat_digest,
+            evidence_catalog_digest: Some(ev_cat_digest),
             numeric_profile_id: profile.id().to_owned(),
             numeric_profile_digest: num_digest.clone(),
             execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
@@ -906,39 +1024,48 @@ mod ken_t07_contract {
                 },
             }
         };
+
+        let mut segments = Vec::new();
+        let mut coverage_claims = Vec::new();
+        let mut claims_map = BTreeMap::new();
+
+        if let Some(bronze_seg_id) = &options.bronze_segment_id {
+            segments.push(make_seg(
+                bronze_seg_id,
+                Layer::Bronze,
+                CompletenessKind::ResolutionHistory,
+                bronze_digest,
+                silver_len,
+            ));
+            coverage_claims.push(CoverageClaim {
+                claim_id: "claim:bronze".to_owned(),
+                segment_id: bronze_seg_id.clone(),
+                witness_digest: Some(bronze_wd),
+                establishment_kind: EstablishmentKind::Attested,
+            });
+            claims_map.insert("claim:bronze".to_owned(), bronze_claim);
+        }
+
+        segments.push(make_seg(
+            "seg-silver",
+            Layer::Silver,
+            CompletenessKind::CompleteRelation,
+            silver_digest,
+            silver_len,
+        ));
+        coverage_claims.push(CoverageClaim {
+            claim_id: "claim:silver".to_owned(),
+            segment_id: "seg-silver".to_owned(),
+            witness_digest: Some(silver_wd),
+            establishment_kind: EstablishmentKind::Attested,
+        });
+        claims_map.insert("claim:silver".to_owned(), silver_claim);
+
         let mut cov_manifest = CoverageManifest {
             format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
             subject,
-            segments: vec![
-                make_seg(
-                    "seg-bronze",
-                    Layer::Bronze,
-                    CompletenessKind::ResolutionHistory,
-                    bronze_digest,
-                    silver_len,
-                ),
-                make_seg(
-                    "seg-silver",
-                    Layer::Silver,
-                    CompletenessKind::CompleteRelation,
-                    silver_digest,
-                    silver_len,
-                ),
-            ],
-            coverage_claims: vec![
-                CoverageClaim {
-                    claim_id: "claim:bronze".to_owned(),
-                    segment_id: "seg-bronze".to_owned(),
-                    witness_digest: Some(bronze_wd),
-                    establishment_kind: EstablishmentKind::Attested,
-                },
-                CoverageClaim {
-                    claim_id: "claim:silver".to_owned(),
-                    segment_id: "seg-silver".to_owned(),
-                    witness_digest: Some(silver_wd),
-                    establishment_kind: EstablishmentKind::Attested,
-                },
-            ],
+            segments,
+            coverage_claims,
             issuer_id: fixture.authority_id.clone(),
             verifier_profile_id: verifier_id.to_owned(),
             manifest_digest: None,
@@ -947,62 +1074,22 @@ mod ken_t07_contract {
         };
         cov_manifest.manifest_digest = Some(manifest_digest_hex(&cov_manifest).expect("md"));
 
-        let claims_map = BTreeMap::from([
-            ("claim:bronze".to_owned(), bronze_claim),
-            ("claim:silver".to_owned(), silver_claim),
-        ]);
         let segments_doc = CarrierSegmentRowsDoc {
             segments: BTreeMap::from([("seg-silver".to_owned(), vec![sample_row_map])]),
         };
 
-        let base_catalog = WasmBaseCatalogSpec {
-            catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
-            evidence_catalog_digest: EVIDENCE_CATALOG_DIGEST.to_owned(),
-            relations: BTreeMap::from([(
-                ds.relation.clone(),
-                WasmRelationMeta {
-                    name: ds.relation.clone(),
-                    grain: vec!["group".to_owned()],
-                    fields: BTreeMap::from([
-                        (
-                            "group".to_owned(),
-                            WasmFieldMeta {
-                                field_id: "group".to_owned(),
-                                quantity_kind: "GroupId".to_owned(),
-                                unit: "dimension".to_owned(),
-                                currency: None,
-                                temporal_role: None,
-                                law: WasmMeasureLaw::NonAdditive,
-                                additive_across: Vec::new(),
-                            },
-                        ),
-                        (
-                            "value".to_owned(),
-                            WasmFieldMeta {
-                                field_id: "value".to_owned(),
-                                quantity_kind: "MetricValue".to_owned(),
-                                unit: "count".to_owned(),
-                                currency: None,
-                                temporal_role: None,
-                                law: WasmMeasureLaw::Sum,
-                                additive_across: vec!["group".to_owned(), "fact_id".to_owned()],
-                            },
-                        ),
-                    ]),
-                },
-            )]),
-            branch_schema: WasmBranchRelationSchema {
-                relation: ds.relation.clone(),
-                fact_id_field: None,
-                fields: branch_schema.fields,
-            },
-        };
+        let base_catalog_json = options
+            .tamper_base_catalog_bytes
+            .unwrap_or(base_cat_json_valid);
+        let evidence_catalog_json = options
+            .tamper_evidence_catalog_bytes
+            .unwrap_or(ev_cat_json_valid);
 
         let (artifact_digest, carrier_bytes, carrier_b64) = build_scenario_carrier_v2_base64(
             ScenarioCarrierInputs {
                 query_ir_json: serde_json::to_vec(&query_ir).expect("ir json"),
-                base_catalog_json: serde_json::to_vec(&base_catalog).expect("cat json"),
-                evidence_catalog_json: br#"{"version":"ken.evidence-catalog/v1"}"#.to_vec(),
+                base_catalog_json,
+                evidence_catalog_json,
                 numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
                     profile: profile.id().to_owned(),
                     digest: Some(num_digest),
@@ -2093,6 +2180,716 @@ mod ken_t07_contract {
                 assert_eq!(wasm_bytes, expected_native);
                 assert_eq!(stress.wasm_build_id.len(), 64);
             }
+        }
+
+        // =====================================================================
+        // TRAIN J PRE-AUDIT REGRESSION TESTS (`J-1`..`J-5`)
+        // =====================================================================
+
+        /// Regression (`J-1`): `ExecuteQuery` must reject mismatched `plan.queryIrDigest`,
+        /// invalid `queryIr.version`, and unsupported `queryIr.executionProfile` fail-closed
+        /// so attackers cannot forge `DerivationReceipt` bindings.
+        #[test]
+        fn j1_execute_query_rejects_forged_ir_digest_version_and_execution_profile() {
+            let valid_ir = build_grouped_sum_ir("items", NumericProfile::ExactV1);
+            let valid_digest = query_ir_digest_hex(&valid_ir).expect("valid ir digest");
+
+            // 1. Mismatched plan.queryIrDigest -> ADMISSION_REFUSED
+            let bad_digest_req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ExecuteQuery(Box::new(ExecuteQueryRequest {
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: None,
+                    query_ir: valid_ir.clone(),
+                    plan: WasmAdmittedPlan {
+                        query_ir_digest: "f".repeat(64),
+                        cut_digest: "cut-j1-digest".to_owned(),
+                        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                    },
+                    authorized_scopes: vec!["items".to_owned()],
+                    relation: "items".to_owned(),
+                    column_types: BTreeMap::new(),
+                    rows: vec![],
+                    carrier_base64: None,
+                })),
+            };
+            let (resp, _) = execute_parity(
+                &serde_json::to_vec(&bad_digest_req).expect("serialize bad digest"),
+                false,
+            );
+            assert_error_response(&resp, WasmErrorCode::AdmissionRefused);
+
+            // 2. Invalid queryIr.version -> INVALID_REQUEST
+            let mut bad_ver_ir = valid_ir.clone();
+            bad_ver_ir.version = "data-query-ir/v99".to_owned();
+            let bad_ver_req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ExecuteQuery(Box::new(ExecuteQueryRequest {
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: None,
+                    query_ir: bad_ver_ir,
+                    plan: WasmAdmittedPlan {
+                        query_ir_digest: valid_digest.clone(),
+                        cut_digest: "cut-j1-version".to_owned(),
+                        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                    },
+                    authorized_scopes: vec!["items".to_owned()],
+                    relation: "items".to_owned(),
+                    column_types: BTreeMap::new(),
+                    rows: vec![],
+                    carrier_base64: None,
+                })),
+            };
+            let (resp, _) = execute_parity(
+                &serde_json::to_vec(&bad_ver_req).expect("serialize bad version"),
+                false,
+            );
+            assert_error_response(&resp, WasmErrorCode::InvalidRequest);
+
+            // 3. Unsupported queryIr.executionProfile -> INVALID_REQUEST
+            let mut bad_exec_ir = valid_ir;
+            bad_exec_ir.execution_profile = "ken.exec/v999-forged".to_owned();
+            let bad_exec_digest = query_ir_digest_hex(&bad_exec_ir).expect("forged exec digest");
+            let bad_exec_req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ExecuteQuery(Box::new(ExecuteQueryRequest {
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: None,
+                    query_ir: bad_exec_ir,
+                    plan: WasmAdmittedPlan {
+                        query_ir_digest: bad_exec_digest,
+                        cut_digest: "cut-j1-exec-profile".to_owned(),
+                        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                    },
+                    authorized_scopes: vec!["items".to_owned()],
+                    relation: "items".to_owned(),
+                    column_types: BTreeMap::new(),
+                    rows: vec![],
+                    carrier_base64: None,
+                })),
+            };
+            let (resp, _) = execute_parity(
+                &serde_json::to_vec(&bad_exec_req).expect("serialize bad exec profile"),
+                false,
+            );
+            assert_error_response(&resp, WasmErrorCode::InvalidRequest);
+        }
+
+        /// Regression (`J-2a`): Corrupt or tampered `EvidenceCatalog` must fail closed rather
+        /// than being ignored in favor of self-reported digest strings.
+        #[test]
+        fn j2_replay_rejects_corrupt_or_tampered_evidence_catalog() {
+            let fixture = load_fixture();
+
+            // 1. Corrupt (garbage) EvidenceCatalog fails closed.
+            let (_, _, _, corrupt_ev_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    tamper_evidence_catalog_bytes: Some(b"not-valid-evidence-catalog!!!".to_vec()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(corrupt_ev_req)),
+            })
+            .expect("serialize corrupt evidence catalog");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+
+            // 2. Syntactically valid EvidenceCatalog with mutated role (digest disagrees with
+            //    CoverageManifest.subject.evidenceCatalogDigest) fails closed.
+            let (_, ev_valid, _, _) = build_canonical_catalog_pair_json(
+                &fixture.baseline_restore_10.relation,
+                NumericProfile::ExactV1,
+            );
+            let mut ev_val: JsonValue = serde_json::from_slice(&ev_valid).expect("parse ev");
+            ev_val["relations"]["items"]["fields"]["value"]["roles"] = json!(["quasi"]);
+            let (_, _, _, tampered_ev_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    tamper_evidence_catalog_bytes: Some(
+                        serde_json::to_vec(&ev_val).expect("tampered ev json"),
+                    ),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(tampered_ev_req)),
+            })
+            .expect("serialize tampered evidence catalog");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`J-2a`): Tampered `BaseCatalog` content with stale self-reported digests
+        /// (or legacy self-reported `WasmBaseCatalogSpec` payloads) must fail closed.
+        #[test]
+        fn j2_replay_rejects_tampered_base_catalog_with_stale_digest() {
+            let fixture = load_fixture();
+
+            // 1. Tampered BaseCatalog content while keeping stale EvidenceCatalog.baseCatalogDigest
+            //    and CoverageManifest.subject.catalogDigest fails closed.
+            let (base_valid, _, base_digest, ev_digest) = build_canonical_catalog_pair_json(
+                &fixture.baseline_restore_10.relation,
+                NumericProfile::ExactV1,
+            );
+            let mut base_val: JsonValue = serde_json::from_slice(&base_valid).expect("parse base");
+            base_val["relations"][0]["fields"][1]["semanticType"]["unit"] = json!("tampered_unit");
+            let (_, _, _, tampered_base_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    tamper_base_catalog_bytes: Some(
+                        serde_json::to_vec(&base_val).expect("tampered base json"),
+                    ),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(tampered_base_req)),
+            })
+            .expect("serialize tampered base catalog");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+
+            // 2. Legacy self-reported WasmBaseCatalogSpec payload carrying stale digests is rejected.
+            let legacy_spec = WasmBaseCatalogSpec {
+                catalog_digest: base_digest,
+                evidence_catalog_digest: ev_digest,
+                relations: BTreeMap::from([(
+                    "items".to_owned(),
+                    WasmRelationMeta {
+                        name: "items".to_owned(),
+                        grain: vec!["group".to_owned()],
+                        fields: BTreeMap::from([(
+                            "group".to_owned(),
+                            WasmFieldMeta {
+                                field_id: "group".to_owned(),
+                                quantity_kind: "GroupId".to_owned(),
+                                unit: "dimension".to_owned(),
+                                currency: None,
+                                temporal_role: None,
+                                law: WasmMeasureLaw::NonAdditive,
+                                additive_across: Vec::new(),
+                            },
+                        )]),
+                    },
+                )]),
+                branch_schema: WasmBranchRelationSchema {
+                    relation: "items".to_owned(),
+                    fact_id_field: None,
+                    fields: Vec::new(),
+                },
+            };
+            let (_, _, _, legacy_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    tamper_base_catalog_bytes: Some(
+                        serde_json::to_vec(&legacy_spec).expect("legacy spec json"),
+                    ),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(legacy_req)),
+            })
+            .expect("serialize legacy base catalog");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::MalformedCarrier);
+        }
+
+        /// Regression (`J-2b`): Carrier replay must register declared `Layer::Bronze` segments
+        /// by `seg.segment_id` (not hardcoded `"seg-bronze"`) and fail closed when no Bronze
+        /// segment is declared.
+        #[test]
+        fn j2_replay_accepts_custom_bronze_segment_id_and_rejects_missing_bronze() {
+            let fixture = load_fixture();
+
+            // 1. Custom Bronze segment ID `"bronze-history-v1"` replays cleanly with full parity.
+            let (_, _, _, custom_bronze_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    bronze_segment_id: Some("bronze-history-v1".to_owned()),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(custom_bronze_req)),
+            })
+            .expect("serialize custom bronze replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            let WasmResponse::Ok { result, .. } = decode_response(&resp) else {
+                panic!(
+                    "expected custom Bronze segment ID carrier to replay cleanly, got: {}",
+                    String::from_utf8_lossy(&resp)
+                );
+            };
+            let replayed: ReplayScenarioResult =
+                serde_json::from_value(result).expect("parse ReplayScenarioResult");
+            assert_eq!(replayed.delta_status, BranchDeltaStatus::Explained);
+
+            // 2. Carrier declaring zero Bronze segments fails closed with REQUIRES_EVIDENCE.
+            let (_, _, _, missing_bronze_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    bronze_segment_id: None,
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(missing_bronze_req)),
+            })
+            .expect("serialize missing bronze replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            assert_error_response(&resp, WasmErrorCode::RequiresEvidence);
+        }
+
+        /// Regression (`J-3`): `execute_request_bytes_with_cancel_arc` and
+        /// `replay_scenario_from_carrier_with_cancel_arc` share the caller's live
+        /// `Arc<AtomicBool>` so flipping cancellation mid-execution stops execution
+        /// deterministically with `CANCELLED`.
+        #[test]
+        fn j3_shared_cancel_arc_stops_execution_mid_flight() {
+            // Build a multi-row ExecuteQuery payload large enough to observe live cancellation
+            // after `dispatch_request` has passed the entry check and started decoding/executing.
+            let ir = build_grouped_sum_ir("bulk", NumericProfile::ExactV1);
+            let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
+            let rows: Vec<WireRowInput> = (0..40_000_u64)
+                .map(|i| WireRowInput {
+                    fields: BTreeMap::from([
+                        ("group".to_owned(), json!(format!("g{}", i % 16))),
+                        ("value".to_owned(), tagged_int_json(&(i + 1).to_string())),
+                    ]),
+                    evidence_refs: vec![format!("ev-{i}")],
+                })
+                .collect();
+            let req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ExecuteQuery(Box::new(ExecuteQueryRequest {
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: None,
+                    query_ir: ir,
+                    plan: WasmAdmittedPlan {
+                        query_ir_digest: ir_digest,
+                        cut_digest: "cut-j3-cancel".to_owned(),
+                        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+                    },
+                    authorized_scopes: vec!["bulk".to_owned()],
+                    relation: "bulk".to_owned(),
+                    column_types: BTreeMap::from([
+                        ("group".to_owned(), SemanticType::String),
+                        ("value".to_owned(), SemanticType::ExactInt),
+                    ]),
+                    rows,
+                    carrier_base64: None,
+                })),
+            };
+            let req_bytes = Arc::new(serde_json::to_vec(&req).expect("serialize bulk req"));
+
+            let cancel_arc = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let worker_req = Arc::clone(&req_bytes);
+            let worker_cancel = Arc::clone(&cancel_arc);
+            let worker_barrier = Arc::clone(&barrier);
+            let handle = std::thread::spawn(move || {
+                worker_barrier.wait();
+                execute_request_bytes_with_cancel_arc(&worker_req, worker_cancel)
+            });
+
+            barrier.wait();
+            // Brief yield so the worker enters `dispatch_request` with `cancel_arc == false`
+            // before we flip the shared `Arc<AtomicBool>` mid-execution.
+            std::thread::sleep(Duration::from_millis(2));
+            cancel_arc.store(true, Ordering::SeqCst);
+
+            let resp = handle.join().expect("join cancel worker");
+            assert_error_response(&resp, WasmErrorCode::Cancelled);
+
+            // Also verify `replay_scenario_from_carrier_with_cancel_arc` respects the Arc flag.
+            let fixture = load_fixture();
+            let (_, _, _, replay_req) = build_restore_10_carrier(&fixture, NumericProfile::ExactV1);
+            let replay_cancel = Arc::new(AtomicBool::new(true));
+            let err = replay_scenario_from_carrier_with_cancel_arc(
+                &replay_req,
+                &WasmLimits::default(),
+                replay_cancel,
+            )
+            .expect_err("cancelled replay_scenario_from_carrier_with_cancel_arc must fail");
+            assert_eq!(err.code, WasmErrorCode::Cancelled);
+        }
+
+        /// Regression (`J-4`): Concurrent native `safe_abi_roundtrip` calls with mixed
+        /// `cancelled=true` and `cancelled=false` must never race on process-global `CANCEL_FLAG`.
+        #[test]
+        fn j4_safe_abi_roundtrip_concurrent_cancel_and_uncancelled_never_interfere() {
+            let _guard = ABI_TEST_LOCK.lock().expect("abi lock");
+
+            let fixture = load_fixture();
+            let (_, _, _, replay_req) = build_restore_10_carrier(&fixture, NumericProfile::ExactV1);
+            let req = WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            };
+            let req_bytes = Arc::new(serde_json::to_vec(&req).expect("serialize req"));
+            let expected_ok = Arc::new(execute_request_bytes(&req_bytes, &AtomicBool::new(false)));
+            assert!(matches!(
+                decode_response(&expected_ok),
+                WasmResponse::Ok { .. }
+            ));
+
+            let thread_count = 8_usize;
+            let iterations = 16_usize;
+            let barrier = Arc::new(Barrier::new(thread_count));
+            let mut handles = Vec::with_capacity(thread_count);
+
+            for tid in 0..thread_count {
+                let cancelled = tid % 2 == 0;
+                let req_clone = Arc::clone(&req_bytes);
+                let ok_clone = Arc::clone(&expected_ok);
+                let barrier_clone = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier_clone.wait();
+                    for _ in 0..iterations {
+                        let resp =
+                            safe_abi_roundtrip(&req_clone, cancelled).expect("safe_abi_roundtrip");
+                        if cancelled {
+                            assert_error_response(&resp, WasmErrorCode::Cancelled);
+                        } else {
+                            assert_eq!(
+                                resp, *ok_clone,
+                                "uncancelled concurrent safe_abi_roundtrip observed interference"
+                            );
+                        }
+                    }
+                }));
+            }
+
+            for h in handles {
+                h.join().expect("join concurrent abi thread");
+            }
+            assert_eq!(ken_wasm_live_allocations(), 0);
+            assert_eq!(ken_wasm_live_bytes(), 0);
+        }
+
+        fn build_where_gte_12_grouped_sum_ir(relation: &str) -> QueryIr {
+            let where_predicate = Expr::Compare {
+                cmp: CompareOp::Gte,
+                left: Box::new(Expr::Field {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                right: Box::new(Expr::Literal {
+                    value: LiteralValue::ExactInt("12".to_owned()),
+                }),
+            };
+            let filtered_scan = QueryNode::Filter {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: relation.to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                predicate: where_predicate,
+            };
+            let grouped = QueryNode::Group {
+                input: Box::new(filtered_scan),
+                keys: vec![GroupKey {
+                    alias: "group".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![Measure {
+                    alias: "total".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(Expr::Field {
+                        field_id: "value".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            };
+            let projected = QueryNode::Project {
+                input: Box::new(grouped),
+                fields: vec![
+                    ProjectedField {
+                        alias: "group".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedField {
+                        alias: "total".to_owned(),
+                        expr: Expr::AggregateRef {
+                            alias: "total".to_owned(),
+                            agg: AggregateOp::Sum,
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                ],
+            };
+            QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                root: QueryNode::Sort {
+                    input: Box::new(projected),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+                parameters: BTreeMap::new(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            }
+        }
+
+        fn expected_branch_delta_digest_for_report(
+            replayed: &ReplayScenarioResult,
+            g1_before_ev: Vec<String>,
+            g1_after_ev: Vec<String>,
+            report: &ken_delta::AdditiveDeltaReport,
+        ) -> String {
+            let explanation = BranchDeltaExplanation {
+                version: BRANCH_DELTA_VERSION.to_owned(),
+                scenario_digest: replayed.scenario_digest.clone(),
+                baseline_derivation_digest: replayed.baseline_receipt.derivation_digest.clone(),
+                baseline_result_digest: replayed.baseline_receipt.result_digest.clone(),
+                branch_result_digest: replayed.branch_result_digest.clone(),
+                branch_lineage_digest: replayed.branch_lineage_digest.clone(),
+                silver_transitions: vec![BranchSilverTransition {
+                    grain_key: "group=g1".to_owned(),
+                    kind: BranchTransitionKind::ChangedValue,
+                    before_evidence: g1_before_ev,
+                    after_evidence: g1_after_ev,
+                }],
+                measure_attribution: BranchMeasureAttribution::AdditiveSum {
+                    group_field: "group".to_owned(),
+                    measure_field: "value".to_owned(),
+                    report: CanonicalAdditiveDelta::from_report(report)
+                        .expect("canonical additive delta"),
+                },
+            };
+            compute_branch_delta_digest_hex(&explanation).expect("branch delta digest")
+        }
+
+        fn execute_replay_ok(replay_req: ReplayScenarioRequest) -> ReplayScenarioResult {
+            let req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(replay_req)),
+            })
+            .expect("serialize replay");
+            let (resp, _) = execute_parity(&req_bytes, false);
+            let WasmResponse::Ok { result, .. } = decode_response(&resp) else {
+                panic!(
+                    "expected Ok replay, got: {}",
+                    String::from_utf8_lossy(&resp)
+                );
+            };
+            serde_json::from_value(result).expect("parse ReplayScenarioResult")
+        }
+
+        /// Regression (`J-5`): `WHERE` filter predicates (`QueryNode::Filter`) in `QueryIr` must
+        /// be evaluated during WASM branch delta attribution (never silently dropped via
+        /// `predicate: None`).
+        #[test]
+        fn j5_replay_applies_where_predicate_in_branch_delta_attribution() {
+            let fixture = load_fixture();
+            let filtered_ir =
+                build_where_gte_12_grouped_sum_ir(&fixture.baseline_restore_10.relation);
+            let (_, _, _, filtered_replay_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    query_ir_override: Some(filtered_ir),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let replayed = execute_replay_ok(filtered_replay_req);
+            assert_eq!(replayed.baseline_rows.len(), 2);
+            assert_eq!(replayed.branch_rows.len(), 1);
+            assert_eq!(replayed.branch_rows[0].fields["group"].as_str(), Some("g2"));
+            assert_eq!(replayed.delta_status, BranchDeltaStatus::Explained);
+            let filtered_delta_digest = replayed
+                .branch_delta_digest
+                .as_deref()
+                .expect("filtered branch_delta_digest must be present");
+
+            // Retrieve branch g1 evidence ref from unfiltered replay for exact SHA-256 comparison.
+            let (_, _, _, unfiltered_replay_req) =
+                build_restore_10_carrier(&fixture, NumericProfile::ExactV1);
+            let unfiltered = execute_replay_ok(unfiltered_replay_req);
+
+            let mut tracker = ExactTracker::new(ExactBudget::default());
+            let row = |g: &str, v: i128, ev: Vec<String>| {
+                let t = ExactTracker::new(ExactBudget::default());
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("group".to_owned(), Value::String(g.to_owned())),
+                        (
+                            "value".to_owned(),
+                            Value::ExactInt(ExactBigInt::from_i128(v, &t).expect("int")),
+                        ),
+                    ]),
+                    ev,
+                )
+            };
+            let g1_before_ev = replayed.baseline_rows[0].evidence_refs.clone();
+            let g2_ev = replayed.baseline_rows[1].evidence_refs.clone();
+            let g1_after_ev = unfiltered.branch_rows[0].evidence_refs.clone();
+            let before_silver = vec![
+                row("g1", 15, g1_before_ev.clone()),
+                row("g2", 20, g2_ev.clone()),
+            ];
+            let after_silver = vec![row("g1", 10, g1_after_ev.clone()), row("g2", 20, g2_ev)];
+            let twelve = ExactBigInt::from_i128(12, &tracker).expect("12");
+            let filtered_report = ken_delta::reconcile_additive_sum(
+                &before_silver,
+                &after_silver,
+                &["group"],
+                "group",
+                "value",
+                |r| matches!(r.fields.get("value"), Some(Value::ExactInt(v)) if v >= &twelve),
+                &mut tracker,
+            )
+            .expect("reconcile filtered sum");
+            assert!(filtered_report.contributions.iter().any(|c| {
+                c.reason == ken_delta::ContributionReason::WhereExited
+                    && c.delta.to_canonical_string() == "-15"
+            }));
+
+            let unfiltered_report = ken_delta::reconcile_additive_sum(
+                &before_silver,
+                &after_silver,
+                &["group"],
+                "group",
+                "value",
+                |_| true,
+                &mut tracker,
+            )
+            .expect("reconcile unfiltered sum");
+
+            let expected_filtered_digest = expected_branch_delta_digest_for_report(
+                &replayed,
+                g1_before_ev.clone(),
+                g1_after_ev.clone(),
+                &filtered_report,
+            );
+            let wrong_unfiltered_digest = expected_branch_delta_digest_for_report(
+                &replayed,
+                g1_before_ev,
+                g1_after_ev,
+                &unfiltered_report,
+            );
+            assert_eq!(filtered_delta_digest, expected_filtered_digest);
+            assert_ne!(filtered_delta_digest, wrong_unfiltered_digest);
+
+            verify_branch_receipt_with_expected_digest(
+                &replayed.branch_receipt,
+                &replayed.branch_receipt_digest,
+            )
+            .expect("filtered branch receipt must verify");
+        }
+
+        /// Regression (`J-5`): Post-group `HAVING` filters (`QueryNode::Filter` above
+        /// `QueryNode::Group`) must fail closed explicitly rather than being silently dropped
+        /// during Silver-row branch delta attribution.
+        #[test]
+        fn j5_replay_rejects_post_group_having_filter_for_silver_delta_strategy() {
+            let fixture = load_fixture();
+            let ds = &fixture.baseline_restore_10;
+            let having_ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                root: QueryNode::Filter {
+                    input: Box::new(QueryNode::Group {
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: ds.relation.clone(),
+                                schema_digest: None,
+                            },
+                        }),
+                        keys: vec![GroupKey {
+                            alias: "group".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "group".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        }],
+                        measures: vec![Measure {
+                            alias: "total".to_owned(),
+                            op: AggregateOp::Sum,
+                            expr: Some(Expr::Field {
+                                field_id: "value".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            }),
+                            semantic_type: SemanticType::ExactInt,
+                        }],
+                    }),
+                    predicate: Expr::Compare {
+                        cmp: CompareOp::Gte,
+                        left: Box::new(Expr::AggregateRef {
+                            alias: "total".to_owned(),
+                            agg: AggregateOp::Sum,
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        right: Box::new(Expr::Literal {
+                            value: LiteralValue::ExactInt("15".to_owned()),
+                        }),
+                    },
+                },
+                parameters: BTreeMap::new(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            };
+            let (_, _, _, having_replay_req) = build_restore_10_carrier_with_options(
+                &fixture,
+                NumericProfile::ExactV1,
+                CarrierBuildOptions {
+                    query_ir_override: Some(having_ir),
+                    ..CarrierBuildOptions::default()
+                },
+            );
+            let having_req_bytes = serde_json::to_vec(&WasmRequest {
+                version: WASM_REQUEST_VERSION.to_owned(),
+                limits: None,
+                operation: WasmOperation::ReplayScenario(Box::new(having_replay_req)),
+            })
+            .expect("serialize having replay");
+            let (having_resp, _) = execute_parity(&having_req_bytes, false);
+            assert_error_response(&having_resp, WasmErrorCode::AttributionError);
         }
     }
 }
