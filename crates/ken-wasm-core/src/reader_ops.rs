@@ -1170,6 +1170,12 @@ fn compare_child_branch_withheld_commitments(
             && rcpt.base_cut_digest == ctx.resolved.cut_id
             && rcpt.baseline_derivation_digest == ctx.baseline.receipt.derivation_digest
             && rcpt.baseline_result_digest == ctx.baseline.result_digest
+            && rcpt.query_ir_digest == ctx.loaded.query_ir_digest
+            && rcpt.catalog_digest == ctx.loaded.base_catalog_digest
+            && rcpt.evidence_catalog_digest == ctx.loaded.evidence_catalog_digest
+            && rcpt.numeric_profile_digest == ctx.loaded.numeric_profile_digest
+            && rcpt.execution_profile == DEFAULT_EXECUTION_PROFILE
+            && rcpt.resolution_profile_digest == ctx.loaded.resolution_profile_digest
             && rcpt.result_digest == branch_exec.result_digest
             && rcpt.lineage_digest == branch_lineage_digest;
         if !receipt_ok {
@@ -3137,6 +3143,7 @@ mod tests {
         base_digest: String,
         evidence_digest: String,
         num_digest: String,
+        trust_snapshot_digest: Option<String>,
     ) -> ken_history::ReconstructedCoverage {
         reconstruct_segment_coverage(
             fs,
@@ -3188,7 +3195,7 @@ mod tests {
                 authority: ReconstructionAuthority {
                     issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
                     verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
-                    trust_snapshot_digest: None,
+                    trust_snapshot_digest,
                     valid_from: None,
                     valid_until: None,
                     check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
@@ -3240,6 +3247,7 @@ mod tests {
             base_digest,
             evidence_digest,
             num_digest.clone(),
+            None,
         );
 
         let coverage_manifest_json = serde_json::to_vec(&json!({
@@ -3429,6 +3437,331 @@ mod tests {
                 assert_eq!(out.rows.len(), 0);
                 assert!(out.result_digest.is_none());
             }
+        }
+    }
+
+    fn build_minimal_carrier_with_extra_pinned(
+        coverage_manifest_json: Vec<u8>,
+        extra_pinned: BTreeMap<String, Vec<u8>>,
+    ) -> String {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+        fs.create_dir_all("/cut", Access::Default)
+            .expect("mkdir /cut");
+        let line = r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"day":"2026-01-01","views":10}}"#;
+        let content = format!("{line}\n");
+        fs.create_new("/cut/events.jsonl", content.as_bytes(), Access::Default)
+            .expect("write events.jsonl");
+        let cut_manifest = capture_manifest(
+            &fs,
+            "ns/test",
+            &[CaptureInput {
+                logical_name: "events.jsonl".to_owned(),
+                path: "/cut/events.jsonl".to_owned(),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture manifest");
+        let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
+        let (base_catalog_json, evidence_catalog_json, base_digest) = minimal_test_catalog_bytes();
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let ir = parse_sql_to_ir(sql).expect("parse baseline sql");
+        let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("numeric digest");
+        let (result_digest, derivation_digest, lineage_refs) =
+            execute_minimal_baseline(&resolved, &ir, &base_digest);
+
+        let inputs = BaselineCarrierInputs {
+            query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+            base_catalog_json,
+            evidence_catalog_json,
+            numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                profile: EXACT_PROFILE_ID.to_owned(),
+                digest: Some(num_digest),
+            })
+            .expect("numeric profile json"),
+            execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            })
+            .expect("execution profile json"),
+            resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                resolver_version: "ken.resolver/v1".to_owned(),
+            })
+            .expect("resolution profile json"),
+            coverage_manifest_json,
+            cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                .expect("cut manifest jcs")
+                .into_bytes(),
+            cut_files: BTreeMap::from([("events.jsonl".to_owned(), content.into_bytes())]),
+            expected_result_json: serde_json::to_vec(&json!({
+                "resultDigest": result_digest,
+                "derivationDigest": derivation_digest,
+            }))
+            .expect("expected result json"),
+            expected_lineage_json: serde_json::to_vec(&json!({
+                "lineageRefs": lineage_refs,
+            }))
+            .expect("expected lineage json"),
+        };
+        let (_, _, carrier_b64) =
+            build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                inputs,
+                extra_pinned,
+                &WasmLimits::default(),
+            )
+            .expect("build carrier with extra pinned");
+        carrier_b64
+    }
+
+    fn build_native_compat_local_reconstruction_carrier() -> String {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+        fs.create_dir_all("/cut", Access::Default)
+            .expect("mkdir /cut");
+        let line = r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"day":"2026-01-01","views":10}}"#;
+        let content = format!("{line}\n");
+        fs.create_new("/cut/events.jsonl", content.as_bytes(), Access::Default)
+            .expect("write events.jsonl");
+        let cut_manifest = capture_manifest(
+            &fs,
+            "ns/test",
+            &[CaptureInput {
+                logical_name: "events.jsonl".to_owned(),
+                path: "/cut/events.jsonl".to_owned(),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture manifest");
+        let inventory =
+            pin_authoritative_inventory_from_manifest("ken.test-authority/v1", &cut_manifest)
+                .expect("pin inventory");
+        let (_, evidence_catalog_json, base_digest) = minimal_test_catalog_bytes();
+        let evidence_catalog: ken_catalog::EvidenceCatalogV1 =
+            serde_json::from_slice(&evidence_catalog_json).expect("parse evidence catalog");
+        let evidence_digest =
+            evidence_catalog_digest_hex(&evidence_catalog).expect("evidence digest");
+        let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("numeric digest");
+        let trust_snapshot_digest = "c".repeat(64);
+        let recon = reconstruct_minimal_silver_witness(
+            &fs,
+            &inventory,
+            &cut_manifest,
+            base_digest,
+            evidence_digest,
+            num_digest,
+            Some(trust_snapshot_digest.clone()),
+        );
+        let prefix_digests: Vec<String> = cut_manifest
+            .entries
+            .iter()
+            .map(|e| e.sha256.clone())
+            .collect();
+        let recon_proof = OfflineTrustVerifier::build_reconstruction_proof(
+            &recon.witness,
+            &trust_snapshot_digest,
+            OFFLINE_SCOPE_LABEL,
+            &inventory.digest,
+            &prefix_digests,
+            &[recon.segment_content_digest],
+        )
+        .expect("build local reconstruction proof");
+
+        let coverage_manifest_json = serde_json::to_vec(&json!({
+            "subject": recon.witness.subject,
+            "segments": [recon.segment],
+            "coverageClaims": [{
+                "claimId": "claim-metrics-silver",
+                "segmentId": "seg-metrics-silver",
+                "witnessDigest": recon.witness_digest,
+                "establishmentKind": "reconstructed",
+            }],
+        }))
+        .expect("coverage manifest json");
+        let native_compat_claims = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [{
+                "claimId": "claim-metrics-silver",
+                "witness": recon.witness,
+                "proof": {
+                    "kind": "localReconstruction",
+                    "reconstruction": recon_proof,
+                },
+            }],
+        }))
+        .expect("native compat claims json");
+        let extra_pinned = BTreeMap::from([
+            (
+                CARRIER_CUT_INVENTORY_PATH.to_owned(),
+                serialize_authoritative_inventory_jcs(&inventory)
+                    .expect("inventory jcs")
+                    .into_bytes(),
+            ),
+            (
+                "inputs/coverage-claims.json".to_owned(),
+                native_compat_claims,
+            ),
+        ]);
+        build_minimal_carrier_with_extra_pinned(coverage_manifest_json, extra_pinned)
+    }
+
+    #[test]
+    fn reader_ops_verifies_native_compat_local_reconstruction_proof_carrier() {
+        let carrier_b64 = build_native_compat_local_reconstruction_carrier();
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let out = evaluate_reader_operation_from_carrier(
+            &EvaluateReaderOperationRequest {
+                carrier_base64: carrier_b64,
+                request: ReaderActionRequest::AskPortableQuestion {
+                    sql: sql.to_owned(),
+                    parameters: BTreeMap::new(),
+                    preview: false,
+                    fact_selector: Vec::new(),
+                },
+            },
+            &WasmLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("reader op over native compat reconstruction proof");
+        assert_eq!(
+            out.evidence_coverage_status,
+            ReaderCoverageStatus::Established,
+            "native ken.coverage-claim-proofs/v1 localReconstruction proof must establish coverage"
+        );
+        assert!(!out.is_preview);
+        assert_eq!(out.rows.len(), 1);
+        assert!(out.result_digest.is_some());
+    }
+
+    fn build_valid_branch_receipt_fixture(
+        ctx: &ReaderCarrierContext,
+        parent_digest: &str,
+    ) -> (AssertionOverlay, String, String, ken_delta::BranchReceipt) {
+        use ken_delta::{BRANCH_RECEIPT_VERSION, BranchDeltaStatus, BranchReceipt};
+
+        let overlay = AssertionOverlay::new(
+            "scn-cr17".to_owned(),
+            OverlayBinding {
+                base_cut_digest: ctx.resolved.cut_id.clone(),
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: ctx.loaded.cut_manifest.namespace.clone(),
+                relation: ctx.relation.clone(),
+                scope_digest: ctx.scope_digest.clone(),
+            },
+            vec![
+                AssertionOverlayTarget::new("f1".to_owned(), "r1".to_owned(), 1)
+                    .expect("overlay target"),
+            ],
+        )
+        .expect("construct overlay");
+        let overlay_digest = compute_assertion_overlay_digest(&overlay).expect("overlay digest");
+        let scenario_identity = ScenarioIdentity::new(
+            ctx.resolved.cut_id.clone(),
+            overlay_digest.clone(),
+            ctx.loaded.resolution_profile_digest.clone(),
+        )
+        .expect("scenario identity");
+        let scenario_digest = compute_scenario_digest(&scenario_identity).expect("scenario digest");
+        let branch_lineage =
+            BranchLineageRecord::from_rows(&ctx.baseline.rows).expect("branch lineage");
+        let branch_lineage_digest =
+            compute_branch_lineage_digest_hex(&branch_lineage).expect("branch lineage digest");
+
+        let receipt = BranchReceipt {
+            version: BRANCH_RECEIPT_VERSION.to_owned(),
+            is_counterfactual: true,
+            scenario_id: overlay.scenario_id().to_owned(),
+            scenario_digest: scenario_digest.as_str().to_owned(),
+            overlay_digest: overlay_digest.clone(),
+            parent_artifact_digest: parent_digest.to_owned(),
+            base_cut_digest: ctx.resolved.cut_id.clone(),
+            baseline_derivation_digest: ctx.baseline.receipt.derivation_digest.clone(),
+            baseline_result_digest: ctx.baseline.result_digest.clone(),
+            query_ir_digest: ctx.loaded.query_ir_digest.clone(),
+            catalog_digest: ctx.loaded.base_catalog_digest.clone(),
+            evidence_catalog_digest: ctx.loaded.evidence_catalog_digest.clone(),
+            numeric_profile_digest: ctx.loaded.numeric_profile_digest.clone(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            resolution_profile_digest: ctx.loaded.resolution_profile_digest.clone(),
+            scope_digest: ctx.scope_digest.clone(),
+            footprint_digest: "b".repeat(64),
+            coverage_decision_digest: "c".repeat(64),
+            resolution_trace_digest: "d".repeat(64),
+            lineage_digest: branch_lineage_digest,
+            result_digest: ctx.baseline.result_digest.clone(),
+            delta_status: BranchDeltaStatus::UnsupportedDecomposition,
+            delta_digest: None,
+        };
+        (
+            overlay,
+            overlay_digest,
+            scenario_digest.as_str().to_owned(),
+            receipt,
+        )
+    }
+
+    #[test]
+    fn branch_receipt_mismatched_query_catalog_or_profile_bindings_report_mismatch() {
+        type ReceiptMutator = fn(&mut ken_delta::BranchReceipt, &str);
+
+        let carrier_b64 =
+            build_minimal_carrier_with_coverage_manifest(br#"{"segments":[]}"#.to_vec());
+        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancelSignal::Borrowed(&cancel_flag);
+        let ctx = load_reader_carrier_context(&carrier_b64, &WasmLimits::default(), &cancel)
+            .expect("load carrier context");
+        let parent_digest = "a".repeat(64);
+        let (overlay, overlay_digest, scenario_digest, valid_receipt) =
+            build_valid_branch_receipt_fixture(&ctx, &parent_digest);
+
+        let run_compare = |rcpt: &ken_delta::BranchReceipt| -> ReplayMatchStatus {
+            let branch_data = EmbeddedBranchCarrierData {
+                parent_artifact_digest: Some(parent_digest.clone()),
+                overlay_bytes: Vec::new(),
+                withheld_expected_result: None,
+                withheld_expected_lineage: None,
+                withheld_branch_receipt: Some(
+                    serde_json::to_vec(rcpt).expect("serialize branch receipt"),
+                ),
+            };
+            compare_child_branch_withheld_commitments(
+                &ctx,
+                &branch_data,
+                &overlay,
+                &overlay_digest,
+                &scenario_digest,
+                &ctx.baseline,
+            )
+            .expect("compare child branch commitments")
+        };
+
+        assert_eq!(
+            run_compare(&valid_receipt),
+            ReplayMatchStatus::Matched,
+            "unmutated matching branch receipt must report Matched"
+        );
+
+        let wrong_digest = "0".repeat(64);
+        let mutations: [(&str, ReceiptMutator); 6] = [
+            ("queryIrDigest", |r, d| d.clone_into(&mut r.query_ir_digest)),
+            ("catalogDigest", |r, d| d.clone_into(&mut r.catalog_digest)),
+            ("evidenceCatalogDigest", |r, d| {
+                d.clone_into(&mut r.evidence_catalog_digest);
+            }),
+            ("numericProfileDigest", |r, d| {
+                d.clone_into(&mut r.numeric_profile_digest);
+            }),
+            ("executionProfile", |r, _| {
+                "ken.exec/v999".clone_into(&mut r.execution_profile);
+            }),
+            ("resolutionProfileDigest", |r, d| {
+                d.clone_into(&mut r.resolution_profile_digest);
+            }),
+        ];
+        for (field, mutate) in mutations {
+            let mut mutated = valid_receipt.clone();
+            mutate(&mut mutated, &wrong_digest);
+            assert_eq!(
+                run_compare(&mutated),
+                ReplayMatchStatus::Mismatch,
+                "mismatched {field} must report Mismatch"
+            );
         }
     }
 }

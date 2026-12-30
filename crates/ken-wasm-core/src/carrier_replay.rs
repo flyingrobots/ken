@@ -1637,11 +1637,43 @@ struct PinnedParleyCutCompatDoc {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum CompatWitnessProof {
+    None,
+    Attestation {
+        #[serde(alias = "proof")]
+        attestation: ken_compiler::trust::AttestationProof,
+    },
+    LocalReconstruction {
+        #[serde(alias = "proof")]
+        reconstruction: ken_compiler::trust::ReconstructionProof,
+    },
+    HistoryUnavailable {
+        detail: String,
+    },
+}
+
+impl From<CompatWitnessProof> for ken_compiler::trust::WitnessProof {
+    fn from(value: CompatWitnessProof) -> Self {
+        match value {
+            CompatWitnessProof::None => Self::None,
+            CompatWitnessProof::Attestation { attestation } => Self::Attestation(attestation),
+            CompatWitnessProof::LocalReconstruction { reconstruction } => {
+                Self::LocalReconstruction(reconstruction)
+            }
+            CompatWitnessProof::HistoryUnavailable { detail } => {
+                Self::HistoryUnavailable { detail }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CoverageClaimProofCompatEntry {
     claim_id: String,
     witness: ken_compiler::evidence::CoverageWitness,
-    proof: crate::protocol::WasmWitnessProof,
+    proof: CompatWitnessProof,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3330,5 +3362,73 @@ mod tests {
         let err = parse_pinned_claims(&pinned)
             .expect_err("coexisting legacy claims and compat claims must fail closed");
         assert_eq!(err.code, WasmErrorCode::MalformedCarrier);
+    }
+
+    #[test]
+    fn parse_pinned_claims_decodes_native_compat_attestation_and_reconstruction_proofs() {
+        use ken_compiler::trust::{AttestationProof, WitnessProof};
+
+        let (fs, manifest, inventory) = sample_cut_and_inventory();
+        let witness = sample_witness(&fs, &manifest, &inventory);
+        let trust_snapshot_digest = "c".repeat(64);
+        let prefix_digests: Vec<String> =
+            manifest.entries.iter().map(|e| e.sha256.clone()).collect();
+        let resolved_digests = witness.covered_content_digests.clone();
+
+        let expected_att = AttestationProof {
+            key_id: "key-1".to_owned(),
+            algorithm: "ken-hmac-sha256/v1".to_owned(),
+            signature: "d".repeat(64),
+            bound_audience: "offline-reader:local".to_owned(),
+            embedded_key_material: None,
+        };
+        let expected_recon = OfflineTrustVerifier::build_reconstruction_proof(
+            &witness,
+            &trust_snapshot_digest,
+            "offline-reader:local",
+            &inventory.digest,
+            &prefix_digests,
+            &resolved_digests,
+        )
+        .expect("build reconstruction proof");
+
+        let native_doc = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [
+                {
+                    "claimId": "claim-att",
+                    "witness": witness,
+                    "proof": {
+                        "kind": "attestation",
+                        "attestation": expected_att,
+                    },
+                },
+                {
+                    "claimId": "claim-recon",
+                    "witness": witness,
+                    "proof": {
+                        "kind": "localReconstruction",
+                        "reconstruction": expected_recon,
+                    },
+                },
+            ]
+        }))
+        .expect("serialize native ken.coverage-claim-proofs/v1");
+        let pinned = BTreeMap::from([("inputs/coverage-claims.json", native_doc.as_slice())]);
+
+        let parsed = parse_pinned_claims(&pinned)
+            .expect(
+                "native ken.coverage-claim-proofs/v1 with attestation/reconstruction must decode",
+            )
+            .expect("claims map must be Some");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("claim-att").map(|c| &c.proof),
+            Some(&WitnessProof::Attestation(expected_att))
+        );
+        assert_eq!(
+            parsed.get("claim-recon").map(|c| &c.proof),
+            Some(&WitnessProof::LocalReconstruction(expected_recon))
+        );
     }
 }
