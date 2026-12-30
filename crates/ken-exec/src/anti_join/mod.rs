@@ -22,6 +22,8 @@
 pub mod basis;
 pub mod error;
 pub mod eval;
+mod like;
+mod memory;
 mod post_ops;
 
 pub use basis::{
@@ -29,7 +31,8 @@ pub use basis::{
     AntiJoinExecutionStats, AntiJoinGrainField, AntiJoinMultiplicityAction,
     AntiJoinMultiplicityBucket, AntiJoinMultiplicityRule, AntiJoinOutcome, AntiJoinOutputRow,
     AntiJoinRowBasis, DEFAULT_MAX_ANTI_JOIN_COMPARISONS, DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS,
-    NullKeyAbsence, WitnessedAbsence, canonical_anti_join_rows_digest_hex,
+    DEFAULT_MAX_ANTI_JOIN_WORKING_MEMORY_BYTES, NullKeyAbsence, WitnessedAbsence,
+    canonical_anti_join_rows_digest_hex,
 };
 pub use error::AntiJoinError;
 pub use eval::{AntiJoinDispatchRequest, execute_anti_join};
