@@ -74,6 +74,7 @@ pub(crate) fn verify_store_integrity(
     )?;
     verify_decisions(state, &exposures_by_decision, &mut violations);
     verify_delivery_intents(root, state, &all_exposures, limits, &mut violations);
+    verify_delivery_attempts(state, &mut violations);
     verify_request_bindings(state, &mut violations);
     verify_transaction_chain(root, head, limits, &mut violations);
 
@@ -406,6 +407,19 @@ fn verify_delivery_intents(
                     detail: err.to_string(),
                 });
             }
+        }
+    }
+}
+
+fn verify_delivery_attempts(
+    state: &DecodedStoreState,
+    violations: &mut BTreeSet<IntegrityViolation>,
+) {
+    for intent_id in state.delivery_attempts.keys() {
+        if !state.delivery_intents.contains_key(intent_id) {
+            violations.insert(IntegrityViolation::OrphanDeliveryAttempt {
+                intent_id: intent_id.clone(),
+            });
         }
     }
 }

@@ -37,9 +37,10 @@ use super::fs_ops::{
 use super::integrity::{state_filename, tx_filename, verify_store_integrity};
 use super::records::{
     CommitCandidateInput, CommitConflictPolicy, CommitOutcome, CommitStatement,
-    CommittedDecisionEntry, CommittedRequestBinding, DeliveryIntentRecord, DeliveryIntentState,
-    FaultPlan, FaultTiming, RecoveryReport, STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN,
-    SnapshotPreflight, StoreInitConfig, StoreLimits, StoreSnapshot, TraceStep, TransactionTrace,
+    CommittedDecisionEntry, CommittedRequestBinding, DeliveryAttemptRecord, DeliveryIntentRecord,
+    DeliveryIntentState, FaultPlan, FaultTiming, RecoveryReport, STORE_HEAD_DOMAIN,
+    STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SnapshotPreflight, StoreInitConfig, StoreLimits,
+    StoreSnapshot, TraceStep, TransactionTrace, UncommittedTrailingCommit,
 };
 
 /// Protected, durable, serializable transactional store for publisher release decisions,
@@ -207,6 +208,7 @@ impl PublisherStore {
             witness_store: state.witness_store,
             decisions: state.decisions,
             delivery_intents: state.delivery_intents,
+            delivery_attempts: state.delivery_attempts,
             request_bindings: state.request_bindings,
         })
     }
@@ -481,6 +483,136 @@ impl PublisherStore {
         updated_record.ok_or_else(|| StoreError::UnknownDeliveryIntent {
             intent_id: intent_id.to_owned(),
         })
+    }
+
+    /// Transitions a committed delivery intent's lifecycle state atomically AND appends
+    /// a durable [`DeliveryAttemptRecord`] in protected storage without ever modifying
+    /// or deleting committed exposure history (`RFC 12` §5, `DC07`, `U10`, `U12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnknownDeliveryIntent`] or [`StoreError::InvalidIntentTransition`]
+    /// if the intent is missing or the state transition is disallowed.
+    pub fn record_delivery_transition(
+        &self,
+        intent_id: &str,
+        next_state: DeliveryIntentState,
+        attempt: DeliveryAttemptRecord,
+    ) -> Result<DeliveryIntentRecord, StoreError> {
+        let intent_id_owned = intent_id.to_owned();
+        let mut updated_record: Option<DeliveryIntentRecord> = None;
+        self.run_admin_transaction("record_delivery_transition", |state| {
+            let Some(intent) = state.delivery_intents.get_mut(&intent_id_owned) else {
+                return Err(StoreError::UnknownDeliveryIntent {
+                    intent_id: intent_id_owned,
+                });
+            };
+            if !is_valid_intent_transition(&intent.state, &next_state) {
+                return Err(StoreError::InvalidIntentTransition {
+                    intent_id: intent_id_owned,
+                    from: intent.state.clone(),
+                    to: next_state,
+                });
+            }
+            intent.state = next_state;
+            state
+                .delivery_attempts
+                .entry(intent_id_owned.clone())
+                .or_default()
+                .push(attempt);
+            updated_record = Some(intent.clone());
+            Ok(())
+        })?;
+        updated_record.ok_or_else(|| StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        })
+    }
+
+    /// Appends a durable [`DeliveryAttemptRecord`] audit event for `intent_id` without
+    /// changing the intent's lifecycle state or committed exposures (`U10`, `U12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnknownDeliveryIntent`] if `intent_id` does not exist.
+    pub fn record_delivery_audit_event(
+        &self,
+        intent_id: &str,
+        attempt: DeliveryAttemptRecord,
+    ) -> Result<DeliveryIntentRecord, StoreError> {
+        let intent_id_owned = intent_id.to_owned();
+        let mut current_record: Option<DeliveryIntentRecord> = None;
+        self.run_admin_transaction("record_delivery_audit_event", |state| {
+            let Some(intent) = state.delivery_intents.get(&intent_id_owned) else {
+                return Err(StoreError::UnknownDeliveryIntent {
+                    intent_id: intent_id_owned,
+                });
+            };
+            state
+                .delivery_attempts
+                .entry(intent_id_owned.clone())
+                .or_default()
+                .push(attempt);
+            current_record = Some(intent.clone());
+            Ok(())
+        })?;
+        current_record.ok_or_else(|| StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        })
+    }
+
+    /// Inspects any uncommitted trailing transaction files (`tx/gen-M.tx` where
+    /// `M > HEAD.generation`) without modifying `HEAD` or discarding committed state
+    /// (`DC07`, `U10`, `U12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on permission, lock, or I/O failures.
+    pub fn inspect_uncommitted_trailing_commits(
+        &self,
+    ) -> Result<Vec<UncommittedTrailingCommit>, StoreError> {
+        check_initialized_and_permissions(&self.root)?;
+        let (head, _state) = load_head_and_state(&self.root, self.limits)?;
+        let tx_dir = self.root.join("tx");
+        let mut trailing = Vec::new();
+        for name in list_sorted_filenames(&tx_dir)? {
+            let Some(inner) = name
+                .strip_prefix("gen-")
+                .and_then(|s| s.strip_suffix(".tx"))
+            else {
+                continue;
+            };
+            let Ok(gen_num) = inner.parse::<u64>() else {
+                continue;
+            };
+            if gen_num <= head.generation {
+                continue;
+            }
+            let path = tx_dir.join(&name);
+            let filename = format!("tx/{name}");
+            match read_bounded_file(&path, self.limits.max_record_bytes)
+                .and_then(|bytes| decode_envelope::<TxPayload>(&path, &bytes, STORE_TX_DOMAIN))
+            {
+                Ok((tx, _digest)) => trailing.push(UncommittedTrailingCommit {
+                    generation: gen_num,
+                    filename,
+                    valid_envelope: true,
+                    operation: Some(tx.operation),
+                    request_id: tx.request_id,
+                    decision_id: tx.decision_id,
+                    delivery_intent_id: tx.delivery_intent_id,
+                }),
+                Err(_) => trailing.push(UncommittedTrailingCommit {
+                    generation: gen_num,
+                    filename,
+                    valid_envelope: false,
+                    operation: None,
+                    request_id: None,
+                    decision_id: None,
+                    delivery_intent_id: None,
+                }),
+            }
+        }
+        Ok(trailing)
     }
 
     /// Reads and SHA-256-verifies the committed immutable publication bytes for `intent_id`.
@@ -1430,6 +1562,7 @@ fn build_initial_state(config: StoreInitConfig) -> Result<DecodedStoreState, Sto
         witness_store: ProtectedWitnessStore::new(),
         decisions: BTreeMap::new(),
         delivery_intents: BTreeMap::new(),
+        delivery_attempts: BTreeMap::new(),
         request_bindings: BTreeMap::new(),
     })
 }

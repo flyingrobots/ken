@@ -1,0 +1,2999 @@
+//! Contract tests for `U10` — Recover interrupted handoffs without forgetting disclosures
+//! (`RFC 12` §5–§6, `DC07`, `flyingrobots/ken#115`).
+//!
+//! Structured into `ken_u10_contract::golden` and `ken_u10_contract::boundary` so:
+//! - `cargo test -p ken-bundle --test ken_u10_contract`
+//! - `cargo test -p ken-bundle --test ken_u10_contract ken_u10_contract::golden`
+//! - `cargo test -p ken-bundle --test ken_u10_contract ken_u10_contract::boundary`
+//!
+//! execute the exact acceptance probes for `flyingrobots/ken#115`.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "integration contract tests fail loudly and assemble complete fixtures inline"
+)]
+
+mod ken_u10_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ken_bundle::publisher::{
+        AmbiguousCommitResolution, AnalysisLimits, AudienceRecord, AuthReason, BranchValueBasis,
+        CandidateCellComponent, CandidateCellRole, CandidateQuerySpec, CatalogPairBinding,
+        CellResolutionRequest, CheckedCellContributions, CommitAndDeliverOutcome,
+        CommitCandidateInput, CommitOutcome, CommitStatement, ContributionBounds,
+        ContributionRecord, DeliveryAttemptKind, DeliveryError, DeliveryHandoffOutcome,
+        DeliveryIntentState, DeliveryRequestIdentity, DisclosureClassifier, DisclosureContext,
+        EffectiveInterval, ExactContributionBounds, ExpectedDeliverySubject, FaultPlan,
+        FieldClassification, GrantEffect, HandoffRequest, HistoryAvailability, HistoryQueryRequest,
+        HistoryResolutionOutcome, HistoryWatermarkCheck, InstrumentedSink, OverlapEdge,
+        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode, ProtectionUnitSpec,
+        PublicReleaseStatus, PublisherDeliveryWorker, PublisherStore, QueryAccessState,
+        RELEASE_BLOCKED_CODE, ReauthorizationBlockReason, ReconciledIntentClassification,
+        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode,
+        ReleasePolicy, ReleasePolicySpec, ReleaseVerdict, RendererApproval,
+        RestrictedAggregateRules, RestrictedCompositionInput, SeparationEvidence,
+        SessionExportState, SinkFaultAction, SourceFanout, StagedCandidateInput, StagedCarrierKind,
+        StagedPublicationCandidate, StagingLimits, StagingOutcome, StagingRequest, StagingTarget,
+        StoreError, StoreInitConfig, SubjectMismatchKind, TrustedPolicyRegistry, UnitKeyValue,
+        UnitMapping, UnitResolutionOutcome, resolve_cell_contributions, resolve_history_snapshot,
+        stage_publication,
+    };
+    use ken_bundle::{
+        BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, PortableBundleV2,
+        export_bundle_v2,
+    };
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_compiler::{
+        DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, ProjectedField, QueryIr,
+        QueryNode, RelationRef, SemanticType,
+    };
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+
+    const ISSUER_ID: &str = "ken.policy-owner.synthetic/v1";
+    const EVAL_EPOCH_SECS: i64 = 1_775_000_000;
+    const INTERVAL_START: i64 = 1_770_000_000;
+    const INTERVAL_END: i64 = 1_790_000_000;
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempStoreDir {
+        path: PathBuf,
+    }
+
+    impl TempStoreDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("ken-u10-{label}-{pid}-{seq}"));
+            if path.exists() {
+                let _ = fs::remove_dir_all(&path);
+            }
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempStoreDir {
+        fn drop(&mut self) {
+            if self.path.exists() {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("repo root")
+            .to_path_buf()
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UnitPairFixture {
+        unit: String,
+        contribution: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CandidateFixture {
+        cell_id: String,
+        expected_sum: String,
+        unit_indices: Vec<usize>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WorkedTraceFixture {
+        cut_digest: String,
+        measure_name: String,
+        time_basis: String,
+        unit_domain: String,
+        unit_key_fields: Vec<String>,
+        min_distinct_units: u64,
+        min_minor_units: String,
+        max_minor_units: String,
+        units: Vec<UnitPairFixture>,
+        candidates: BTreeMap<String, CandidateFixture>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "field names match camelCase keys in fixtures/publisher/dc07_delivery_recovery_cases.json"
+    )]
+    struct DomainsFixture {
+        public_domain: String,
+        partner_a_domain: String,
+        partner_b_domain: String,
+        partner_c_domain: String,
+        disjoint_domain: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DestinationsFixture {
+        primary: String,
+        alternate: String,
+        public_cdn: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InterruptionScenarioFixture {
+        name: String,
+        interrupt_at_bytes: usize,
+        receipt_unknown: bool,
+        expected_exposure_count_after_interrupt: usize,
+        expected_exposure_count_after_retry: usize,
+        expected_attempt_count_after_retry: u64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StressConfigFixture {
+        seed: u64,
+        random_boundary_samples: usize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Dc07DeliveryRecoveryFixture {
+        worked_trace: WorkedTraceFixture,
+        domains: DomainsFixture,
+        destinations: DestinationsFixture,
+        interruption_scenarios: Vec<InterruptionScenarioFixture>,
+        stress_config: StressConfigFixture,
+    }
+
+    fn load_u10_fixture() -> Dc07DeliveryRecoveryFixture {
+        let path = repo_root().join("fixtures/publisher/dc07_delivery_recovery_cases.json");
+        let raw = fs::read_to_string(&path).expect("read dc07_delivery_recovery_cases.json");
+        serde_json::from_str(&raw).expect("parse dc07_delivery_recovery_cases.json")
+    }
+
+    fn load_dc03_catalog_pair() -> CheckedCatalogPair {
+        let base =
+            fs::read_to_string(repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json"))
+                .expect("read dc03 base catalog");
+        let comp = fs::read_to_string(
+            repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json"),
+        )
+        .expect("read dc03 companion catalog");
+        load_checked_catalog_pair_json(&base, &comp).expect("load checked catalog pair")
+    }
+
+    fn default_limits() -> AnalysisLimits {
+        AnalysisLimits {
+            max_units: 10_000,
+            max_cells: 128,
+            max_bytes: 16 * 1024 * 1024,
+            max_work_steps: 250_000,
+        }
+    }
+
+    fn verified(id: &str) -> SeparationEvidence {
+        SeparationEvidence::VerifiedDisjoint {
+            attestation_id: format!("att.{id}"),
+            attested_by: ISSUER_ID.to_owned(),
+        }
+    }
+
+    fn make_audience(id: &str, domains: &[&str], collusion_groups: &[&str]) -> AudienceRecord {
+        AudienceRecord {
+            audience_id: id.to_owned(),
+            aliases: BTreeSet::new(),
+            composition_domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+            collusion_groups: collusion_groups.iter().map(|s| (*s).to_owned()).collect(),
+            policy_namespaces: BTreeSet::from([format!("ns.{id}")]),
+            separation: verified(id),
+        }
+    }
+
+    fn build_policy(
+        pair: &CheckedCatalogPair,
+        policy_id: &str,
+        revision: u64,
+        composition_domain: &str,
+        audiences: &[&str],
+        extra_deny_grant: Option<ReleaseGrant>,
+        review_triggers: BTreeSet<String>,
+    ) -> ReleasePolicy {
+        let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+            .expect("catalog pair binding");
+        let effective_interval =
+            EffectiveInterval::new(INTERVAL_START, INTERVAL_END).expect("effective interval");
+        let bounds = ContributionBounds::new(0, 50).expect("contribution bounds");
+        let restricted = RestrictedAggregateRules::new(5, bounds).expect("restricted rules");
+
+        let mut grants = Vec::new();
+        for audience in audiences {
+            grants.push(ReleaseGrant {
+                grant_id: format!("grant.restricted.{audience}"),
+                effect: GrantEffect::Allow,
+                effective_interval,
+                mode: ReleaseMode::RestrictedAggregate,
+                principals: BTreeSet::from(["analyst.alice".to_owned()]),
+                audience: (*audience).to_owned(),
+                purpose: "purpose.partner-aggregate".to_owned(),
+                destination: "dest.partner-sftp".to_owned(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair: catalog_pair.clone(),
+                scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+                allowed_fields: BTreeSet::from(["display_name".to_owned()]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            });
+            grants.push(ReleaseGrant {
+                grant_id: format!("grant.restricted.alt.{audience}"),
+                effect: GrantEffect::Allow,
+                effective_interval,
+                mode: ReleaseMode::RestrictedAggregate,
+                principals: BTreeSet::from(["analyst.alice".to_owned()]),
+                audience: (*audience).to_owned(),
+                purpose: "purpose.partner-aggregate".to_owned(),
+                destination: "dest.partner-portal".to_owned(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair: catalog_pair.clone(),
+                scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+                allowed_fields: BTreeSet::from(["display_name".to_owned()]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            });
+            grants.push(ReleaseGrant {
+                grant_id: format!("grant.public.{audience}"),
+                effect: GrantEffect::Allow,
+                effective_interval,
+                mode: ReleaseMode::PublicMaterial,
+                principals: BTreeSet::from(["analyst.alice".to_owned()]),
+                audience: (*audience).to_owned(),
+                purpose: "purpose.public-report".to_owned(),
+                destination: "dest.public-cdn".to_owned(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair: catalog_pair.clone(),
+                scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+                allowed_fields: BTreeSet::from(["display_name".to_owned()]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            });
+        }
+        if let Some(deny) = extra_deny_grant {
+            grants.push(deny);
+        }
+
+        ReleasePolicy::from_spec(ReleasePolicySpec {
+            version: "ken.release-policy/v1".to_owned(),
+            policy_id: policy_id.to_owned(),
+            revision,
+            issuer: ISSUER_ID.to_owned(),
+            effective_interval,
+            permitted_principals: BTreeSet::from(["analyst.alice".to_owned()]),
+            permitted_audiences: audiences.iter().map(|s| (*s).to_owned()).collect(),
+            permitted_purposes: BTreeSet::from([
+                "purpose.partner-aggregate".to_owned(),
+                "purpose.public-report".to_owned(),
+            ]),
+            permitted_destinations: BTreeSet::from([
+                "dest.partner-sftp".to_owned(),
+                "dest.partner-portal".to_owned(),
+                "dest.public-cdn".to_owned(),
+            ]),
+            distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            catalog_pair,
+            provider_namespaces: BTreeSet::from(["parley.synthetic".to_owned()]),
+            permitted_cut_scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+            unit_of_protection: Some("employee_id".to_owned()),
+            identity_domains: BTreeSet::from(["domain.employee".to_owned()]),
+            exportable_fields: BTreeSet::from(["display_name".to_owned()]),
+            exportable_relationships: BTreeSet::new(),
+            permitted_transformations: BTreeSet::from(["identity".to_owned(), "rename".to_owned()]),
+            permitted_operations: BTreeSet::from(["export_bundle".to_owned()]),
+            permitted_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+            permitted_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+            auxiliary_knowledge_assumptions: BTreeSet::from(["none".to_owned()]),
+            composition_domain: composition_domain.to_owned(),
+            restricted_aggregate: Some(restricted),
+            protected_facts: BTreeSet::from(["employee_bonus".to_owned()]),
+            review_triggers,
+            analysis_limits: default_limits(),
+            field_classifications: BTreeMap::from([(
+                "display_name".to_owned(),
+                FieldClassification::Public,
+            )]),
+            grants,
+        })
+        .expect("valid release policy")
+    }
+
+    fn public_projection_query(dataset_id: &str) -> CandidateQuerySpec {
+        CandidateQuerySpec {
+            dataset_id: dataset_id.to_owned(),
+            query: QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: "bunny.exact/v1".to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Project {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "ClinicRoster".to_owned(),
+                            schema_digest: None,
+                        },
+                    }),
+                    fields: vec![ProjectedField {
+                        alias: "label".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "display_name".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    }],
+                },
+            },
+            hidden_joins: Vec::new(),
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        }
+    }
+
+    fn build_auth_request(
+        pair: &CheckedCatalogPair,
+        policy: &ReleasePolicy,
+        audience: &str,
+        mode: ReleaseMode,
+        destination: &str,
+    ) -> ReleaseAuthRequest {
+        let purpose = match mode {
+            ReleaseMode::PublicMaterial => "purpose.public-report",
+            ReleaseMode::RestrictedAggregate | ReleaseMode::FullDisclosure => {
+                "purpose.partner-aggregate"
+            }
+        };
+        ReleaseAuthRequest {
+            policy_id: policy.policy_id().to_owned(),
+            policy_revision: policy.revision(),
+            principal: "analyst.alice".to_owned(),
+            audience: audience.to_owned(),
+            purpose: purpose.to_owned(),
+            destination: destination.to_owned(),
+            operation: "export_bundle".to_owned(),
+            catalog_pair: CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+                .expect("catalog pair"),
+            provider_namespace: "parley.synthetic".to_owned(),
+            scope: "ClinicRoster".to_owned(),
+            mode,
+            requested_fields: BTreeSet::from(["display_name".to_owned()]),
+            requested_relationships: BTreeSet::new(),
+            requested_transformations: BTreeSet::from(["identity".to_owned(), "rename".to_owned()]),
+            output_shape: "bundle.portable/v2".to_owned(),
+            template: "template.ken-v2/v1".to_owned(),
+            distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            evaluated_at_epoch_secs: EVAL_EPOCH_SECS,
+            query_access: QueryAccessState::Established,
+            session_export: SessionExportState::Authorized,
+            overlap_resolution: OverlapResolution::Resolved,
+            history_availability: HistoryAvailability::Available,
+            active_review_triggers: BTreeSet::new(),
+        }
+    }
+
+    fn build_bundle(tag: &str) -> PortableBundleV2 {
+        let entries = vec![
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::Query,
+                path: "query/public.json".to_owned(),
+                bytes: format!("{{\"tag\":\"{tag}\"}}").into_bytes(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaseCatalog,
+                path: "catalog/base.json".to_owned(),
+                bytes: b"{\"format\":\"wesley-data-catalog/v2\"}".to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::EvidenceCatalog,
+                path: "catalog/evidence.json".to_owned(),
+                bytes: b"{\"format\":\"ken.evidence-catalog/v1\"}".to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::NumericProfile,
+                path: "profiles/numeric.json".to_owned(),
+                bytes: b"{\"numericProfile\":\"bunny.exact/v1\"}".to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExecutionProfile,
+                path: "profiles/execution.json".to_owned(),
+                bytes: b"{\"executionProfile\":\"ken.exec/v1\"}".to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::CoverageManifest,
+                path: "coverage/manifest.json".to_owned(),
+                bytes: b"{\"coverage\":\"established\"}".to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "inputs/pinned.json".to_owned(),
+                bytes: format!("{{\"pinned\":\"{tag}\"}}").into_bytes(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedResult,
+                path: "expected/result.json".to_owned(),
+                bytes: format!("{{\"summary\":\"{tag}\"}}").into_bytes(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedLineage,
+                path: "expected/lineage.json".to_owned(),
+                bytes: b"{\"lineage\":[]}".to_vec(),
+            },
+        ];
+        export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export bundle v2")
+    }
+
+    fn stage_candidate_for_store(
+        store: &PublisherStore,
+        pair: &CheckedCatalogPair,
+        policy: &ReleasePolicy,
+        auth_req: &ReleaseAuthRequest,
+        history_req: &HistoryQueryRequest,
+        query: &CandidateQuerySpec,
+        bundle_tag: &str,
+    ) -> StagedPublicationCandidate {
+        let snap = store.read_snapshot().expect("snapshot for staging");
+        let prior_releases =
+            match resolve_history_snapshot(snap.overlap_index(), snap.ledger(), history_req)
+                .expect("resolve history for staging")
+            {
+                HistoryResolutionOutcome::Resolved(hist) => hist.prior_release_summaries(),
+                HistoryResolutionOutcome::Blocked { reasons, .. } => {
+                    panic!("history unexpectedly blocked during staging: {reasons:?}")
+                }
+            };
+        let context = DisclosureContext {
+            prior_releases,
+            auxiliary_associations: Vec::new(),
+            trusted_association_labels: BTreeMap::new(),
+        };
+        let mut reg = TrustedPolicyRegistry::new([ISSUER_ID]);
+        reg.register_policy(policy.clone()).expect("register");
+        let authorizer = ReleaseAuthorizer::new(reg);
+        let disclosure = DisclosureClassifier::new()
+            .evaluate(pair, &authorizer, auth_req, query, &context)
+            .expect("disclosure eval");
+        assert_eq!(disclosure.verdict(), ReleaseVerdict::Allow);
+
+        let bundle = build_bundle(bundle_tag);
+        let renderer = RendererApproval {
+            template_id: auth_req.template.clone(),
+            output_shape: auth_req.output_shape.clone(),
+            carrier_kind: StagedCarrierKind::KenBinaryV2,
+            approved_shell_version: None,
+            approved_wasm_sha256: None,
+            approved_script_sha256_integrity: None,
+            approved_style_sha256_integrity: None,
+            approved_worker_sha256: None,
+            allowed_bundle_roles: RendererApproval::standard_baseline_roles(),
+            allow_nested_carriers: false,
+            allow_external_entries: false,
+        };
+
+        let outcome = stage_publication(&StagingRequest {
+            policy,
+            disclosure_decision: &disclosure,
+            staged_projection: None,
+            bundle: &bundle,
+            renderer: &renderer,
+            target: &StagingTarget::KenBinaryV2,
+            protected_markers: BTreeSet::new(),
+            limits: StagingLimits::default(),
+        })
+        .expect("stage publication");
+
+        match outcome {
+            StagingOutcome::Staged(cand) => *cand,
+            StagingOutcome::Blocked {
+                verdict,
+                deny_reasons,
+                review_reasons,
+                ..
+            } => panic!(
+                "staging unexpectedly blocked ({verdict:?}): deny={deny_reasons:?} review={review_reasons:?}"
+            ),
+        }
+    }
+
+    fn build_checked_cell(trace: &WorkedTraceFixture, key: &str) -> CheckedCellContributions {
+        let cand = trace.candidates.get(key).expect("candidate in fixture");
+        let spec =
+            ProtectionUnitSpec::new(trace.unit_domain.clone(), trace.unit_key_fields.clone())
+                .expect("unit spec");
+        let min_b: i128 = trace.min_minor_units.parse().expect("min bound");
+        let max_b: i128 = trace.max_minor_units.parse().expect("max bound");
+        let bounds = ExactContributionBounds::new(min_b, max_b).expect("bounds");
+
+        let records: Vec<ContributionRecord> = cand
+            .unit_indices
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| {
+                let u = &trace.units[idx];
+                let amt: i128 = u.contribution.parse().expect("contribution");
+                ContributionRecord {
+                    grain_id: format!("{}.g.{i}", cand.cell_id),
+                    mapping: UnitMapping::Resolved(BTreeMap::from([(
+                        trace.unit_key_fields[0].clone(),
+                        Some(UnitKeyValue::String(u.unit.clone())),
+                    )])),
+                    contribution_minor_units: amt,
+                    source_fanout: SourceFanout::None,
+                }
+            })
+            .collect();
+
+        let outcome = resolve_cell_contributions(&CellResolutionRequest {
+            cell_id: cand.cell_id.clone(),
+            cut_digest: trace.cut_digest.clone(),
+            measure_name: trace.measure_name.clone(),
+            time_basis: trace.time_basis.clone(),
+            unit_spec: spec,
+            min_distinct_units: trace.min_distinct_units,
+            bounds,
+            preaggregation: PreaggregationMode::OneRecordPerUnit,
+            limits: default_limits(),
+            records,
+        })
+        .expect("resolve cell contributions");
+
+        match outcome {
+            UnitResolutionOutcome::Checked(checked) => {
+                let expected_sum: i128 = cand.expected_sum.parse().expect("expected sum");
+                assert_eq!(checked.cell_total_minor_units(), expected_sum);
+                *checked
+            }
+            UnitResolutionOutcome::Blocked { reasons, .. } => {
+                panic!("cell {key} unexpectedly blocked: {reasons:?}")
+            }
+        }
+    }
+
+    fn build_restricted_input(
+        trace: &WorkedTraceFixture,
+        key: &str,
+        value_basis: BranchValueBasis,
+    ) -> RestrictedCompositionInput {
+        let cell = build_checked_cell(trace, key);
+        let spec =
+            ProtectionUnitSpec::new(trace.unit_domain.clone(), trace.unit_key_fields.clone())
+                .expect("unit spec");
+        RestrictedCompositionInput {
+            cut_digest: trace.cut_digest.clone(),
+            measure_name: trace.measure_name.clone(),
+            time_basis: trace.time_basis.clone(),
+            unit_spec: spec,
+            candidate_cells: vec![CandidateCellComponent::from_checked(
+                format!("comp.{key}"),
+                CandidateCellRole::Baseline,
+                value_basis,
+                cell,
+            )],
+            additional_known_units: Vec::new(),
+        }
+    }
+
+    fn build_multi_domain_overlap_index(domains: &DomainsFixture, generation: u64) -> OverlapIndex {
+        OverlapIndex::from_spec(OverlapIndexSpec {
+            generation,
+            public_domains: BTreeSet::from([domains.public_domain.clone()]),
+            audiences: vec![
+                make_audience(
+                    "aud.partner-a",
+                    &[&domains.partner_a_domain],
+                    &["grp.partners"],
+                ),
+                make_audience(
+                    "aud.partner-b",
+                    &[&domains.partner_b_domain],
+                    &["grp.partners"],
+                ),
+                make_audience("aud.partner-c", &[&domains.partner_c_domain], &[]),
+                make_audience("aud.disjoint", &[&domains.disjoint_domain], &[]),
+            ],
+            edges: vec![OverlapEdge::Forwarding {
+                from_audience: "aud.partner-a".to_owned(),
+                to_audience: "aud.partner-c".to_owned(),
+            }],
+        })
+        .expect("multi-domain overlap index")
+    }
+
+    fn coverage_established() -> ReleaseCoverageBinding {
+        ReleaseCoverageBinding {
+            query_access: QueryAccessState::Established,
+            coverage_decision_digest: Some("c".repeat(64)),
+            footprint_digest: Some("d".repeat(64)),
+            operation_kind: Some("aggregate_exact_sum".to_owned()),
+        }
+    }
+
+    fn build_commit_input<'a>(
+        request_id: &str,
+        artifact_name: &str,
+        auth_req: &'a ReleaseAuthRequest,
+        pair: &'a CheckedCatalogPair,
+        queries: &'a [CandidateQuerySpec],
+        empty_labels: &'a BTreeMap<String, String>,
+        history_req: &'a HistoryQueryRequest,
+        staged: &'a StagedPublicationCandidate,
+        restricted: Option<&'a RestrictedCompositionInput>,
+        cut_digest: &str,
+    ) -> CommitCandidateInput<'a> {
+        CommitCandidateInput {
+            request_id: request_id.to_owned(),
+            package_id: None,
+            artifact_name: artifact_name.to_owned(),
+            auth_request: auth_req,
+            catalog_pair: pair,
+            candidate_queries: queries,
+            auxiliary_associations: &[],
+            trusted_association_labels: empty_labels,
+            coverage: coverage_established(),
+            source_cut_digests: BTreeSet::from([cut_digest.to_owned()]),
+            parent_artifact_digest: None,
+            scenario_digest: None,
+            overlay_digest: None,
+            branch_receipt_digest: None,
+            staged_projection: None,
+            history_request: history_req,
+            staged_candidate: StagedCandidateInput::Staged(staged),
+            restricted_composition: restricted,
+            cross_policy_comparison: None,
+            non_restricted_witness: None,
+            recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+        }
+    }
+
+    fn init_enabled_store(
+        root: &Path,
+        store_id: &str,
+        policy: &ReleasePolicy,
+        domains: &DomainsFixture,
+    ) -> PublisherStore {
+        let index = build_multi_domain_overlap_index(domains, 1);
+        let store = PublisherStore::initialize(
+            root,
+            StoreInitConfig::new(
+                store_id,
+                BTreeSet::from([ISSUER_ID.to_owned()]),
+                vec![policy.clone()],
+                index,
+            ),
+        )
+        .expect("init store");
+        store.enable_publication().expect("enable publication");
+        store
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    mod golden {
+        use super::*;
+
+        #[test]
+        fn identical_retry_after_partial_transfer_reuses_exposure_rechecks_permission_and_delivers()
+        {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+
+            for scenario in &fx.interruption_scenarios {
+                let tmp = TempStoreDir::new(&format!("golden-{}", scenario.name));
+                let store = init_enabled_store(
+                    tmp.path(),
+                    &format!("store.u10.{}", scenario.name),
+                    &policy,
+                    &fx.domains,
+                );
+                let worker = PublisherDeliveryWorker::new(store);
+
+                let auth_req = build_auth_request(
+                    &pair,
+                    &policy,
+                    "aud.partner-a",
+                    ReleaseMode::RestrictedAggregate,
+                    &fx.destinations.primary,
+                );
+                let queries = [public_projection_query("ds.u10.golden")];
+                let empty_labels = BTreeMap::new();
+                let history_req = HistoryQueryRequest::from_policy(
+                    &policy,
+                    "aud.partner-a",
+                    "a.ken",
+                    HistoryWatermarkCheck::LedgerOnly,
+                );
+                let staged_a = stage_candidate_for_store(
+                    worker.store(),
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    &format!("cand-a-{}", scenario.name),
+                );
+                let restricted_a = build_restricted_input(
+                    &fx.worked_trace,
+                    "A",
+                    BranchValueBasis::FrozenContributions,
+                );
+                let input_a = build_commit_input(
+                    "req.u10.retry.A",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+
+                // First attempt interrupts according to fixture scenario.
+                let first_action = if scenario.receipt_unknown {
+                    SinkFaultAction::FailUnknownReceiptAfterBytes {
+                        bytes_to_write: scenario.interrupt_at_bytes,
+                        detail: format!("simulated unknown receipt for {}", scenario.name),
+                    }
+                } else {
+                    SinkFaultAction::InterruptAfterBytes {
+                        bytes_to_write: scenario.interrupt_at_bytes,
+                        detail: format!("simulated partial write for {}", scenario.name),
+                    }
+                };
+                let mut sink = InstrumentedSink::with_actions(
+                    &fx.destinations.primary,
+                    [first_action, SinkFaultAction::AcceptFull],
+                );
+
+                let first_out = worker
+                    .commit_and_deliver(&input_a, &mut sink)
+                    .expect("first commit_and_deliver");
+                let (
+                    CommitOutcome::CommittedAllow {
+                        decision: dec1,
+                        delivery_intent: intent_after_commit,
+                        ..
+                    },
+                    Some(DeliveryHandoffOutcome::InterruptedTransfer {
+                        intent: intent_after_interrupt,
+                        attempt_number: att1,
+                        bytes_written_this_attempt: bytes1,
+                        committed_byte_len: total_len,
+                        receipt_unknown,
+                        exposure_ids: exp_ids_1,
+                        trace: trace1,
+                        ..
+                    }),
+                ) = (first_out.commit(), first_out.handoff())
+                else {
+                    panic!(
+                        "{}: expected CommittedAllow + InterruptedTransfer, got {first_out:?}",
+                        scenario.name
+                    );
+                };
+
+                let expected_written_1 =
+                    u64::try_from(scenario.interrupt_at_bytes.min(staged_a.final_byte_len()))
+                        .unwrap();
+                assert_eq!(*att1, 1);
+                assert_eq!(*bytes1, expected_written_1);
+                assert_eq!(
+                    *total_len,
+                    u64::try_from(staged_a.final_byte_len()).unwrap()
+                );
+                assert_eq!(*receipt_unknown, scenario.receipt_unknown);
+                assert_eq!(
+                    intent_after_interrupt.state(),
+                    &DeliveryIntentState::InProgress {
+                        attempt_count: 1,
+                        bytes_written: expected_written_1,
+                    }
+                );
+                assert_eq!(
+                    exp_ids_1.len(),
+                    scenario.expected_exposure_count_after_interrupt
+                );
+                assert_eq!(trace1.outcome_label, "interrupted_transfer");
+                assert_eq!(sink.total_bytes_written(), expected_written_1);
+
+                // Canonical request identity matches intent.
+                let identity = DeliveryRequestIdentity::from_intent(intent_after_commit)
+                    .expect("request identity");
+                assert_eq!(identity.request_id, "req.u10.retry.A");
+                assert_eq!(identity.destination, fx.destinations.primary);
+                assert_eq!(identity.final_byte_digest, staged_a.final_file_sha256());
+
+                // Simulate full worker restart: drop worker and reopen from disk.
+                drop(worker);
+                let (restarted_worker, recon) =
+                    PublisherDeliveryWorker::open_and_reconcile(tmp.path())
+                        .expect("open_and_reconcile after interrupt");
+                assert_eq!(
+                    recon.total_exposure_count,
+                    scenario.expected_exposure_count_after_interrupt
+                );
+                assert_eq!(recon.recoverable_intents().len(), 1);
+                assert_eq!(recon.ambiguous_commit_intents().len(), 0);
+                let entry = recon
+                    .intent_for_request("req.u10.retry.A")
+                    .expect("reconciled entry for req.u10.retry.A");
+                assert_eq!(
+                    entry.classification,
+                    ReconciledIntentClassification::InterruptedTransferRecoverable {
+                        attempt_count: 1,
+                        bytes_written: expected_written_1,
+                    }
+                );
+                assert_eq!(&entry.exposure_ids, exp_ids_1);
+
+                // Identical retry after restart reuses committed exposure, rechecks live authority,
+                // and delivers exact committed bytes to the original destination.
+                let retry_out = restarted_worker
+                    .commit_and_deliver(&input_a, &mut sink)
+                    .expect("retry commit_and_deliver");
+                let (
+                    CommitOutcome::ReusedExistingAllow {
+                        decision: dec2,
+                        current_authorization_verdict,
+                        ..
+                    },
+                    Some(DeliveryHandoffOutcome::Delivered {
+                        intent: intent_delivered,
+                        attempt_number: att2,
+                        bytes_written_this_attempt: bytes2,
+                        total_committed_bytes,
+                        exposure_ids: exp_ids_2,
+                        trace: trace2,
+                    }),
+                ) = (retry_out.commit(), retry_out.handoff())
+                else {
+                    panic!(
+                        "{}: expected ReusedExistingAllow + Delivered, got {retry_out:?}",
+                        scenario.name
+                    );
+                };
+
+                assert_eq!(dec1.decision_digest(), dec2.decision_digest());
+                assert_eq!(*current_authorization_verdict, ReleaseVerdict::Allow);
+                assert_eq!(*att2, scenario.expected_attempt_count_after_retry);
+                assert_eq!(*bytes2, *total_committed_bytes);
+                assert_eq!(
+                    *total_committed_bytes,
+                    u64::try_from(staged_a.final_byte_len()).unwrap()
+                );
+                assert_eq!(exp_ids_2, exp_ids_1);
+                assert_eq!(
+                    intent_delivered.state(),
+                    &DeliveryIntentState::Delivered {
+                        attempt_count: scenario.expected_attempt_count_after_retry,
+                        bytes_delivered: *total_committed_bytes,
+                    }
+                );
+                assert_eq!(trace2.outcome_label, "delivered");
+
+                // Exact committed bytes reached the sink with zero post-approval decision injection.
+                let delivered_bytes = sink
+                    .accepted_bytes_for_request("req.u10.retry.A")
+                    .expect("accepted payload on sink");
+                assert_eq!(delivered_bytes, staged_a.staged_bytes());
+                assert_eq!(sha256_hex(delivered_bytes), staged_a.final_file_sha256());
+
+                // Exposure accounting was reused, NOT double-advanced!
+                let snap_final = restarted_worker
+                    .store()
+                    .read_snapshot()
+                    .expect("final snapshot");
+                assert_eq!(
+                    snap_final.total_exposure_count(),
+                    scenario.expected_exposure_count_after_retry
+                );
+                for dom in [
+                    &fx.domains.partner_a_domain,
+                    &fx.domains.partner_b_domain,
+                    &fx.domains.partner_c_domain,
+                ] {
+                    assert_eq!(
+                        snap_final.domain_heads()[dom].head_sequence,
+                        1,
+                        "retry must NOT double-advance domain {dom}"
+                    );
+                }
+
+                // Durable delivery attempt audit log persisted both attempts.
+                let attempts = snap_final.delivery_attempts_for(intent_delivered.intent_id());
+                assert_eq!(attempts.len(), 4);
+                assert_eq!(attempts[0].kind, DeliveryAttemptKind::Started);
+                assert_eq!(
+                    attempts[1].kind,
+                    if scenario.receipt_unknown {
+                        DeliveryAttemptKind::AmbiguousSinkOutcome
+                    } else {
+                        DeliveryAttemptKind::PartialTransfer
+                    }
+                );
+                assert_eq!(attempts[2].kind, DeliveryAttemptKind::Started);
+                assert_eq!(attempts[3].kind, DeliveryAttemptKind::Delivered);
+            }
+        }
+
+        #[test]
+        fn retrying_already_delivered_request_is_idempotent_with_zero_extra_bytes() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("golden-idempotent-delivered");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.idem", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.idem")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "idem-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.idem.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+
+            let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+            let first = worker
+                .commit_and_deliver(&input_a, &mut sink)
+                .expect("first deliver");
+            assert!(matches!(
+                first.handoff(),
+                Some(DeliveryHandoffOutcome::Delivered { .. })
+            ));
+            let bytes_after_first = sink.total_bytes_written();
+            let calls_after_first = sink.call_count();
+
+            // Retry after terminal Delivered writes zero extra bytes and keeps 1 exposure per domain.
+            let second = worker
+                .commit_and_deliver(&input_a, &mut sink)
+                .expect("second deliver");
+            assert!(matches!(
+                second.commit(),
+                CommitOutcome::ReusedExistingAllow { .. }
+            ));
+            assert!(matches!(
+                second.handoff(),
+                Some(DeliveryHandoffOutcome::AlreadyDelivered {
+                    current_authorization_verdict: ReleaseVerdict::Allow,
+                    ..
+                })
+            ));
+            assert_eq!(sink.total_bytes_written(), bytes_after_first);
+            assert_eq!(sink.call_count(), calls_after_first);
+        }
+
+        #[test]
+        fn transport_failure_at_zero_bytes_is_never_mistaken_for_nondelivery_and_blocks_conflicting_c()
+         {
+            // Known failure mode (RFC 12 §5.5, flyingrobots/ken#115):
+            // Even when B fails transport with 0 reported bytes written, B's committed exposure
+            // MUST remain accounted as potentially seen so conflicting C is still denied!
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("golden-transport-failure-not-nondelivery");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.nondeliv", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.abc")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "abc.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // 1. Commit and deliver A cleanly.
+            let staged_a = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "nondeliv-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.nd.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let mut sink = InstrumentedSink::with_actions(
+                &fx.destinations.primary,
+                [
+                    SinkFaultAction::AcceptFull,
+                    SinkFaultAction::InterruptAfterBytes {
+                        bytes_to_write: 0,
+                        detail: "connection reset before first byte".to_owned(),
+                    },
+                ],
+            );
+            let out_a = worker.commit_and_deliver(&input_a, &mut sink).expect("A");
+            assert!(matches!(
+                out_a.handoff(),
+                Some(DeliveryHandoffOutcome::Delivered { .. })
+            ));
+
+            // 2. Commit B, then fail transport at 0 bytes written!
+            let staged_b = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "nondeliv-b",
+            );
+            let restricted_b = build_restricted_input(
+                &fx.worked_trace,
+                "B",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_b = build_commit_input(
+                "req.u10.nd.B",
+                "b.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_b,
+                Some(&restricted_b),
+                &fx.worked_trace.cut_digest,
+            );
+            let out_b = worker.commit_and_deliver(&input_b, &mut sink).expect("B");
+            assert!(matches!(
+                out_b.handoff(),
+                Some(DeliveryHandoffOutcome::InterruptedTransfer {
+                    bytes_written_this_attempt: 0,
+                    ..
+                })
+            ));
+            let sink_bytes_before_c = sink.total_bytes_written();
+
+            // 3. Restart worker and submit C under a fresh request_id.
+            // Because B's exposure is retained as potentially seen, C MUST be Denied with 0 sink bytes!
+            drop(worker);
+            let (restarted, recon) =
+                PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("reconcile");
+            assert_eq!(recon.total_exposure_count, 6); // 3 domains * (A + B)
+            let staged_c = stage_candidate_for_store(
+                restarted.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "nondeliv-c",
+            );
+            let restricted_c = build_restricted_input(
+                &fx.worked_trace,
+                "C",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_c = build_commit_input(
+                "req.u10.nd.C",
+                "c.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_c,
+                Some(&restricted_c),
+                &fx.worked_trace.cut_digest,
+            );
+            let out_c = restarted
+                .commit_and_deliver(&input_c, &mut sink)
+                .expect("C refused");
+            assert!(matches!(
+                out_c,
+                CommitAndDeliverOutcome::CommitRefused { .. }
+            ));
+            assert!(matches!(
+                out_c.commit(),
+                CommitOutcome::CommittedRefusal { decision, .. }
+                    if decision.verdict() == ReleaseVerdict::Deny
+            ));
+            assert_eq!(
+                sink.total_bytes_written(),
+                sink_bytes_before_c,
+                "denied C must write zero bytes to sink"
+            );
+        }
+
+        #[test]
+        fn restart_reconciliation_classifies_all_delivery_states_without_discarding_exposures() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("golden-recon-all-states");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.recon", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+
+            let queries = [public_projection_query("ds.u10.pub")];
+            let empty_labels = BTreeMap::new();
+            let auth_pub = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                &fx.destinations.public_cdn,
+            );
+            let hreq_pub = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "pub.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // Commit 4 distinct public releases and put each in a different lifecycle state:
+            // 1) req.pending -> stays Pending (committed, handoff not started yet)
+            // 2) req.inprog -> interrupted at 32 bytes (InProgress)
+            // 3) req.ambig -> flagged AmbiguousCommit
+            // 4) req.done -> Delivered cleanly
+            let commit_public = |req_id: &str, tag: &str| {
+                let staged = stage_candidate_for_store(
+                    worker.store(),
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    tag,
+                );
+                let input = build_commit_input(
+                    req_id,
+                    &format!("{tag}.ken"),
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                assert!(matches!(
+                    worker.store().evaluate_and_commit(&input).expect("commit"),
+                    CommitOutcome::CommittedAllow { .. }
+                ));
+                staged
+            };
+
+            let _s_pending = commit_public("req.u10.state.pending", "st-pending");
+            let s_inprog = commit_public("req.u10.state.inprog", "st-inprog");
+            let _s_ambig = commit_public("req.u10.state.ambig", "st-ambig");
+            let s_done = commit_public("req.u10.state.done", "st-done");
+
+            let mut sink = InstrumentedSink::with_actions(
+                &fx.destinations.public_cdn,
+                [
+                    SinkFaultAction::InterruptAfterBytes {
+                        bytes_to_write: 32,
+                        detail: "interrupted mid-stream".to_owned(),
+                    },
+                    SinkFaultAction::AcceptFull,
+                ],
+            );
+
+            let _ = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.state.inprog".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject {
+                            staged_bytes: Some(s_inprog.staged_bytes()),
+                            ..ExpectedDeliverySubject::default()
+                        },
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 10,
+                    },
+                    &mut sink,
+                )
+                .expect("inprog interrupt");
+
+            let marked = worker
+                .mark_ambiguous_commit(
+                    "req.u10.state.ambig",
+                    "commit ack lost across process crash",
+                    EVAL_EPOCH_SECS + 20,
+                )
+                .expect("mark ambiguous");
+            assert!(matches!(
+                marked.state(),
+                DeliveryIntentState::AmbiguousCommit { .. }
+            ));
+
+            let _ = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.state.done".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject {
+                            staged_bytes: Some(s_done.staged_bytes()),
+                            ..ExpectedDeliverySubject::default()
+                        },
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 30,
+                    },
+                    &mut sink,
+                )
+                .expect("deliver done");
+
+            let exposures_before_restart = worker
+                .store()
+                .read_snapshot()
+                .expect("snap")
+                .total_exposure_count();
+            drop(worker);
+
+            let (restarted, recon) =
+                PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("reconcile");
+            assert_eq!(recon.total_exposure_count, exposures_before_restart);
+            assert_eq!(recon.intents.len(), 4);
+            assert_eq!(recon.recoverable_intents().len(), 2);
+            assert_eq!(recon.ambiguous_commit_intents().len(), 1);
+            assert_eq!(recon.delivered_intents().len(), 1);
+
+            assert_eq!(
+                recon
+                    .intent_for_request("req.u10.state.pending")
+                    .unwrap()
+                    .classification,
+                ReconciledIntentClassification::PendingReady
+            );
+            assert_eq!(
+                recon
+                    .intent_for_request("req.u10.state.inprog")
+                    .unwrap()
+                    .classification,
+                ReconciledIntentClassification::InterruptedTransferRecoverable {
+                    attempt_count: 1,
+                    bytes_written: 32,
+                }
+            );
+            assert!(matches!(
+                recon
+                    .intent_for_request("req.u10.state.ambig")
+                    .unwrap()
+                    .classification,
+                ReconciledIntentClassification::BlockedAmbiguousCommit { .. }
+            ));
+            assert!(matches!(
+                recon
+                    .intent_for_request("req.u10.state.done")
+                    .unwrap()
+                    .classification,
+                ReconciledIntentClassification::AlreadyDelivered {
+                    attempt_count: 1,
+                    ..
+                }
+            ));
+
+            // Deliver both recoverable intents cleanly after restart; exposures stay unchanged.
+            for req_id in ["req.u10.state.pending", "req.u10.state.inprog"] {
+                let res = restarted
+                    .deliver_request(
+                        &HandoffRequest {
+                            request_id: req_id.to_owned(),
+                            auth_request: &auth_pub,
+                            expected_subject: ExpectedDeliverySubject::default(),
+                            recorded_at_epoch_secs: EVAL_EPOCH_SECS + 40,
+                        },
+                        &mut sink,
+                    )
+                    .expect("deliver recoverable");
+                assert!(matches!(res, DeliveryHandoffOutcome::Delivered { .. }));
+            }
+            assert_eq!(
+                restarted
+                    .store()
+                    .read_snapshot()
+                    .expect("snap after recovery")
+                    .total_exposure_count(),
+                exposures_before_restart
+            );
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        #[test]
+        fn changed_destination_bytes_audience_or_subject_under_same_id_fail_closed_with_zero_bytes()
+        {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("boundary-subject-conflict");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.conflict", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.conflict")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "conflict-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.conflict.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+
+            assert!(matches!(
+                worker
+                    .store()
+                    .evaluate_and_commit(&input_a)
+                    .expect("commit A"),
+                CommitOutcome::CommittedAllow { .. }
+            ));
+
+            let mut primary_sink = InstrumentedSink::new(&fx.destinations.primary);
+            let mut alt_sink = InstrumentedSink::new(&fx.destinations.alternate);
+
+            // (a) Changed destination under the same request_id fails with DestinationMismatch.
+            let auth_alt_dest = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.alternate,
+            );
+            let err_dest = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.conflict.A".to_owned(),
+                        auth_request: &auth_alt_dest,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                    },
+                    &mut alt_sink,
+                )
+                .expect_err("changed destination must fail");
+            assert!(
+                matches!(
+                    err_dest,
+                    DeliveryError::SubjectConflict {
+                        kind: SubjectMismatchKind::DestinationMismatch,
+                        ..
+                    }
+                ),
+                "expected DestinationMismatch, got {err_dest:?}"
+            );
+
+            // (b) Changed bytes under the same request_id fails with StagedBytesMismatch.
+            let mut tampered_bytes = staged_a.staged_bytes().to_vec();
+            tampered_bytes[0] ^= 0xFF;
+            let err_bytes = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.conflict.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject {
+                            staged_bytes: Some(&tampered_bytes),
+                            ..ExpectedDeliverySubject::default()
+                        },
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                    },
+                    &mut primary_sink,
+                )
+                .expect_err("changed bytes must fail");
+            assert!(
+                matches!(
+                    err_bytes,
+                    DeliveryError::SubjectConflict {
+                        kind: SubjectMismatchKind::StagedBytesMismatch,
+                        ..
+                    }
+                ),
+                "expected StagedBytesMismatch, got {err_bytes:?}"
+            );
+
+            // (c) Changed audience under the same request_id fails with AudienceMismatch + requires_new_evaluation.
+            let auth_alt_aud = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-b",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let err_aud = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.conflict.A".to_owned(),
+                        auth_request: &auth_alt_aud,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 3,
+                    },
+                    &mut primary_sink,
+                )
+                .expect_err("changed audience must fail");
+            assert!(
+                matches!(
+                    err_aud,
+                    DeliveryError::SubjectConflict {
+                        kind: SubjectMismatchKind::AudienceMismatch,
+                        requires_new_evaluation: true,
+                        ..
+                    }
+                ),
+                "expected AudienceMismatch requiring new evaluation, got {err_aud:?}"
+            );
+
+            // (d) Sink bound to a different destination than the committed intent fails closed.
+            let err_sink = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.conflict.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 4,
+                    },
+                    &mut alt_sink,
+                )
+                .expect_err("mismatched sink destination must fail");
+            assert!(
+                matches!(err_sink, DeliveryError::SinkDestinationMismatch { .. }),
+                "expected SinkDestinationMismatch, got {err_sink:?}"
+            );
+
+            // (e) Tampered authorization subject coordinate (e.g. altered template) fails with AuthSubjectDigestMismatch.
+            let mut auth_tampered_subj = auth_req.clone();
+            auth_tampered_subj.template = "template.forged/v9".to_owned();
+            let err_subj = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.conflict.A".to_owned(),
+                        auth_request: &auth_tampered_subj,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 5,
+                    },
+                    &mut primary_sink,
+                )
+                .expect_err("tampered auth subject must fail");
+            assert!(
+                matches!(
+                    err_subj,
+                    DeliveryError::SubjectConflict {
+                        kind: SubjectMismatchKind::AuthSubjectDigestMismatch,
+                        ..
+                    }
+                ),
+                "expected AuthSubjectDigestMismatch, got {err_subj:?}"
+            );
+
+            // (f) Also verify commit_and_deliver rejects changed bytes under same request_id.
+            let staged_other = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "conflict-a-mutated",
+            );
+            let input_other = build_commit_input(
+                "req.u10.conflict.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_other,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let err_commit_retry = worker
+                .commit_and_deliver(&input_other, &mut primary_sink)
+                .expect_err("changed bytes retry via commit_and_deliver must fail");
+            assert!(matches!(
+                err_commit_retry,
+                DeliveryError::Store(StoreError::RequestIdSubjectConflict { .. })
+            ));
+
+            // Zero bytes written across ALL failed checks; committed exposure remains intact.
+            assert_eq!(primary_sink.total_bytes_written(), 0);
+            assert_eq!(primary_sink.call_count(), 0);
+            assert_eq!(alt_sink.total_bytes_written(), 0);
+            assert_eq!(alt_sink.call_count(), 0);
+            let snap = worker.store().read_snapshot().expect("snap");
+            assert_eq!(snap.total_exposure_count(), 3);
+            assert_eq!(
+                snap.delivery_intent_for_request("req.u10.conflict.A")
+                    .unwrap()
+                    .state(),
+                &DeliveryIntentState::Pending
+            );
+
+            // (g) Submitting a fresh request_id for the new overlapping audience (aud.partner-b)
+            // triggers a brand-new evaluation against the already-committed exposure (RFC 12 §5.5).
+            let hreq_b = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-b",
+                "b-new-aud.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_b_new = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_alt_aud,
+                &hreq_b,
+                &queries[0],
+                "conflict-b-new-aud",
+            );
+            let restricted_b = build_restricted_input(
+                &fx.worked_trace,
+                "B",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_b_new = build_commit_input(
+                "req.u10.conflict.B.new-aud",
+                "b-new-aud.ken",
+                &auth_alt_aud,
+                &pair,
+                &queries,
+                &empty_labels,
+                &hreq_b,
+                &staged_b_new,
+                Some(&restricted_b),
+                &fx.worked_trace.cut_digest,
+            );
+            let new_aud_out = worker
+                .commit_and_deliver(&input_b_new, &mut primary_sink)
+                .expect("fresh request_id for new audience succeeds via new evaluation");
+            assert!(matches!(
+                new_aud_out.commit(),
+                CommitOutcome::CommittedAllow { .. }
+            ));
+            assert!(matches!(
+                new_aud_out.handoff(),
+                Some(DeliveryHandoffOutcome::Delivered { .. })
+            ));
+            assert_eq!(
+                worker
+                    .store()
+                    .read_snapshot()
+                    .expect("snap after new aud")
+                    .total_exposure_count(),
+                6
+            );
+        }
+
+        #[test]
+        fn revocation_expiry_review_trigger_and_rollback_before_handoff_write_zero_bytes_while_retaining_exposure()
+         {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("boundary-reauth-revocation");
+            let policy_allow = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::from(["trigger.manual-hold".to_owned()]),
+            );
+            let store =
+                init_enabled_store(tmp.path(), "store.u10.revoke", &policy_allow, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy_allow,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.revoke")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy_allow,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // Commit A and B (A delivered; B pending for handoff).
+            let staged_a = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy_allow,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "rev-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.rev.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+            let out_a = worker
+                .commit_and_deliver(&input_a, &mut sink)
+                .expect("deliver A");
+            assert!(matches!(
+                out_a.handoff(),
+                Some(DeliveryHandoffOutcome::Delivered { .. })
+            ));
+
+            let staged_b = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy_allow,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "rev-b",
+            );
+            let restricted_b = build_restricted_input(
+                &fx.worked_trace,
+                "B",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_b = build_commit_input(
+                "req.u10.rev.B",
+                "b.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_b,
+                Some(&restricted_b),
+                &fx.worked_trace.cut_digest,
+            );
+            assert!(matches!(
+                worker
+                    .store()
+                    .evaluate_and_commit(&input_b)
+                    .expect("commit B"),
+                CommitOutcome::CommittedAllow { .. }
+            ));
+            let bytes_before_b_checks = sink.total_bytes_written();
+            let calls_before_b_checks = sink.call_count();
+
+            // 1) Explicit Deny grant added between commit and handoff!
+            let catalog_pair =
+                CatalogPairBinding::new(pair.base_digest(), pair.companion_digest()).expect("pair");
+            let deny_grant = ReleaseGrant {
+                grant_id: "grant.u10.deny.alice".to_owned(),
+                effect: GrantEffect::Deny,
+                effective_interval: EffectiveInterval::new(INTERVAL_START, INTERVAL_END)
+                    .expect("interval"),
+                mode: ReleaseMode::RestrictedAggregate,
+                principals: BTreeSet::from(["analyst.alice".to_owned()]),
+                audience: "aud.partner-a".to_owned(),
+                purpose: "purpose.partner-aggregate".to_owned(),
+                destination: fx.destinations.primary.clone(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair,
+                scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
+                allowed_fields: BTreeSet::from(["display_name".to_owned()]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                distribution_conditions: BTreeSet::new(),
+            };
+            let policy_revoked = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                Some(deny_grant),
+                BTreeSet::from(["trigger.manual-hold".to_owned()]),
+            );
+            worker
+                .store()
+                .update_policy(policy_revoked)
+                .expect("revoke grant");
+
+            let out_revoked = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.rev.B".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 10,
+                    },
+                    &mut sink,
+                )
+                .expect("blocked on explicit deny");
+            assert!(
+                matches!(
+                    out_revoked,
+                    DeliveryHandoffOutcome::BlockedReauthorization {
+                        ref block_reason,
+                        public_status: PublicReleaseStatus::Blocked {
+                            code: RELEASE_BLOCKED_CODE
+                        },
+                        ..
+                    } if matches!(
+                        block_reason,
+                        ReauthorizationBlockReason::AuthorizationDenied { reasons }
+                            if reasons.iter().any(|r| matches!(r, AuthReason::ExplicitGrantDeny { .. }))
+                    )
+                ),
+                "expected BlockedReauthorization(ExplicitGrantDeny), got {out_revoked:?}"
+            );
+            assert_eq!(out_revoked.bytes_written_this_attempt(), 0);
+            assert_eq!(sink.total_bytes_written(), bytes_before_b_checks);
+            assert_eq!(sink.call_count(), calls_before_b_checks);
+
+            // Restore policy so we can test expiry, review trigger, issuer revocation, and rollback independently!
+            worker
+                .store()
+                .update_policy(policy_allow.clone())
+                .expect("restore allow policy");
+
+            // 2) Policy expired at handoff time!
+            let mut auth_expired = auth_req.clone();
+            auth_expired.evaluated_at_epoch_secs = INTERVAL_END + 1;
+            let out_expired = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.rev.B".to_owned(),
+                        auth_request: &auth_expired,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: INTERVAL_END + 1,
+                    },
+                    &mut sink,
+                )
+                .expect("blocked on expiry");
+            assert!(matches!(
+                out_expired,
+                DeliveryHandoffOutcome::BlockedReauthorization {
+                    block_reason: ReauthorizationBlockReason::AuthorizationDenied { .. },
+                    ..
+                }
+            ));
+
+            // 3) Active review trigger at handoff time (`Review` blocks handoff too)!
+            let mut auth_review = auth_req.clone();
+            auth_review
+                .active_review_triggers
+                .insert("trigger.manual-hold".to_owned());
+            let out_review = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.rev.B".to_owned(),
+                        auth_request: &auth_review,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 20,
+                    },
+                    &mut sink,
+                )
+                .expect("blocked on review trigger");
+            assert!(matches!(
+                out_review,
+                DeliveryHandoffOutcome::BlockedReauthorization {
+                    block_reason: ReauthorizationBlockReason::AuthorizationReviewRequired { .. },
+                    ..
+                }
+            ));
+
+            // 4) Issuer revoked before handoff!
+            worker
+                .store()
+                .revoke_trusted_issuer(ISSUER_ID)
+                .expect("revoke issuer");
+            let out_issuer = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.rev.B".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 30,
+                    },
+                    &mut sink,
+                )
+                .expect("blocked on revoked issuer");
+            assert!(matches!(
+                out_issuer,
+                DeliveryHandoffOutcome::BlockedReauthorization {
+                    block_reason: ReauthorizationBlockReason::AuthorizationDenied { ref reasons },
+                    ..
+                } if reasons.iter().any(|r| matches!(r, AuthReason::UntrustedIssuer { .. }))
+            ));
+            worker
+                .store()
+                .add_trusted_issuer(ISSUER_ID)
+                .expect("restore issuer");
+
+            // 5) Publication disabled (rollback) before handoff!
+            worker
+                .store()
+                .disable_publication()
+                .expect("disable publication");
+            let out_disabled = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.rev.B".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 40,
+                    },
+                    &mut sink,
+                )
+                .expect("blocked on disabled publication");
+            assert!(matches!(
+                out_disabled,
+                DeliveryHandoffOutcome::BlockedReauthorization {
+                    block_reason: ReauthorizationBlockReason::PublicationDisabled,
+                    ..
+                }
+            ));
+            worker
+                .store()
+                .enable_publication()
+                .expect("re-enable publication");
+
+            // Zero bytes were ever written for B across all 5 revocation/blocking causes!
+            assert_eq!(sink.total_bytes_written(), bytes_before_b_checks);
+            assert_eq!(sink.call_count(), calls_before_b_checks);
+
+            // Committed exposure for B is STILL 100% retained -> conflicting C MUST be Denied!
+            let snap_mid = worker.store().read_snapshot().expect("snap mid");
+            assert_eq!(snap_mid.total_exposure_count(), 6);
+            assert!(matches!(
+                snap_mid
+                    .delivery_intent_for_request("req.u10.rev.B")
+                    .unwrap()
+                    .state(),
+                DeliveryIntentState::BlockedOnReauthorization { .. }
+            ));
+
+            let staged_c = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy_allow,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "rev-c",
+            );
+            let restricted_c = build_restricted_input(
+                &fx.worked_trace,
+                "C",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_c = build_commit_input(
+                "req.u10.rev.C",
+                "c.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_c,
+                Some(&restricted_c),
+                &fx.worked_trace.cut_digest,
+            );
+            let out_c = worker
+                .commit_and_deliver(&input_c, &mut sink)
+                .expect("C denied");
+            assert!(matches!(
+                out_c,
+                CommitAndDeliverOutcome::CommitRefused { .. }
+            ));
+            assert!(matches!(
+                out_c.commit(),
+                CommitOutcome::CommittedRefusal { decision, .. }
+                    if decision.verdict() == ReleaseVerdict::Deny
+            ));
+            assert_eq!(sink.total_bytes_written(), bytes_before_b_checks);
+
+            // 6) Once authorization is valid again, retrying B delivers cleanly on attempt 1 without double exposure!
+            let out_b_restored = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.rev.B".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject {
+                            staged_bytes: Some(staged_b.staged_bytes()),
+                            ..ExpectedDeliverySubject::default()
+                        },
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 50,
+                    },
+                    &mut sink,
+                )
+                .expect("deliver B after authority restored");
+            assert!(matches!(
+                out_b_restored,
+                DeliveryHandoffOutcome::Delivered {
+                    attempt_number: 1,
+                    ..
+                }
+            ));
+            assert_eq!(
+                worker
+                    .store()
+                    .read_snapshot()
+                    .expect("snap final")
+                    .total_exposure_count(),
+                6
+            );
+        }
+
+        #[test]
+        fn ambiguous_commit_is_tracked_separately_from_transport_failure_and_blocks_until_reconciled()
+         {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let queries = [public_projection_query("ds.u10.ambig")];
+            let empty_labels = BTreeMap::new();
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // Part A: Crash immediately BEFORE PublishHead leaves uncommitted trailing tx/state files,
+            // zero committed exposures, zero delivery intents, and zero sink bytes.
+            {
+                let tmp = TempStoreDir::new("boundary-pre-publish-crash");
+                let store =
+                    init_enabled_store(tmp.path(), "store.u10.prepub", &policy, &fx.domains);
+                let worker = PublisherDeliveryWorker::new(store);
+                let staged_a = stage_candidate_for_store(
+                    worker.store(),
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    "prepub-a",
+                );
+                let restricted_a = build_restricted_input(
+                    &fx.worked_trace,
+                    "A",
+                    BranchValueBasis::FrozenContributions,
+                );
+                let input_a = build_commit_input(
+                    "req.u10.prepub.A",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+
+                let fault_err = worker
+                    .commit_with_faults_and_deliver(
+                        &input_a,
+                        &FaultPlan::abort_before(CommitStatement::PublishHead),
+                        &mut sink,
+                    )
+                    .expect_err("must inject pre-PublishHead fault");
+                assert!(matches!(
+                    fault_err,
+                    DeliveryError::Store(StoreError::InjectedFault {
+                        statement: CommitStatement::PublishHead,
+                        ..
+                    })
+                ));
+                assert_eq!(sink.total_bytes_written(), 0);
+                assert_eq!(sink.call_count(), 0);
+                drop(worker);
+
+                let (_restarted, recon) =
+                    PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("reconcile");
+                assert_eq!(recon.total_exposure_count, 0);
+                assert_eq!(recon.intents.len(), 0);
+                assert_eq!(recon.uncommitted_trailing_commits.len(), 1);
+                assert_eq!(
+                    recon.uncommitted_trailing_commits[0].request_id.as_deref(),
+                    Some("req.u10.prepub.A")
+                );
+            }
+
+            // Part B: Crash AFTER PublishHead commits exposure + intent with 0 sink bytes;
+            // flagging AmbiguousCommit blocks delivery/retry until explicit reconciliation!
+            {
+                let tmp = TempStoreDir::new("boundary-post-publish-ambig");
+                let store = init_enabled_store(tmp.path(), "store.u10.ambig", &policy, &fx.domains);
+                let worker = PublisherDeliveryWorker::new(store);
+                let staged_a = stage_candidate_for_store(
+                    worker.store(),
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    "postpub-a",
+                );
+                let restricted_a = build_restricted_input(
+                    &fx.worked_trace,
+                    "A",
+                    BranchValueBasis::FrozenContributions,
+                );
+                let input_a = build_commit_input(
+                    "req.u10.ambig.A",
+                    "a.ken",
+                    &auth_req,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &history_req,
+                    &staged_a,
+                    Some(&restricted_a),
+                    &fx.worked_trace.cut_digest,
+                );
+                let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+
+                let fault_err = worker
+                    .commit_with_faults_and_deliver(
+                        &input_a,
+                        &FaultPlan::abort_after(CommitStatement::PublishHead),
+                        &mut sink,
+                    )
+                    .expect_err("must inject post-PublishHead fault");
+                assert!(matches!(
+                    fault_err,
+                    DeliveryError::Store(StoreError::InjectedFault {
+                        statement: CommitStatement::PublishHead,
+                        ..
+                    })
+                ));
+                assert_eq!(sink.total_bytes_written(), 0);
+                drop(worker);
+
+                let (restarted, recon1) =
+                    PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("reconcile 1");
+                assert_eq!(recon1.total_exposure_count, 3);
+                assert_eq!(recon1.recoverable_intents().len(), 1);
+
+                // Flag commit ambiguity explicitly.
+                let flagged = restarted
+                    .mark_ambiguous_commit(
+                        "req.u10.ambig.A",
+                        "crash right after PublishHead before caller received ack",
+                        EVAL_EPOCH_SECS + 10,
+                    )
+                    .expect("mark ambiguous");
+                assert!(matches!(
+                    flagged.state(),
+                    DeliveryIntentState::AmbiguousCommit { .. }
+                ));
+
+                // Attempting direct store transition AmbiguousCommit -> InProgress is forbidden.
+                assert!(matches!(
+                    restarted.store().transition_delivery_intent(
+                        flagged.intent_id(),
+                        DeliveryIntentState::InProgress {
+                            attempt_count: 1,
+                            bytes_written: 0
+                        }
+                    ),
+                    Err(StoreError::InvalidIntentTransition { .. })
+                ));
+
+                // Attempting delivery or retry while AmbiguousCommit blocks with 0 bytes!
+                let blocked_retry = restarted
+                    .commit_and_deliver(&input_a, &mut sink)
+                    .expect("blocked ambiguous retry");
+                assert!(matches!(
+                    blocked_retry.commit(),
+                    CommitOutcome::ReusedExistingAllow { .. }
+                ));
+                assert!(matches!(
+                    blocked_retry.handoff(),
+                    Some(DeliveryHandoffOutcome::BlockedAmbiguousCommit {
+                        public_status: PublicReleaseStatus::Blocked {
+                            code: RELEASE_BLOCKED_CODE
+                        },
+                        ..
+                    })
+                ));
+                assert_eq!(sink.total_bytes_written(), 0);
+                assert_eq!(sink.call_count(), 0);
+
+                // Invalid reconciliation (wrong byte count on ConfirmDelivered) fails closed!
+                let bad_recon = restarted
+                    .reconcile_ambiguous_commit(
+                        "req.u10.ambig.A",
+                        AmbiguousCommitResolution::ConfirmDelivered {
+                            attempt_count: 1,
+                            bytes_delivered: 1,
+                            audit_note: "wrong byte count".to_owned(),
+                        },
+                        EVAL_EPOCH_SECS + 20,
+                    )
+                    .expect_err("wrong byte count must fail");
+                assert!(matches!(
+                    bad_recon,
+                    DeliveryError::InvalidReconciliationResolution { .. }
+                ));
+
+                // Valid reconciliation unlocks Pending WITHOUT discarding exposures!
+                let unlocked = restarted
+                    .reconcile_ambiguous_commit(
+                        "req.u10.ambig.A",
+                        AmbiguousCommitResolution::AllowRetryAfterVerification {
+                            audit_note: "verified store HEAD and zero sink bytes".to_owned(),
+                        },
+                        EVAL_EPOCH_SECS + 30,
+                    )
+                    .expect("reconcile ambiguous commit");
+                assert_eq!(unlocked.state(), &DeliveryIntentState::Pending);
+                assert_eq!(
+                    restarted
+                        .store()
+                        .read_snapshot()
+                        .expect("snap")
+                        .total_exposure_count(),
+                    3
+                );
+
+                // Reauthorized delivery now succeeds cleanly.
+                let delivered = restarted
+                    .commit_and_deliver(&input_a, &mut sink)
+                    .expect("deliver after reconciliation");
+                assert!(matches!(
+                    delivered.handoff(),
+                    Some(DeliveryHandoffOutcome::Delivered { .. })
+                ));
+                assert_eq!(
+                    sink.accepted_bytes_for_request("req.u10.ambig.A"),
+                    Some(staged_a.staged_bytes())
+                );
+            }
+        }
+
+        #[test]
+        fn corrupted_committed_blob_before_handoff_fails_closed_with_zero_bytes_written() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("boundary-corrupt-blob");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.main",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.corrupt", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let queries = [public_projection_query("ds.u10.corrupt")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate_for_store(
+                worker.store(),
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "corrupt-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.corrupt.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                delivery_intent, ..
+            } = worker
+                .store()
+                .evaluate_and_commit(&input_a)
+                .expect("commit A")
+            else {
+                panic!("expected CommittedAllow");
+            };
+
+            // Flip 1 byte in the on-disk committed blob before handoff!
+            let blob_path = tmp
+                .path()
+                .join("blobs")
+                .join(format!("{}.blob", delivery_intent.final_byte_digest()));
+            let mut blob_bytes = fs::read(&blob_path).expect("read blob");
+            blob_bytes[0] ^= 0x01;
+            fs::write(&blob_path, &blob_bytes).expect("tamper blob");
+
+            let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+            let err = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.corrupt.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                    },
+                    &mut sink,
+                )
+                .expect_err("corrupted blob must fail closed before sink write");
+            assert!(matches!(
+                err,
+                DeliveryError::Store(
+                    StoreError::IntegrityCheckFailed { .. } | StoreError::CorruptedRecord { .. }
+                ) | DeliveryError::CommittedBytesIntegrityFailed { .. }
+            ));
+            assert_eq!(sink.total_bytes_written(), 0);
+            assert_eq!(sink.call_count(), 0);
+        }
+
+        #[test]
+        fn stress_vary_write_boundaries_and_repeat_restarts_across_every_delivery_state() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let seed = fx.stress_config.seed;
+            let mut rng = seed;
+
+            let policy = build_policy(
+                &pair,
+                "policy.u10.stress",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let queries = [public_projection_query("ds.u10.stress")];
+            let empty_labels = BTreeMap::new();
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                &fx.destinations.primary,
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "a.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // Build deterministic boundary cutoffs + seeded pseudo-random cutoffs.
+            let tmp_probe = TempStoreDir::new("stress-probe");
+            let probe_store =
+                init_enabled_store(tmp_probe.path(), "store.u10.probe", &policy, &fx.domains);
+            let staged_probe = stage_candidate_for_store(
+                &probe_store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "stress-probe",
+            );
+            let payload_len = staged_probe.final_byte_len();
+            assert!(payload_len > 64, "staged bundle must exceed 64 bytes");
+
+            let mut cutoffs = vec![
+                0usize,
+                1,
+                7,
+                64,
+                payload_len / 3,
+                payload_len / 2,
+                payload_len - 1,
+                payload_len,
+            ];
+            for _ in 0..fx.stress_config.random_boundary_samples {
+                let sample =
+                    usize::try_from(xorshift64(&mut rng) % u64::try_from(payload_len + 1).unwrap())
+                        .unwrap();
+                cutoffs.push(sample);
+            }
+
+            let tmp = TempStoreDir::new("stress-restarts");
+            let store = init_enabled_store(tmp.path(), "store.u10.stress", &policy, &fx.domains);
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.u10.stress.A",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_probe,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+
+            assert!(
+                matches!(
+                    store.evaluate_and_commit(&input_a).expect("commit A"),
+                    CommitOutcome::CommittedAllow { .. }
+                ),
+                "seed={seed}: commit A failed"
+            );
+            drop(store);
+
+            let mut sink = InstrumentedSink::new(&fx.destinations.primary);
+            let mut expected_attempt = 0u64;
+            let mut ts = EVAL_EPOCH_SECS + 100;
+
+            // Restart at Pending first.
+            let (worker, recon) =
+                PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("reconcile pending");
+            assert_eq!(recon.total_exposure_count, 3, "seed={seed}");
+            assert_eq!(
+                recon
+                    .intent_for_request("req.u10.stress.A")
+                    .unwrap()
+                    .classification,
+                ReconciledIntentClassification::PendingReady,
+                "seed={seed}"
+            );
+            drop(worker);
+
+            // Cycle through every write boundary with a full restart after EVERY interruption,
+            // plus alternating PartialTransfer, UnknownReceipt, BlockedOnReauthorization, and AmbiguousCommit!
+            for (idx, &cutoff) in cutoffs.iter().enumerate() {
+                let (worker, recon_before) =
+                    PublisherDeliveryWorker::open_and_reconcile(tmp.path())
+                        .expect("reconcile before step");
+                assert_eq!(
+                    recon_before.total_exposure_count, 3,
+                    "seed={seed} idx={idx}"
+                );
+
+                let action = if idx % 3 == 0 {
+                    SinkFaultAction::FailUnknownReceiptAfterBytes {
+                        bytes_to_write: cutoff,
+                        detail: format!("seed={seed} idx={idx} unknown receipt at {cutoff}"),
+                    }
+                } else {
+                    SinkFaultAction::InterruptAfterBytes {
+                        bytes_to_write: cutoff,
+                        detail: format!("seed={seed} idx={idx} partial write at {cutoff}"),
+                    }
+                };
+                sink.push_action(action);
+                expected_attempt += 1;
+                ts += 1;
+
+                let out = worker
+                    .deliver_request(
+                        &HandoffRequest {
+                            request_id: "req.u10.stress.A".to_owned(),
+                            auth_request: &auth_req,
+                            expected_subject: ExpectedDeliverySubject {
+                                staged_bytes: Some(staged_probe.staged_bytes()),
+                                ..ExpectedDeliverySubject::default()
+                            },
+                            recorded_at_epoch_secs: ts,
+                        },
+                        &mut sink,
+                    )
+                    .expect("interrupted delivery");
+
+                let expected_cutoff_u64 = u64::try_from(cutoff).unwrap();
+                assert!(
+                    matches!(
+                        out,
+                        DeliveryHandoffOutcome::InterruptedTransfer {
+                            attempt_number,
+                            bytes_written_this_attempt,
+                            ..
+                        } if attempt_number == expected_attempt
+                            && bytes_written_this_attempt == expected_cutoff_u64
+                    ),
+                    "seed={seed} idx={idx} cutoff={cutoff}: unexpected outcome {out:?}"
+                );
+
+                // Every 5th step, also exercise a transient BlockedOnReauthorization + restart!
+                if idx % 5 == 2 {
+                    let mut auth_expired = auth_req.clone();
+                    auth_expired.evaluated_at_epoch_secs = INTERVAL_END + 10;
+                    ts += 1;
+                    let blocked = worker
+                        .deliver_request(
+                            &HandoffRequest {
+                                request_id: "req.u10.stress.A".to_owned(),
+                                auth_request: &auth_expired,
+                                expected_subject: ExpectedDeliverySubject::default(),
+                                recorded_at_epoch_secs: ts,
+                            },
+                            &mut sink,
+                        )
+                        .expect("transient reauth block");
+                    assert!(matches!(
+                        blocked,
+                        DeliveryHandoffOutcome::BlockedReauthorization { .. }
+                    ));
+                    drop(worker);
+
+                    let (reopened_blocked, recon_blocked) =
+                        PublisherDeliveryWorker::open_and_reconcile(tmp.path())
+                            .expect("reconcile blocked");
+                    assert_eq!(recon_blocked.total_exposure_count, 3, "seed={seed}");
+                    assert_eq!(recon_blocked.blocked_reauthorization_intents().len(), 1);
+                    drop(reopened_blocked);
+                } else if idx % 7 == 4 {
+                    // Every 7th step, exercise AmbiguousCommit -> restart -> Blocked -> Reconcile -> restart!
+                    ts += 1;
+                    let marked = worker
+                        .mark_ambiguous_commit(
+                            "req.u10.stress.A",
+                            format!("stress ambiguous idx={idx}"),
+                            ts,
+                        )
+                        .expect("mark ambiguous");
+                    assert!(matches!(
+                        marked.state(),
+                        DeliveryIntentState::AmbiguousCommit { .. }
+                    ));
+                    drop(worker);
+
+                    let (reopened_ambig, recon_ambig) =
+                        PublisherDeliveryWorker::open_and_reconcile(tmp.path())
+                            .expect("reconcile ambig");
+                    assert_eq!(recon_ambig.total_exposure_count, 3, "seed={seed}");
+                    assert_eq!(recon_ambig.ambiguous_commit_intents().len(), 1);
+                    ts += 1;
+                    let blocked_ambig = reopened_ambig
+                        .deliver_request(
+                            &HandoffRequest {
+                                request_id: "req.u10.stress.A".to_owned(),
+                                auth_request: &auth_req,
+                                expected_subject: ExpectedDeliverySubject::default(),
+                                recorded_at_epoch_secs: ts,
+                            },
+                            &mut sink,
+                        )
+                        .expect("blocked ambig");
+                    assert!(matches!(
+                        blocked_ambig,
+                        DeliveryHandoffOutcome::BlockedAmbiguousCommit { .. }
+                    ));
+                    ts += 1;
+                    let unlocked = reopened_ambig
+                        .reconcile_ambiguous_commit(
+                            "req.u10.stress.A",
+                            AmbiguousCommitResolution::AllowRetryAfterVerification {
+                                audit_note: format!("stress verified idx={idx}"),
+                            },
+                            ts,
+                        )
+                        .expect("unlock ambig");
+                    assert_eq!(unlocked.state(), &DeliveryIntentState::Pending);
+                    drop(reopened_ambig);
+                } else {
+                    drop(worker);
+                }
+            }
+
+            // Final restart and clean full delivery!
+            let (final_worker, final_recon) =
+                PublisherDeliveryWorker::open_and_reconcile(tmp.path()).expect("final reconcile");
+            assert_eq!(final_recon.total_exposure_count, 3, "seed={seed}");
+            sink.push_action(SinkFaultAction::AcceptFull);
+            expected_attempt += 1;
+            ts += 1;
+            let delivered = final_worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.stress.A".to_owned(),
+                        auth_request: &auth_req,
+                        expected_subject: ExpectedDeliverySubject {
+                            staged_bytes: Some(staged_probe.staged_bytes()),
+                            ..ExpectedDeliverySubject::default()
+                        },
+                        recorded_at_epoch_secs: ts,
+                    },
+                    &mut sink,
+                )
+                .expect("final clean delivery");
+            assert!(
+                matches!(
+                    delivered,
+                    DeliveryHandoffOutcome::Delivered {
+                        attempt_number,
+                        bytes_written_this_attempt,
+                        ..
+                    } if attempt_number == expected_attempt
+                        && bytes_written_this_attempt == u64::try_from(payload_len).unwrap()
+                ),
+                "seed={seed}: expected final Delivered on attempt {expected_attempt}, got {delivered:?}"
+            );
+            assert_eq!(
+                sink.accepted_bytes_for_request("req.u10.stress.A"),
+                Some(staged_probe.staged_bytes()),
+                "seed={seed}: final delivered bytes must match committed bytes byte-for-byte"
+            );
+
+            // Restart once more at terminal Delivered and verify complete integrity + exact exposure count.
+            drop(final_worker);
+            let (_verify_worker, post_deliv_recon) =
+                PublisherDeliveryWorker::open_and_reconcile(tmp.path())
+                    .expect("reconcile post-delivered");
+            assert_eq!(post_deliv_recon.total_exposure_count, 3, "seed={seed}");
+            assert_eq!(post_deliv_recon.delivered_intents().len(), 1, "seed={seed}");
+        }
+
+        #[test]
+        fn ambiguous_commit_resolutions_and_short_accepted_sink_preserve_safety_invariants() {
+            use ken_bundle::publisher::{DeliverySink, SinkDeliveryRequest, SinkWriteOutcome};
+
+            struct ShortAcceptedSink {
+                destination: String,
+                reported_bytes: u64,
+            }
+
+            impl DeliverySink for ShortAcceptedSink {
+                fn destination_id(&self) -> &str {
+                    &self.destination
+                }
+
+                fn write_committed_bytes(
+                    &mut self,
+                    _request: &SinkDeliveryRequest<'_>,
+                ) -> SinkWriteOutcome {
+                    SinkWriteOutcome::Accepted {
+                        bytes_written: self.reported_bytes,
+                    }
+                }
+            }
+
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("boundary-resolutions-short-sink");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.res",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.res", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store);
+            let queries = [public_projection_query("ds.u10.res")];
+            let empty_labels = BTreeMap::new();
+            let auth_pub = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                &fx.destinations.public_cdn,
+            );
+            let hreq_pub = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "res.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let commit_pub = |req_id: &str, tag: &str| {
+                let staged = stage_candidate_for_store(
+                    worker.store(),
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    tag,
+                );
+                let input = build_commit_input(
+                    req_id,
+                    &format!("{tag}.ken"),
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                assert!(matches!(
+                    worker.store().evaluate_and_commit(&input).expect("commit"),
+                    CommitOutcome::CommittedAllow { .. }
+                ));
+                staged
+            };
+
+            // 1) A sink falsely returning Accepted with fewer bytes than committed_len must NOT mark Delivered!
+            let staged_short = commit_pub("req.u10.short", "short");
+            let mut short_sink = ShortAcceptedSink {
+                destination: fx.destinations.public_cdn.clone(),
+                reported_bytes: 12,
+            };
+            let short_out = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.short".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                    },
+                    &mut short_sink,
+                )
+                .expect("short accepted treated as interrupted");
+            assert!(matches!(
+                short_out,
+                DeliveryHandoffOutcome::InterruptedTransfer {
+                    bytes_written_this_attempt: 12,
+                    receipt_unknown: true,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                short_out.intent().state(),
+                DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: 12,
+                }
+            ));
+
+            // 2) KeepBlocked resolution transitions AmbiguousCommit -> BlockedOnReauthorization.
+            let _staged_kb = commit_pub("req.u10.kb", "kb");
+            let _ = worker
+                .mark_ambiguous_commit("req.u10.kb", "ambiguous crash", EVAL_EPOCH_SECS + 2)
+                .expect("mark kb");
+            let kb_res = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.kb",
+                    AmbiguousCommitResolution::KeepBlocked {
+                        reason: "hold pending operator audit".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 3,
+                )
+                .expect("keep blocked");
+            assert!(matches!(
+                kb_res.state(),
+                DeliveryIntentState::BlockedOnReauthorization { .. }
+            ));
+
+            // 3) ConfirmDelivered with exact committed byte count transitions AmbiguousCommit -> Delivered.
+            let staged_cd = commit_pub("req.u10.cd", "cd");
+            let _ = worker
+                .mark_ambiguous_commit("req.u10.cd", "ambiguous ack", EVAL_EPOCH_SECS + 4)
+                .expect("mark cd");
+            let cd_len = u64::try_from(staged_cd.final_byte_len()).unwrap();
+            let cd_res = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cd",
+                    AmbiguousCommitResolution::ConfirmDelivered {
+                        attempt_count: 1,
+                        bytes_delivered: cd_len,
+                        audit_note: "confirmed exact sha256 receipt with sink audit log".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 5,
+                )
+                .expect("confirm delivered");
+            assert_eq!(
+                cd_res.state(),
+                &DeliveryIntentState::Delivered {
+                    attempt_count: 1,
+                    bytes_delivered: cd_len,
+                }
+            );
+
+            // Reconciling a non-ambiguous intent fails closed with IntentNotAmbiguous.
+            let err_not_ambig = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cd",
+                    AmbiguousCommitResolution::AllowRetryAfterVerification {
+                        audit_note: "already delivered".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 6,
+                )
+                .expect_err("non-ambiguous intent must fail");
+            assert!(matches!(
+                err_not_ambig,
+                DeliveryError::IntentNotAmbiguous { .. }
+            ));
+            let _ = staged_short;
+        }
+    }
+}

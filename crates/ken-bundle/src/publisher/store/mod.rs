@@ -20,9 +20,9 @@ pub use engine::PublisherStore;
 pub use error::{IntegrityViolation, SnapshotConflictReason, StoreError};
 pub use records::{
     CommitCandidateInput, CommitConflictPolicy, CommitOutcome, CommitStatement,
-    CommittedDecisionEntry, CommittedRequestBinding, DELIVERY_INTENT_DOMAIN, DeliveryIntentRecord,
-    DeliveryIntentState, FaultPlan, FaultTiming, POLICY_REGISTRY_DOMAIN,
-    PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC, RecoveryReport, STORE_HEAD_DOMAIN,
-    STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SnapshotPreflight, StoreInitConfig, StoreLimits,
-    StoreSnapshot, TraceStep, TransactionTrace,
+    CommittedDecisionEntry, CommittedRequestBinding, DELIVERY_INTENT_DOMAIN, DeliveryAttemptKind,
+    DeliveryAttemptRecord, DeliveryIntentRecord, DeliveryIntentState, FaultPlan, FaultTiming,
+    POLICY_REGISTRY_DOMAIN, PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC, RecoveryReport,
+    STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SnapshotPreflight, StoreInitConfig,
+    StoreLimits, StoreSnapshot, TraceStep, TransactionTrace, UncommittedTrailingCommit,
 };
