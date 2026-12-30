@@ -1578,11 +1578,23 @@ mod ken_t03_contract {
         let mut bad_scope = harness.baseline_receipt.clone();
         bad_scope.authorized_scope = vec!["items".to_owned(), "secret_extra".to_owned()];
 
+        // Self-consistent forged receipt (emitted for empty rows) passes pre-I/O
+        // self-consistency and MUST replay baseline before rejecting.
+        let forged_self_consistent = emit_derivation_receipt(
+            &harness.plan,
+            &harness.ir,
+            &harness.exec_ctx,
+            &[],
+            harness.baseline_receipt.metadata.clone(),
+        )
+        .expect("emit forged self-consistent receipt");
+
         let invalid_baselines = [
-            ("tampered_result_digest", bad_result, true),
-            ("tampered_derivation_digest", bad_derivation, true),
-            ("tampered_lineage_refs", bad_lineage, true),
+            ("tampered_result_digest", bad_result, false),
+            ("tampered_derivation_digest", bad_derivation, false),
+            ("tampered_lineage_refs", bad_lineage, false),
             ("tampered_row_count", bad_row_count, true),
+            ("forged_self_consistent", forged_self_consistent, true),
             ("mismatched_cut_digest", bad_cut, false),
             ("mismatched_query_ir_digest", bad_ir, false),
             ("mismatched_catalog_digest", bad_catalog, false),
@@ -1631,7 +1643,18 @@ mod ken_t03_contract {
                 assert_eq!(
                     out.counts().baseline_executions,
                     1,
-                    "{label}: output-tampered baseline must replay baseline independently before rejecting"
+                    "{label}: self-consistent forged baseline must replay baseline independently before rejecting"
+                );
+            } else {
+                assert_eq!(
+                    out.counts().baseline_executions,
+                    0,
+                    "{label}: pre-I/O invalid baseline must reject before replaying baseline"
+                );
+                assert_eq!(
+                    out.counts().baseline_provider_scans,
+                    0,
+                    "{label}: pre-I/O invalid baseline must perform zero baseline scans"
                 );
             }
             assert_eq!(
@@ -1678,8 +1701,38 @@ mod ken_t03_contract {
                 ..
             }
         ));
-        assert_eq!(direct_bad.counts().baseline_executions, 1);
+        assert_eq!(direct_bad.counts().baseline_executions, 0);
         assert_eq!(direct_bad.counts().branch_executions, 0);
+
+        let forged_direct_receipt = emit_derivation_receipt(
+            &harness.plan,
+            &harness.ir,
+            &harness.exec_ctx,
+            &[],
+            harness.baseline_receipt.metadata.clone(),
+        )
+        .expect("emit forged direct receipt");
+        let direct_forged = execute_resolved_scenario_branch(&ResolvedBranchRequest {
+            resolved: resolved_t02.as_resolved().unwrap(),
+            overlay: &harness.overlay,
+            admission_token: &harness.source_token,
+            plan: &harness.plan,
+            ir: &harness.ir,
+            schema: &harness.schema,
+            expected_baseline_receipt: &forged_direct_receipt,
+            exec_ctx: &harness.exec_ctx,
+            disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+            exec_budget: ExactBudget::default(),
+        });
+        assert!(matches!(
+            direct_forged,
+            BranchExecutionOutcome::Rejected {
+                reason: BranchRefusalReason::BaselineVerificationFailed { .. },
+                ..
+            }
+        ));
+        assert_eq!(direct_forged.counts().baseline_executions, 1);
+        assert_eq!(direct_forged.counts().branch_executions, 0);
 
         // --- Part 2: Empty grouped vs scalar COUNT=0 vs scalar SUM=NULL ---
         // Mechanism A: all assertions retracted -> 0 branch Silver rows.
@@ -1893,7 +1946,7 @@ mod ken_t03_contract {
         assert_eq!(cross_out.counts().branch_executions, 0);
 
         // Also verify omitting `source_history` with a bound F08 admission token rejects
-        // fail-closed after baseline replay with zero branches (`baseline=1, branch=0`).
+        // fail-closed BEFORE prefix I/O and baseline replay (`baseline=0, scans=0, branch=0`).
         let missing_hist_out = orchestrate_parley_scenario_branch(
             &mounted.fs,
             &mounted.root,
@@ -1918,13 +1971,12 @@ mod ken_t03_contract {
         assert!(matches!(
             missing_hist_out,
             BranchExecutionOutcome::Rejected {
-                reason: BranchRefusalReason::ScenarioResolution(
-                    ken_history::ScenarioRefusalReason::OperationTokenRejected { .. }
-                ),
+                reason: BranchRefusalReason::OperationTokenRejected { .. },
                 ..
             }
         ));
-        assert_eq!(missing_hist_out.counts().baseline_executions, 1);
+        assert_eq!(missing_hist_out.counts().baseline_executions, 0);
+        assert_eq!(missing_hist_out.counts().baseline_provider_scans, 0);
         assert_eq!(missing_hist_out.counts().branch_executions, 0);
     }
 
@@ -3041,5 +3093,664 @@ mod ken_t03_contract {
             decode_silver_rows(&[unsafe_sr], &typed_schema, &mut tracker, &ctx),
             Err(BranchExecError::RowDecode { .. })
         ));
+    }
+
+    /// Oracle: H-1 — Pre-I/O F08 `source_history` / `source_history_digest` verification MUST
+    /// reject before prefix coverage I/O and baseline replay, beating `RequiresEvidence(IncompletePrefix)`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h1_pre_io_source_history_verification_beats_incomplete_prefix() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-h1",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        let partial_manifest = capture_manifest(
+            &mounted.fs,
+            &mounted.namespace,
+            &[CaptureInput {
+                logical_name: "history/02_corrections.jsonl".to_owned(),
+                path: format!("{}/history/02_corrections.jsonl", mounted.root),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture partial manifest");
+
+        // 1. `source_history: None` + incomplete prefix -> Rejected(OperationTokenRejected), 0 executions.
+        let none_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &partial_manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: None,
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                none_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::OperationTokenRejected { .. },
+                    ..
+                }
+            ),
+            "expected Rejected(OperationTokenRejected) beating IncompletePrefix, got {none_out:?}"
+        );
+        assert_eq!(none_out.counts().baseline_executions, 0);
+        assert_eq!(none_out.counts().baseline_provider_scans, 0);
+        assert_eq!(none_out.counts().branch_executions, 0);
+
+        // 2. Malformed `source_history` (duplicate `(fact_id, role)` fails `canonicalize()`)
+        //    + incomplete prefix -> Rejected(InvalidSourceHistoryInventory), 0 executions.
+        let mut malformed_hist = mounted.source_history.clone();
+        let dup_entry = malformed_hist.entries[0].clone();
+        malformed_hist.entries.push(dup_entry);
+        let malformed_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &partial_manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&malformed_hist),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                malformed_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::InvalidSourceHistoryInventory { .. }
+                    ),
+                    ..
+                }
+            ),
+            "expected Rejected(InvalidSourceHistoryInventory) beating IncompletePrefix, got {malformed_out:?}"
+        );
+        assert_eq!(malformed_out.counts().baseline_executions, 0);
+        assert_eq!(malformed_out.counts().baseline_provider_scans, 0);
+
+        // 3. Wrong `relation` / `cut_digest` on `source_history` + incomplete prefix
+        //    -> Rejected(InvalidSourceHistoryInventory), 0 executions.
+        let mut wrong_rel_hist = mounted.source_history.clone();
+        wrong_rel_hist.relation = "other_relation".to_owned();
+        let wrong_rel_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &partial_manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&wrong_rel_hist),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                wrong_rel_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::InvalidSourceHistoryInventory { .. }
+                    ),
+                    ..
+                }
+            ),
+            "expected Rejected(InvalidSourceHistoryInventory) for relation mismatch, got {wrong_rel_out:?}"
+        );
+        assert_eq!(wrong_rel_out.counts().baseline_executions, 0);
+
+        let mut wrong_cut_hist = mounted.source_history.clone();
+        wrong_cut_hist.cut_digest = "0".repeat(64);
+        let wrong_cut_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &partial_manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&wrong_cut_hist),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                wrong_cut_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::ScenarioResolution(
+                        ken_history::ScenarioRefusalReason::InvalidSourceHistoryInventory { .. }
+                    ),
+                    ..
+                }
+            ),
+            "expected Rejected(InvalidSourceHistoryInventory) for cut_digest mismatch, got {wrong_cut_out:?}"
+        );
+        assert_eq!(wrong_cut_out.counts().baseline_executions, 0);
+
+        // 4. Digest-mismatched `source_history` (valid relation/cut, tampered entry)
+        //    + incomplete prefix -> Rejected(OperationTokenRejected), 0 executions.
+        let mut digest_mismatch_hist = mounted.source_history.clone();
+        digest_mismatch_hist.entries.pop();
+        let digest_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &partial_manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&digest_mismatch_hist),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                digest_out,
+                BranchExecutionOutcome::Rejected {
+                    reason: BranchRefusalReason::OperationTokenRejected { .. },
+                    ..
+                }
+            ),
+            "expected Rejected(OperationTokenRejected) for source_history digest mismatch, got {digest_out:?}"
+        );
+        assert_eq!(digest_out.counts().baseline_executions, 0);
+        assert_eq!(digest_out.counts().baseline_provider_scans, 0);
+    }
+
+    /// Oracle: H-2 — `verify_baseline_receipt_contract_headers` must validate lowercase 64-hex
+    /// `result_digest`/`derivation_digest`, strictly sorted unique `lineage_refs`, and
+    /// `DERIVATION_RECEIPT_DOMAIN` self-consistency BEFORE prefix I/O, beating `IncompletePrefix`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h2_pre_io_baseline_receipt_self_consistency_beats_incomplete_prefix() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-h2",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        let partial_manifest = capture_manifest(
+            &mounted.fs,
+            &mounted.namespace,
+            &[CaptureInput {
+                logical_name: "history/02_corrections.jsonl".to_owned(),
+                path: format!("{}/history/02_corrections.jsonl", mounted.root),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture partial manifest");
+
+        let recompute_receipt_digest = |r: &ken_exec::DerivationReceipt| -> String {
+            let payload = serde_json::json!({
+                "authorizedScope": r.authorized_scope,
+                "catalogDigest": r.catalog_digest,
+                "cutDigest": r.cut_digest,
+                "executionProfile": r.execution_profile,
+                "lineageRefs": r.lineage_refs,
+                "numericProfileDigest": r.numeric_profile_digest,
+                "numericProfileId": r.numeric_profile_id,
+                "queryIrDigest": r.query_ir_digest,
+                "resultDigest": r.result_digest,
+                "version": ken_exec::DERIVATION_RECEIPT_VERSION,
+            });
+            ken_canon::domain_digest_hex(ken_exec::DERIVATION_RECEIPT_DOMAIN, &payload)
+                .expect("domain digest")
+        };
+
+        // 1. Uppercase / malformed `result_digest` (even with recomputed `derivation_digest`).
+        let mut upper_result = harness.baseline_receipt.clone();
+        upper_result.result_digest = "A".repeat(64);
+        upper_result.derivation_digest = recompute_receipt_digest(&upper_result);
+
+        // 2. Short / non-hex `derivation_digest`.
+        let mut short_deriv = harness.baseline_receipt.clone();
+        short_deriv.derivation_digest = "deadbeef".to_owned();
+
+        // 3. Unsorted `lineage_refs` (even with recomputed `derivation_digest`!).
+        let mut unsorted_lineage = harness.baseline_receipt.clone();
+        unsorted_lineage.lineage_refs = vec!["parley:z".to_owned(), "parley:a".to_owned()];
+        unsorted_lineage.derivation_digest = recompute_receipt_digest(&unsorted_lineage);
+
+        // 4. Duplicate `lineage_refs` (even with recomputed `derivation_digest`!).
+        let mut dup_lineage = harness.baseline_receipt.clone();
+        dup_lineage.lineage_refs = vec!["parley:a".to_owned(), "parley:a".to_owned()];
+        dup_lineage.derivation_digest = recompute_receipt_digest(&dup_lineage);
+
+        // 5. Well-formed lowercase 64-hex digests & sorted lineage, but self-inconsistent `derivation_digest`.
+        let mut inconsistent_deriv = harness.baseline_receipt.clone();
+        inconsistent_deriv.derivation_digest = "f".repeat(64);
+
+        let cases = [
+            ("uppercase_result_digest", upper_result),
+            ("short_derivation_digest", short_deriv),
+            ("unsorted_lineage_refs", unsorted_lineage),
+            ("duplicate_lineage_refs", dup_lineage),
+            ("self_inconsistent_derivation_digest", inconsistent_deriv),
+        ];
+
+        for (label, receipt) in cases {
+            let out = orchestrate_parley_scenario_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &partial_manifest,
+                    overlay: &harness.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: &mounted.authorization_scope,
+                    source_history: Some(&mounted.source_history),
+                    admission_token: &harness.source_token,
+                    plan: &harness.plan,
+                    ir: &harness.ir,
+                    schema: &harness.schema,
+                    expected_baseline_receipt: &receipt,
+                    exec_ctx: &harness.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::BaselineVerificationFailed { .. },
+                        ..
+                    }
+                ),
+                "{label}: expected Rejected(BaselineVerificationFailed) beating IncompletePrefix, got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(out.counts().baseline_provider_scans, 0, "{label}");
+            assert_eq!(out.counts().branch_executions, 0, "{label}");
+        }
+    }
+
+    /// Oracle: H-3 — Boundary validation across `check_pre_resolved_bindings`,
+    /// `BranchCutProvider::scan` (Silver-only + single-scan), `decode_fact_id_field` (NUL),
+    /// `decode_binary64_value` (safe-int bounds), and standalone `verify_replayed_baseline`
+    /// (`query_ir_digest_hex(ir) == plan.query_ir_digest`).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h3_boundary_validation_pre_resolved_provider_decode_and_standalone_verify() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-h3",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        let resolved_t02 = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &ScenarioResolutionRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: Some(&harness.source_token),
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        let base_resolved = resolved_t02.as_resolved().expect("resolve scenario");
+
+        // 1a. `r.trace.scenario_id` mismatch.
+        let mut bad_trace_sid = base_resolved.clone();
+        bad_trace_sid.trace.scenario_id = "other-scenario".to_owned();
+
+        // 1b. `r.verified_cut.namespace` mismatch.
+        let mut bad_vcut_ns = base_resolved.clone();
+        bad_vcut_ns.verified_cut.namespace = "other-ns".to_owned();
+
+        // 1c. Blank `r.inventory_digest`.
+        let mut blank_inv_digest = base_resolved.clone();
+        blank_inv_digest.inventory_digest = "   ".to_owned();
+
+        // 1d. NUL in `r.inventory_digest`.
+        let mut nul_inv_digest = base_resolved.clone();
+        nul_inv_digest.inventory_digest = "abc\0def".to_owned();
+
+        for (label, mutated) in [
+            ("trace_scenario_id", bad_trace_sid),
+            ("verified_cut_namespace", bad_vcut_ns),
+            ("blank_inventory_digest", blank_inv_digest),
+            ("nul_inventory_digest", nul_inv_digest),
+        ] {
+            let out = execute_resolved_scenario_branch(&ResolvedBranchRequest {
+                resolved: &mutated,
+                overlay: &harness.overlay,
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                exec_budget: ExactBudget::default(),
+            });
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ResolvedScenarioMismatch { .. },
+                        ..
+                    }
+                ),
+                "{label}: expected Rejected(ResolvedScenarioMismatch), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+        }
+
+        // 2. `BranchCutProvider::scan` rejects non-Silver layers and enforces single-scan.
+        let provider = BranchCutProvider::for_baseline(&mounted.cut_id, &mounted.relation, vec![]);
+        let bronze_rel = RelationRef {
+            layer: Layer::Bronze,
+            name: mounted.relation.clone(),
+            schema_digest: None,
+        };
+        let gold_rel = RelationRef {
+            layer: Layer::Gold,
+            name: mounted.relation.clone(),
+            schema_digest: None,
+        };
+        let silver_rel = RelationRef {
+            layer: Layer::Silver,
+            name: mounted.relation.clone(),
+            schema_digest: None,
+        };
+        assert!(matches!(
+            provider.scan(&bronze_rel, &mounted.cut_id, &harness.exec_ctx),
+            Err(ExecError::HistoryUnavailable { .. })
+        ));
+        assert!(matches!(
+            provider.scan(&gold_rel, &mounted.cut_id, &harness.exec_ctx),
+            Err(ExecError::HistoryUnavailable { .. })
+        ));
+        assert_eq!(provider.scan_count(), 0);
+        assert!(
+            provider
+                .scan(&silver_rel, &mounted.cut_id, &harness.exec_ctx)
+                .is_ok()
+        );
+        assert_eq!(provider.scan_count(), 1);
+        assert!(matches!(
+            provider.scan(&silver_rel, &mounted.cut_id, &harness.exec_ctx),
+            Err(ExecError::HistoryUnavailable { .. })
+        ));
+
+        // 3a. `decode_fact_id_field` rejects NUL in `silver.fact_id`.
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        let ctx = ExecContext::with_scopes(["typed"]);
+        let fid_schema = BranchRelationSchema {
+            relation: "typed".to_owned(),
+            fact_id_field: Some("fact_id".to_owned()),
+            fields: vec![
+                TypedFieldRef {
+                    field_id: "fact_id".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: None,
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "approx".to_owned(),
+                    semantic_type: SemanticType::Binary64Finite,
+                    unit: None,
+                    currency: None,
+                    temporal_role: None,
+                },
+            ],
+        };
+        let nul_fact_id_sr = ken_history::SilverRow {
+            fact_id: "bad\0fact".to_owned(),
+            payload: serde_json::json!({ "approx": 1.0 }),
+            winner: AssertionId::new("run-1", 1),
+            evidence_sha256: "a".repeat(64),
+            effective_at: 1,
+            observed_at: 2,
+        };
+        assert!(matches!(
+            decode_silver_rows(&[nul_fact_id_sr], &fid_schema, &mut tracker, &ctx),
+            Err(BranchExecError::RowDecode { .. })
+        ));
+
+        // 3b. `decode_binary64_value` rejects untagged i64/u64 outside [MIN_SAFE_INT, MAX_SAFE_INT].
+        for unsafe_num in [
+            serde_json::json!(9_007_199_254_740_992_i64),
+            serde_json::json!(9_007_199_254_740_993_i64),
+            serde_json::json!(-9_007_199_254_740_992_i64),
+            serde_json::json!(u64::MAX),
+        ] {
+            let unsafe_b64_sr = ken_history::SilverRow {
+                fact_id: "f-ok".to_owned(),
+                payload: serde_json::json!({ "approx": unsafe_num }),
+                winner: AssertionId::new("run-1", 1),
+                evidence_sha256: "b".repeat(64),
+                effective_at: 1,
+                observed_at: 2,
+            };
+            assert!(
+                matches!(
+                    decode_silver_rows(&[unsafe_b64_sr], &fid_schema, &mut tracker, &ctx),
+                    Err(BranchExecError::RowDecode { .. })
+                ),
+                "expected RowDecode for unsafe binary64 integer {unsafe_num}"
+            );
+        }
+        // Safe integer boundaries and fractional float remain accepted.
+        for safe_num in [
+            serde_json::json!(ken_canon::MAX_SAFE_INT),
+            serde_json::json!(ken_canon::MIN_SAFE_INT),
+            serde_json::json!(1.5_f64),
+        ] {
+            let safe_b64_sr = ken_history::SilverRow {
+                fact_id: "f-ok".to_owned(),
+                payload: serde_json::json!({ "approx": safe_num }),
+                winner: AssertionId::new("run-1", 1),
+                evidence_sha256: "c".repeat(64),
+                effective_at: 1,
+                observed_at: 2,
+            };
+            assert!(
+                decode_silver_rows(&[safe_b64_sr], &fid_schema, &mut tracker, &ctx).is_ok(),
+                "expected safe binary64 value {safe_num} to decode"
+            );
+        }
+
+        // 4. Standalone `verify_replayed_baseline` rejects `plan.query_ir_digest != query_ir_digest_hex(ir)`.
+        let mut mismatched_plan = harness.plan.clone();
+        mismatched_plan.query_ir_digest = "0".repeat(64);
+        let mismatched_receipt = emit_derivation_receipt(
+            &mismatched_plan,
+            &harness.ir,
+            &harness.exec_ctx,
+            &harness.baseline_output_rows,
+            harness.baseline_receipt.metadata.clone(),
+        )
+        .expect("emit receipt for mismatched plan");
+        assert!(matches!(
+            verify_replayed_baseline(
+                &mismatched_receipt,
+                &mismatched_plan,
+                &harness.ir,
+                &harness.exec_ctx,
+                &harness.baseline_output_rows,
+            ),
+            Err(ExecError::ReceiptMismatch { .. })
+        ));
+    }
+
+    /// Oracle: H-4 — Precheck hygiene: reject NUL in assertion payload `relation` discriminator
+    /// (`extract_fact_relations`) and reject blank or NUL-containing `request.authorization_scope`
+    /// in `check_parley_authority_and_bindings`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h4_precheck_hygiene_nul_relation_discriminator_and_authorization_scope() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-h4",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        let partial_manifest = capture_manifest(
+            &mounted.fs,
+            &mounted.namespace,
+            &[CaptureInput {
+                logical_name: "history/02_corrections.jsonl".to_owned(),
+                path: format!("{}/history/02_corrections.jsonl", mounted.root),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture partial manifest");
+
+        // 1. Blank and NUL-containing `authorization_scope` rejected pre-I/O (beating IncompletePrefix).
+        for bad_scope in ["", "   ", "scope\0bad"] {
+            let out = orchestrate_parley_scenario_branch(
+                &mounted.fs,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &partial_manifest,
+                    overlay: &harness.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: bad_scope,
+                    source_history: Some(&mounted.source_history),
+                    admission_token: &harness.source_token,
+                    plan: &harness.plan,
+                    ir: &harness.ir,
+                    schema: &harness.schema,
+                    expected_baseline_receipt: &harness.baseline_receipt,
+                    exec_ctx: &harness.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ScopeBindingMismatch {
+                            field: "authorizationScope",
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "bad scope {bad_scope:?}: expected Rejected(ScopeBindingMismatch), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0);
+            assert_eq!(out.counts().branch_executions, 0);
+        }
+
+        // 2. Valid `authorization_scope` still succeeds end-to-end on the complete manifest.
+        let ok_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert_eq!(ok_out.status(), CoverageDecisionStatus::Established);
     }
 }

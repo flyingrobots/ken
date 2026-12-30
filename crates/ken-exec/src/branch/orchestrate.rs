@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ken_canon::domain_digest_hex;
 use ken_compiler::operations::OperationAdmissionToken;
 use ken_compiler::{
     AdmittedPlan, DiagnosticDisclosurePolicy, Layer, QueryIr, QueryNode, RelationRef,
@@ -21,6 +22,7 @@ use ken_numeric::{
     profile_digest_hex,
 };
 use parley_vous_core::port::Filesystem;
+use serde_json::json;
 
 use crate::aggregate::execute_with_budget;
 use crate::branch::provider::{BranchCutProvider, BranchRelationSchema, decode_silver_rows};
@@ -30,8 +32,8 @@ use crate::branch::types::{
 };
 use crate::exec::{CutProvider, ExecContext, ExecError, Row};
 use crate::receipt::{
-    DERIVATION_RECEIPT_VERSION, DerivationReceipt, canonical_result_digest_hex,
-    emit_derivation_receipt, verify_derivation_receipt,
+    DERIVATION_RECEIPT_DOMAIN, DERIVATION_RECEIPT_VERSION, DerivationReceipt,
+    canonical_result_digest_hex, emit_derivation_receipt, verify_derivation_receipt,
 };
 
 /// Replays an admitted baseline query via [`execute_with_budget`] with expected outputs
@@ -66,6 +68,14 @@ pub fn verify_replayed_baseline(
     ctx: &ExecContext,
     replayed_rows: &[Row],
 ) -> Result<DerivationReceipt, ExecError> {
+    let computed_ir_digest = query_ir_digest_hex(ir).map_err(|err| ExecError::ReceiptMismatch {
+        reason: format!("query IR digest computation failed: {err}"),
+    })?;
+    if computed_ir_digest != plan.query_ir_digest {
+        return Err(ExecError::ReceiptMismatch {
+            reason: "query IR digest disagreed with admitted plan".to_owned(),
+        });
+    }
     verify_derivation_receipt(expected_receipt, replayed_rows)?;
     let recomputed = emit_derivation_receipt(
         plan,
@@ -341,9 +351,22 @@ fn check_parley_authority_and_bindings<'a>(
         )));
     }
 
+    if request.authorization_scope.trim().is_empty()
+        || request.authorization_scope.as_bytes().contains(&0)
+    {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::ScopeBindingMismatch {
+                field: "authorizationScope",
+                detail: "authorization_scope must be non-empty and NUL-free".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+
     validate_inventory_and_manifest_integrity(request.inventory, request.manifest, policy, counts)?;
 
-    check_common_authority_and_bindings(
+    let bound = check_common_authority_and_bindings(
         CommonBindingInputs {
             overlay: request.overlay,
             relation: request.relation,
@@ -357,7 +380,90 @@ fn check_parley_authority_and_bindings<'a>(
         },
         policy,
         counts,
-    )
+    )?;
+
+    verify_parley_source_history_binding(request, policy, counts)?;
+
+    Ok(bound)
+}
+
+fn verify_parley_source_history_binding(
+    request: &ParleyBranchRequest<'_>,
+    policy: DiagnosticDisclosurePolicy,
+    counts: BranchExecutionCounts,
+) -> Result<(), Box<BranchExecutionOutcome>> {
+    let Some(token_hist_digest) = request.admission_token.source_history_digest() else {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "source rehearsal admission token is missing source_history_digest binding"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    };
+    let Some(history_inv) = request.source_history else {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail:
+                    "source rehearsal admission token requires a bound source_history inventory"
+                        .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    };
+    let canonical = history_inv.canonicalize().map_err(|err| {
+        Box::new(rejected(
+            BranchRefusalReason::ScenarioResolution(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                    detail: err.to_string(),
+                },
+            ),
+            policy,
+            counts,
+        ))
+    })?;
+    if canonical.relation != request.relation
+        || canonical.cut_digest != request.overlay.base_cut_digest()
+    {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::ScenarioResolution(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                    detail: format!(
+                        "source history inventory ({}, {}) disagreed with request/overlay ({}, {})",
+                        canonical.relation,
+                        canonical.cut_digest,
+                        request.relation,
+                        request.overlay.base_cut_digest()
+                    ),
+                },
+            ),
+            policy,
+            counts,
+        )));
+    }
+    let actual_digest = canonical.canonical_digest_hex().map_err(|err| {
+        Box::new(rejected(
+            BranchRefusalReason::ScenarioResolution(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                    detail: err.to_string(),
+                },
+            ),
+            policy,
+            counts,
+        ))
+    })?;
+    if actual_digest != token_hist_digest {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "source history inventory digest disagreed with admission token".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+    Ok(())
 }
 
 fn validate_inventory_and_manifest_integrity(
@@ -429,6 +535,17 @@ fn check_common_authority_and_bindings(
             counts,
         )));
     };
+
+    if inputs.admission_token.source_history_digest().is_none() {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::OperationTokenRejected {
+                detail: "source rehearsal admission token is missing source_history_digest binding"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
 
     let ir_digest = query_ir_digest_hex(inputs.ir).map_err(|err| {
         Box::new(rejected(
@@ -667,7 +784,74 @@ fn verify_baseline_receipt_contract_headers(
         )));
     }
 
+    if !is_lower_hex_64(&receipt.result_digest) || !is_lower_hex_64(&receipt.derivation_digest) {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::BaselineVerificationFailed {
+                detail: "baseline receipt digests must be lowercase 64-character hex".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+
+    if !receipt
+        .lineage_refs
+        .windows(2)
+        .all(|pair| pair[0] < pair[1])
+    {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::BaselineVerificationFailed {
+                detail: "baseline receipt lineage_refs must be strictly sorted and unique"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+
+    let expected_derivation_digest =
+        recompute_receipt_derivation_digest(receipt).map_err(|err| {
+            Box::new(rejected(
+                BranchRefusalReason::BaselineVerificationFailed {
+                    detail: err.to_string(),
+                },
+                policy,
+                counts,
+            ))
+        })?;
+    if receipt.derivation_digest != expected_derivation_digest {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::BaselineVerificationFailed {
+                detail: "baseline receipt derivation_digest is not self-consistent".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+
     Ok(())
+}
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn recompute_receipt_derivation_digest(receipt: &DerivationReceipt) -> Result<String, ExecError> {
+    let payload = json!({
+        "authorizedScope": receipt.authorized_scope,
+        "catalogDigest": receipt.catalog_digest,
+        "cutDigest": receipt.cut_digest,
+        "executionProfile": receipt.execution_profile,
+        "lineageRefs": receipt.lineage_refs,
+        "numericProfileDigest": receipt.numeric_profile_digest,
+        "numericProfileId": receipt.numeric_profile_id,
+        "queryIrDigest": receipt.query_ir_digest,
+        "resultDigest": receipt.result_digest,
+        "version": DERIVATION_RECEIPT_VERSION,
+    });
+    Ok(domain_digest_hex(DERIVATION_RECEIPT_DOMAIN, &payload)?)
 }
 
 fn check_pre_resolved_bindings(
@@ -688,6 +872,7 @@ fn check_pre_resolved_bindings(
         )));
     }
     if r.scenario_id != request.overlay.scenario_id()
+        || r.trace.scenario_id != request.overlay.scenario_id()
         || r.overlay_digest != overlay_digest
         || r.base_cut_id != request.plan.cut_digest
         || r.trace.base_cut_id != request.plan.cut_digest
@@ -695,12 +880,24 @@ fn check_pre_resolved_bindings(
         || r.trace.scope_digest != request.overlay.scope_digest()
         || r.trace.provider != request.overlay.provider()
         || r.trace.namespace != request.overlay.namespace()
+        || r.verified_cut.namespace != request.overlay.namespace()
         || r.trace.relation != request.overlay.relation()
     {
         return Err(Box::new(rejected(
             BranchRefusalReason::ResolvedScenarioMismatch {
                 field: "bindings",
                 detail: "pre-resolved scenario bindings disagreed with overlay or plan".to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+    if r.inventory_digest.trim().is_empty() || r.inventory_digest.as_bytes().contains(&0) {
+        return Err(Box::new(rejected(
+            BranchRefusalReason::ResolvedScenarioMismatch {
+                field: "inventoryDigest",
+                detail: "pre-resolved scenario inventory_digest must be non-empty and NUL-free"
+                    .to_owned(),
             },
             policy,
             counts,
@@ -894,7 +1091,10 @@ fn extract_fact_relations(
         let Some(rel_val) = payload.as_object().and_then(|o| o.get("relation")) else {
             continue;
         };
-        let Some(rel_name) = rel_val.as_str().filter(|s| !s.trim().is_empty()) else {
+        let Some(rel_name) = rel_val
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.as_bytes().contains(&0))
+        else {
             return Err(Box::new(rejected(
                 BranchRefusalReason::ScenarioResolution(
                     ScenarioRefusalReason::InvalidNativeHistory {
@@ -1239,5 +1439,51 @@ const fn failed(
         error,
         disclosure_policy,
         counts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ken_compiler::DiagnosticDisclosurePolicy;
+    use ken_history::{Assertion, AssertionId, AssertionKind, ScenarioRefusalReason};
+
+    use super::extract_fact_relations;
+    use crate::branch::types::{
+        BranchExecutionCounts, BranchExecutionOutcome, BranchRefusalReason,
+    };
+
+    #[test]
+    fn extract_fact_relations_rejects_nul_in_relation_discriminator() {
+        let assertions = vec![Assertion {
+            id: AssertionId::new("run-1", 1),
+            fact_id: "f1".to_owned(),
+            kind: AssertionKind::Assert {
+                payload: serde_json::json!({
+                    "relation": "items\0hidden",
+                    "value": 1,
+                }),
+            },
+            effective_at: 1,
+            observed_at: 10,
+            evidence_sha256: "a".repeat(64),
+        }];
+        let result = extract_fact_relations(
+            &assertions,
+            DiagnosticDisclosurePolicy::FullInternal,
+            BranchExecutionCounts::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(ref outcome)
+                if matches!(
+                    outcome.as_ref(),
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ScenarioResolution(
+                            ScenarioRefusalReason::InvalidNativeHistory { .. }
+                        ),
+                        ..
+                    }
+                )
+        ));
     }
 }
