@@ -297,8 +297,10 @@ fn write_and_publish_atomic(
     fs::hard_link(tmp_path, output_path).map_err(|_| {
         "refusing to overwrite existing output path during atomic publish".to_owned()
     })?;
-    fs::remove_file(tmp_path)
-        .map_err(|_| "failed cleaning up delivery temp file after publish".to_owned())?;
+    // Once `hard_link` succeeds, 100% of committed bytes are durably published at `output_path`;
+    // temp-file cleanup and parent directory sync are best-effort so a completed publish is
+    // never misreported as a zero-byte partial failure.
+    let _ = fs::remove_file(tmp_path);
     let _ = sync_directory(parent);
     Ok(())
 }
@@ -321,4 +323,148 @@ fn create_exclusive_temp_file(path: &Path) -> Result<File, String> {
         .create_new(true)
         .open(path)
         .map_err(|_| "failed creating exclusive delivery temp file".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ken-file-sink-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            if path.exists() {
+                let _ = fs::remove_dir_all(&path);
+            }
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if self.path.exists() {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    fn list_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read temp dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_file_delivery_sink_publishes_committed_bytes_cleanly() {
+        let dir = TempDirGuard::new("publish");
+        let output_path = dir.path().join("recipient-report.ken");
+        let payload = b"committed-immutable-payload-bytes";
+        let digest = sha256_hex(payload);
+
+        let mut sink = AtomicFileDeliverySink::new("dest.unit.file", &output_path);
+        assert!(!output_path.exists());
+        assert_eq!(list_entries(dir.path()), Vec::<String>::new());
+
+        let outcome = sink.write_committed_bytes(&SinkDeliveryRequest {
+            intent_id: "intent.unit.1",
+            request_id: "req.unit.1",
+            destination: "dest.unit.file",
+            attempt_number: 1,
+            final_byte_digest: &digest,
+            bytes: payload,
+        });
+
+        let expected_len = u64::try_from(payload.len()).expect("payload len fits u64");
+        assert_eq!(
+            outcome,
+            SinkWriteOutcome::Accepted {
+                bytes_written: expected_len,
+            }
+        );
+        assert_eq!(sink.write_invocations(), 1);
+        assert_eq!(sink.bytes_written_total(), expected_len);
+        assert_eq!(sink.delivered_sha256(), Some(digest.as_str()));
+        assert_eq!(
+            fs::read(&output_path).expect("read published file"),
+            payload
+        );
+        assert_eq!(
+            list_entries(dir.path()),
+            vec!["recipient-report.ken".to_owned()]
+        );
+    }
+
+    #[test]
+    fn atomic_file_delivery_sink_refuses_digest_mismatch_and_existing_target() {
+        let dir = TempDirGuard::new("refuse");
+        let output_path = dir.path().join("existing.ken");
+        let payload = b"committed-bytes";
+        let digest = sha256_hex(payload);
+
+        let mut sink = AtomicFileDeliverySink::new("dest.unit.file", &output_path);
+
+        // Digest mismatch writes zero files.
+        let mismatch = sink.write_committed_bytes(&SinkDeliveryRequest {
+            intent_id: "intent.unit.2",
+            request_id: "req.unit.2",
+            destination: "dest.unit.file",
+            attempt_number: 1,
+            final_byte_digest: &"0".repeat(64),
+            bytes: payload,
+        });
+        assert!(matches!(
+            mismatch,
+            SinkWriteOutcome::PartialTransferInterrupted {
+                bytes_written: 0,
+                ..
+            }
+        ));
+        assert_eq!(list_entries(dir.path()), Vec::<String>::new());
+
+        // Pre-existing target file is never overwritten and leaves no temp files behind.
+        fs::write(&output_path, b"pre-existing-content").expect("seed existing file");
+        let overwrite = sink.write_committed_bytes(&SinkDeliveryRequest {
+            intent_id: "intent.unit.3",
+            request_id: "req.unit.3",
+            destination: "dest.unit.file",
+            attempt_number: 1,
+            final_byte_digest: &digest,
+            bytes: payload,
+        });
+        assert!(matches!(
+            overwrite,
+            SinkWriteOutcome::PartialTransferInterrupted {
+                bytes_written: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            fs::read(&output_path).expect("read untouched file"),
+            b"pre-existing-content"
+        );
+        assert_eq!(list_entries(dir.path()), vec!["existing.ken".to_owned()]);
+    }
 }

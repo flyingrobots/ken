@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::super::delivery::DeliveryError;
@@ -33,18 +34,19 @@ impl SubmitterSecret {
     }
 
     /// Constant-time equality comparison against another [`SubmitterSecret`].
+    ///
+    /// Compares fixed-length SHA-256 digests across all 32 bytes using
+    /// [`std::hint::black_box`] so secret length is not leaked through loop
+    /// bounds and the compiler cannot short-circuit on an early mismatch.
     #[must_use]
     pub fn ct_eq(&self, other: &Self) -> bool {
-        let a = self.0.as_bytes();
-        let b = other.0.as_bytes();
-        let max_len = a.len().max(b.len());
-        let mut diff = usize::from(a.len() != b.len());
-        for i in 0..max_len {
-            let ba = a.get(i).copied().unwrap_or(0);
-            let bb = b.get(i).copied().unwrap_or(0);
-            diff |= usize::from(ba ^ bb);
+        let digest_a = Sha256::digest(self.0.as_bytes());
+        let digest_b = Sha256::digest(other.0.as_bytes());
+        let mut diff = 0u8;
+        for (ba, bb) in digest_a.iter().zip(digest_b.iter()) {
+            diff = std::hint::black_box(diff | std::hint::black_box(*ba ^ *bb));
         }
-        diff == 0
+        std::hint::black_box(diff) == 0
     }
 }
 
@@ -203,36 +205,44 @@ impl ManagedGateConfig {
     }
 
     /// Verifies a submitter identity and credential in constant time.
+    ///
+    /// Performs a dummy constant-time comparison when `submitter_id` is absent or
+    /// blank so missing-ID lookups do not short-circuit.
     #[must_use]
     pub fn verify_submitter(&self, submitter_id: &str, presented: &SubmitterSecret) -> bool {
-        if submitter_id.trim().is_empty() || presented.is_blank() {
-            return false;
-        }
-        self.authorized_submitters
-            .get(submitter_id)
-            .is_some_and(|expected| !expected.is_blank() && expected.ct_eq(presented))
+        let expected = if submitter_id.trim().is_empty() {
+            None
+        } else {
+            self.authorized_submitters.get(submitter_id)
+        };
+        verify_optional_secret(expected, presented)
     }
 
     /// Verifies a privileged audit credential in constant time.
     #[must_use]
     pub fn verify_audit_access(&self, presented: &SubmitterSecret) -> bool {
-        if presented.is_blank() {
-            return false;
-        }
-        self.audit_access_secret
-            .as_ref()
-            .is_some_and(|expected| !expected.is_blank() && expected.ct_eq(presented))
+        verify_optional_secret(self.audit_access_secret.as_ref(), presented)
     }
 
     /// Verifies a privileged operator credential in constant time.
     #[must_use]
     pub fn verify_operator(&self, presented: &SubmitterSecret) -> bool {
-        if presented.is_blank() {
-            return false;
-        }
-        self.operator_secret
-            .as_ref()
-            .is_some_and(|expected| !expected.is_blank() && expected.ct_eq(presented))
+        verify_optional_secret(self.operator_secret.as_ref(), presented)
+    }
+}
+
+fn verify_optional_secret(expected: Option<&SubmitterSecret>, presented: &SubmitterSecret) -> bool {
+    let dummy = SubmitterSecret::new("");
+    if presented.is_blank() {
+        let _ = std::hint::black_box(dummy.ct_eq(presented));
+        return false;
+    }
+    if let Some(secret) = expected {
+        let matches = secret.ct_eq(presented);
+        !secret.is_blank() && matches
+    } else {
+        let _ = std::hint::black_box(dummy.ct_eq(presented));
+        false
     }
 }
 
@@ -262,11 +272,33 @@ mod tests {
         let a = SubmitterSecret::new("top-secret-token-42");
         let b = SubmitterSecret::new("top-secret-token-42");
         let c = SubmitterSecret::new("top-secret-token-43");
+        let shorter = SubmitterSecret::new("top-secret-token-4");
+        let longer = SubmitterSecret::new("top-secret-token-42-extended");
+        let empty = SubmitterSecret::new("");
         assert!(a.ct_eq(&b));
+        assert_eq!(a, b);
         assert!(!a.ct_eq(&c));
+        assert!(!a.ct_eq(&shorter));
+        assert!(!a.ct_eq(&longer));
+        assert!(!a.ct_eq(&empty));
+        assert!(empty.ct_eq(&SubmitterSecret::new("")));
         let dbg = format!("{a:?}");
         assert!(!dbg.contains("top-secret-token-42"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn verify_submitter_rejects_missing_wrong_and_blank_credentials() {
+        let cfg = ManagedGateConfig::opt_in()
+            .with_submitter("pub.alice", SubmitterSecret::new("alice-secret-token"))
+            .with_submitter("pub.blank", SubmitterSecret::new("   "));
+
+        assert!(cfg.verify_submitter("pub.alice", &SubmitterSecret::new("alice-secret-token")));
+        assert!(!cfg.verify_submitter("pub.alice", &SubmitterSecret::new("wrong-secret-token")));
+        assert!(!cfg.verify_submitter("pub.missing", &SubmitterSecret::new("alice-secret-token")));
+        assert!(!cfg.verify_submitter("   ", &SubmitterSecret::new("alice-secret-token")));
+        assert!(!cfg.verify_submitter("pub.alice", &SubmitterSecret::new("   ")));
+        assert!(!cfg.verify_submitter("pub.blank", &SubmitterSecret::new("   ")));
     }
 
     #[test]

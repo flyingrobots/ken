@@ -352,6 +352,7 @@ pub struct ManagedGateOutcome {
     pub public_log: RedactedPublicLog,
     /// Committed delivery intent identifier (present strictly when `public_response.is_allowed()`).
     pub committed_intent_id: Option<String>,
-    /// Exact bytes written to the sink during this call (`0` on any refusal).
+    /// Exact bytes written to the sink during this call (`0` on any pre-handoff refusal;
+    /// partial bytes if an interrupted post-commit transfer reported partial delivery).
     pub delivered_bytes_count: u64,
 }
