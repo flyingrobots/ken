@@ -2991,7 +2991,7 @@ mod ken_u10_contract {
                 }
             ));
 
-            // 2) KeepBlocked resolution transitions AmbiguousCommit -> BlockedOnReauthorization.
+            // 2) KeepBlocked resolution preserves operator hold in AmbiguousCommit until explicit release.
             let _staged_kb = commit_pub("req.u10.kb", "kb");
             let _ = worker
                 .mark_ambiguous_commit("req.u10.kb", "ambiguous crash", EVAL_EPOCH_SECS + 2)
@@ -3005,10 +3005,30 @@ mod ken_u10_contract {
                     EVAL_EPOCH_SECS + 3,
                 )
                 .expect("keep blocked");
-            assert!(matches!(
+            assert_eq!(
                 kb_res.state(),
-                DeliveryIntentState::BlockedOnReauthorization { .. }
+                &DeliveryIntentState::AmbiguousCommit {
+                    detail: "hold pending operator audit".to_owned(),
+                }
+            );
+            let mut kb_sink = InstrumentedSink::new(&fx.destinations.public_cdn);
+            let kb_handoff = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.kb".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 4,
+                    },
+                    &mut kb_sink,
+                )
+                .expect("held intent blocks normal deliver_request");
+            assert!(matches!(
+                kb_handoff,
+                DeliveryHandoffOutcome::BlockedAmbiguousCommit { ref detail, .. }
+                    if detail == "hold pending operator audit"
             ));
+            assert_eq!(kb_sink.call_count(), 0);
 
             // 3) ConfirmDelivered with exact committed byte count transitions AmbiguousCommit -> Delivered.
             let staged_cd = commit_pub("req.u10.cd", "cd");
@@ -3725,42 +3745,115 @@ mod ken_u10_contract {
                     );
                 }
 
-                // Invalid DeliveryAttemptRecord fields on record_delivery_audit_event:
+                // Invalid DeliveryAttemptRecord fields on record_delivery_audit_event (CR-5):
+                // Use a separate AmbiguousCommit intent with matching state_before/state_after,
+                // prove the unchanged baseline audit record succeeds, then mutate each identity
+                // and numeric field independently so each validation runs past the state guard.
+                let auth_audit = build_auth_request(
+                    &pair,
+                    &policy,
+                    "aud.partner-a",
+                    ReleaseMode::PublicMaterial,
+                    &fx.destinations.public_cdn,
+                );
+                let hreq_audit = HistoryQueryRequest::from_policy(
+                    &policy,
+                    "aud.partner-a",
+                    "f2-audit.ken",
+                    HistoryWatermarkCheck::LedgerOnly,
+                );
+                let staged_audit = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_audit,
+                    &hreq_audit,
+                    &queries[0],
+                    "f2-write-audit",
+                );
+                let input_audit = build_commit_input(
+                    "req.u10.f2.audit",
+                    "f2-audit.ken",
+                    &auth_audit,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_audit,
+                    &staged_audit,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent: audit_intent,
+                    ..
+                } = store
+                    .evaluate_and_commit(&input_audit)
+                    .expect("commit audit intent")
+                else {
+                    panic!("expected CommittedAllow for audit intent");
+                };
+                let audit_intent_id = audit_intent.intent_id().to_owned();
+                let ambig_intent = worker
+                    .mark_ambiguous_commit(
+                        "req.u10.f2.audit",
+                        "ambiguous commit for audit field validation",
+                        EVAL_EPOCH_SECS + 1,
+                    )
+                    .expect("mark audit intent ambiguous");
+                let ambig_state = ambig_intent.state().clone();
+
                 let base_audit = DeliveryAttemptRecord {
-                    intent_id: intent_id.clone(),
-                    request_id: "req.u10.f2.A".to_owned(),
+                    intent_id: audit_intent_id.clone(),
+                    request_id: "req.u10.f2.audit".to_owned(),
                     attempt_number: 0,
                     recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
-                    destination: fx.destinations.primary.clone(),
+                    destination: fx.destinations.public_cdn.clone(),
                     kind: DeliveryAttemptKind::BlockedAmbiguousCommit,
-                    state_before: DeliveryIntentState::Pending,
-                    state_after: DeliveryIntentState::Pending,
+                    state_before: ambig_state.clone(),
+                    state_after: ambig_state,
                     bytes_written_this_attempt: 0,
-                    detail: "audit".to_owned(),
+                    detail: "baseline valid audit".to_owned(),
                 };
-                for bad_audit in [
-                    {
+                let accepted_audit = store
+                    .record_delivery_audit_event(&audit_intent_id, base_audit.clone())
+                    .expect(
+                        "unchanged baseline audit record must succeed on AmbiguousCommit intent",
+                    );
+                assert_eq!(accepted_audit.state(), ambig_intent.state());
+
+                for (label, bad_audit) in [
+                    ("mismatched intent_id", {
                         let mut a = base_audit.clone();
                         a.intent_id = "intent.wrong".to_owned();
                         a
-                    },
-                    {
+                    }),
+                    ("mismatched request_id", {
+                        let mut a = base_audit.clone();
+                        a.request_id = "req.wrong".to_owned();
+                        a
+                    }),
+                    ("mismatched destination", {
+                        let mut a = base_audit.clone();
+                        a.destination = "dest.wrong".to_owned();
+                        a
+                    }),
+                    ("non-zero attempt_number", {
                         let mut a = base_audit.clone();
                         a.attempt_number = 1;
                         a
-                    },
-                    {
+                    }),
+                    ("non-zero bytes_written_this_attempt", {
                         let mut a = base_audit.clone();
                         a.bytes_written_this_attempt = 1;
                         a
-                    },
+                    }),
                 ] {
                     assert!(
                         matches!(
-                            store.record_delivery_audit_event(&intent_id, bad_audit.clone()),
+                            store.record_delivery_audit_event(&audit_intent_id, bad_audit.clone()),
                             Err(StoreError::InvalidDeliveryAttempt { .. })
                         ),
-                        "record_delivery_audit_event must reject invalid audit record {bad_audit:?}"
+                        "record_delivery_audit_event must reject {label}: {bad_audit:?}"
                     );
                 }
 
@@ -4981,6 +5074,1136 @@ mod ken_u10_contract {
                     ),
                     "case {label}: expected InvalidDeliveryAttemptRecord at index {target_index}, got {err:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn cr1_concurrent_deliver_request_serializes_live_handoff_without_superseding_attempt_one()
+        {
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::{Arc, Condvar, Mutex, mpsc};
+            use std::thread;
+            use std::time::Duration;
+
+            use ken_bundle::publisher::{
+                DeliverySink, SinkDeliveryRequest, SinkWriteOutcome, StoreLimits,
+            };
+
+            struct BarrierSink {
+                destination: String,
+                in_sink_tx: Option<mpsc::Sender<u64>>,
+                release_rx: Option<mpsc::Receiver<()>>,
+                total_calls: Arc<AtomicUsize>,
+            }
+
+            impl DeliverySink for BarrierSink {
+                fn destination_id(&self) -> &str {
+                    &self.destination
+                }
+
+                fn write_committed_bytes(
+                    &mut self,
+                    request: &SinkDeliveryRequest<'_>,
+                ) -> SinkWriteOutcome {
+                    self.total_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = self.in_sink_tx.take() {
+                        let _ = tx.send(request.attempt_number);
+                    }
+                    if let Some(rx) = self.release_rx.take() {
+                        let _ = rx.recv();
+                    }
+                    SinkWriteOutcome::Accepted {
+                        bytes_written: u64::try_from(request.bytes.len()).unwrap(),
+                    }
+                }
+            }
+
+            struct ContendingCountingSink {
+                destination: String,
+                total_calls: Arc<AtomicUsize>,
+                called_signal: Arc<(Mutex<bool>, Condvar)>,
+            }
+
+            impl DeliverySink for ContendingCountingSink {
+                fn destination_id(&self) -> &str {
+                    &self.destination
+                }
+
+                fn write_committed_bytes(
+                    &mut self,
+                    request: &SinkDeliveryRequest<'_>,
+                ) -> SinkWriteOutcome {
+                    self.total_calls.fetch_add(1, Ordering::SeqCst);
+                    let (mu, cv) = &*self.called_signal;
+                    *mu.lock().expect("lock called_signal") = true;
+                    cv.notify_all();
+                    SinkWriteOutcome::Accepted {
+                        bytes_written: u64::try_from(request.bytes.len()).unwrap(),
+                    }
+                }
+            }
+
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("cr1-concurrent-handoff");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.cr1",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.cr1", &policy, &fx.domains);
+            let queries = [public_projection_query("ds.u10.cr1")];
+            let empty_labels = BTreeMap::new();
+            let auth_pub = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                &fx.destinations.public_cdn,
+            );
+            let hreq_pub = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "cr1.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let commit_pub = |req_id: &str, tag: &str| {
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    tag,
+                );
+                let input = build_commit_input(
+                    req_id,
+                    &format!("{tag}.ken"),
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input).expect("commit")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                delivery_intent
+            };
+
+            let intent_a = commit_pub("req.u10.cr1.A", "cr1-a");
+            let intent_b = commit_pub("req.u10.cr1.B", "cr1-b");
+            let intent_c = commit_pub("req.u10.cr1.C", "cr1-c");
+
+            // Part 1: Two concurrent workers targeting the same intent serialize through
+            // [Started -> sink -> Delivered], while an unrelated intent B delivers freely.
+            let total_sink_calls_a = Arc::new(AtomicUsize::new(0));
+            let (in_sink_tx, in_sink_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+
+            let worker_a = PublisherDeliveryWorker::new(store.clone());
+            let auth_a = auth_pub.clone();
+            let dest_a = fx.destinations.public_cdn.clone();
+            let calls_a = Arc::clone(&total_sink_calls_a);
+            let handle_a = thread::spawn(move || {
+                let mut sink_a = BarrierSink {
+                    destination: dest_a,
+                    in_sink_tx: Some(in_sink_tx),
+                    release_rx: Some(release_rx),
+                    total_calls: calls_a,
+                };
+                worker_a.deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr1.A".to_owned(),
+                        auth_request: &auth_a,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                    },
+                    &mut sink_a,
+                )
+            });
+
+            // Wait until Worker A has durably persisted Started(1) and is live inside the sink.
+            let attempt_in_sink = in_sink_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Worker A must enter sink");
+            assert_eq!(attempt_in_sink, 1);
+
+            let mid_snap = store.read_snapshot().expect("mid-transfer snapshot");
+            assert_eq!(
+                mid_snap
+                    .delivery_intents()
+                    .get(intent_a.intent_id())
+                    .expect("intent A")
+                    .state(),
+                &DeliveryIntentState::InProgress {
+                    attempt_count: 1,
+                    bytes_written: 0,
+                }
+            );
+
+            // Unrelated intent B must NOT block while Worker A is in sink I/O.
+            let worker_unrelated = PublisherDeliveryWorker::new(
+                PublisherStore::open(tmp.path()).expect("open unrelated worker"),
+            );
+            let mut sink_unrelated = InstrumentedSink::new(&fx.destinations.public_cdn);
+            let out_unrelated = worker_unrelated
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr1.B".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                    },
+                    &mut sink_unrelated,
+                )
+                .expect("unrelated intent B must deliver while A is in sink");
+            assert!(matches!(
+                out_unrelated,
+                DeliveryHandoffOutcome::Delivered {
+                    attempt_number: 1,
+                    ..
+                }
+            ));
+            assert_eq!(out_unrelated.intent().intent_id(), intent_b.intent_id());
+
+            // Spawn contending Worker B targeting the exact same intent A.
+            let (b_started_tx, b_started_rx) = mpsc::channel();
+            let b_sink_called = Arc::new((Mutex::new(false), Condvar::new()));
+            let b_sink_called_clone = Arc::clone(&b_sink_called);
+            let calls_b = Arc::clone(&total_sink_calls_a);
+            let store_root_b = tmp.path().to_path_buf();
+            let auth_b = auth_pub.clone();
+            let dest_b = fx.destinations.public_cdn.clone();
+            let handle_b = thread::spawn(move || {
+                let worker_b = PublisherDeliveryWorker::new(
+                    PublisherStore::open(&store_root_b).expect("open worker B"),
+                );
+                let mut sink_b = ContendingCountingSink {
+                    destination: dest_b,
+                    total_calls: calls_b,
+                    called_signal: b_sink_called_clone,
+                };
+                let _ = b_started_tx.send(());
+                worker_b.deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr1.A".to_owned(),
+                        auth_request: &auth_b,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 3,
+                    },
+                    &mut sink_b,
+                )
+            });
+
+            b_started_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Worker B thread started");
+            {
+                let (mu, cv) = &*b_sink_called;
+                let guard = mu.lock().expect("lock b_sink_called");
+                let (guard, _timeout) = cv
+                    .wait_timeout_while(guard, Duration::from_millis(60), |called| !*called)
+                    .expect("wait b_sink_called");
+                assert!(
+                    !*guard,
+                    "Worker B must NOT invoke its sink while Worker A holds live transfer attempt 1"
+                );
+            }
+
+            // Release Worker A so it finishes writing and finalizes Delivered(1).
+            release_tx.send(()).expect("release Worker A");
+
+            let res_a = handle_a
+                .join()
+                .expect("join Worker A")
+                .expect("Worker A must finalize Delivered(1) without CAS failure");
+            let res_b = handle_b
+                .join()
+                .expect("join Worker B")
+                .expect("Worker B must observe idempotent AlreadyDelivered");
+
+            assert!(matches!(
+                res_a,
+                DeliveryHandoffOutcome::Delivered {
+                    attempt_number: 1,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                res_b,
+                DeliveryHandoffOutcome::AlreadyDelivered { .. }
+            ));
+            assert_eq!(
+                total_sink_calls_a.load(Ordering::SeqCst),
+                1,
+                "exact sink call count across both concurrent workers must be 1"
+            );
+
+            let final_snap = store.read_snapshot().expect("final snapshot");
+            let attempts_a = final_snap.delivery_attempts_for(intent_a.intent_id());
+            assert_eq!(attempts_a.len(), 2);
+            assert_eq!(attempts_a[0].kind, DeliveryAttemptKind::Started);
+            assert_eq!(attempts_a[0].attempt_number, 1);
+            assert_eq!(attempts_a[1].kind, DeliveryAttemptKind::Delivered);
+            assert_eq!(attempts_a[1].attempt_number, 1);
+            let _ = store
+                .verify_integrity()
+                .expect("store integrity after concurrent handoff");
+
+            // Part 2: Cross-process lock file contention fails closed with LockAcquisitionTimeout
+            // (zero sink calls, no attempt started), and explicit break_stale_lock restores recovery.
+            let locks_dir = tmp.path().join("locks");
+            fs::create_dir_all(&locks_dir).expect("create locks dir");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o700))
+                    .expect("chmod locks dir");
+            }
+            let intent_c_hash = hex::encode(Sha256::digest(intent_c.intent_id().as_bytes()));
+            let intent_c_lock = locks_dir.join(format!("intent-{intent_c_hash}.lock"));
+            fs::write(&intent_c_lock, b"pid=99999\n").expect("write simulated peer lock");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&intent_c_lock, fs::Permissions::from_mode(0o600))
+                    .expect("chmod lock file");
+            }
+
+            let short_limits = StoreLimits {
+                max_lock_wait_attempts: 3,
+                lock_retry_delay_ms: 1,
+                ..StoreLimits::default()
+            };
+            let contended_store =
+                PublisherStore::open_with_limits(tmp.path(), short_limits).expect("open C");
+            let contended_worker = PublisherDeliveryWorker::new(contended_store);
+            let mut sink_c = InstrumentedSink::new(&fx.destinations.public_cdn);
+            let err_c = contended_worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr1.C".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 4,
+                    },
+                    &mut sink_c,
+                )
+                .expect_err("live peer intent lock must prevent concurrent handoff");
+            assert!(
+                matches!(
+                    err_c,
+                    DeliveryError::Store(StoreError::LockAcquisitionTimeout { .. })
+                ),
+                "expected LockAcquisitionTimeout, got {err_c:?}"
+            );
+            assert_eq!(sink_c.call_count(), 0);
+            assert_eq!(
+                store
+                    .read_snapshot()
+                    .expect("snap C")
+                    .delivery_intents()
+                    .get(intent_c.intent_id())
+                    .expect("intent C")
+                    .state(),
+                &DeliveryIntentState::Pending
+            );
+
+            // Explicit operator break_stale_lock removes the stale intent lock and allows delivery.
+            assert!(
+                PublisherStore::break_stale_lock(tmp.path())
+                    .expect("break_stale_lock must clean stale intent lock"),
+                "break_stale_lock must report true when removing stale intent lock"
+            );
+            let delivered_c = contended_worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr1.C".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 5,
+                    },
+                    &mut sink_c,
+                )
+                .expect("delivery succeeds after breaking stale intent lock");
+            assert!(matches!(
+                delivered_c,
+                DeliveryHandoffOutcome::Delivered {
+                    attempt_number: 1,
+                    ..
+                }
+            ));
+            assert_eq!(sink_c.call_count(), 1);
+        }
+
+        #[test]
+        fn cr2_keep_blocked_preserves_operator_hold_until_explicit_release() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("cr2-keep-blocked-hold");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.cr2",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.cr2", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store.clone());
+            let queries = [public_projection_query("ds.u10.cr2")];
+            let empty_labels = BTreeMap::new();
+            let auth_pub = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                &fx.destinations.public_cdn,
+            );
+            let hreq_pub = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "cr2.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let commit_pub = |req_id: &str, tag: &str| {
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    tag,
+                );
+                let input = build_commit_input(
+                    req_id,
+                    &format!("{tag}.ken"),
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input).expect("commit")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                delivery_intent
+            };
+
+            // 1) AmbiguousCommit -> KeepBlocked -> normal deliver_request with live Allow stays blocked (0 sink calls)
+            //    -> explicit AllowRetryAfterVerification releases hold -> deliver_request succeeds.
+            let _intent_retry = commit_pub("req.u10.cr2.retry", "cr2-retry");
+            let _ = worker
+                .mark_ambiguous_commit(
+                    "req.u10.cr2.retry",
+                    "uncertain commit boundary",
+                    EVAL_EPOCH_SECS + 1,
+                )
+                .expect("mark ambiguous");
+            let held = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cr2.retry",
+                    AmbiguousCommitResolution::KeepBlocked {
+                        reason: "operator hold pending audit".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 2,
+                )
+                .expect("keep blocked");
+            assert_eq!(
+                held.state(),
+                &DeliveryIntentState::AmbiguousCommit {
+                    detail: "operator hold pending audit".to_owned(),
+                }
+            );
+
+            let mut sink = InstrumentedSink::new(&fx.destinations.public_cdn);
+            let blocked_out = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr2.retry".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 3,
+                    },
+                    &mut sink,
+                )
+                .expect("normal deliver_request must remain blocked under operator hold");
+            assert!(
+                matches!(
+                    blocked_out,
+                    DeliveryHandoffOutcome::BlockedAmbiguousCommit {
+                        ref detail,
+                        public_status: PublicReleaseStatus::Blocked {
+                            code: RELEASE_BLOCKED_CODE
+                        },
+                        ..
+                    } if detail == "operator hold pending audit"
+                ),
+                "expected BlockedAmbiguousCommit under KeepBlocked hold, got {blocked_out:?}"
+            );
+            assert_eq!(sink.call_count(), 0);
+            assert_eq!(sink.total_bytes_written(), 0);
+
+            let recon = worker
+                .reconcile_pending_deliveries()
+                .expect("reconcile while held");
+            assert_eq!(recon.ambiguous_commit_intents().len(), 1);
+            assert_eq!(
+                recon.ambiguous_commit_intents()[0].request_id,
+                "req.u10.cr2.retry"
+            );
+
+            // Explicit audited operator release transitions to Pending, allowing retry.
+            let released = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cr2.retry",
+                    AmbiguousCommitResolution::AllowRetryAfterVerification {
+                        audit_note: "operator verified nondelivery and released hold".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 4,
+                )
+                .expect("explicit AllowRetryAfterVerification must release KeepBlocked hold");
+            assert_eq!(released.state(), &DeliveryIntentState::Pending);
+
+            let delivered = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr2.retry".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 5,
+                    },
+                    &mut sink,
+                )
+                .expect("delivery succeeds after explicit hold release");
+            assert!(matches!(
+                delivered,
+                DeliveryHandoffOutcome::Delivered {
+                    attempt_number: 1,
+                    ..
+                }
+            ));
+            assert_eq!(sink.call_count(), 1);
+
+            // 2) KeepBlocked can also be explicitly released via ConfirmDelivered.
+            let intent_confirm = commit_pub("req.u10.cr2.confirm", "cr2-confirm");
+            let confirm_len = u64::try_from(intent_confirm.final_byte_len()).unwrap();
+            let _ = worker
+                .mark_ambiguous_commit("req.u10.cr2.confirm", "uncertain ack", EVAL_EPOCH_SECS + 6)
+                .expect("mark confirm ambiguous");
+            let _ = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cr2.confirm",
+                    AmbiguousCommitResolution::KeepBlocked {
+                        reason: "awaiting recipient receipt".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 7,
+                )
+                .expect("keep blocked confirm");
+            let confirmed = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cr2.confirm",
+                    AmbiguousCommitResolution::ConfirmDelivered {
+                        attempt_count: 1,
+                        bytes_delivered: confirm_len,
+                        audit_note: "recipient confirmed exact digest".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 8,
+                )
+                .expect("ConfirmDelivered must release KeepBlocked hold");
+            assert_eq!(
+                confirmed.state(),
+                &DeliveryIntentState::Delivered {
+                    attempt_count: 1,
+                    bytes_delivered: confirm_len,
+                }
+            );
+
+            // 3) Ordinary BlockedOnReauthorization (from disabled publication) still retries cleanly
+            //    once authority is restored.
+            let _intent_reauth = commit_pub("req.u10.cr2.reauth", "cr2-reauth");
+            let _ = store.disable_publication().expect("disable pub");
+            let mut reauth_sink = InstrumentedSink::new(&fx.destinations.public_cdn);
+            let blocked_reauth = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr2.reauth".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 9,
+                    },
+                    &mut reauth_sink,
+                )
+                .expect("disabled publication blocks on reauthorization");
+            assert!(matches!(
+                blocked_reauth,
+                DeliveryHandoffOutcome::BlockedReauthorization {
+                    block_reason: ReauthorizationBlockReason::PublicationDisabled,
+                    ..
+                }
+            ));
+            assert_eq!(reauth_sink.call_count(), 0);
+
+            let _ = store.enable_publication().expect("enable pub");
+            let recovered = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr2.reauth".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 10,
+                    },
+                    &mut reauth_sink,
+                )
+                .expect(
+                    "ordinary BlockedOnReauthorization retries cleanly once authority restored",
+                );
+            assert!(matches!(
+                recovered,
+                DeliveryHandoffOutcome::Delivered {
+                    attempt_number: 1,
+                    ..
+                }
+            ));
+            assert_eq!(reauth_sink.call_count(), 1);
+            let _ = store
+                .verify_integrity()
+                .expect("store integrity after CR-2 hold/release lifecycle");
+        }
+
+        #[test]
+        fn cr3_historical_in_progress_attempt_count_survives_reauthorization_block_and_ambiguity() {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("cr3-historical-attempts");
+            let policy = build_policy(
+                &pair,
+                "policy.u10.cr3",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let store = init_enabled_store(tmp.path(), "store.u10.cr3", &policy, &fx.domains);
+            let worker = PublisherDeliveryWorker::new(store.clone());
+            let queries = [public_projection_query("ds.u10.cr3")];
+            let empty_labels = BTreeMap::new();
+            let auth_pub = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                &fx.destinations.public_cdn,
+            );
+            let hreq_pub = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "cr3.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let commit_pub = |req_id: &str, tag: &str| {
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    tag,
+                );
+                let input = build_commit_input(
+                    req_id,
+                    &format!("{tag}.ken"),
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input).expect("commit")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                delivery_intent
+            };
+
+            // Scenario 1: InProgress(attempt_count=3) with NO prior attempt log -> publication
+            // disabled -> BlockedOnReauthorization (attempt_number=0, state_before=InProgress(3))
+            // -> re-enable publication -> next handoff MUST start attempt 4 (not 1).
+            let intent_a = commit_pub("req.u10.cr3.reauth", "cr3-reauth");
+            let _ = store
+                .transition_delivery_intent(
+                    intent_a.intent_id(),
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 3,
+                        bytes_written: 10,
+                    },
+                )
+                .expect("legacy unaudited transition to InProgress(3)");
+            assert_eq!(
+                store
+                    .read_snapshot()
+                    .expect("snap")
+                    .delivery_attempts_for(intent_a.intent_id()),
+                &[]
+            );
+
+            let _ = store.disable_publication().expect("disable publication");
+            let mut sink = InstrumentedSink::new(&fx.destinations.public_cdn);
+            let blocked = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr3.reauth".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                    },
+                    &mut sink,
+                )
+                .expect("disabled publication blocks handoff");
+            assert!(matches!(
+                blocked,
+                DeliveryHandoffOutcome::BlockedReauthorization { .. }
+            ));
+
+            // Raw transition_delivery_intent must also refuse regressing below historical attempt 3.
+            assert!(
+                store
+                    .transition_delivery_intent(
+                        intent_a.intent_id(),
+                        DeliveryIntentState::InProgress {
+                            attempt_count: 2,
+                            bytes_written: 0,
+                        },
+                    )
+                    .is_err(),
+                "transition_delivery_intent must preserve attempt floor from historical state_before"
+            );
+
+            let _ = store.enable_publication().expect("enable publication");
+            let delivered = worker
+                .deliver_request(
+                    &HandoffRequest {
+                        request_id: "req.u10.cr3.reauth".to_owned(),
+                        auth_request: &auth_pub,
+                        expected_subject: ExpectedDeliverySubject::default(),
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                    },
+                    &mut sink,
+                )
+                .expect("delivery succeeds after re-enable");
+            assert!(
+                matches!(
+                    delivered,
+                    DeliveryHandoffOutcome::Delivered {
+                        attempt_number: 4,
+                        ..
+                    }
+                ),
+                "expected attempt_number == 4 after historical InProgress(3), got {delivered:?}"
+            );
+
+            // Scenario 2: InProgress(attempt_count=3) with no prior log -> FlaggedAmbiguousCommit
+            // -> ConfirmDelivered must enforce attempt_count >= 3.
+            let intent_b = commit_pub("req.u10.cr3.ambig", "cr3-ambig");
+            let byte_len_b = u64::try_from(intent_b.final_byte_len()).unwrap();
+            let _ = store
+                .transition_delivery_intent(
+                    intent_b.intent_id(),
+                    DeliveryIntentState::InProgress {
+                        attempt_count: 3,
+                        bytes_written: 10,
+                    },
+                )
+                .expect("legacy unaudited transition to InProgress(3) on B");
+            let _ = worker
+                .mark_ambiguous_commit(
+                    "req.u10.cr3.ambig",
+                    "ambiguous after legacy attempt 3",
+                    EVAL_EPOCH_SECS + 3,
+                )
+                .expect("mark ambiguous B");
+            let under_err = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cr3.ambig",
+                    AmbiguousCommitResolution::ConfirmDelivered {
+                        attempt_count: 2,
+                        bytes_delivered: byte_len_b,
+                        audit_note: "understated attempt count".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 4,
+                )
+                .expect_err("ConfirmDelivered below historical state_before attempt 3 must fail");
+            assert!(matches!(
+                under_err,
+                DeliveryError::InvalidReconciliationResolution { .. }
+            ));
+
+            let confirmed = worker
+                .reconcile_ambiguous_commit(
+                    "req.u10.cr3.ambig",
+                    AmbiguousCommitResolution::ConfirmDelivered {
+                        attempt_count: 3,
+                        bytes_delivered: byte_len_b,
+                        audit_note: "confirmed attempt 3 delivery".to_owned(),
+                    },
+                    EVAL_EPOCH_SECS + 5,
+                )
+                .expect("ConfirmDelivered at attempt 3 succeeds");
+            assert_eq!(
+                confirmed.state(),
+                &DeliveryIntentState::Delivered {
+                    attempt_count: 3,
+                    bytes_delivered: byte_len_b,
+                }
+            );
+            let _ = store
+                .verify_integrity()
+                .expect("store integrity after CR-3 historical attempt preservation");
+        }
+
+        #[test]
+        fn cr4_verify_integrity_rejects_duplicate_or_regressing_started_attempts_and_accepts_legacy_histories()
+         {
+            let fx = load_u10_fixture();
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(
+                &pair,
+                "policy.u10.cr4",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+                BTreeSet::new(),
+            );
+            let queries = [public_projection_query("ds.u10.cr4")];
+            let empty_labels = BTreeMap::new();
+            let auth_pub = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::PublicMaterial,
+                &fx.destinations.public_cdn,
+            );
+            let hreq_pub = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "cr4.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            // Case 1: Duplicate Started(1) after Started(1), Delivered(1) MUST fail verify_integrity().
+            {
+                let tmp = TempStoreDir::new("cr4-dup-started");
+                let store =
+                    init_enabled_store(tmp.path(), "store.u10.cr4.dup", &policy, &fx.domains);
+                let worker = PublisherDeliveryWorker::new(store.clone());
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    "cr4-dup",
+                );
+                let input = build_commit_input(
+                    "req.u10.cr4.dup",
+                    "cr4-dup.ken",
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let mut sink = InstrumentedSink::new(&fx.destinations.public_cdn);
+                let out = worker
+                    .commit_and_deliver(&input, &mut sink)
+                    .expect("deliver baseline");
+                let intent_id = out.handoff().unwrap().intent().intent_id().to_owned();
+                let generation = store.read_snapshot().expect("snap").generation();
+
+                let duplicate_start = DeliveryAttemptRecord {
+                    intent_id: intent_id.clone(),
+                    request_id: "req.u10.cr4.dup".to_owned(),
+                    attempt_number: 1,
+                    recorded_at_epoch_secs: EVAL_EPOCH_SECS + 99,
+                    destination: fx.destinations.public_cdn.clone(),
+                    kind: DeliveryAttemptKind::Started,
+                    state_before: DeliveryIntentState::Pending,
+                    state_after: DeliveryIntentState::InProgress {
+                        attempt_count: 1,
+                        bytes_written: 0,
+                    },
+                    bytes_written_this_attempt: 0,
+                    detail: "tampered duplicate Started(1)".to_owned(),
+                };
+                let dup_json = serde_json::to_value(&duplicate_start).unwrap();
+                resign_state_and_head(tmp.path(), generation, &|payload| {
+                    payload["deliveryAttempts"][&intent_id]
+                        .as_array_mut()
+                        .expect("attempts array")
+                        .push(dup_json.clone());
+                });
+
+                let err = store
+                    .verify_integrity()
+                    .expect_err("Started(1), Delivered(1), Started(1) must fail integrity");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::InvalidDeliveryAttemptRecord {
+                                    intent_id: id,
+                                    attempt_index: 2,
+                                    ..
+                                } if id == &intent_id
+                            ))
+                    ),
+                    "expected InvalidDeliveryAttemptRecord at index 2 for duplicate Started(1), got {err:?}"
+                );
+            }
+
+            // Case 2: Regressing Started(2), PartialTransfer(2), Started(1) MUST fail verify_integrity().
+            {
+                let tmp = TempStoreDir::new("cr4-regress-started");
+                let store =
+                    init_enabled_store(tmp.path(), "store.u10.cr4.reg", &policy, &fx.domains);
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    "cr4-reg",
+                );
+                let input = build_commit_input(
+                    "req.u10.cr4.reg",
+                    "cr4-reg.ken",
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input).expect("commit reg")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                let intent_id = delivery_intent.intent_id().to_owned();
+                let _ = store
+                    .transition_delivery_intent(
+                        &intent_id,
+                        DeliveryIntentState::InProgress {
+                            attempt_count: 2,
+                            bytes_written: 10,
+                        },
+                    )
+                    .expect("set InProgress(2, 10)");
+                let generation = store.read_snapshot().expect("snap").generation();
+
+                let tampered_history = vec![
+                    DeliveryAttemptRecord {
+                        intent_id: intent_id.clone(),
+                        request_id: "req.u10.cr4.reg".to_owned(),
+                        attempt_number: 2,
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 1,
+                        destination: fx.destinations.public_cdn.clone(),
+                        kind: DeliveryAttemptKind::Started,
+                        state_before: DeliveryIntentState::InProgress {
+                            attempt_count: 1,
+                            bytes_written: 0,
+                        },
+                        state_after: DeliveryIntentState::InProgress {
+                            attempt_count: 2,
+                            bytes_written: 0,
+                        },
+                        bytes_written_this_attempt: 0,
+                        detail: "attempt 2 start".to_owned(),
+                    },
+                    DeliveryAttemptRecord {
+                        intent_id: intent_id.clone(),
+                        request_id: "req.u10.cr4.reg".to_owned(),
+                        attempt_number: 2,
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 2,
+                        destination: fx.destinations.public_cdn.clone(),
+                        kind: DeliveryAttemptKind::PartialTransfer,
+                        state_before: DeliveryIntentState::InProgress {
+                            attempt_count: 2,
+                            bytes_written: 0,
+                        },
+                        state_after: DeliveryIntentState::InProgress {
+                            attempt_count: 2,
+                            bytes_written: 10,
+                        },
+                        bytes_written_this_attempt: 10,
+                        detail: "attempt 2 partial".to_owned(),
+                    },
+                    DeliveryAttemptRecord {
+                        intent_id: intent_id.clone(),
+                        request_id: "req.u10.cr4.reg".to_owned(),
+                        attempt_number: 1,
+                        recorded_at_epoch_secs: EVAL_EPOCH_SECS + 3,
+                        destination: fx.destinations.public_cdn.clone(),
+                        kind: DeliveryAttemptKind::Started,
+                        state_before: DeliveryIntentState::Pending,
+                        state_after: DeliveryIntentState::InProgress {
+                            attempt_count: 1,
+                            bytes_written: 0,
+                        },
+                        bytes_written_this_attempt: 0,
+                        detail: "regressing Started(1)".to_owned(),
+                    },
+                ];
+                let history_json = serde_json::to_value(&tampered_history).unwrap();
+                resign_state_and_head(tmp.path(), generation, &|payload| {
+                    payload["deliveryAttempts"][&intent_id] = history_json.clone();
+                });
+
+                let err = store
+                    .verify_integrity()
+                    .expect_err("regressing Started(2) -> Started(1) must fail integrity");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::InvalidDeliveryAttemptRecord {
+                                    intent_id: id,
+                                    attempt_index: 2,
+                                    ..
+                                } if id == &intent_id
+                            ))
+                    ),
+                    "expected InvalidDeliveryAttemptRecord at index 2 for regressing Started(1), got {err:?}"
+                );
+            }
+
+            // Case 3: Valid legacy history beginning after an unaudited transition still passes.
+            {
+                let tmp = TempStoreDir::new("cr4-legacy-valid");
+                let store =
+                    init_enabled_store(tmp.path(), "store.u10.cr4.legacy", &policy, &fx.domains);
+                let worker = PublisherDeliveryWorker::new(store.clone());
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_pub,
+                    &hreq_pub,
+                    &queries[0],
+                    "cr4-legacy",
+                );
+                let input = build_commit_input(
+                    "req.u10.cr4.legacy",
+                    "cr4-legacy.ken",
+                    &auth_pub,
+                    &pair,
+                    &queries,
+                    &empty_labels,
+                    &hreq_pub,
+                    &staged,
+                    None,
+                    &fx.worked_trace.cut_digest,
+                );
+                let CommitOutcome::CommittedAllow {
+                    delivery_intent, ..
+                } = store.evaluate_and_commit(&input).expect("commit legacy")
+                else {
+                    panic!("expected CommittedAllow");
+                };
+                let _ = store
+                    .transition_delivery_intent(
+                        delivery_intent.intent_id(),
+                        DeliveryIntentState::InProgress {
+                            attempt_count: 3,
+                            bytes_written: 10,
+                        },
+                    )
+                    .expect("unaudited legacy transition");
+                let mut sink = InstrumentedSink::new(&fx.destinations.public_cdn);
+                let delivered = worker
+                    .deliver_request(
+                        &HandoffRequest {
+                            request_id: "req.u10.cr4.legacy".to_owned(),
+                            auth_request: &auth_pub,
+                            expected_subject: ExpectedDeliverySubject::default(),
+                            recorded_at_epoch_secs: EVAL_EPOCH_SECS + 10,
+                        },
+                        &mut sink,
+                    )
+                    .expect("deliver after legacy transition");
+                assert!(matches!(
+                    delivered,
+                    DeliveryHandoffOutcome::Delivered {
+                        attempt_number: 4,
+                        ..
+                    }
+                ));
+                let _ = store
+                    .verify_integrity()
+                    .expect("valid legacy history starting at Started(4) must pass integrity");
             }
         }
     }

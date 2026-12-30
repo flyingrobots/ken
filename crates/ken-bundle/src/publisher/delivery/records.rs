@@ -537,7 +537,9 @@ pub enum AmbiguousCommitResolution {
         /// Non-empty privileged audit note explaining how the commit ambiguity was verified.
         audit_note: String,
     },
-    /// Keep handoff blocked in [`DeliveryIntentState::BlockedOnReauthorization`] while keeping all exposures.
+    /// Keep handoff blocked under an operator hold in [`DeliveryIntentState::AmbiguousCommit`]
+    /// with the updated hold reason until an explicit release (`AllowRetryAfterVerification`
+    /// or `ConfirmDelivered`), while keeping all exposures.
     KeepBlocked {
         /// Non-empty privileged audit reason.
         reason: String,

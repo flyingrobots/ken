@@ -250,6 +250,7 @@ fn validate_delivery_attempt_state_transition(
                 record.state_after,
                 DeliveryIntentState::Pending
                     | DeliveryIntentState::BlockedOnReauthorization { .. }
+                    | DeliveryIntentState::AmbiguousCommit { .. }
                     | DeliveryIntentState::Delivered { .. }
             )
         }
@@ -267,20 +268,37 @@ fn validate_delivery_attempt_state_transition(
     Ok(())
 }
 
-/// Computes the highest recorded transfer attempt number across `intent.state()` and `attempts`.
-pub(crate) fn highest_transfer_attempt_for_intent(
-    intent: &DeliveryIntentRecord,
-    attempts: &[DeliveryAttemptRecord],
-) -> u64 {
-    let from_state = match intent.state() {
+/// Extracts the transfer attempt count embedded in `state` (`0` for states without one).
+pub(crate) const fn attempt_count_from_state(state: &DeliveryIntentState) -> u64 {
+    match state {
         DeliveryIntentState::InProgress { attempt_count, .. }
         | DeliveryIntentState::Delivered { attempt_count, .. } => *attempt_count,
         DeliveryIntentState::Pending
         | DeliveryIntentState::BlockedOnReauthorization { .. }
         | DeliveryIntentState::AmbiguousCommit { .. } => 0,
-    };
-    let from_log = attempts.iter().map(|a| a.attempt_number).max().unwrap_or(0);
-    from_state.max(from_log)
+    }
+}
+
+/// Computes the highest transfer attempt count recorded across `attempts`, including
+/// `attempt_number`, `state_before`, and `state_after` of every record (`CR-3`).
+pub(crate) fn highest_attempt_in_log(attempts: &[DeliveryAttemptRecord]) -> u64 {
+    attempts
+        .iter()
+        .map(|a| {
+            a.attempt_number
+                .max(attempt_count_from_state(&a.state_before))
+                .max(attempt_count_from_state(&a.state_after))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Computes the highest recorded transfer attempt number across `intent.state()` and `attempts`.
+pub(crate) fn highest_transfer_attempt_for_intent(
+    intent: &DeliveryIntentRecord,
+    attempts: &[DeliveryAttemptRecord],
+) -> u64 {
+    attempt_count_from_state(intent.state()).max(highest_attempt_in_log(attempts))
 }
 
 /// Formats the canonical sealed transaction filename for `generation`.
@@ -658,9 +676,10 @@ fn verify_delivery_intents(
                 detail,
             });
         }
-        let max_logged_attempt = state.delivery_attempts.get(intent_id).map_or(0, |recs| {
-            recs.iter().map(|r| r.attempt_number).max().unwrap_or(0)
-        });
+        let max_logged_attempt = state
+            .delivery_attempts
+            .get(intent_id)
+            .map_or(0, |recs| highest_attempt_in_log(recs));
         match intent.state() {
             DeliveryIntentState::InProgress { attempt_count, .. }
             | DeliveryIntentState::Delivered { attempt_count, .. }
@@ -764,6 +783,7 @@ fn verify_delivery_attempts(
             });
             continue;
         };
+        let mut highest_seen_attempt = 0u64;
         for (attempt_index, record) in records.iter().enumerate() {
             if let Err(detail) = validate_delivery_attempt_record(intent, record) {
                 violations.insert(IntegrityViolation::InvalidDeliveryAttemptRecord {
@@ -771,7 +791,24 @@ fn verify_delivery_attempts(
                     attempt_index,
                     detail,
                 });
+            } else if record.kind == DeliveryAttemptKind::Started {
+                let prior_floor =
+                    highest_seen_attempt.max(attempt_count_from_state(&record.state_before));
+                if record.attempt_number <= prior_floor {
+                    violations.insert(IntegrityViolation::InvalidDeliveryAttemptRecord {
+                        intent_id: intent_id.clone(),
+                        attempt_index,
+                        detail: format!(
+                            "Started attempt_number {} must strictly exceed prior seen attempt {prior_floor}",
+                            record.attempt_number
+                        ),
+                    });
+                }
             }
+            highest_seen_attempt = highest_seen_attempt
+                .max(record.attempt_number)
+                .max(attempt_count_from_state(&record.state_before))
+                .max(attempt_count_from_state(&record.state_after));
         }
     }
 }
