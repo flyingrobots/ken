@@ -550,7 +550,7 @@ impl CapabilityProfile {
 
 /// Pinned component schema version and digest/producer tag required by the release checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VersionPin {
     /// Logical component key (e.g. `"release_policy"`, `"bundle.v2"`).
     pub component: String,
@@ -562,7 +562,7 @@ pub struct VersionPin {
 
 /// Preserved historical v1 (`G6`) receipt anchor verified alongside every rollout checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LegacyV1ReceiptAnchor {
     /// Repository documentation path recording the historical G6 exam receipt.
     pub receipt_doc_path: String,
@@ -609,7 +609,7 @@ pub enum NegativeControlVerdict {
 
 /// Auditable proof record for a single independently verified negative control (`Z03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NegativeControlProof {
     /// Stable negative-control identifier.
     pub control_id: String,
@@ -631,7 +631,7 @@ pub struct NegativeControlProof {
 
 /// Retained proof run for one required evidence probe in [`super::checklist::ReleaseChecklist`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetainedProbeRun {
     /// Required probe identifier.
     pub probe: EvidenceProbeId,

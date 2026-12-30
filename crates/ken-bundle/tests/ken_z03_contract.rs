@@ -24,9 +24,9 @@ mod ken_z03_contract {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use ken_bundle::publisher::rollout::{
-        CapabilityGateStatus, CapabilityProfile, CapabilityProfileRequest, EvidenceFamily,
-        EvidenceProbeId, GateBlockReason, LegacyV1ReceiptAnchor, NegativeControlProof,
-        NegativeControlVerdict, ProbeVerdict, RELEASE_CHECKLIST_VERSION,
+        CapabilityGateStatus, CapabilityProfile, CapabilityProfileRequest, ChecklistError,
+        EvidenceFamily, EvidenceProbeId, GateBlockReason, LegacyV1ReceiptAnchor,
+        NegativeControlProof, NegativeControlVerdict, ProbeVerdict, RELEASE_CHECKLIST_VERSION,
         ROLLOUT_REHEARSAL_REPORT_VERSION, RatifiedAdrId, ReleaseChecklist, ReleaseRolloutProfile,
         RetainedProbeRun, RolloutRehearsalVerdict, VersionPin, default_canonical_version_pins,
         rehearse_disabled_publisher_preserves_exposures,
@@ -274,6 +274,29 @@ mod ken_z03_contract {
             BundleLimits::default(),
         )
         .expect("export legacy v1 G6 bundle")
+    }
+
+    fn opt_in_with_prerequisites(
+        profile: CapabilityProfile,
+        owner_signoff_ref: &str,
+    ) -> ReleaseRolloutProfile {
+        let mut req = ReleaseRolloutProfile::all_disabled();
+        let mut stack = vec![profile];
+        let mut to_enable = BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            if to_enable.insert(current) {
+                for &prereq in current.prerequisite_profiles() {
+                    stack.push(prereq);
+                }
+            }
+        }
+        for target in to_enable {
+            req.set_profile(CapabilityProfileRequest::opt_in(
+                target,
+                owner_signoff_ref.to_owned(),
+            ));
+        }
+        req
     }
 
     fn build_complete_checklist(fx: &Z03Fixture, v1_bundle: &PortableBundle) -> ReleaseChecklist {
@@ -1032,11 +1055,10 @@ mod ken_z03_contract {
                 checklist.checklist_index_digest =
                     checklist.compute_index_digest().expect("reseal digest");
 
-                let mut req = ReleaseRolloutProfile::all_disabled();
-                req.set_profile(CapabilityProfileRequest::opt_in(
+                let req = opt_in_with_prerequisites(
                     CapabilityProfile::ManagedDelivery,
-                    fx.owner_signoff_ref.clone(),
-                ));
+                    &fx.owner_signoff_ref,
+                );
                 let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
                 assert_eq!(
                     eval.overall_verdict,
@@ -1077,14 +1099,28 @@ mod ken_z03_contract {
                 checklist.checklist_index_digest =
                     checklist.compute_index_digest().expect("reseal digest");
 
-                let mut req = ReleaseRolloutProfile::all_disabled();
-                req.set_profile(CapabilityProfileRequest::opt_in(
+                let req = opt_in_with_prerequisites(
                     CapabilityProfile::ManagedDelivery,
-                    fx.owner_signoff_ref.clone(),
-                ));
+                    &fx.owner_signoff_ref,
+                );
                 let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
                 assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
-                assert!(eval.enabled_capabilities.is_empty());
+                assert!(
+                    !eval
+                        .enabled_capabilities
+                        .contains(&CapabilityProfile::ManagedDelivery)
+                );
+                let reasons = eval
+                    .blocked_enablement_requests
+                    .get(&CapabilityProfile::ManagedDelivery)
+                    .expect("blocked reasons");
+                assert!(reasons.iter().any(|r| matches!(
+                    r,
+                    GateBlockReason::NegativeControlNotVerified {
+                        probe: EvidenceProbeId::Ef10,
+                        ..
+                    }
+                )));
             }
 
             // Empty negative controls list ALSO blocks enablement!
@@ -1099,13 +1135,17 @@ mod ken_z03_contract {
                 checklist.checklist_index_digest =
                     checklist.compute_index_digest().expect("reseal digest");
 
-                let mut req = ReleaseRolloutProfile::all_disabled();
-                req.set_profile(CapabilityProfileRequest::opt_in(
+                let req = opt_in_with_prerequisites(
                     CapabilityProfile::ManagedDelivery,
-                    fx.owner_signoff_ref.clone(),
-                ));
+                    &fx.owner_signoff_ref,
+                );
                 let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
                 assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+                assert!(
+                    !eval
+                        .enabled_capabilities
+                        .contains(&CapabilityProfile::ManagedDelivery)
+                );
                 let reasons = eval
                     .blocked_enablement_requests
                     .get(&CapabilityProfile::ManagedDelivery)
@@ -1148,7 +1188,10 @@ mod ken_z03_contract {
             // 1. Missing owner signoff blocks enablement (no default production enablement).
             {
                 let checklist = build_complete_checklist(&fx, &v1_bundle);
-                let mut req = ReleaseRolloutProfile::all_disabled();
+                let mut req = opt_in_with_prerequisites(
+                    CapabilityProfile::EvidenceBackedExecution,
+                    &fx.owner_signoff_ref,
+                );
                 req.set_profile(CapabilityProfileRequest {
                     profile: CapabilityProfile::ManagedDelivery,
                     enabled: true,
@@ -1160,12 +1203,12 @@ mod ken_z03_contract {
                     .blocked_enablement_requests
                     .get(&CapabilityProfile::ManagedDelivery)
                     .expect("missing signoff reason");
-                assert!(reasons.iter().any(|r| matches!(
-                    r,
-                    GateBlockReason::MissingOwnerSignoff {
+                assert_eq!(
+                    reasons,
+                    &vec![GateBlockReason::MissingOwnerSignoff {
                         profile: CapabilityProfile::ManagedDelivery
-                    }
-                )));
+                    }]
+                );
             }
 
             // 2. Version-pin mismatch blocks enablement.
@@ -1181,14 +1224,26 @@ mod ken_z03_contract {
                 );
                 checklist.checklist_index_digest =
                     checklist.compute_index_digest().expect("reseal");
-                let mut req = ReleaseRolloutProfile::all_disabled();
-                req.set_profile(CapabilityProfileRequest::opt_in(
+                let req = opt_in_with_prerequisites(
                     CapabilityProfile::ManagedDelivery,
-                    fx.owner_signoff_ref.clone(),
-                ));
+                    &fx.owner_signoff_ref,
+                );
                 let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
                 assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
-                assert!(eval.enabled_capabilities.is_empty());
+                assert!(
+                    !eval
+                        .enabled_capabilities
+                        .contains(&CapabilityProfile::ManagedDelivery)
+                );
+                let reasons = eval
+                    .blocked_enablement_requests
+                    .get(&CapabilityProfile::ManagedDelivery)
+                    .expect("version pin mismatch reason");
+                assert!(reasons.iter().any(|r| matches!(
+                    r,
+                    GateBlockReason::VersionPinMismatch { component, .. }
+                    if component == "release_policy"
+                )));
             }
 
             // 3. Tampered checklist index digest fails even before enabling any capability.
@@ -1710,7 +1765,15 @@ mod ken_z03_contract {
                 extra_surfaces: Vec::new(),
                 stable_references: Vec::new(),
             };
-            let auth_req = build_auth_request(
+            let join_auth_req = build_auth_request(
+                op,
+                &commerce_pair,
+                &op.audience_partner,
+                &op.destination_partner,
+                op.evaluated_at_epoch_secs,
+                HistoryAvailability::Available,
+            );
+            let child_auth_req = build_auth_request(
                 op,
                 &clinic_pair,
                 &op.audience_partner,
@@ -1737,7 +1800,7 @@ mod ken_z03_contract {
                     session_export: SessionExportState::Authorized,
                     request_id: "req.z03.join-disabled".to_owned(),
                     artifact_name: "join_disabled.ken".to_owned(),
-                    auth_request: &auth_req,
+                    auth_request: &join_auth_req,
                     catalog_pair: &commerce_pair,
                     candidate: &join_candidate,
                     auxiliary_associations: &[],
@@ -1888,7 +1951,7 @@ mod ken_z03_contract {
                     package_id: None,
                     artifact_name: "child_disabled.ken".to_owned(),
                     policy: &policy,
-                    auth_request: &auth_req,
+                    auth_request: &child_auth_req,
                     catalog_pair: &clinic_pair,
                     candidate_queries: std::slice::from_ref(&query_spec),
                     auxiliary_associations: &[],
@@ -1956,11 +2019,7 @@ mod ken_z03_contract {
                     assert!(safe_eval.enabled_capabilities.is_empty());
 
                     // Attempting enablement MUST fail!
-                    let mut enable_req = ReleaseRolloutProfile::all_disabled();
-                    enable_req.set_profile(CapabilityProfileRequest::opt_in(
-                        profile,
-                        fx.owner_signoff_ref.clone(),
-                    ));
+                    let enable_req = opt_in_with_prerequisites(profile, &fx.owner_signoff_ref);
                     let fail_eval = checklist.evaluate_rollout(
                         &enable_req,
                         &fx.candidate_digest,
@@ -2051,11 +2110,7 @@ mod ken_z03_contract {
                 checklist.checklist_index_digest =
                     checklist.compute_index_digest().expect("reseal");
 
-                let mut req = ReleaseRolloutProfile::all_disabled();
-                req.set_profile(CapabilityProfileRequest::opt_in(
-                    target_profile,
-                    fx.owner_signoff_ref.clone(),
-                ));
+                let req = opt_in_with_prerequisites(target_profile, &fx.owner_signoff_ref);
                 let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
                 assert_eq!(
                     eval.overall_verdict,
@@ -2071,6 +2126,418 @@ mod ken_z03_contract {
                 );
                 assert!(eval.legacy_v1_preserved);
             }
+        }
+
+        #[test]
+        fn dependent_capability_blocks_when_any_prerequisite_is_disabled_or_unsigned() {
+            let fx = load_fixture();
+            let v1_bundle = build_legacy_v1_bundle(&fx);
+            let expected_pins = default_canonical_version_pins();
+            let checklist = build_complete_checklist(&fx, &v1_bundle);
+
+            // 1. JoinedScenarioAndExport has three direct prerequisites:
+            //    JoinedExecution, PrivateOfflineSourceReplay, ManagedDelivery (plus transitive EvidenceBackedExecution).
+            //    Omitting ANY ONE prerequisite from opt-in MUST block JoinedScenarioAndExport.
+            let prereqs = [
+                CapabilityProfile::EvidenceBackedExecution,
+                CapabilityProfile::JoinedExecution,
+                CapabilityProfile::PrivateOfflineSourceReplay,
+                CapabilityProfile::ManagedDelivery,
+            ];
+            for omitted in prereqs {
+                let mut req = opt_in_with_prerequisites(
+                    CapabilityProfile::JoinedScenarioAndExport,
+                    &fx.owner_signoff_ref,
+                );
+                req.set_profile(CapabilityProfileRequest::disabled(omitted));
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(
+                    eval.overall_verdict,
+                    RolloutRehearsalVerdict::Blocked,
+                    "disabling prerequisite {} MUST block JoinedScenarioAndExport",
+                    omitted.as_str()
+                );
+                assert!(
+                    !eval
+                        .enabled_capabilities
+                        .contains(&CapabilityProfile::JoinedScenarioAndExport),
+                    "JoinedScenarioAndExport MUST NOT enable when prerequisite {} is disabled",
+                    omitted.as_str()
+                );
+                let reasons = eval
+                    .blocked_enablement_requests
+                    .get(&CapabilityProfile::JoinedScenarioAndExport)
+                    .expect("blocked reasons for JoinedScenarioAndExport");
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|r| matches!(r, GateBlockReason::PrerequisiteCapabilityClosed { .. })),
+                    "expected PrerequisiteCapabilityClosed when {} is disabled, got {reasons:?}",
+                    omitted.as_str()
+                );
+                // Disabled prerequisite itself remains DisabledReady because evidence passed.
+                assert_eq!(
+                    eval.capability_statuses[&omitted].status,
+                    CapabilityGateStatus::DisabledReady,
+                    "disabled prerequisite {} should stay DisabledReady",
+                    omitted.as_str()
+                );
+            }
+
+            // 2. Removing owner signoff from ANY prerequisite MUST also block JoinedScenarioAndExport!
+            for unsigned in prereqs {
+                let mut req = opt_in_with_prerequisites(
+                    CapabilityProfile::JoinedScenarioAndExport,
+                    &fx.owner_signoff_ref,
+                );
+                req.set_profile(CapabilityProfileRequest {
+                    profile: unsigned,
+                    enabled: true,
+                    owner_signoff_ref: None,
+                });
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(
+                    eval.overall_verdict,
+                    RolloutRehearsalVerdict::Blocked,
+                    "unsigned prerequisite {} MUST block JoinedScenarioAndExport",
+                    unsigned.as_str()
+                );
+                assert!(
+                    !eval
+                        .enabled_capabilities
+                        .contains(&CapabilityProfile::JoinedScenarioAndExport),
+                    "JoinedScenarioAndExport MUST NOT enable when prerequisite {} lacks owner signoff",
+                    unsigned.as_str()
+                );
+                let reasons = eval
+                    .blocked_enablement_requests
+                    .get(&CapabilityProfile::JoinedScenarioAndExport)
+                    .expect("blocked reasons for JoinedScenarioAndExport");
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|r| matches!(r, GateBlockReason::PrerequisiteCapabilityClosed { .. })),
+                    "expected PrerequisiteCapabilityClosed when {} lacks signoff, got {reasons:?}",
+                    unsigned.as_str()
+                );
+            }
+        }
+
+        #[test]
+        fn deserialized_rollout_profile_key_mismatch_forces_blocked_and_zero_enabled() {
+            let fx = load_fixture();
+            let v1_bundle = build_legacy_v1_bundle(&fx);
+            let expected_pins = default_canonical_version_pins();
+            let checklist = build_complete_checklist(&fx, &v1_bundle);
+
+            // 1. Exact F-2 attack payload: managed_delivery map key paired with connected_reader body.
+            let mismatched_json = r#"{"profiles":{"managed_delivery":{"profile":"connected_reader","enabled":true,"ownerSignoffRef":"signoff.connected-reader-only"}}}"#;
+            let mismatched = ReleaseRolloutProfile::from_json_str(mismatched_json)
+                .expect("strictly parse mismatched rollout");
+            let eval =
+                checklist.evaluate_rollout(&mismatched, &fx.candidate_digest, &expected_pins);
+            assert_eq!(
+                eval.overall_verdict,
+                RolloutRehearsalVerdict::Blocked,
+                "mismatched profile key MUST force Blocked"
+            );
+            assert!(
+                eval.enabled_capabilities.is_empty(),
+                "mismatched profile key MUST enable zero capabilities"
+            );
+            let managed_reasons = eval
+                .blocked_enablement_requests
+                .get(&CapabilityProfile::ManagedDelivery)
+                .expect("blocked reasons for ManagedDelivery");
+            assert!(
+                managed_reasons.contains(&GateBlockReason::RolloutProfileKeyMismatch {
+                    map_key: CapabilityProfile::ManagedDelivery,
+                    declared_profile: CapabilityProfile::ConnectedReader,
+                }),
+                "expected RolloutProfileKeyMismatch, got {managed_reasons:?}"
+            );
+
+            // 2. Even when prerequisite is properly opted in alongside the mismatched entry,
+            //    zero capabilities may be enabled and verdict MUST be Blocked.
+            let mixed_json = format!(
+                r#"{{"profiles":{{"evidence_backed_execution":{{"profile":"evidence_backed_execution","enabled":true,"ownerSignoffRef":"{}"}},"managed_delivery":{{"profile":"connected_reader","enabled":true,"ownerSignoffRef":"signoff.connected-reader-only"}}}}}}"#,
+                fx.owner_signoff_ref
+            );
+            let mixed = ReleaseRolloutProfile::from_json_str(&mixed_json)
+                .expect("strictly parse mixed rollout");
+            let mixed_eval =
+                checklist.evaluate_rollout(&mixed, &fx.candidate_digest, &expected_pins);
+            assert_eq!(mixed_eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+            assert!(mixed_eval.enabled_capabilities.is_empty());
+            assert_eq!(
+                mixed_eval.capability_statuses[&CapabilityProfile::EvidenceBackedExecution].status,
+                CapabilityGateStatus::BlockedEnablement
+            );
+
+            // 3. Even when enabled=false on a mismatched entry, overall_verdict MUST be Blocked.
+            let disabled_mismatch_json = r#"{"profiles":{"connected_reader":{"profile":"structural_interchange","enabled":false}}}"#;
+            let disabled_mismatch = ReleaseRolloutProfile::from_json_str(disabled_mismatch_json)
+                .expect("strictly parse disabled mismatch rollout");
+            let disabled_eval = checklist.evaluate_rollout(
+                &disabled_mismatch,
+                &fx.candidate_digest,
+                &expected_pins,
+            );
+            assert_eq!(
+                disabled_eval.overall_verdict,
+                RolloutRehearsalVerdict::Blocked
+            );
+            assert!(disabled_eval.enabled_capabilities.is_empty());
+            assert!(
+                disabled_eval.capability_statuses[&CapabilityProfile::ConnectedReader]
+                    .block_reasons
+                    .contains(&GateBlockReason::RolloutProfileKeyMismatch {
+                        map_key: CapabilityProfile::ConnectedReader,
+                        declared_profile: CapabilityProfile::StructuralInterchange,
+                    })
+            );
+        }
+
+        #[test]
+        fn wire_validation_rejects_blank_fields_bad_pins_duplicate_controls_and_unknown_fields() {
+            let fx = load_fixture();
+            let v1_bundle = build_legacy_v1_bundle(&fx);
+            let expected_pins = default_canonical_version_pins();
+            let req = opt_in_with_prerequisites(
+                CapabilityProfile::EvidenceBackedExecution,
+                &fx.owner_signoff_ref,
+            );
+
+            // 1. Blank element in fixture_paths blocks enablement.
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .probe_runs
+                    .get_mut(&EvidenceProbeId::Ef01)
+                    .expect("EF01")
+                    .fixture_paths
+                    .push("   ".to_owned());
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+                assert!(eval.enabled_capabilities.is_empty());
+            }
+
+            // 2. Blank summary blocks enablement.
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .probe_runs
+                    .get_mut(&EvidenceProbeId::Ef01)
+                    .expect("EF01")
+                    .summary = "   \t  ".to_owned();
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+                assert!(eval.enabled_capabilities.is_empty());
+            }
+
+            // 3. Empty run.version_pins blocks enablement.
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .probe_runs
+                    .get_mut(&EvidenceProbeId::Ef01)
+                    .expect("EF01")
+                    .version_pins
+                    .clear();
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+                assert!(eval.enabled_capabilities.is_empty());
+            }
+
+            // 4. Unknown component key in run.version_pins emits VersionPinMismatch and blocks.
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .probe_runs
+                    .get_mut(&EvidenceProbeId::Ef01)
+                    .expect("EF01")
+                    .version_pins
+                    .insert("unknown.component".to_owned(), "ken.unknown/v1".to_owned());
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+                assert!(eval.enabled_capabilities.is_empty());
+                let reasons = eval
+                    .blocked_enablement_requests
+                    .get(&CapabilityProfile::EvidenceBackedExecution)
+                    .expect("blocked reasons");
+                assert!(reasons.iter().any(|r| matches!(
+                    r,
+                    GateBlockReason::VersionPinMismatch { component, .. }
+                    if component == "unknown.component"
+                )));
+            }
+
+            // 5. Duplicate control_id in run.negative_controls blocks enablement.
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                let run = checklist
+                    .probe_runs
+                    .get_mut(&EvidenceProbeId::Ef01)
+                    .expect("EF01");
+                let dup = run.negative_controls[0].clone();
+                run.negative_controls.push(dup);
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+                assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+                assert!(eval.enabled_capabilities.is_empty());
+                let reasons = eval
+                    .blocked_enablement_requests
+                    .get(&CapabilityProfile::EvidenceBackedExecution)
+                    .expect("blocked reasons");
+                assert!(reasons.iter().any(|r| matches!(
+                    r,
+                    GateBlockReason::NegativeControlNotVerified {
+                        probe: EvidenceProbeId::Ef01,
+                        ..
+                    }
+                )));
+            }
+
+            // 6. verify_integrity rejects version_pins with component != key, blank schema_version,
+            //    or blank expected_digest_or_tag.
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .version_pins
+                    .get_mut("bundle.v1")
+                    .expect("bundle.v1")
+                    .component = "bundle.v2".to_owned();
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                assert!(matches!(
+                    checklist.verify_integrity(&fx.candidate_digest),
+                    Err(ChecklistError::InvalidVersionPin { ref component, .. })
+                    if component == "bundle.v1"
+                ));
+                let eval = checklist.evaluate_rollout(
+                    &ReleaseRolloutProfile::all_disabled(),
+                    &fx.candidate_digest,
+                    &expected_pins,
+                );
+                assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+            }
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .version_pins
+                    .get_mut("bundle.v1")
+                    .expect("bundle.v1")
+                    .schema_version = "  ".to_owned();
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                assert!(matches!(
+                    checklist.verify_integrity(&fx.candidate_digest),
+                    Err(ChecklistError::InvalidVersionPin { ref component, .. })
+                    if component == "bundle.v1"
+                ));
+            }
+            {
+                let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+                checklist
+                    .version_pins
+                    .get_mut("bundle.v1")
+                    .expect("bundle.v1")
+                    .expected_digest_or_tag = "  ".to_owned();
+                checklist.checklist_index_digest =
+                    checklist.compute_index_digest().expect("reseal");
+                assert!(matches!(
+                    checklist.verify_integrity(&fx.candidate_digest),
+                    Err(ChecklistError::InvalidVersionPin { ref component, .. })
+                    if component == "bundle.v1"
+                ));
+            }
+
+            // 7. Unknown fields rejected on all wire structs via deny_unknown_fields and from_json_str.
+            let valid_checklist = build_complete_checklist(&fx, &v1_bundle);
+            let valid_checklist_json =
+                serde_json::to_string(&valid_checklist).expect("serialize complete checklist");
+            let parsed_checklist = ReleaseChecklist::from_json_str(&valid_checklist_json)
+                .expect("strictly round-trip valid checklist");
+            assert_eq!(parsed_checklist, valid_checklist);
+
+            let valid_rollout = ReleaseRolloutProfile::all_disabled();
+            let valid_rollout_json =
+                serde_json::to_string(&valid_rollout).expect("serialize valid rollout");
+            let parsed_rollout = ReleaseRolloutProfile::from_json_str(&valid_rollout_json)
+                .expect("strictly round-trip valid rollout");
+            assert_eq!(parsed_rollout, valid_rollout);
+
+            // Unknown fields on VersionPin, LegacyV1ReceiptAnchor, NegativeControlProof,
+            // RetainedProbeRun, CapabilityProfileRequest, ReleaseRolloutProfile, ReleaseChecklist.
+            let unknown_pin = r#"{"component":"bundle.v1","schemaVersion":"ken.investigation-bundle/v1","expectedDigestOrTag":"g6-v1-compat","extra":true}"#;
+            assert!(serde_json::from_str::<VersionPin>(unknown_pin).is_err());
+
+            let unknown_anchor = format!(
+                r#"{{"receiptDocPath":"docs/g6.md","bundleFormatVersion":"ken.investigation-bundle/v1","manifestDigest":"{}","extra":1}}"#,
+                "a".repeat(64)
+            );
+            assert!(serde_json::from_str::<LegacyV1ReceiptAnchor>(&unknown_anchor).is_err());
+
+            let unknown_nc = format!(
+                r#"{{"controlId":"nc1","suiteName":"s","testName":"t","verdict":"verified_denial","refusalCasesExecuted":1,"unexpectedAllows":0,"deliveredBytesOnRefusal":0,"proofDigest":"{}","extra":1}}"#,
+                "a".repeat(64)
+            );
+            assert!(serde_json::from_str::<NegativeControlProof>(&unknown_nc).is_err());
+
+            let mut probe_val =
+                serde_json::to_value(&valid_checklist.probe_runs[&EvidenceProbeId::Ef01])
+                    .expect("probe value");
+            probe_val
+                .as_object_mut()
+                .expect("probe object")
+                .insert("extra".to_owned(), json!(true));
+            assert!(serde_json::from_value::<RetainedProbeRun>(probe_val).is_err());
+
+            let unknown_req = r#"{"profile":"connected_reader","enabled":false,"extra":1}"#;
+            assert!(serde_json::from_str::<CapabilityProfileRequest>(unknown_req).is_err());
+
+            let unknown_rollout = r#"{"profiles":{},"extraField":true}"#;
+            assert!(matches!(
+                ReleaseRolloutProfile::from_json_str(unknown_rollout),
+                Err(ChecklistError::InvalidJson { .. })
+            ));
+
+            let mut checklist_val =
+                serde_json::to_value(&valid_checklist).expect("checklist value");
+            checklist_val
+                .as_object_mut()
+                .expect("checklist object")
+                .insert("extraField".to_owned(), json!(true));
+            let unknown_checklist_json =
+                serde_json::to_string(&checklist_val).expect("serialize unknown checklist");
+            assert!(matches!(
+                ReleaseChecklist::from_json_str(&unknown_checklist_json),
+                Err(ChecklistError::InvalidJson { .. })
+            ));
+
+            // 8. Duplicate JSON keys rejected by from_json_str (via ken_canon::decode_strict_json).
+            let dup_rollout_json = r#"{"profiles":{"connected_reader":{"profile":"connected_reader","enabled":false},"connected_reader":{"profile":"connected_reader","enabled":true,"ownerSignoffRef":"signoff.dup"}}}"#;
+            assert!(matches!(
+                ReleaseRolloutProfile::from_json_str(dup_rollout_json),
+                Err(ChecklistError::InvalidJson { .. })
+            ));
+
+            let dup_checklist_json = format!(
+                r#"{{"version":"{RELEASE_CHECKLIST_VERSION}","version":"{RELEASE_CHECKLIST_VERSION}"}}"#
+            );
+            assert!(matches!(
+                ReleaseChecklist::from_json_str(&dup_checklist_json),
+                Err(ChecklistError::InvalidJson { .. })
+            ));
         }
     }
 }

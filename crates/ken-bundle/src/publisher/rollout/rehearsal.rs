@@ -139,13 +139,20 @@ pub struct LostHistoryRehearsalReport {
 ///
 /// # Errors
 ///
-/// Returns [`RehearsalError`] if v1 verification fails or the bundle disagrees with `anchor`.
+/// Returns [`RehearsalError`] if v1 verification fails, `anchor.receipt_doc_path` is empty
+/// or whitespace-only, or the bundle disagrees with `anchor`.
 pub fn verify_legacy_v1_receipt_readable(
     bundle: &PortableBundle,
     anchor: &LegacyV1ReceiptAnchor,
     limits: BundleLimits,
 ) -> Result<LegacyV1VerificationReport, RehearsalError> {
     verify_bundle(bundle, limits)?;
+    if anchor.receipt_doc_path.trim().is_empty() {
+        return Err(RehearsalError::LegacyV1AnchorMismatch {
+            expected: "non-empty legacy v1 receipt_doc_path".to_owned(),
+            found: anchor.receipt_doc_path.clone(),
+        });
+    }
     if bundle.manifest.version != BUNDLE_FORMAT_VERSION
         || bundle.manifest.version != anchor.bundle_format_version
     {
@@ -175,7 +182,8 @@ pub fn verify_legacy_v1_receipt_readable(
 /// # Errors
 ///
 /// Returns [`RehearsalError`] if operator rollback fails, store inspection fails, or the
-/// disabled publisher unexpectedly delivers bytes or loses recorded exposures.
+/// disabled publisher unexpectedly delivers bytes, loses recorded exposures, or leaves
+/// `publication_enabled` active after rollback.
 pub fn rehearse_disabled_publisher_preserves_exposures(
     gate: &ManagedPublicationGate,
     operator_credential: &SubmitterSecret,
@@ -206,14 +214,13 @@ pub fn rehearse_disabled_publisher_preserves_exposures(
 
     let snap_after = gate.worker().store().read_snapshot()?;
     let exposures_after = snap_after.total_exposure_count();
-    let exposures_preserved = exposures_after == exposures_before;
-    if !exposures_preserved {
-        return Err(RehearsalError::InvariantViolated {
-            detail: format!(
-                "exposure count drifted across rollback: before={exposures_before}, after={exposures_after}"
-            ),
-        });
-    }
+    let store_publication_enabled_after = snap_after.publication_enabled();
+    ensure_post_rollback_invariants(
+        "rollback",
+        exposures_before,
+        exposures_after,
+        store_publication_enabled_after,
+    )?;
 
     Ok(DisabledPublisherRehearsalReport {
         version: ROLLOUT_REHEARSAL_REPORT_VERSION.to_owned(),
@@ -222,8 +229,8 @@ pub fn rehearse_disabled_publisher_preserves_exposures(
         new_delivered_bytes,
         exposures_before,
         exposures_after,
-        exposures_preserved,
-        store_publication_enabled_after: snap_after.publication_enabled(),
+        exposures_preserved: true,
+        store_publication_enabled_after,
     })
 }
 
@@ -293,7 +300,9 @@ pub fn rehearse_withdrawn_authority_preserves_exposures(
 ///
 /// # Errors
 ///
-/// Returns [`RehearsalError`] if operator recovery/rollback fails or bytes leak on refusal.
+/// Returns [`RehearsalError`] if operator recovery/rollback fails, bytes leak on refusal,
+/// reconciliation does not verify history before rollback, recorded exposures drift, or
+/// `publication_enabled` remains active after rollback.
 pub fn rehearse_lost_history_and_operator_recovery(
     gate: &ManagedPublicationGate,
     operator_credential: &SubmitterSecret,
@@ -317,14 +326,22 @@ pub fn rehearse_lost_history_and_operator_recovery(
     }
 
     let reconciliation = gate.reconcile_as_operator(operator_credential)?;
-    let reconciled_before_rollback = reconciliation.store_recovery.verified_exposure_count
-        == exposures_before
-        && reconciliation.store_recovery.committed_generation >= 1;
+    ensure_reconciled_before_rollback(
+        exposures_before,
+        reconciliation.store_recovery.verified_exposure_count,
+        reconciliation.store_recovery.committed_generation,
+    )?;
 
     let rollback_generation = gate.rollback_as_operator(operator_credential)?;
     let snap_after = store.read_snapshot()?;
     let exposures_after = snap_after.total_exposure_count();
-    let exposures_preserved = exposures_after == exposures_before;
+    let store_publication_enabled_after = snap_after.publication_enabled();
+    ensure_post_rollback_invariants(
+        "lost-history recovery and rollback",
+        exposures_before,
+        exposures_after,
+        store_publication_enabled_after,
+    )?;
 
     Ok(LostHistoryRehearsalReport {
         version: ROLLOUT_REHEARSAL_REPORT_VERSION.to_owned(),
@@ -332,11 +349,47 @@ pub fn rehearse_lost_history_and_operator_recovery(
         new_delivered_bytes,
         exposures_before,
         exposures_after,
-        exposures_preserved,
-        reconciled_before_rollback,
+        exposures_preserved: true,
+        reconciled_before_rollback: true,
         rollback_generation,
-        store_publication_enabled_after: snap_after.publication_enabled(),
+        store_publication_enabled_after,
     })
+}
+
+fn ensure_reconciled_before_rollback(
+    exposures_before: usize,
+    verified_exposure_count: usize,
+    committed_generation: u64,
+) -> Result<(), RehearsalError> {
+    if verified_exposure_count != exposures_before || committed_generation < 1 {
+        return Err(RehearsalError::InvariantViolated {
+            detail: format!(
+                "operator reconciliation failed before rollback: verified_exposure_count={verified_exposure_count}, exposures_before={exposures_before}, committed_generation={committed_generation}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_post_rollback_invariants(
+    context: &str,
+    exposures_before: usize,
+    exposures_after: usize,
+    publication_enabled_after: bool,
+) -> Result<(), RehearsalError> {
+    if exposures_after != exposures_before {
+        return Err(RehearsalError::InvariantViolated {
+            detail: format!(
+                "exposure count drifted across {context}: before={exposures_before}, after={exposures_after}"
+            ),
+        });
+    }
+    if publication_enabled_after {
+        return Err(RehearsalError::InvariantViolated {
+            detail: format!("store publication remained enabled after {context}"),
+        });
+    }
+    Ok(())
 }
 
 fn expect_uniform_blocked(response: &ManagedPublicResponse) -> Result<String, RehearsalError> {
@@ -350,5 +403,435 @@ fn expect_uniform_blocked(response: &ManagedPublicResponse) -> Result<String, Re
                 detail: format!("rehearsal unexpectedly allowed request {request_id}"),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_compiler::{
+        DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, ProjectedField, QueryIr,
+        QueryNode, RelationRef, SemanticType,
+    };
+    use ken_numeric::EXACT_PROFILE_ID;
+
+    use crate::bundle::export_bundle;
+    use crate::publisher::authority::{
+        HistoryAvailability, OverlapResolution, QueryAccessState, ReleaseAuthRequest,
+        SessionExportState,
+    };
+    use crate::publisher::classifier::CandidateQuerySpec;
+    use crate::publisher::decision::{ReleaseCoverageBinding, StagedCandidateInput};
+    use crate::publisher::delivery::PublisherDeliveryWorker;
+    use crate::publisher::gate::{AdapterInterface, ManagedGateConfig};
+    use crate::publisher::history::{
+        AudienceRecord, HistoryQueryRequest, HistoryWatermarkCheck, OverlapIndex, OverlapIndexSpec,
+        SeparationEvidence,
+    };
+    use crate::publisher::policy::{
+        AnalysisLimits, CatalogPairBinding, EffectiveInterval, FieldClassification, GrantEffect,
+        RELEASE_POLICY_VERSION, ReleaseGrant, ReleaseMode, ReleasePolicySpec,
+    };
+    use crate::publisher::store::{CommitCandidateInput, PublisherStore, StoreInitConfig};
+
+    use super::*;
+
+    const ISSUER_ID: &str = "ken.policy-owner.synthetic/v1";
+    const POLICY_ID: &str = "pol.rehearsal-unit/v1";
+    const EVAL_EPOCH_SECS: i64 = 1_775_000_000;
+    const INTERVAL_START: i64 = 1_770_000_000;
+    const INTERVAL_END: i64 = 1_790_000_000;
+    const DESTINATION_ID: &str = "dest.rehearsal.partner";
+    const AUDIENCE_ID: &str = "aud.rehearsal.partner";
+    const PRINCIPAL_ID: &str = "principal.rehearsal.publisher";
+    const SUBMITTER_ID: &str = "submitter.rehearsal.publisher";
+    const DOMAIN_PARTNER: &str = "dom.rehearsal.partner";
+
+    static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ken-rollout-rehearsal-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            if path.exists() {
+                let _ = fs::remove_dir_all(&path);
+            }
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if self.path.exists() {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    fn build_valid_legacy_v1_bundle() -> PortableBundle {
+        let digest = "a".repeat(64);
+        let files = BTreeMap::from([
+            (
+                "catalog.json".to_owned(),
+                br#"{"format":"wesley-data-catalog/v2"}"#.to_vec(),
+            ),
+            (
+                "cut/events.jsonl".to_owned(),
+                b"{\"id\":1,\"views\":10}\n".to_vec(),
+            ),
+        ]);
+        export_bundle(
+            &digest,
+            &digest,
+            &digest,
+            EXACT_PROFILE_ID,
+            DEFAULT_EXECUTION_PROFILE,
+            &digest,
+            &digest,
+            files,
+            &[],
+            BundleLimits::default(),
+        )
+        .unwrap_or_else(|err| panic!("export valid legacy v1 bundle: {err}"))
+    }
+
+    fn load_catalog_pair() -> CheckedCatalogPair {
+        load_checked_catalog_pair_json(
+            include_str!("../../../../../fixtures/publisher/dc03_catalog_base_v2.json"),
+            include_str!("../../../../../fixtures/publisher/dc03_evidence_companion_v1.json"),
+        )
+        .unwrap_or_else(|err| panic!("load dc03 catalog pair: {err}"))
+    }
+
+    fn build_policy(pair: &CheckedCatalogPair) -> ReleasePolicy {
+        let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+            .unwrap_or_else(|err| panic!("catalog pair binding: {err}"));
+        let effective_interval = EffectiveInterval::new(INTERVAL_START, INTERVAL_END)
+            .unwrap_or_else(|err| panic!("effective interval: {err}"));
+        ReleasePolicy::from_spec(ReleasePolicySpec {
+            version: RELEASE_POLICY_VERSION.to_owned(),
+            policy_id: POLICY_ID.to_owned(),
+            revision: 1,
+            issuer: ISSUER_ID.to_owned(),
+            effective_interval,
+            permitted_principals: BTreeSet::from([PRINCIPAL_ID.to_owned()]),
+            permitted_audiences: BTreeSet::from([AUDIENCE_ID.to_owned()]),
+            permitted_purposes: BTreeSet::from(["purpose.public-report".to_owned()]),
+            permitted_destinations: BTreeSet::from([DESTINATION_ID.to_owned()]),
+            permitted_operations: BTreeSet::from(["export_bundle".to_owned()]),
+            distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            catalog_pair: catalog_pair.clone(),
+            provider_namespaces: BTreeSet::from(["parley.rehearsal".to_owned()]),
+            permitted_cut_scopes: BTreeSet::from(["clinic_public_roster".to_owned()]),
+            unit_of_protection: Some("employee_id".to_owned()),
+            identity_domains: BTreeSet::from(["clinic.record/v1".to_owned()]),
+            exportable_fields: BTreeSet::from(["display_name".to_owned()]),
+            exportable_relationships: BTreeSet::new(),
+            permitted_transformations: BTreeSet::from(["identity".to_owned()]),
+            permitted_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+            permitted_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+            auxiliary_knowledge_assumptions: BTreeSet::from(["none".to_owned()]),
+            composition_domain: DOMAIN_PARTNER.to_owned(),
+            protected_facts: BTreeSet::new(),
+            review_triggers: BTreeSet::new(),
+            analysis_limits: AnalysisLimits {
+                max_units: 1_000,
+                max_cells: 64,
+                max_bytes: 1_048_576,
+                max_work_steps: 50_000,
+            },
+            field_classifications: BTreeMap::from([(
+                "display_name".to_owned(),
+                FieldClassification::Public,
+            )]),
+            restricted_aggregate: None,
+            grants: vec![ReleaseGrant {
+                grant_id: "grant.rehearsal.partner".to_owned(),
+                effect: GrantEffect::Allow,
+                effective_interval,
+                mode: ReleaseMode::PublicMaterial,
+                principals: BTreeSet::from([PRINCIPAL_ID.to_owned()]),
+                audience: AUDIENCE_ID.to_owned(),
+                purpose: "purpose.public-report".to_owned(),
+                destination: DESTINATION_ID.to_owned(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair,
+                scopes: BTreeSet::from(["clinic_public_roster".to_owned()]),
+                allowed_fields: BTreeSet::from(["display_name".to_owned()]),
+                allowed_relationships: BTreeSet::new(),
+                allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            }],
+        })
+        .unwrap_or_else(|err| panic!("build policy: {err}"))
+    }
+
+    fn build_overlap_index() -> OverlapIndex {
+        OverlapIndex::from_spec(OverlapIndexSpec {
+            generation: 1,
+            public_domains: BTreeSet::new(),
+            audiences: vec![AudienceRecord {
+                audience_id: AUDIENCE_ID.to_owned(),
+                aliases: BTreeSet::new(),
+                composition_domains: BTreeSet::from([DOMAIN_PARTNER.to_owned()]),
+                collusion_groups: BTreeSet::from(["cg.rehearsal.partner".to_owned()]),
+                policy_namespaces: BTreeSet::from(["ns.rehearsal".to_owned()]),
+                separation: SeparationEvidence::VerifiedDisjoint {
+                    attestation_id: "att.rehearsal.partner".to_owned(),
+                    attested_by: ISSUER_ID.to_owned(),
+                },
+            }],
+            edges: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("build overlap index: {err}"))
+    }
+
+    fn build_query_spec() -> CandidateQuerySpec {
+        CandidateQuerySpec {
+            dataset_id: "ClinicPublicRoster".to_owned(),
+            query: QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Project {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            name: "ClinicRoster".to_owned(),
+                            layer: Layer::Silver,
+                            schema_digest: None,
+                        },
+                    }),
+                    fields: vec![ProjectedField {
+                        alias: "label".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "display_name".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    }],
+                },
+            },
+            hidden_joins: Vec::new(),
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verify_legacy_v1_receipt_readable_rejects_empty_receipt_doc_path() {
+        let bundle = build_valid_legacy_v1_bundle();
+        let anchor = LegacyV1ReceiptAnchor {
+            receipt_doc_path: String::new(),
+            bundle_format_version: BUNDLE_FORMAT_VERSION.to_owned(),
+            manifest_digest: bundle.manifest.manifest_digest.clone(),
+        };
+
+        let result = verify_legacy_v1_receipt_readable(&bundle, &anchor, BundleLimits::default());
+        assert!(
+            matches!(result, Err(RehearsalError::LegacyV1AnchorMismatch { .. })),
+            "empty receipt_doc_path must fail with LegacyV1AnchorMismatch, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn verify_legacy_v1_receipt_readable_rejects_whitespace_only_receipt_doc_path() {
+        let bundle = build_valid_legacy_v1_bundle();
+        let anchor = LegacyV1ReceiptAnchor {
+            receipt_doc_path: "  \t\n ".to_owned(),
+            bundle_format_version: BUNDLE_FORMAT_VERSION.to_owned(),
+            manifest_digest: bundle.manifest.manifest_digest.clone(),
+        };
+
+        let result = verify_legacy_v1_receipt_readable(&bundle, &anchor, BundleLimits::default());
+        assert!(
+            matches!(result, Err(RehearsalError::LegacyV1AnchorMismatch { .. })),
+            "whitespace-only receipt_doc_path must fail with LegacyV1AnchorMismatch, got {result:?}"
+        );
+    }
+
+    fn build_missing_history_auth_request(pair: &CheckedCatalogPair) -> ReleaseAuthRequest {
+        let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+            .unwrap_or_else(|err| panic!("catalog pair binding: {err}"));
+        ReleaseAuthRequest {
+            policy_id: POLICY_ID.to_owned(),
+            policy_revision: 1,
+            principal: PRINCIPAL_ID.to_owned(),
+            audience: AUDIENCE_ID.to_owned(),
+            purpose: "purpose.public-report".to_owned(),
+            destination: DESTINATION_ID.to_owned(),
+            operation: "export_bundle".to_owned(),
+            catalog_pair,
+            provider_namespace: "parley.rehearsal".to_owned(),
+            scope: "clinic_public_roster".to_owned(),
+            mode: ReleaseMode::PublicMaterial,
+            requested_fields: BTreeSet::from(["display_name".to_owned()]),
+            requested_relationships: BTreeSet::new(),
+            requested_transformations: BTreeSet::from(["identity".to_owned()]),
+            output_shape: "bundle.portable/v2".to_owned(),
+            template: "template.ken-v2/v1".to_owned(),
+            distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            evaluated_at_epoch_secs: EVAL_EPOCH_SECS,
+            query_access: QueryAccessState::Established,
+            session_export: SessionExportState::Authorized,
+            overlap_resolution: OverlapResolution::Resolved,
+            history_availability: HistoryAvailability::Missing,
+            active_review_triggers: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn rehearse_lost_history_rejects_unreconciled_generation_zero_store() {
+        let pair = load_catalog_pair();
+        let policy = build_policy(&pair);
+        let dir = TempDirGuard::new("gen0-unreconciled");
+        let mut init_cfg = StoreInitConfig::new(
+            "store.rehearsal.gen0",
+            BTreeSet::from([ISSUER_ID.to_owned()]),
+            vec![policy.clone()],
+            build_overlap_index(),
+        );
+        init_cfg.initial_domains = BTreeSet::from([DOMAIN_PARTNER.to_owned()]);
+        init_cfg.publication_enabled = true;
+        let store = PublisherStore::initialize(dir.path(), init_cfg)
+            .unwrap_or_else(|err| panic!("initialize gen-0 store: {err}"));
+
+        let submitter_secret = SubmitterSecret::new("rehearsal-submitter-secret");
+        let audit_secret = SubmitterSecret::new("rehearsal-audit-secret");
+        let operator_secret = SubmitterSecret::new("rehearsal-operator-secret");
+        let gate = ManagedPublicationGate::new(
+            PublisherDeliveryWorker::new(store),
+            ManagedGateConfig::disabled()
+                .with_submitter(SUBMITTER_ID, submitter_secret.clone())
+                .with_audit_access_secret(audit_secret.clone())
+                .with_operator_secret(operator_secret.clone()),
+        );
+
+        let missing_history_auth = build_missing_history_auth_request(&pair);
+        let query_spec = build_query_spec();
+        let history_req = HistoryQueryRequest::from_policy(
+            &policy,
+            AUDIENCE_ID,
+            "missing_history.ken",
+            HistoryWatermarkCheck::LedgerOnly,
+        );
+        let empty_labels = BTreeMap::new();
+        let submission = ManagedSubmission {
+            interface: AdapterInterface::Cli,
+            submitter_id: SUBMITTER_ID.to_owned(),
+            submitter_credential: &submitter_secret,
+            session_export: SessionExportState::Authorized,
+            candidate: CommitCandidateInput {
+                request_id: "req.rehearsal.gen0".to_owned(),
+                package_id: None,
+                artifact_name: "missing_history.ken".to_owned(),
+                auth_request: &missing_history_auth,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&query_spec),
+                auxiliary_associations: &[],
+                trusted_association_labels: &empty_labels,
+                coverage: ReleaseCoverageBinding {
+                    query_access: QueryAccessState::Established,
+                    coverage_decision_digest: None,
+                    footprint_digest: None,
+                    operation_kind: None,
+                },
+                source_cut_digests: BTreeSet::from(["a".repeat(64)]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_request: &history_req,
+                staged_candidate: StagedCandidateInput::NotReached,
+                restricted_composition: None,
+                cross_policy_comparison: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+        };
+        let mut sink = InstrumentedSink::new(DESTINATION_ID);
+        let mut audit_log = PrivilegedAuditLog::new(audit_secret);
+
+        let result = rehearse_lost_history_and_operator_recovery(
+            &gate,
+            &operator_secret,
+            &submission,
+            &mut sink,
+            &mut audit_log,
+        );
+        assert!(
+            matches!(result, Err(RehearsalError::InvariantViolated { .. })),
+            "unreconciled generation-0 store must fail with InvariantViolated, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn verify_legacy_v1_receipt_readable_accepts_non_empty_receipt_doc_path() {
+        let bundle = build_valid_legacy_v1_bundle();
+        let anchor = LegacyV1ReceiptAnchor {
+            receipt_doc_path: "docs/topics/verification/g6-exam-receipt.md".to_owned(),
+            bundle_format_version: BUNDLE_FORMAT_VERSION.to_owned(),
+            manifest_digest: bundle.manifest.manifest_digest.clone(),
+        };
+
+        let report = verify_legacy_v1_receipt_readable(&bundle, &anchor, BundleLimits::default())
+            .unwrap_or_else(|err| panic!("valid anchor must succeed: {err}"));
+        assert_eq!(report.receipt_doc_path, anchor.receipt_doc_path);
+        assert_eq!(report.manifest_digest, bundle.manifest.manifest_digest);
+    }
+
+    #[test]
+    fn reconciliation_invariant_rejects_generation_zero_or_exposure_mismatch() {
+        assert!(matches!(
+            ensure_reconciled_before_rollback(1, 1, 0),
+            Err(RehearsalError::InvariantViolated { .. })
+        ));
+        assert!(matches!(
+            ensure_reconciled_before_rollback(2, 1, 3),
+            Err(RehearsalError::InvariantViolated { .. })
+        ));
+        assert!(ensure_reconciled_before_rollback(2, 2, 1).is_ok());
+    }
+
+    #[test]
+    fn post_rollback_invariants_reject_publication_still_enabled() {
+        let result = ensure_post_rollback_invariants("rollback", 2, 2, true);
+        assert!(
+            matches!(result, Err(RehearsalError::InvariantViolated { .. })),
+            "publication_enabled=true after rollback must fail with InvariantViolated, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn post_rollback_invariants_reject_exposure_count_drift() {
+        let result =
+            ensure_post_rollback_invariants("lost-history recovery and rollback", 3, 2, false);
+        assert!(
+            matches!(result, Err(RehearsalError::InvariantViolated { .. })),
+            "exposure count drift across rollback must fail with InvariantViolated, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn post_rollback_invariants_accept_preserved_disabled_state() {
+        assert!(ensure_post_rollback_invariants("rollback", 3, 3, false).is_ok());
     }
 }
