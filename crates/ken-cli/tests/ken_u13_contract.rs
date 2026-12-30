@@ -45,15 +45,16 @@ mod ken_u13_contract {
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, HtmlCarrierProfile,
-        HtmlShellSpec, PortableBundleV2, export_bundle_v2,
+        HtmlShellSpec, PortableBundleV2, decode_carrier_v2, export_bundle_v2,
     };
     use ken_canon::canonicalize_value_jcs;
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_cli::publish::{
         CliManagedPublishRequest, MANAGED_PUBLISH_CONFIG_VERSION, MANAGED_PUBLISH_REQUEST_VERSION,
         ManagedCliPublisher, ManagedPublishCliError, ManagedPublishLimits,
-        load_managed_publish_config_path, load_secret_credential_path,
-        read_privileged_audit_records_path,
+        append_privileged_audit_records_path, load_managed_publish_config_path,
+        load_secret_credential_path, read_privileged_audit_records_path,
+        run_cli_submission_from_path,
     };
     use ken_compiler::{
         DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer, MeasureLaw,
@@ -269,11 +270,11 @@ mod ken_u13_contract {
         OverlapIndex::from_spec(spec).expect("valid overlap index")
     }
 
-    fn build_policy(
+    fn build_policy_spec(
         fix: &Dc08Fixture,
         pair: &CheckedCatalogPair,
         review_triggers: BTreeSet<String>,
-    ) -> ReleasePolicy {
+    ) -> ReleasePolicySpec {
         let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
             .expect("catalog pair binding");
         let effective_interval = EffectiveInterval::new(
@@ -346,7 +347,7 @@ mod ken_u13_contract {
             });
         }
 
-        let spec = ReleasePolicySpec {
+        ReleasePolicySpec {
             version: ken_bundle::publisher::RELEASE_POLICY_VERSION.to_owned(),
             policy_id: fix.policy.policy_id.clone(),
             revision: fix.policy.policy_revision,
@@ -404,8 +405,16 @@ mod ken_u13_contract {
             ]),
             restricted_aggregate: Some(restricted),
             grants,
-        };
-        ReleasePolicy::from_spec(spec).expect("valid policy")
+        }
+    }
+
+    fn build_policy(
+        fix: &Dc08Fixture,
+        pair: &CheckedCatalogPair,
+        review_triggers: BTreeSet<String>,
+    ) -> ReleasePolicy {
+        ReleasePolicy::from_spec(build_policy_spec(fix, pair, review_triggers))
+            .expect("valid policy")
     }
 
     fn init_store(
@@ -3175,6 +3184,561 @@ mod ken_u13_contract {
             assert!(
                 String::from_utf8_lossy(&help_proc.stdout).contains(MANAGED_PUBLISH_CONFIG_VERSION)
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn privileged_audit_append_rejects_world_or_group_readable_files_symlinks_and_fifos() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let tmp = TempDirGuard::new("boundary-audit-perms");
+            let audit_secret = SubmitterSecret::new(AUDIT_SECRET_RAW);
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+            audit_log.record_entry(
+                ken_bundle::publisher::AuditEntryMeta {
+                    recorded_at_epoch_secs: 1_750_000_000,
+                    interface: AdapterInterface::Cli,
+                    submitter_id: "sub.audit.test",
+                    request_id: "req.audit.perm.1",
+                    destination: "dest.partner",
+                },
+                false,
+                PrivilegedAuditReason::ManagedPublishingDisabled,
+            );
+            let records = audit_log
+                .read_authorized(&audit_secret)
+                .expect("authorized records");
+            assert_eq!(records.len(), 1);
+
+            // 1. Pre-existing 0o644 file must be rejected with zero bytes written.
+            let world_readable = tmp.path().join("audit-0644.jsonl");
+            fs::write(&world_readable, b"SENTINEL-0644\n").unwrap();
+            fs::set_permissions(&world_readable, fs::Permissions::from_mode(0o644)).unwrap();
+            let err_644 = append_privileged_audit_records_path(&world_readable, records);
+            assert!(
+                matches!(err_644, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for 0o644 audit file, got {err_644:?}"
+            );
+            assert_eq!(
+                fs::read(&world_readable).unwrap(),
+                b"SENTINEL-0644\n",
+                "zero bytes must be written to a 0o644 audit file"
+            );
+
+            // 2. Pre-existing 0o640 group-readable file must also be rejected cleanly.
+            let group_readable = tmp.path().join("audit-0640.jsonl");
+            fs::write(&group_readable, b"SENTINEL-0640\n").unwrap();
+            fs::set_permissions(&group_readable, fs::Permissions::from_mode(0o640)).unwrap();
+            let err_640 = append_privileged_audit_records_path(&group_readable, records);
+            assert!(
+                matches!(err_640, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for 0o640 audit file, got {err_640:?}"
+            );
+            assert_eq!(fs::read(&group_readable).unwrap(), b"SENTINEL-0640\n");
+
+            // 3. Symlink audit path must be rejected with zero bytes written to its target.
+            let target_file = tmp.path().join("target-0600.jsonl");
+            fs::write(&target_file, b"TARGET-SENTINEL\n").unwrap();
+            fs::set_permissions(&target_file, fs::Permissions::from_mode(0o600)).unwrap();
+            let sym_audit = tmp.path().join("symlink-audit.jsonl");
+            symlink(&target_file, &sym_audit).unwrap();
+            let err_sym = append_privileged_audit_records_path(&sym_audit, records);
+            assert!(
+                matches!(err_sym, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for symlink audit path, got {err_sym:?}"
+            );
+            assert_eq!(fs::read(&target_file).unwrap(), b"TARGET-SENTINEL\n");
+
+            // 4. FIFO audit path must be rejected immediately without hanging.
+            let fifo_audit = tmp.path().join("audit.fifo");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_audit)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success());
+            let err_fifo = append_privileged_audit_records_path(&fifo_audit, records);
+            assert!(
+                matches!(err_fifo, Err(ManagedPublishCliError::UnsafePath { .. })),
+                "expected UnsafePath for FIFO audit path, got {err_fifo:?}"
+            );
+
+            // 5. Positive control: fresh 0o600 file creation and subsequent append succeed.
+            let fresh_audit = tmp.path().join("fresh-0600.jsonl");
+            append_privileged_audit_records_path(&fresh_audit, records)
+                .expect("create and append to fresh 0o600 audit file");
+            let mode = fs::metadata(&fresh_audit).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "new audit file must have no group/world perms"
+            );
+            append_privileged_audit_records_path(&fresh_audit, records)
+                .expect("append again to existing 0o600 audit file");
+        }
+
+        #[test]
+        fn cli_submission_projects_all_requested_fields_for_disclosure_classification() {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("boundary-multifield-disclosure");
+            let store_dir = tmp.path().join("store");
+
+            // Build a policy that grants `severity_rank` as Public so ReleaseAuthorizer passes
+            // and only DisclosureClassifier (inspecting the evidence catalog where `severity_rank`
+            // has role `sensitive`, sorting AFTER `display_name`) can catch the second field.
+            let mut spec = build_policy_spec(&fix, &pair, BTreeSet::new());
+            spec.exportable_fields.insert("severity_rank".to_owned());
+            spec.field_classifications
+                .insert("severity_rank".to_owned(), FieldClassification::Public);
+            for grant in &mut spec.grants {
+                if grant.mode == ReleaseMode::PublicMaterial {
+                    grant.allowed_fields.insert("severity_rank".to_owned());
+                }
+            }
+            let policy = ReleasePolicy::from_spec(spec).expect("valid policy with severity_rank");
+            let overlap = build_overlap_index(&fix);
+            let mut init_cfg = StoreInitConfig::new(
+                "store.dc08.multifield",
+                BTreeSet::from([fix.policy.issuer_id.clone()]),
+                vec![policy],
+                overlap,
+            );
+            init_cfg.initial_domains = BTreeSet::from([
+                fix.domains.public_domain.clone(),
+                fix.domains.partner_a_domain.clone(),
+                fix.domains.partner_b_domain.clone(),
+                fix.domains.unentitled_domain.clone(),
+            ]);
+            init_cfg.publication_enabled = true;
+            let _store = PublisherStore::initialize(&store_dir, init_cfg).expect("init store");
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let base_cat = repo_root()
+                .join("fixtures/publisher/dc03_catalog_base_v2.json")
+                .display()
+                .to_string();
+            let comp_cat = repo_root()
+                .join("fixtures/publisher/dc03_evidence_companion_v1.json")
+                .display()
+                .to_string();
+
+            let multi_req_path = tmp.path().join("multi-sensitive-req.json");
+            let multi_req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.multifield.sensitive.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "multi-sensitive.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name", "severity_rank"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": base_cat,
+                "companionCatalogPath": comp_cat,
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "multi-sensitive",
+                "bundleNote": "clean-note",
+                "protectedMarkers": []
+            });
+            fs::write(&multi_req_path, serde_json::to_string(&multi_req).unwrap()).unwrap();
+
+            let blocked_out = tmp.path().join("multi-sensitive.ken");
+            let audit_file = tmp.path().join("multi-audit.jsonl");
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+            let outcome = run_cli_submission_from_path(
+                &cli_cfg,
+                &multi_req_path,
+                &blocked_out,
+                Some(&submitter_secret),
+                Some(&audit_file),
+                ManagedPublishLimits::default(),
+            )
+            .expect("submission runs");
+            assert!(
+                !outcome.success,
+                "second field `severity_rank` (sensitive in catalog) must trigger disclosure refusal"
+            );
+            assert_eq!(outcome.public_response, ManagedPublicResponse::blocked());
+            assert!(
+                !blocked_out.exists(),
+                "refused multi-field request must not write recipient output"
+            );
+            let audit_records = read_privileged_audit_records_path(
+                &cli_cfg,
+                &audit_file,
+                &SubmitterSecret::new(AUDIT_SECRET_RAW),
+                ManagedPublishLimits::default(),
+            )
+            .expect("read audit records");
+            assert_eq!(audit_records.len(), 1);
+            assert!(
+                !matches!(
+                    audit_records[0].reason,
+                    PrivilegedAuditReason::Delivered { .. }
+                ),
+                "audit must record refusal, not delivery"
+            );
+
+            // Positive control: two public fields (`display_name`, `public_ward`) succeed.
+            let ok_req_path = tmp.path().join("multi-public-req.json");
+            let ok_req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.multifield.public.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "multi-public.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name", "public_ward"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": base_cat,
+                "companionCatalogPath": comp_cat,
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "multi-public",
+                "bundleNote": "clean-note",
+                "protectedMarkers": []
+            });
+            fs::write(&ok_req_path, serde_json::to_string(&ok_req).unwrap()).unwrap();
+            let ok_out = tmp.path().join("multi-public.ken");
+            let ok_outcome = run_cli_submission_from_path(
+                &cli_cfg,
+                &ok_req_path,
+                &ok_out,
+                Some(&submitter_secret),
+                None,
+                ManagedPublishLimits::default(),
+            )
+            .expect("public multi-field submission runs");
+            assert!(
+                ok_outcome.success,
+                "all-public multi-field request must succeed"
+            );
+            assert!(ok_out.exists());
+        }
+
+        #[test]
+        fn cli_submission_rejects_empty_or_blank_requested_fields() {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("boundary-empty-fields");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let base_cat = repo_root()
+                .join("fixtures/publisher/dc03_catalog_base_v2.json")
+                .display()
+                .to_string();
+            let comp_cat = repo_root()
+                .join("fixtures/publisher/dc03_evidence_companion_v1.json")
+                .display()
+                .to_string();
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+
+            for (case_name, fields_json) in [
+                ("empty", json!([])),
+                ("blank", json!(["display_name", "   "])),
+            ] {
+                let req_path = tmp.path().join(format!("req-{case_name}.json"));
+                let out_path = tmp.path().join(format!("out-{case_name}.ken"));
+                let req = json!({
+                    "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                    "requestId": format!("req.{case_name}.001"),
+                    "submitterId": fix.authorized_submitter_id,
+                    "artifactName": "empty.ken",
+                    "sessionExportAuthorized": true,
+                    "policyId": fix.policy.policy_id,
+                    "policyRevision": fix.policy.policy_revision,
+                    "principal": fix.authorized_principal,
+                    "audience": fix.entitled_audience,
+                    "purpose": "purpose.public-report",
+                    "destination": fix.destinations[0],
+                    "operation": "export_bundle",
+                    "providerNamespace": fix.policy.provider_namespace,
+                    "scope": fix.policy.scope,
+                    "mode": "public_material",
+                    "requestedFields": fields_json,
+                    "outputShape": "bundle.portable/v2",
+                    "template": "template.ken-v2/v1",
+                    "distributionConditions": ["cond.no-redistribution"],
+                    "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                    "baseCatalogPath": base_cat,
+                    "companionCatalogPath": comp_cat,
+                    "declaredCompositionDomain": fix.domains.partner_a_domain,
+                    "carrierKind": "ken_binary_v2",
+                    "bundleLabel": "empty-check",
+                    "bundleNote": "clean-note",
+                    "protectedMarkers": []
+                });
+                fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+                let res = run_cli_submission_from_path(
+                    &cli_cfg,
+                    &req_path,
+                    &out_path,
+                    Some(&submitter_secret),
+                    None,
+                    ManagedPublishLimits::default(),
+                );
+                assert!(
+                    matches!(res, Err(ManagedPublishCliError::InvalidRequest { .. })),
+                    "case {case_name}: expected InvalidRequest, got {res:?}"
+                );
+                assert!(!out_path.exists());
+            }
+        }
+
+        #[test]
+        fn cli_submission_escapes_bundle_label_json_without_field_injection() {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("boundary-bundle-label-escape");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let evil_label = r#"q1","injected":true,"tail":"a\b"#;
+            let req_path = tmp.path().join("inject-label-req.json");
+            let out_path = tmp.path().join("inject-label.ken");
+            let req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.label.escape.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "escape.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json").display().to_string(),
+                "companionCatalogPath": repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json").display().to_string(),
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": evil_label,
+                "bundleNote": "approved-public-summary",
+                "protectedMarkers": []
+            });
+            fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+            let outcome = run_cli_submission_from_path(
+                &cli_cfg,
+                &req_path,
+                &out_path,
+                Some(&submitter_secret),
+                None,
+                ManagedPublishLimits::default(),
+            )
+            .expect("submission runs");
+            assert!(outcome.success, "escaped bundleLabel must succeed");
+
+            let bytes = fs::read(&out_path).expect("read delivered carrier");
+            let bundle = decode_carrier_v2(&bytes, BundleLimitsV2::default())
+                .expect("decode delivered v2 carrier");
+
+            let query_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "query/public.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("query/public.json entry present");
+            let query_val: serde_json::Value = serde_json::from_slice(query_bytes)
+                .expect("query/public.json must be valid canonical JSON");
+            let query_obj = query_val
+                .as_object()
+                .expect("query/public.json must be a JSON object");
+            assert_eq!(query_obj.len(), 1, "no injected keys in query/public.json");
+            assert_eq!(query_obj.get("injected"), None);
+            assert_eq!(
+                query_obj.get("label").and_then(serde_json::Value::as_str),
+                Some(evil_label)
+            );
+
+            let pinned_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "inputs/pinned.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("inputs/pinned.json entry present");
+            let pinned_val: serde_json::Value = serde_json::from_slice(pinned_bytes)
+                .expect("inputs/pinned.json must be valid canonical JSON");
+            let pinned_obj = pinned_val
+                .as_object()
+                .expect("inputs/pinned.json must be a JSON object");
+            assert_eq!(
+                pinned_obj.len(),
+                1,
+                "no injected keys in inputs/pinned.json"
+            );
+            assert_eq!(pinned_obj.get("injected"), None);
+            assert_eq!(
+                pinned_obj.get("pinned").and_then(serde_json::Value::as_str),
+                Some(evil_label)
+            );
+        }
+
+        #[test]
+        fn cli_rollback_verifies_operator_credential_before_opening_missing_store() {
+            let fix = load_dc08_fixture();
+            let tmp = TempDirGuard::new("boundary-rollback-auth-order");
+            let missing_store = tmp.path().join("nonexistent-store");
+            let cfg_path = tmp.path().join("config.json");
+            let wrong_cred_path = tmp.path().join("wrong.cred");
+
+            fs::write(&wrong_cred_path, format!("{WRONG_SECRET_RAW}\n")).unwrap();
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": missing_store.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+
+            let proc = Command::new(ken_bin())
+                .args([
+                    "publish",
+                    "rollback",
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                    "--operator-credential-file",
+                    wrong_cred_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run rollback with wrong operator credential");
+            assert!(!proc.status.success());
+            assert_eq!(proc.stdout, Vec::<u8>::new());
+            let stderr_val: serde_json::Value =
+                serde_json::from_slice(&proc.stderr).expect("parse stderr json");
+            assert_eq!(
+                stderr_val.get("error").and_then(serde_json::Value::as_str),
+                Some("UNAUTHORIZED"),
+                "invalid operator credential must fail with UNAUTHORIZED before opening store, got stderr={}",
+                String::from_utf8_lossy(&proc.stderr)
+            );
+        }
+
+        #[test]
+        fn cli_recover_and_rollback_help_flags_succeed_with_canonical_help_json() {
+            for args in [
+                ["publish", "recover", "--help"],
+                ["publish", "recover", "-h"],
+                ["publish", "rollback", "--help"],
+                ["publish", "rollback", "-h"],
+            ] {
+                let proc = Command::new(ken_bin())
+                    .args(args)
+                    .output()
+                    .expect("run publish subcommand help");
+                assert!(
+                    proc.status.success(),
+                    "expected exit 0 for {:?}, got stderr={}",
+                    args,
+                    String::from_utf8_lossy(&proc.stderr)
+                );
+                assert_eq!(proc.stderr, Vec::<u8>::new());
+                let stdout_val: serde_json::Value =
+                    serde_json::from_slice(&proc.stdout).expect("parse help stdout json");
+                assert_eq!(
+                    stdout_val
+                        .get("command")
+                        .and_then(serde_json::Value::as_str),
+                    Some("publish")
+                );
+                assert_eq!(
+                    stdout_val
+                        .get("configVersion")
+                        .and_then(serde_json::Value::as_str),
+                    Some(MANAGED_PUBLISH_CONFIG_VERSION)
+                );
+            }
         }
     }
 }

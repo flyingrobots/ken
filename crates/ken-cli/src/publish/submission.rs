@@ -226,7 +226,7 @@ pub fn append_privileged_audit_records_path(
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600)
-            .custom_flags(crate::verify::io::UNIX_O_NOFOLLOW);
+            .custom_flags(crate::verify::io::UNIX_O_NOFOLLOW | crate::verify::io::UNIX_O_NONBLOCK);
     }
     let mut file = opts.open(path).map_err(|_| ManagedPublishCliError::Io)?;
     let meta = file.metadata().map_err(|_| ManagedPublishCliError::Io)?;
@@ -234,6 +234,15 @@ pub fn append_privileged_audit_records_path(
         return Err(ManagedPublishCliError::UnsafePath {
             reason: "audit log descriptor must be a regular file",
         });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(ManagedPublishCliError::UnsafePath {
+                reason: "audit log file must not have group or world permissions",
+            });
+        }
     }
     for rec in records {
         let val = serde_json::to_value(rec).map_err(|_| ManagedPublishCliError::Io)?;
@@ -374,6 +383,17 @@ fn parse_wire_request(raw: &str) -> Result<WirePublishRequest, ManagedPublishCli
             ),
         });
     }
+    if wire.requested_fields.is_empty() {
+        return Err(ManagedPublishCliError::InvalidRequest {
+            detail: "requestedFields must contain at least one non-empty field name".to_owned(),
+        });
+    }
+    if wire.requested_fields.iter().any(|f| f.trim().is_empty()) {
+        return Err(ManagedPublishCliError::InvalidRequest {
+            detail: "requestedFields must not contain empty or whitespace-only field names"
+                .to_owned(),
+        });
+    }
     Ok(wire)
 }
 
@@ -476,12 +496,6 @@ fn build_history_request_from_wire(wire: &WirePublishRequest) -> HistoryQueryReq
 }
 
 fn build_query_spec_from_wire(wire: &WirePublishRequest) -> CandidateQuerySpec {
-    let field = wire
-        .requested_fields
-        .iter()
-        .next()
-        .cloned()
-        .unwrap_or_else(|| "display_name".to_owned());
     CandidateQuerySpec {
         dataset_id: format!("cli.{}", wire.request_id),
         query: QueryIr {
@@ -497,14 +511,18 @@ fn build_query_spec_from_wire(wire: &WirePublishRequest) -> CandidateQuerySpec {
                         schema_digest: None,
                     },
                 }),
-                fields: vec![ProjectedField {
-                    alias: "label".to_owned(),
-                    expr: Expr::Field {
-                        field_id: field,
+                fields: wire
+                    .requested_fields
+                    .iter()
+                    .map(|field| ProjectedField {
+                        alias: field.clone(),
+                        expr: Expr::Field {
+                            field_id: field.clone(),
+                            semantic_type: SemanticType::String,
+                        },
                         semantic_type: SemanticType::String,
-                    },
-                    semantic_type: SemanticType::String,
-                }],
+                    })
+                    .collect(),
             },
         },
         hidden_joins: Vec::new(),
@@ -553,6 +571,14 @@ fn build_commit_candidate<'a>(
 }
 
 fn build_cli_bundle(label: &str, note: Option<&str>) -> Option<PortableBundleV2> {
+    let query_json = canonicalize_value_jcs(&json!({
+        "label": label,
+    }))
+    .ok()?;
+    let pinned_json = canonicalize_value_jcs(&json!({
+        "pinned": label,
+    }))
+    .ok()?;
     let result_json = canonicalize_value_jcs(&json!({
         "label": label,
         "ward": "W-01",
@@ -563,7 +589,7 @@ fn build_cli_bundle(label: &str, note: Option<&str>) -> Option<PortableBundleV2>
         BundleEntryInputV2::Embedded {
             path: "query/public.json".to_owned(),
             role: BundleRoleV2::Query,
-            bytes: format!("{{\"label\":\"{label}\"}}").into_bytes(),
+            bytes: query_json,
         },
         BundleEntryInputV2::Embedded {
             path: "catalog/base.json".to_owned(),
@@ -593,7 +619,7 @@ fn build_cli_bundle(label: &str, note: Option<&str>) -> Option<PortableBundleV2>
         BundleEntryInputV2::Embedded {
             path: "inputs/pinned.json".to_owned(),
             role: BundleRoleV2::PinnedInput,
-            bytes: format!("{{\"pinned\":\"{label}\"}}").into_bytes(),
+            bytes: pinned_json,
         },
         BundleEntryInputV2::Embedded {
             path: "expected/result.json".to_owned(),

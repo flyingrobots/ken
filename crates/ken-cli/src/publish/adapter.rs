@@ -41,7 +41,8 @@ pub struct CliPublishOutcome {
     pub exit_code: u8,
     /// Committed delivery intent identifier (present strictly on `Allowed`).
     pub committed_intent_id: Option<String>,
-    /// Bytes written to the sink during this call (`0` on any refusal).
+    /// Bytes written to the sink during this call (`0` on pre-handoff refusals;
+    /// may report partial bytes on an interrupted post-commit transfer).
     pub delivered_bytes_count: u64,
 }
 

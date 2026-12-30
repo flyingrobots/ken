@@ -1,4 +1,4 @@
-//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), `verify` (`PR05`, `T09`), `reader` (`PR08`, `T13`), `ask` (`EF02`, `EF07`, `Z01`), and `compare` (`PR05` / `PR08`, `Z02`).
+//! `ken` CLI exposing `explain-delta` (`X4`, `X01`), `check-sql`, `rehearse`, `why` (`P4`, `W01`, `E23`), `verify` (`PR05`, `T09`), `reader` (`PR08`, `T13`), `ask` (`EF02`, `EF07`, `Z01`), `compare` (`PR05` / `PR08`, `Z02`), and `publish` (`DC08`, `U13`).
 
 #![forbid(unsafe_code)]
 

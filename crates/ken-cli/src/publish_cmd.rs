@@ -122,7 +122,13 @@ fn run_submit(args: &[String]) -> Result<PublishCliOutcome, (&'static str, Strin
 }
 
 fn run_recover(args: &[String]) -> Result<PublishCliOutcome, (&'static str, String)> {
-    let (config_path, cred_path) = parse_operator_args(args)?;
+    let (config_path, cred_path) = match parse_operator_args(args)? {
+        OperatorArgs::Help => return render_help(),
+        OperatorArgs::Run {
+            config_path,
+            cred_path,
+        } => (config_path, cred_path),
+    };
     let limits = ManagedPublishLimits::default();
     let config = load_managed_publish_config_path(Path::new(&config_path), limits)
         .map_err(|e| ("CONFIG_ERROR", e.to_string()))?;
@@ -143,12 +149,21 @@ fn run_recover(args: &[String]) -> Result<PublishCliOutcome, (&'static str, Stri
 }
 
 fn run_rollback(args: &[String]) -> Result<PublishCliOutcome, (&'static str, String)> {
-    let (config_path, cred_path) = parse_operator_args(args)?;
+    let (config_path, cred_path) = match parse_operator_args(args)? {
+        OperatorArgs::Help => return render_help(),
+        OperatorArgs::Run {
+            config_path,
+            cred_path,
+        } => (config_path, cred_path),
+    };
     let limits = ManagedPublishLimits::default();
     let config = load_managed_publish_config_path(Path::new(&config_path), limits)
         .map_err(|e| ("CONFIG_ERROR", e.to_string()))?;
     let operator_cred = load_secret_credential_path(Path::new(&cred_path), limits)
         .map_err(|e| ("CREDENTIAL_ERROR", e.to_string()))?;
+    if !config.to_gate_config().verify_operator(&operator_cred) {
+        return Err(("UNAUTHORIZED", "unauthorized publisher operator".to_owned()));
+    }
     let store = PublisherStore::open(&config.store_root)
         .map_err(|_| ("STORE_ERROR", "publisher store unavailable".to_owned()))?;
     let gate = ManagedPublicationGate::new(
@@ -238,12 +253,23 @@ fn run_audit(args: &[String]) -> Result<PublishCliOutcome, (&'static str, String
     })
 }
 
-fn parse_operator_args(args: &[String]) -> Result<(String, String), (&'static str, String)> {
+enum OperatorArgs {
+    Help,
+    Run {
+        config_path: String,
+        cred_path: String,
+    },
+}
+
+fn parse_operator_args(args: &[String]) -> Result<OperatorArgs, (&'static str, String)> {
     let mut config_path = None;
     let mut cred_path = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--help" || flag == "-h" {
+            return Ok(OperatorArgs::Help);
+        }
         let val = args
             .get(i + 1)
             .ok_or_else(|| ("USAGE", format!("missing value for flag {flag}")))?;
@@ -262,5 +288,8 @@ fn parse_operator_args(args: &[String]) -> Result<(String, String), (&'static st
             "missing required --operator-credential-file".to_owned(),
         )
     })?;
-    Ok((config_path, cred_path))
+    Ok(OperatorArgs::Run {
+        config_path,
+        cred_path,
+    })
 }
