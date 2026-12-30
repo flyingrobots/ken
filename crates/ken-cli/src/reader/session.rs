@@ -425,16 +425,19 @@ impl TrustedReaderSession {
             return self.record_and_build_report(SourceStatus::Diverged, false, reason, None);
         };
 
-        // Exact match check: pinned prefix intact with zero appended bytes, zero new files,
-        // and identical canonical cut identity & manifest digest.
-        if snapshot.appended_bytes_on_pinned_files == 0
-            && snapshot.new_file_count == 0
-            && fresh_scanned.cut_id == self.pinned_summary.pinned_cut_id
-            && snapshot.live_manifest.digest == self.pinned_summary.pinned_cut_manifest_digest
-        {
-            let reason =
-                "local authorized source matches the pinned investigation cut exactly".to_owned();
-            return self.record_and_build_report(SourceStatus::Matched, true, reason, None);
+        // Exact match check: pinned prefix intact with zero appended bytes and zero new files.
+        // If zero bytes were appended and zero new files were added, cut identity and manifest
+        // digest must match the pinned cut; any mismatch is divergence, never an advance.
+        if snapshot.appended_bytes_on_pinned_files == 0 && snapshot.new_file_count == 0 {
+            if fresh_scanned.cut_id == self.pinned_summary.pinned_cut_id
+                && snapshot.live_manifest.digest == self.pinned_summary.pinned_cut_manifest_digest
+            {
+                let reason = "local authorized source matches the pinned investigation cut exactly"
+                    .to_owned();
+                return self.record_and_build_report(SourceStatus::Matched, true, reason, None);
+            }
+            let reason = "live source diverged from pinned cut without appended bytes or new files (ZERO_APPEND_DIVERGENCE)".to_owned();
+            return self.record_and_build_report(SourceStatus::Diverged, false, reason, None);
         }
 
         // Source advanced cleanly beyond the verified pinned prefix: compute a separate
