@@ -232,9 +232,116 @@ pub fn decode_join_receipt_json(bytes: &[u8]) -> Result<JoinReceipt, JoinReceipt
             detail: "observed subjectKind must not carry additional fields".to_owned(),
         });
     }
+    validate_strict_scalar_objects(obj)?;
     serde_json::from_value::<JoinReceipt>(value).map_err(|err| JoinReceiptError::Codec {
         detail: format!("join receipt schema decode failed: {err}"),
     })
+}
+
+fn validate_strict_scalar_objects(
+    root: &serde_json::Map<String, JsonValue>,
+) -> Result<(), JoinReceiptError> {
+    if let Some(mults) = root
+        .get("matchEvidence")
+        .and_then(JsonValue::as_object)
+        .and_then(|me| me.get("keyMultiplicities"))
+        .and_then(JsonValue::as_array)
+    {
+        for (m_idx, entry) in mults.iter().enumerate() {
+            if let Some(key_val) = entry.as_object().and_then(|o| o.get("key")) {
+                validate_join_key_tuple_json(
+                    key_val,
+                    &format!("matchEvidence.keyMultiplicities[{m_idx}].key"),
+                )?;
+            }
+        }
+    }
+
+    if let Some(lineages) = root.get("rowLineages").and_then(JsonValue::as_array) {
+        for (r_idx, row) in lineages.iter().enumerate() {
+            let Some(contribs) = row
+                .as_object()
+                .and_then(|o| o.get("contributors"))
+                .and_then(JsonValue::as_array)
+            else {
+                continue;
+            };
+            for (c_idx, contrib) in contribs.iter().enumerate() {
+                let Some(c_obj) = contrib.as_object() else {
+                    continue;
+                };
+                let prefix = format!("rowLineages[{r_idx}].contributors[{c_idx}]");
+                if let Some(lg) = c_obj.get("leftGrain") {
+                    validate_grain_key_json(lg, &format!("{prefix}.leftGrain"))?;
+                }
+                if let Some(ev) = c_obj.get("evidence").and_then(JsonValue::as_object) {
+                    if let Some(rg) = ev.get("rightGrain") {
+                        validate_grain_key_json(rg, &format!("{prefix}.evidence.rightGrain"))?;
+                    }
+                    if let Some(dk) = ev.get("demandedKey") {
+                        validate_join_key_tuple_json(
+                            dk,
+                            &format!("{prefix}.evidence.demandedKey"),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_join_key_tuple_json(val: &JsonValue, path: &str) -> Result<(), JoinReceiptError> {
+    if let Some(comps) = val
+        .as_object()
+        .and_then(|o| o.get("components"))
+        .and_then(JsonValue::as_array)
+    {
+        for (idx, comp) in comps.iter().enumerate() {
+            validate_two_key_object(comp, "kind", "value", &format!("{path}.components[{idx}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_grain_key_json(val: &JsonValue, path: &str) -> Result<(), JoinReceiptError> {
+    if let Some(vals) = val
+        .as_object()
+        .and_then(|o| o.get("values"))
+        .and_then(JsonValue::as_array)
+    {
+        for (idx, item) in vals.iter().enumerate() {
+            let item_path = format!("{path}.values[{idx}]");
+            let obj = validate_two_key_object(item, "kind", "value", &item_path)?;
+            if obj.get("kind").and_then(JsonValue::as_str) == Some("exact_rational")
+                && let Some(rat_val) = obj.get("value")
+            {
+                let _ =
+                    validate_two_key_object(rat_val, "num", "den", &format!("{item_path}.value"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_two_key_object<'a>(
+    val: &'a JsonValue,
+    key_a: &str,
+    key_b: &str,
+    path: &str,
+) -> Result<&'a serde_json::Map<String, JsonValue>, JoinReceiptError> {
+    let Some(obj) = val.as_object() else {
+        return Err(JoinReceiptError::Codec {
+            detail: format!("{path}: expected JSON object with keys \"{key_a}\" and \"{key_b}\""),
+        });
+    };
+    if obj.len() != 2 || !obj.contains_key(key_a) || !obj.contains_key(key_b) {
+        return Err(JoinReceiptError::Codec {
+            detail: format!("{path}: object must contain only keys \"{key_a}\" and \"{key_b}\""),
+        });
+    }
+    Ok(obj)
 }
 
 /// Converts a JSON value to a deterministic error detail if safe integer bounds fail.

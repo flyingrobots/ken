@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, decode_exact_rational};
 use ken_compiler::containment::canonical_segment_rows_digest_hex;
+use ken_compiler::evidence::WitnessCheckResult;
 use ken_compiler::join_coverage::compute_demanded_keys_digest;
 use ken_compiler::{
     CheckedJoinExecutionContext, JOIN_EXECUTION_PROFILE_V2, JoinCoverageBudget, JoinDirection,
@@ -45,6 +46,7 @@ pub fn verify_join_receipt(receipt: &JoinReceipt) -> Result<(), JoinReceiptError
     }
 
     validate_top_level_headers(receipt)?;
+    validate_metadata(receipt)?;
     validate_ordered_subjects(receipt)?;
     validate_authorized_scope(receipt)?;
     validate_coverage_binding(receipt)?;
@@ -53,8 +55,8 @@ pub fn verify_join_receipt(receipt: &JoinReceipt) -> Result<(), JoinReceiptError
         canonical_segment_rows_digest_hex(&[]).map_err(|err| JoinReceiptError::Codec {
             detail: format!("failed to compute canonical empty-bag digest: {err}"),
         })?;
-    let key_lookup = validate_and_rebuild_match_evidence(receipt, &empty_bag_digest)?;
-    validate_rows_and_lineages(receipt, &key_lookup, &empty_bag_digest)?;
+    let match_summary = validate_and_rebuild_match_evidence(receipt, &empty_bag_digest)?;
+    validate_rows_and_lineages(receipt, &match_summary, &empty_bag_digest)?;
     verify_digests(receipt)?;
     Ok(())
 }
@@ -90,6 +92,15 @@ pub fn verify_join_receipt_against_match_witness(
             reason: format!("supplied match witness failed validation: {err}"),
         }
     })?;
+    if match_witness.check_result != WitnessCheckResult::Verified {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "matchWitness.checkResult".to_owned(),
+            reason: format!(
+                "supplied match witness checkResult must be Verified, found {:?}",
+                match_witness.check_result
+            ),
+        });
+    }
     let witness_digest = join_match_witness_digest_hex(match_witness, &JoinCoverageBudget::DEFAULT)
         .map_err(|err| JoinReceiptError::Codec {
             detail: format!("failed to compute match witness digest: {err}"),
@@ -317,6 +328,12 @@ fn verify_receipt_against_checked_context(
     receipt: &JoinReceipt,
     checked: &CheckedJoinExecutionContext,
 ) -> Result<(), JoinReceiptError> {
+    if receipt.subject_kind != JoinReceiptSubjectKind::Observed {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "subjectKind".to_owned(),
+            reason: "verified observed join execution requires Observed subjectKind".to_owned(),
+        });
+    }
     check_eq(
         "coverage.contextBindingDigest",
         &receipt.coverage.context_binding_digest,
@@ -436,6 +453,23 @@ fn validate_top_level_headers(receipt: &JoinReceipt) -> Result<(), JoinReceiptEr
         }
     }
 
+    Ok(())
+}
+
+fn validate_metadata(receipt: &JoinReceipt) -> Result<(), JoinReceiptError> {
+    check_safe_u64(receipt.metadata.elapsed_ms, "metadata.elapsedMs")?;
+    if receipt.metadata.invocation_id.contains('\0') {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: "metadata.invocationId".to_owned(),
+            reason: "value must not contain NUL bytes".to_owned(),
+        });
+    }
+    if receipt.metadata.physical_plan_id.contains('\0') {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: "metadata.physicalPlanId".to_owned(),
+            reason: "value must not contain NUL bytes".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -616,24 +650,57 @@ fn validate_obligations(receipt: &JoinReceipt) -> Result<(), JoinReceiptError> {
 
     for (idx, obl) in cov.obligations.iter().enumerate() {
         validate_single_obligation(obl, idx)?;
-        if obl.kind == JoinObligationKind::LeftPopulationCoverage
-            && obl.relation == *left_rel
-            && obl
-                .accepted_witness_digests
-                .binary_search(&cov.left_witness_digest)
-                .is_ok()
+        if receipt
+            .authorized_scope
+            .binary_search(&obl.relation)
+            .is_err()
         {
-            has_left_obl = true;
+            return Err(JoinReceiptError::StructuralViolation {
+                field: format!("coverage.obligations[{idx}].relation"),
+                reason: format!(
+                    "obligation relation {:?} is not present in authorizedScope",
+                    obl.relation
+                ),
+            });
         }
-        if obl.kind == JoinObligationKind::AlignedMatchCoverage
-            && obl.relation == *right_rel
-            && obl.obligation_id == receipt.match_evidence.obligation_id
-            && obl
-                .accepted_witness_digests
-                .binary_search(&cov.match_witness_digest)
-                .is_ok()
-        {
-            has_match_obl = true;
+        match obl.kind {
+            JoinObligationKind::LeftPopulationCoverage => {
+                if obl.relation != *left_rel {
+                    return Err(JoinReceiptError::StructuralViolation {
+                        field: format!("coverage.obligations[{idx}].relation"),
+                        reason: format!(
+                            "LeftPopulationCoverage obligation must target left subject {:?}, found {:?}",
+                            left_rel, obl.relation
+                        ),
+                    });
+                }
+                if obl
+                    .accepted_witness_digests
+                    .binary_search(&cov.left_witness_digest)
+                    .is_ok()
+                {
+                    has_left_obl = true;
+                }
+            }
+            JoinObligationKind::AlignedMatchCoverage => {
+                if obl.relation != *right_rel {
+                    return Err(JoinReceiptError::StructuralViolation {
+                        field: format!("coverage.obligations[{idx}].relation"),
+                        reason: format!(
+                            "AlignedMatchCoverage obligation must target right subject {:?}, found {:?}",
+                            right_rel, obl.relation
+                        ),
+                    });
+                }
+                if obl.obligation_id == receipt.match_evidence.obligation_id
+                    && obl
+                        .accepted_witness_digests
+                        .binary_search(&cov.match_witness_digest)
+                        .is_ok()
+                {
+                    has_match_obl = true;
+                }
+            }
         }
     }
 
@@ -711,65 +778,71 @@ fn validate_single_obligation(
     Ok(())
 }
 
+struct MatchEvidenceSummary<'a> {
+    key_lookup: BTreeMap<&'a JoinKeyTuple, (u64, &'a str)>,
+    has_positive_right_match: bool,
+}
+
 fn validate_and_rebuild_match_evidence<'a>(
     receipt: &'a JoinReceipt,
     empty_bag_digest: &str,
-) -> Result<BTreeMap<&'a JoinKeyTuple, (u64, &'a str)>, JoinReceiptError> {
-    validate_match_evidence_mode(receipt)?;
+) -> Result<MatchEvidenceSummary<'a>, JoinReceiptError> {
+    validate_match_evidence_mode(receipt, empty_bag_digest)?;
 
     let me = &receipt.match_evidence;
+    let key_count = u64::try_from(me.key_multiplicities.len()).unwrap_or(u64::MAX);
+    if key_count > receipt.coverage.left_filtered_row_count {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "matchEvidence.keyMultiplicities".to_owned(),
+            reason: format!(
+                "demanded key count {key_count} exceeded leftFilteredRowCount {}",
+                receipt.coverage.left_filtered_row_count
+            ),
+        });
+    }
+
     let expected_arity = receipt.coverage.key_domains.len();
     let mut keys = Vec::with_capacity(me.key_multiplicities.len());
     let mut lookup = BTreeMap::new();
+    let mut total_right_matches: u64 = 0;
+    let mut has_positive_right_match = false;
 
     for (idx, entry) in me.key_multiplicities.iter().enumerate() {
-        validate_key_tuple(
-            &entry.key,
+        validate_key_multiplicity_entry(
+            receipt,
+            entry,
+            idx,
             expected_arity,
-            &format!("matchEvidence.keyMultiplicities[{idx}].key"),
+            empty_bag_digest,
+            idx.checked_sub(1)
+                .and_then(|prev| me.key_multiplicities.get(prev)),
         )?;
-        check_safe_u64(
-            entry.right_match_count,
-            &format!("matchEvidence.keyMultiplicities[{idx}].rightMatchCount"),
-        )?;
-        validate_sha256_hex(
-            &entry.right_bag_digest,
-            &format!("matchEvidence.keyMultiplicities[{idx}].rightBagDigest"),
-        )?;
-        if entry.right_match_count == 0 && entry.right_bag_digest != empty_bag_digest {
-            return Err(JoinReceiptError::EvidenceMismatch {
-                field: format!("matchEvidence.keyMultiplicities[{idx}].rightBagDigest"),
-                reason: "zero-match key multiplicity must bind the canonical empty-bag digest"
-                    .to_owned(),
-            });
-        }
-        if entry.right_match_count > 0 && entry.right_bag_digest == empty_bag_digest {
-            return Err(JoinReceiptError::EvidenceMismatch {
-                field: format!("matchEvidence.keyMultiplicities[{idx}].rightBagDigest"),
-                reason: "non-zero match count cannot bind the canonical empty-bag digest"
-                    .to_owned(),
-            });
-        }
-        if receipt.direction == JoinDirection::Forward && entry.right_match_count > 1 {
-            return Err(JoinReceiptError::EvidenceMismatch {
-                field: format!("matchEvidence.keyMultiplicities[{idx}].rightMatchCount"),
-                reason: format!(
-                    "forward MANY_TO_ONE join forbids rightMatchCount {} > 1",
-                    entry.right_match_count
-                ),
-            });
-        }
-        if idx > 0 && me.key_multiplicities[idx - 1].key >= entry.key {
-            return Err(JoinReceiptError::StructuralViolation {
+        total_right_matches = total_right_matches
+            .checked_add(entry.right_match_count)
+            .ok_or_else(|| JoinReceiptError::StructuralViolation {
                 field: "matchEvidence.keyMultiplicities".to_owned(),
-                reason: "keyMultiplicities must be strictly sorted and unique by key".to_owned(),
-            });
+                reason: "sum of rightMatchCount overflowed u64".to_owned(),
+            })?;
+        if entry.right_match_count > 0 {
+            has_positive_right_match = true;
         }
         keys.push(entry.key.clone());
         lookup.insert(
             &entry.key,
             (entry.right_match_count, entry.right_bag_digest.as_str()),
         );
+    }
+
+    if receipt.coverage.coverage_mode == JoinMatchCoverageMode::FullRightRelation
+        && let Some(right_total) = me.right_total_row_count
+        && total_right_matches > right_total
+    {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "matchEvidence.rightTotalRowCount".to_owned(),
+            reason: format!(
+                "sum of rightMatchCount {total_right_matches} exceeded rightTotalRowCount {right_total}"
+            ),
+        });
     }
 
     let rebuilt_demanded_digest = compute_demanded_keys_digest(
@@ -792,10 +865,70 @@ fn validate_and_rebuild_match_evidence<'a>(
         });
     }
 
-    Ok(lookup)
+    Ok(MatchEvidenceSummary {
+        key_lookup: lookup,
+        has_positive_right_match,
+    })
 }
 
-fn validate_match_evidence_mode(receipt: &JoinReceipt) -> Result<(), JoinReceiptError> {
+fn validate_key_multiplicity_entry(
+    receipt: &JoinReceipt,
+    entry: &ken_compiler::JoinKeyMultiplicity,
+    idx: usize,
+    expected_arity: usize,
+    empty_bag_digest: &str,
+    prev: Option<&ken_compiler::JoinKeyMultiplicity>,
+) -> Result<(), JoinReceiptError> {
+    validate_key_tuple(
+        &entry.key,
+        expected_arity,
+        &format!("matchEvidence.keyMultiplicities[{idx}].key"),
+    )?;
+    check_safe_u64(
+        entry.right_match_count,
+        &format!("matchEvidence.keyMultiplicities[{idx}].rightMatchCount"),
+    )?;
+    validate_sha256_hex(
+        &entry.right_bag_digest,
+        &format!("matchEvidence.keyMultiplicities[{idx}].rightBagDigest"),
+    )?;
+    if entry.right_match_count == 0 && entry.right_bag_digest != empty_bag_digest {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: format!("matchEvidence.keyMultiplicities[{idx}].rightBagDigest"),
+            reason: "zero-match key multiplicity must bind the canonical empty-bag digest"
+                .to_owned(),
+        });
+    }
+    if entry.right_match_count > 0 && entry.right_bag_digest == empty_bag_digest {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: format!("matchEvidence.keyMultiplicities[{idx}].rightBagDigest"),
+            reason: "non-zero match count cannot bind the canonical empty-bag digest".to_owned(),
+        });
+    }
+    if receipt.direction == JoinDirection::Forward && entry.right_match_count > 1 {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: format!("matchEvidence.keyMultiplicities[{idx}].rightMatchCount"),
+            reason: format!(
+                "forward MANY_TO_ONE join forbids rightMatchCount {} > 1",
+                entry.right_match_count
+            ),
+        });
+    }
+    if let Some(prev_entry) = prev
+        && prev_entry.key >= entry.key
+    {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: "matchEvidence.keyMultiplicities".to_owned(),
+            reason: "keyMultiplicities must be strictly sorted and unique by key".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_match_evidence_mode(
+    receipt: &JoinReceipt,
+    empty_bag_digest: &str,
+) -> Result<(), JoinReceiptError> {
     let me = &receipt.match_evidence;
     validate_non_blank_no_nul(&me.witness_id, "matchEvidence.witnessId")?;
     validate_non_blank_no_nul(&me.obligation_id, "matchEvidence.obligationId")?;
@@ -820,6 +953,12 @@ fn validate_match_evidence_mode(receipt: &JoinReceipt) -> Result<(), JoinReceipt
                 });
             };
             check_safe_u64(total, "matchEvidence.rightTotalRowCount")?;
+            if (total == 0) != (right_digest == empty_bag_digest) {
+                return Err(JoinReceiptError::EvidenceMismatch {
+                    field: "matchEvidence.rightFullContentDigest".to_owned(),
+                    reason: "FullRightRelation rightTotalRowCount == 0 must agree with canonical empty-bag rightFullContentDigest".to_owned(),
+                });
+            }
         }
         JoinMatchCoverageMode::KeyScopedMultiplicities => {
             if me.right_full_content_digest.is_some() || me.right_total_row_count.is_some() {
@@ -856,7 +995,7 @@ fn validate_match_evidence_mode(receipt: &JoinReceipt) -> Result<(), JoinReceipt
 
 fn validate_rows_and_lineages(
     receipt: &JoinReceipt,
-    key_lookup: &BTreeMap<&JoinKeyTuple, (u64, &str)>,
+    match_summary: &MatchEvidenceSummary<'_>,
     empty_bag_digest: &str,
 ) -> Result<(), JoinReceiptError> {
     if receipt.row_count != receipt.rows.len() {
@@ -876,6 +1015,29 @@ fn validate_rows_and_lineages(
                 "rowLineages.len() {} does not match rows.len() {}",
                 receipt.row_lineages.len(),
                 receipt.rows.len()
+            ),
+        });
+    }
+    if let Some(first_grouped) = receipt.row_lineages.first().map(|rl| rl.grouped)
+        && receipt
+            .row_lineages
+            .iter()
+            .any(|rl| rl.grouped != first_grouped)
+    {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: "rowLineages".to_owned(),
+            reason: "rowLineages must have uniform grouped flag across all output rows".to_owned(),
+        });
+    }
+    if (receipt.coverage.coverage_mode == JoinMatchCoverageMode::EmptyLeftNoScan
+        || receipt.coverage.left_filtered_row_count == 0)
+        && receipt.row_lineages.len() > 1
+    {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "rowLineages".to_owned(),
+            reason: format!(
+                "empty left population receipt permits at most 1 grouped row, found {}",
+                receipt.row_lineages.len()
             ),
         });
     }
@@ -903,7 +1065,7 @@ fn validate_rows_and_lineages(
             row_lineage,
             row_idx,
             &left_key_fields,
-            key_lookup,
+            match_summary,
             empty_bag_digest,
             &mut seen_left_grains,
         )?;
@@ -939,7 +1101,7 @@ fn validate_single_row_lineage<'a>(
     row_lineage: &'a crate::join_receipt::JoinReceiptRowLineage,
     row_idx: usize,
     left_key_fields: &[&str],
-    key_lookup: &BTreeMap<&JoinKeyTuple, (u64, &str)>,
+    match_summary: &MatchEvidenceSummary<'_>,
     empty_bag_digest: &str,
     seen_left_grains: &mut BTreeSet<&'a GrainKey>,
 ) -> Result<u64, JoinReceiptError> {
@@ -975,7 +1137,7 @@ fn validate_single_row_lineage<'a>(
             row_idx,
             c_idx,
             left_key_fields,
-            key_lookup,
+            match_summary,
             empty_bag_digest,
         )?;
         if c_idx > 0 && row_lineage.contributors[c_idx - 1].left_grain >= contrib.left_grain {
@@ -1040,7 +1202,7 @@ fn validate_contributor(
     row_idx: usize,
     c_idx: usize,
     left_key_fields: &[&str],
-    key_lookup: &BTreeMap<&JoinKeyTuple, (u64, &str)>,
+    match_summary: &MatchEvidenceSummary<'_>,
     empty_bag_digest: &str,
 ) -> Result<(), JoinReceiptError> {
     let prefix = format!("rowLineages[{row_idx}].contributors[{c_idx}]");
@@ -1069,6 +1231,12 @@ fn validate_contributor(
                     reason: "anti-join receipt cannot carry a Matched contributor".to_owned(),
                 });
             }
+            if !match_summary.has_positive_right_match {
+                return Err(JoinReceiptError::EvidenceMismatch {
+                    field: format!("{prefix}.evidence"),
+                    reason: "Matched contributor contradicts matchEvidence having zero positive rightMatchCount entries".to_owned(),
+                });
+            }
             validate_grain_key(right_grain, &format!("{prefix}.evidence.rightGrain"))?;
         }
         JoinReceiptEvidenceState::VerifiedAbsence {
@@ -1084,7 +1252,7 @@ fn validate_contributor(
                 match_witness_digest,
                 empty_right_bag_digest,
                 left_key_fields.len(),
-                key_lookup,
+                &match_summary.key_lookup,
                 empty_bag_digest,
             )?;
         }
