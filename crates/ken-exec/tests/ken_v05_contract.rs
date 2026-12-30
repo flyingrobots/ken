@@ -20,7 +20,7 @@ mod ken_v05_contract {
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
     use ken_compiler::evidence::{
-        AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
+        AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind, witness_digest_hex,
     };
     use ken_compiler::join_coverage::{
         CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
@@ -32,9 +32,9 @@ mod ken_v05_contract {
         admit_join_checked, produce_join_evidence,
     };
     use ken_compiler::trust::{
-        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
-        TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
-        trust_snapshot_digest_hex,
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
+        PinnedCatalogPair, TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey,
+        UtcTimestamp, WitnessProof, trust_snapshot_digest_hex,
     };
     use ken_compiler::{
         AggregateOp, AudienceGrant, CheckedAuthorization, CompareOp, DATA_QUERY_IR_V2_VERSION,
@@ -1446,6 +1446,25 @@ mod ken_v05_contract {
                 JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Forward);
             let withheld_seg_rows: Vec<SegmentRow> =
                 orders_withheld.iter().map(row_to_segment_row).collect();
+            let (withheld_content_digest, _) =
+                canonical_segment_rows_digest_hex(&withheld_seg_rows)
+                    .expect("canonical withheld rows digest");
+            let mut withheld_left_witness = produced_valid.left_witness.clone();
+            withheld_left_witness.covered_content_digests = vec![withheld_content_digest];
+            withheld_left_witness.witness_digest = None;
+            let withheld_w_digest =
+                witness_digest_hex(&withheld_left_witness).expect("withheld left witness digest");
+            withheld_left_witness.witness_digest = Some(withheld_w_digest);
+            let withheld_left_att = OfflineTrustVerifier::sign_attestation(
+                &withheld_left_witness,
+                &h.snapshot_digest,
+                AUDIENCE,
+                KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                SECRET_HEX,
+            )
+            .expect("sign withheld left witness");
+            let withheld_left_proof = WitnessProof::Attestation(withheld_left_att);
             let admission_res = admit_join_checked(
                 &CheckedJoinAdmissionRequest {
                     ir: &ir,
@@ -1459,8 +1478,8 @@ mod ken_v05_contract {
                     evaluation_time: ts(EVAL_TIME),
                     live_revocation_verified: false,
                     left_evidence: Some(LeftInputEvidence {
-                        witness: &produced_valid.left_witness,
-                        proof: &produced_valid.left_proof,
+                        witness: &withheld_left_witness,
+                        proof: &withheld_left_proof,
                         rows: &withheld_seg_rows,
                     }),
                     right_evidence: RightMatchEvidence::Witnessed {

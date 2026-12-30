@@ -464,11 +464,13 @@ fn scan_and_verify_left(
         check_cancelled(request)?;
         row.fields = normalize_fields(row.fields)?;
         let seg_row = row_to_segment_row(&row)?;
-        let passes = eval_local_operand_filters(&seg_row, &left_filters).map_err(|err| {
-            AntiJoinError::Exec(ExecError::TypeMismatch {
-                detail: err.to_string(),
-            })
-        })?;
+        let passes =
+            eval_local_operand_filters(&seg_row, &left_filters, plan.left_relation(), row_index)
+                .map_err(|err| {
+                    AntiJoinError::Exec(ExecError::TypeMismatch {
+                        detail: err.to_string(),
+                    })
+                })?;
         seg_rows.push(seg_row);
         if !passes {
             continue;
@@ -724,11 +726,13 @@ fn scan_and_verify_right(
         check_cancelled(request)?;
         row.fields = normalize_fields(row.fields)?;
         let seg_row = row_to_segment_row(&row)?;
-        let passes = eval_local_operand_filters(&seg_row, &right_filters).map_err(|err| {
-            AntiJoinError::Exec(ExecError::TypeMismatch {
-                detail: err.to_string(),
-            })
-        })?;
+        let passes =
+            eval_local_operand_filters(&seg_row, &right_filters, plan.right_relation(), row_index)
+                .map_err(|err| {
+                    AntiJoinError::Exec(ExecError::TypeMismatch {
+                        detail: err.to_string(),
+                    })
+                })?;
         all_right_seg_rows.push(seg_row.clone());
         if !passes {
             continue;

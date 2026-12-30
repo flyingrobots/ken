@@ -317,11 +317,73 @@ impl F10WorldEnv {
         }
     }
 
+    fn build_bronze_manifest_for_inventory(
+        &self,
+        subject: &EvidenceSubject,
+        rows: &[OracleRow],
+        silver_seg: SmallWorldSegment,
+        relation: &str,
+        inventory: &SourceHistoryInventory,
+    ) -> Result<
+        (
+            CoverageManifest,
+            BTreeMap<String, ClaimVerificationInput>,
+            CutBoundSegmentStore,
+        ),
+        String,
+    > {
+        let bronze_segs = vec![
+            silver_seg,
+            SmallWorldSegment {
+                segment_id: "seg-bronze-res".to_owned(),
+                relation: relation.to_owned(),
+                layer: Layer::Bronze,
+                kind: CompletenessKind::ResolutionHistory,
+                domain: unrestricted_domain(),
+                temporal_axis: None,
+                cohort: None,
+            },
+        ];
+        let digest = inventory
+            .canonical_digest_hex()
+            .map_err(|e| e.to_string())?;
+        let (m, i, s, _) = self.build_manifest_and_stores_with_history_digest(
+            subject,
+            rows,
+            &bronze_segs,
+            Some(&digest),
+        )?;
+        Ok((m, i, s))
+    }
+
     pub(crate) fn build_manifest_and_stores(
         &self,
         subject: &EvidenceSubject,
         complete_history: &[OracleRow],
         segments: &[SmallWorldSegment],
+    ) -> Result<
+        (
+            CoverageManifest,
+            BTreeMap<String, ClaimVerificationInput>,
+            CutBoundSegmentStore,
+            CutBoundSufficientStatsStore,
+        ),
+        String,
+    > {
+        self.build_manifest_and_stores_with_history_digest(
+            subject,
+            complete_history,
+            segments,
+            None,
+        )
+    }
+
+    fn build_manifest_and_stores_with_history_digest(
+        &self,
+        subject: &EvidenceSubject,
+        complete_history: &[OracleRow],
+        segments: &[SmallWorldSegment],
+        resolution_history_digest: Option<&str>,
     ) -> Result<
         (
             CoverageManifest,
@@ -353,10 +415,22 @@ impl F10WorldEnv {
                     .filter(|r| independent_oracle_row_matches_domain(r, &seg.domain))
                     .map(oracle_row_to_segment_row)
                     .collect::<Result<Vec<_>, _>>()?;
-                let (digest, byte_len) = row_store
-                    .register_segment_rows(&seg.segment_id, seg_rows)
-                    .map_err(|e| e.to_string())?;
-                (digest, byte_len)
+                if seg.kind == CompletenessKind::ResolutionHistory
+                    && let Some(hist_digest) = resolution_history_digest
+                {
+                    let (_, byte_len) =
+                        ken_compiler::containment::canonical_segment_rows_digest_hex(&seg_rows)
+                            .map_err(|e| e.to_string())?;
+                    row_store
+                        .register_verified_segment(&seg.segment_id, hist_digest, seg_rows)
+                        .map_err(|e| e.to_string())?;
+                    (hist_digest.to_owned(), byte_len)
+                } else {
+                    let (digest, byte_len) = row_store
+                        .register_segment_rows(&seg.segment_id, seg_rows)
+                        .map_err(|e| e.to_string())?;
+                    (digest, byte_len)
+                }
             };
 
             let grain = self
@@ -1204,19 +1278,6 @@ fn verify_rehearsal_admission_gate(
         );
     }
 
-    let bronze_segs = vec![
-        silver_seg,
-        SmallWorldSegment {
-            segment_id: "seg-bronze-res".to_owned(),
-            relation: "repo_rank".to_owned(),
-            layer: Layer::Bronze,
-            kind: CompletenessKind::ResolutionHistory,
-            domain: unrestricted_domain(),
-            temporal_axis: None,
-            cohort: None,
-        },
-    ];
-    let (bm, bi, bs, _) = env.build_manifest_and_stores(&subject, baseline_rows, &bronze_segs)?;
     let source_history = build_complete_source_inventory(
         "repo_rank",
         CUT_BASE,
@@ -1225,6 +1286,13 @@ fn verify_rehearsal_admission_gate(
             ("fact-beta", &[("r1", 3)]),
         ],
     );
+    let (bm, bi, bs) = env.build_bronze_manifest_for_inventory(
+        &subject,
+        baseline_rows,
+        silver_seg,
+        "repo_rank",
+        &source_history,
+    )?;
     let admitted = admit_operation(
         &op_req(
             env,
@@ -1423,22 +1491,15 @@ pub fn verify_f08_operation_conformance() -> Result<usize, String> {
     );
     verify_f08_partial_matrix(&evaluate_operation_matrix(&partial_reqs, &env.verifier))?;
 
-    let bronze_segs = vec![
-        silver_seg,
-        SmallWorldSegment {
-            segment_id: "seg-bronze-res".to_owned(),
-            relation: "daily_metrics".to_owned(),
-            layer: Layer::Bronze,
-            kind: CompletenessKind::ResolutionHistory,
-            domain: unrestricted_domain(),
-            temporal_axis: None,
-            cohort: None,
-        },
-    ];
-    let (m_bronze, i_bronze, s_bronze, _) =
-        env.build_manifest_and_stores(&subj_before, &before_rows, &bronze_segs)?;
     let inv =
         build_complete_source_inventory("daily_metrics", CUT_BASE, &[("fact-d1", &[("r1", 1)])]);
+    let (m_bronze, i_bronze, s_bronze) = env.build_bronze_manifest_for_inventory(
+        &subj_before,
+        &before_rows,
+        silver_seg,
+        "daily_metrics",
+        &inv,
+    )?;
     let full_single = OperationEvidenceBundle::SingleSubject {
         manifest: &m_bronze,
         claim_inputs: &i_bronze,

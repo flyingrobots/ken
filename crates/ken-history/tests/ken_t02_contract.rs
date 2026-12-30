@@ -587,6 +587,7 @@ mod ken_t02_contract {
         subject: &EvidenceSubject,
         trust_digest: &str,
         audience: &str,
+        source_history: &SourceHistoryInventory,
     ) -> (
         CoverageManifest,
         BTreeMap<String, ClaimVerificationInput>,
@@ -602,8 +603,12 @@ mod ken_t02_contract {
         let (silver_digest, silver_len) = store
             .register_segment_rows("seg-silver", rows.clone())
             .expect("register silver");
-        let (bronze_digest, bronze_len) = store
-            .register_segment_rows("seg-bronze", rows)
+        let bronze_digest = source_history
+            .canonical_digest_hex()
+            .expect("source history digest");
+        let bronze_len = silver_len;
+        store
+            .register_verified_segment("seg-bronze", &bronze_digest, rows)
             .expect("register bronze");
 
         let (silver_wd, silver_claim) = make_attested_claim(
@@ -691,7 +696,10 @@ mod ken_t02_contract {
         (cov_manifest, claims, store)
     }
 
-    fn build_f08_trust_harness(mounted: &MountedFixture) -> F08TrustHarness {
+    fn build_f08_trust_harness(
+        mounted: &MountedFixture,
+        source_history: &SourceHistoryInventory,
+    ) -> F08TrustHarness {
         let base_cat = "3".repeat(64);
         let comp_cat = "4".repeat(64);
         let audience = "audience:t02-test".to_owned();
@@ -710,8 +718,13 @@ mod ken_t02_contract {
             execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
             scope_digest: scope_binding.scope_digest().to_owned(),
         };
-        let (cov_manifest, claim_inputs, store) =
-            build_f08_coverage_manifest(mounted, &subject, &trust_digest, &audience);
+        let (cov_manifest, claim_inputs, store) = build_f08_coverage_manifest(
+            mounted,
+            &subject,
+            &trust_digest,
+            &audience,
+            source_history,
+        );
 
         F08TrustHarness {
             snap,
@@ -836,7 +849,7 @@ mod ken_t02_contract {
         OperationAdmissionToken,
         OperationAdmissionToken,
     ) {
-        let harness = build_f08_trust_harness(mounted);
+        let harness = build_f08_trust_harness(mounted, source_history);
         let overlay = AssertionOverlay::new(
             scenario_id,
             OverlayBinding {
