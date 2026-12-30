@@ -1509,4 +1509,53 @@ mod tests {
             "catch (spawnErr) must revoke any created blobUrl before calling enterUnavailable; saw:\n{catch_body}"
         );
     }
+
+    #[test]
+    fn html_pr149_f3_preview_branch_and_history_require_result_digest() {
+        let apply_start = READER_JS
+            .find("function applyOperationResult(res, telemetry) {")
+            .unwrap_or_else(|| panic!("applyOperationResult missing from reader.js"));
+        let apply_body = &READER_JS[apply_start..];
+        let preview_guard = "if (res.isPreview && res.evidenceCoverageStatus !== \"rejected\" && Boolean(res.resultDigest)) {";
+        let preview_pos = apply_body.find(preview_guard).unwrap_or_else(|| {
+            panic!("applyOperationResult must gate preview rendering on `{preview_guard}`")
+        });
+        assert!(
+            !apply_body
+                .contains("if (res.isPreview && res.evidenceCoverageStatus !== \"rejected\") {"),
+            "unguarded preview branch without Boolean(res.resultDigest) must not remain in reader.js"
+        );
+
+        let requires_pos = apply_body
+            .find("if (res.evidenceCoverageStatus === \"requiresEvidence\") {")
+            .unwrap_or_else(|| panic!("requiresEvidence branch missing from reader.js"));
+        let rejected_pos = apply_body
+            .find("if (res.evidenceCoverageStatus === \"rejected\") {")
+            .unwrap_or_else(|| panic!("rejected branch missing from reader.js"));
+        assert!(
+            preview_pos < requires_pos && requires_pos < rejected_pos,
+            "preview branch must precede requiresEvidence and rejected refusal fallbacks"
+        );
+        let requires_snippet = &apply_body[requires_pos..rejected_pos];
+        assert!(
+            requires_snippet.contains("setStatus(\"requires-evidence\", reason, reason, false);"),
+            "requiresEvidence fallback must clear results (keepResults = false)"
+        );
+
+        let history_start = READER_JS
+            .find("function appendQuestionHistory(res) {")
+            .unwrap_or_else(|| panic!("appendQuestionHistory missing from reader.js"));
+        let history_body = &READER_JS[history_start..apply_start];
+        assert!(
+            !history_body.contains(
+                "const modeTag = entry.isPreview ? \"preview\" : entry.evidenceCoverageStatus;"
+            ),
+            "appendQuestionHistory must not log refused preview responses without resultDigest as \"preview\""
+        );
+        assert!(
+            history_body.contains("Boolean(entry.resultDigest)")
+                && history_body.contains("entry.evidenceCoverageStatus !== \"rejected\""),
+            "appendQuestionHistory modeTag must require both non-rejected status and Boolean(entry.resultDigest); saw:\n{history_body}"
+        );
+    }
 }

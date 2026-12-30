@@ -224,7 +224,8 @@ impl PriorExposureWitness {
     ///
     /// # Errors
     ///
-    /// Returns [`ReleaseEvaluationError`] if identifiers are empty/NUL or canonical encoding fails.
+    /// Returns [`ReleaseEvaluationError`] if identifiers are empty/NUL, `cells` or
+    /// `auxiliary_cells` contain duplicate `cell_id`s, or canonical encoding fails.
     pub fn new(
         witness_id: impl Into<String>,
         exposure_id: impl Into<String>,
@@ -529,6 +530,15 @@ fn ingest_prior_exposure_witnesses(
                 known_units: prior_known,
                 auxiliary_cells,
             } => {
+                if matches!(exposure.kind, ExposureKind::RestrictedAggregate { .. }) {
+                    review_reasons.insert(DecisionReason::ExposureWitnessMismatch {
+                        exposure_id: exposure.exposure_id.clone(),
+                        detail:
+                            "restricted aggregate exposure cannot be modeled as DisclosedKnownUnits"
+                                .to_owned(),
+                    });
+                    continue;
+                }
                 known_units.extend(prior_known.iter().cloned());
                 for cell in auxiliary_cells {
                     let scoped = format!("prior_aux:{}:{}", exposure.exposure_id, cell.cell_id());
@@ -831,6 +841,25 @@ fn map_residual_reason(reason: ResidualClassReason) -> DecisionReason {
     }
 }
 
+fn collect_unique_cell_digests<'a>(
+    prefix: &str,
+    exposure_id: &str,
+    cells: &'a [CheckedCellContributions],
+) -> Result<BTreeMap<&'a str, &'a str>, ReleaseEvaluationError> {
+    let mut cell_digests = BTreeMap::new();
+    for cell in cells {
+        if cell_digests
+            .insert(cell.cell_id(), cell.map_digest())
+            .is_some()
+        {
+            return Err(ReleaseEvaluationError::DuplicateCandidateCell {
+                scoped_id: format!("{prefix}:{exposure_id}:{}", cell.cell_id()),
+            });
+        }
+    }
+    Ok(cell_digests)
+}
+
 fn compute_witness_digest(
     witness_id: &str,
     exposure_id: &str,
@@ -838,10 +867,7 @@ fn compute_witness_digest(
 ) -> Result<String, ReleaseEvaluationError> {
     let modeling_json = match modeling {
         PriorExposureModeling::RestrictedCells { cells, known_units } => {
-            let cell_digests: BTreeMap<&str, &str> = cells
-                .iter()
-                .map(|c| (c.cell_id(), c.map_digest()))
-                .collect();
+            let cell_digests = collect_unique_cell_digests("prior", exposure_id, cells)?;
             json!({
                 "kind": "restricted_cells",
                 "cellMapDigests": cell_digests,
@@ -852,10 +878,8 @@ fn compute_witness_digest(
             known_units,
             auxiliary_cells,
         } => {
-            let cell_digests: BTreeMap<&str, &str> = auxiliary_cells
-                .iter()
-                .map(|c| (c.cell_id(), c.map_digest()))
-                .collect();
+            let cell_digests =
+                collect_unique_cell_digests("prior_aux", exposure_id, auxiliary_cells)?;
             json!({
                 "kind": "disclosed_known_units",
                 "knownUnits": encode_known_units(known_units),

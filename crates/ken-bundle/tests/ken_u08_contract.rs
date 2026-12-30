@@ -4443,5 +4443,275 @@ mod ken_u08_contract {
             assert_eq!(outcome.decision().deny_reasons(), []);
             assert_eq!(outcome.decision().review_reasons(), []);
         }
+
+        /// Oracle: Baker Street F-5 (`RFC 12` §4–§5, `U08` `ingest_prior_exposure_witnesses`):
+        /// A prior `ExposureKind::RestrictedAggregate` exposure must not be modeled as
+        /// `PriorExposureModeling::DisclosedKnownUnits`; evaluation must block with
+        /// `ReleaseVerdict::Review` (`DecisionReason::ExposureWitnessMismatch`), symmetrical
+        /// with `UnrelatedToMeasure`.
+        #[test]
+        fn disclosed_known_units_witness_for_restricted_aggregate_exposure_blocks_with_review() {
+            let pair = load_dc03_catalog_pair();
+            let policy = build_policy(&pair, "policy.f5.dku", 1, COMP_DOMAIN_V1, 3, 0, 100);
+            let authorizer = build_authorizer(vec![policy.clone()]);
+            let index = build_overlap_index();
+            let mut ledger = build_empty_ledger();
+            let mut store = ProtectedWitnessStore::new();
+            let cut = "a".repeat(64);
+            let query = build_simple_query("dataset.f5.dku");
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                ReleaseMode::RestrictedAggregate,
+                "audience.partner-summary",
+                "purpose.partner-aggregate",
+                "dest.partner-sftp",
+                "bundle.portable/v2",
+                "template.ken-v2/v1",
+            );
+            let staged =
+                stage_ken_candidate(&pair, &authorizer, &policy, &auth_req, &query, "f5-dku");
+
+            let mismatched_witness = PriorExposureWitness::new(
+                "wit.f5.dku.1",
+                "exp.f5.restricted.as.dku",
+                PriorExposureModeling::DisclosedKnownUnits {
+                    known_units: Vec::new(),
+                    auxiliary_cells: Vec::new(),
+                },
+            )
+            .expect("build DisclosedKnownUnits witness");
+            ledger
+                .partition_mut(COMP_DOMAIN_V1)
+                .expect("comp v1 partition")
+                .append(PriorExposureRecord {
+                    exposure_id: "exp.f5.restricted.as.dku".to_owned(),
+                    domain_id: COMP_DOMAIN_V1.to_owned(),
+                    sequence: 1,
+                    decision_id: "dec.prior.f5.dku".to_owned(),
+                    audience_id: "audience.partner-summary".to_owned(),
+                    policy_id: "policy.f5.dku".to_owned(),
+                    policy_revision: 1,
+                    mode: ReleaseMode::RestrictedAggregate,
+                    kind: ExposureKind::RestrictedAggregate {
+                        membership_witness_id: "wit.f5.dku.1".to_owned(),
+                    },
+                    artifact_name: "prior-restricted-as-dku.ken".to_owned(),
+                    byte_digest: "e".repeat(64),
+                    witness: WitnessAvailability::Present {
+                        witness_digest: mismatched_witness.witness_digest().to_owned(),
+                    },
+                    release_summary: None,
+                })
+                .expect("append prior restricted aggregate exposure");
+            store
+                .insert(mismatched_witness)
+                .expect("insert mismatched witness");
+
+            let unit_spec = ProtectionUnitSpec::new(
+                "domain.employee.synthetic",
+                vec!["employee_id".to_owned()],
+            )
+            .expect("unit spec");
+            let bounds = ExactContributionBounds::new(0, 100).expect("bounds");
+            let cell = resolve_cell(
+                "cell.f5.dku.base",
+                &cut,
+                "bonus_minor_units",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.f5-1".to_owned(), 20),
+                    ("emp.f5-2".to_owned(), 25),
+                    ("emp.f5-3".to_owned(), 30),
+                ],
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "audience.partner-summary",
+                "f5-dku-eval.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let outcome = evaluate_release(&ReleaseEvaluationRequest {
+                request_id: "req.f5.dku".to_owned(),
+                package_id: None,
+                auth_request: &auth_req,
+                authorizer: &authorizer,
+                catalog_pair: &pair,
+                candidate_queries: std::slice::from_ref(&query),
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: established_coverage(),
+                source_cut_digests: BTreeSet::from([cut.clone()]),
+                parent_artifact_digest: None,
+                scenario_digest: None,
+                overlay_digest: None,
+                branch_receipt_digest: None,
+                staged_projection: None,
+                history_index: &index,
+                history_ledger: &ledger,
+                history_request: &history_req,
+                witness_store: &store,
+                staged_candidate: StagedCandidateInput::Staged(&staged),
+                restricted_composition: Some(&RestrictedCompositionInput {
+                    cut_digest: cut,
+                    measure_name: "bonus_minor_units".to_owned(),
+                    time_basis: "EVENT_TIME".to_owned(),
+                    unit_spec,
+                    candidate_cells: vec![CandidateCellComponent::from_checked(
+                        "comp.f5.dku.base",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell,
+                    )],
+                    additional_known_units: Vec::new(),
+                }),
+                cross_policy_comparison: None,
+            })
+            .expect("evaluate mismatched DisclosedKnownUnits witness");
+            assert_eq!(outcome.verdict(), ReleaseVerdict::Review);
+            assert_eq!(
+                outcome.public_status(),
+                PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE
+                }
+            );
+            assert!(
+                outcome.decision().review_reasons().iter().any(|r| matches!(
+                    r,
+                    DecisionReason::ExposureWitnessMismatch { exposure_id, .. }
+                        if exposure_id == "exp.f5.restricted.as.dku"
+                )),
+                "expected ExposureWitnessMismatch for RestrictedAggregate modeled as DisclosedKnownUnits, got deny={:?} review={:?}",
+                outcome.decision().deny_reasons(),
+                outcome.decision().review_reasons()
+            );
+        }
+
+        /// Oracle: Baker Street F-5 (`RFC 12` §5, `U08` `PriorExposureWitness::new`):
+        /// Constructing a `PriorExposureWitness` with duplicate `cell_id`s in either
+        /// `RestrictedCells::cells` or `DisclosedKnownUnits::auxiliary_cells` must fail closed
+        /// at construction time instead of silently collapsing entries in a `BTreeMap`.
+        #[test]
+        fn prior_exposure_witness_rejects_duplicate_cell_ids_at_construction() {
+            let cut = "f".repeat(64);
+            let unit_spec = ProtectionUnitSpec::new(
+                "domain.employee.synthetic",
+                vec!["employee_id".to_owned()],
+            )
+            .expect("unit spec");
+            let bounds = ExactContributionBounds::new(0, 100).expect("bounds");
+
+            let cell_a = resolve_cell(
+                "cell.dup",
+                &cut,
+                "bonus_minor_units",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.dup-1".to_owned(), 10),
+                    ("emp.dup-2".to_owned(), 20),
+                    ("emp.dup-3".to_owned(), 30),
+                ],
+            );
+            let cell_b_same_id = resolve_cell(
+                "cell.dup",
+                &cut,
+                "bonus_minor_units",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.dup-4".to_owned(), 15),
+                    ("emp.dup-5".to_owned(), 25),
+                    ("emp.dup-6".to_owned(), 35),
+                ],
+            );
+            let cell_distinct = resolve_cell(
+                "cell.other",
+                &cut,
+                "bonus_minor_units",
+                "EVENT_TIME",
+                &unit_spec,
+                3,
+                bounds,
+                &[
+                    ("emp.dup-4".to_owned(), 15),
+                    ("emp.dup-5".to_owned(), 25),
+                    ("emp.dup-6".to_owned(), 35),
+                ],
+            );
+
+            let err_restricted = PriorExposureWitness::new(
+                "wit.dup.restricted",
+                "exp.dup.restricted",
+                PriorExposureModeling::RestrictedCells {
+                    cells: vec![cell_a.clone(), cell_b_same_id.clone()],
+                    known_units: Vec::new(),
+                },
+            )
+            .expect_err("duplicate cell_id in RestrictedCells must be rejected");
+            assert!(
+                matches!(
+                    &err_restricted,
+                    ReleaseEvaluationError::DuplicateCandidateCell { scoped_id }
+                        if scoped_id == "prior:exp.dup.restricted:cell.dup"
+                ),
+                "expected DuplicateCandidateCell for RestrictedCells, got {err_restricted:?}"
+            );
+
+            let err_aux = PriorExposureWitness::new(
+                "wit.dup.aux",
+                "exp.dup.aux",
+                PriorExposureModeling::DisclosedKnownUnits {
+                    known_units: Vec::new(),
+                    auxiliary_cells: vec![cell_a.clone(), cell_b_same_id],
+                },
+            )
+            .expect_err(
+                "duplicate cell_id in DisclosedKnownUnits auxiliary_cells must be rejected",
+            );
+            assert!(
+                matches!(
+                    &err_aux,
+                    ReleaseEvaluationError::DuplicateCandidateCell { scoped_id }
+                        if scoped_id == "prior_aux:exp.dup.aux:cell.dup"
+                ),
+                "expected DuplicateCandidateCell for DisclosedKnownUnits auxiliary_cells, got {err_aux:?}"
+            );
+
+            // Distinct cell_ids continue to succeed in both variants.
+            let ok_restricted = PriorExposureWitness::new(
+                "wit.ok.restricted",
+                "exp.ok.restricted",
+                PriorExposureModeling::RestrictedCells {
+                    cells: vec![cell_a.clone(), cell_distinct.clone()],
+                    known_units: Vec::new(),
+                },
+            );
+            assert!(
+                ok_restricted.is_ok(),
+                "distinct RestrictedCells cell_ids must succeed, got {ok_restricted:?}"
+            );
+
+            let ok_aux = PriorExposureWitness::new(
+                "wit.ok.aux",
+                "exp.ok.aux",
+                PriorExposureModeling::DisclosedKnownUnits {
+                    known_units: Vec::new(),
+                    auxiliary_cells: vec![cell_a, cell_distinct],
+                },
+            );
+            assert!(
+                ok_aux.is_ok(),
+                "distinct DisclosedKnownUnits auxiliary_cells cell_ids must succeed, got {ok_aux:?}"
+            );
+        }
     }
 }

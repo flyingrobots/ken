@@ -414,15 +414,20 @@
   }
 
   function appendQuestionHistory(res) {
+    const evidenceCoverageStatus = String(res.evidenceCoverageStatus || "unknown");
+    const resultDigest = res.resultDigest ? String(res.resultDigest) : null;
+    const isExecutedPreview = Boolean(
+      res.isPreview && evidenceCoverageStatus !== "rejected" && Boolean(resultDigest)
+    );
     const entry = {
       sequence: questionHistory.length + 1,
       parentArtifactDigest: res.carrierArtifactDigest ? String(res.carrierArtifactDigest) : null,
       derivedQuestionDigest: res.derivedQuestionDigest ? String(res.derivedQuestionDigest) : null,
       queryIrDigest: res.queryIrDigest ? String(res.queryIrDigest) : null,
       requestFootprintDigest: res.requestFootprintDigest ? String(res.requestFootprintDigest) : null,
-      evidenceCoverageStatus: String(res.evidenceCoverageStatus || "unknown"),
-      isPreview: Boolean(res.isPreview),
-      resultDigest: res.resultDigest ? String(res.resultDigest) : null,
+      evidenceCoverageStatus: evidenceCoverageStatus,
+      isPreview: isExecutedPreview,
+      resultDigest: resultDigest,
       rowCount: Array.isArray(res.rows) ? res.rows.length : 0,
       localOnly: true,
       parentPreserved: Boolean(res.baselinePreserved)
@@ -444,7 +449,12 @@
       const shortDigest = entry.derivedQuestionDigest
         ? entry.derivedQuestionDigest.slice(0, 12) + "..."
         : "none";
-      const modeTag = entry.isPreview ? "preview" : entry.evidenceCoverageStatus;
+      const modeTag =
+        entry.isPreview &&
+        entry.evidenceCoverageStatus !== "rejected" &&
+        Boolean(entry.resultDigest)
+          ? "preview"
+          : entry.evidenceCoverageStatus;
       const summary = String(res.safeReason || res.evidenceCoverageSummary || modeTag);
       li.textContent =
         "#" +
@@ -513,7 +523,7 @@
       appendQuestionHistory(res);
     }
 
-    if (res.isPreview && res.evidenceCoverageStatus !== "rejected") {
+    if (res.isPreview && res.evidenceCoverageStatus !== "rejected" && Boolean(res.resultDigest)) {
       setHypotheticalPresentation(false, null, null);
       renderRecomputedRows(res.rows);
       clearDeltaList();
