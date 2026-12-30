@@ -19,7 +19,8 @@ use ken_numeric::ExactTracker;
 use serde_json::Value as JsonValue;
 
 use crate::carrier_replay::{
-    decode_base64_carrier_v2, inspect_carrier_in_memory, replay_scenario_from_carrier,
+    decode_base64_carrier_v2, inspect_carrier_in_memory, replay_investigation_from_carrier,
+    replay_scenario_from_carrier,
 };
 use crate::profiles::{supported_numeric_profiles, verify_numeric_profile_binding};
 use crate::protocol::{
@@ -137,6 +138,11 @@ fn dispatch_request(
         WasmOperation::ReplayScenario(req) => {
             let replayed =
                 replay_scenario_from_carrier(&req, &effective_limits, &effective_cancelled)?;
+            to_json_value(&replayed)
+        }
+        WasmOperation::ReplayInvestigation(req) => {
+            let replayed =
+                replay_investigation_from_carrier(&req, &effective_limits, &effective_cancelled)?;
             to_json_value(&replayed)
         }
     }

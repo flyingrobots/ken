@@ -1,0 +1,72 @@
+{
+  "version": "ken.pr06-offline-html-cases/v1",
+  "description": "Pinned synthetic PR06 / T08 offline executable HTML investigation fixtures for zero-network browser replay, CSP verification, engine-unavailable boundaries, and cancellation stress.",
+  "provider": "parley-vous",
+  "baselineGroupedTotals": {
+    "title": "KEN Synthetic Offline Investigation — Group Totals (PR06)",
+    "staticSummary": "Unverified static summary: group g1 = 15, group g2 = 20 (recomputation pending offline WASM worker).",
+    "namespace": "pr06-offline-html-totals",
+    "relation": "items",
+    "files": [
+      {
+        "logicalName": "history/items.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+          "{\"fact_id\":\"r2\",\"run\":\"run-a\",\"seq\":3,\"kind\":\"assert\",\"observed_at\":3000,\"effective_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20}}"
+        ]
+      }
+    ],
+    "expectedGroupTotals": {
+      "g1": "15",
+      "g2": "20"
+    },
+    "expectedLineageRefs": [
+      "parley:r1:run-a:2@add05f37e6edf2a163b4c6e63782b69e075ca1b628613e2a5be083b15666820d",
+      "parley:r2:run-a:3@0a9b393a2fd68ad4e57bc1f081222caf300af51483531457693642c5e7d981e0"
+    ]
+  },
+  "exactBigIntBoundary": {
+    "namespace": "pr06-offline-html-bigint",
+    "relation": "items",
+    "files": [
+      {
+        "logicalName": "history/bigint.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"fact_id\":\"b1\",\"run\":\"run-b\",\"seq\":1,\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"group\":\"big\",\"value\":{\"$type\":\"ken.int/v1\",\"value\":\"9007199254740993\"}}}",
+          "{\"fact_id\":\"b2\",\"run\":\"run-b\",\"seq\":2,\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"group\":\"big\",\"value\":2}}"
+        ]
+      }
+    ],
+    "expectedTotal": "9007199254740995",
+    "jsNarrowedWrongTotal": "9007199254740992"
+  },
+  "binary64NegativeZeroCase": {
+    "namespace": "pr06-offline-html-binary64",
+    "relation": "items",
+    "files": [
+      {
+        "logicalName": "history/b64.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"fact_id\":\"f1\",\"run\":\"run-f\",\"seq\":1,\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"group\":\"z\",\"value\":-0.0}}",
+          "{\"fact_id\":\"f2\",\"run\":\"run-f\",\"seq\":2,\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"group\":\"p\",\"value\":12.5}}"
+        ]
+      }
+    ],
+    "expectedTotals": {
+      "p": 12.5,
+      "z": 0.0
+    }
+  },
+  "sortCancelStress": {
+    "namespace": "pr06-offline-html-sort-stress",
+    "relation": "items",
+    "factCount": 240,
+    "revisionsPerFact": 3,
+    "groupCount": 12
+  },
+  "coldProfileStressIterations": 3
+}
