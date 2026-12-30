@@ -15,13 +15,13 @@ use ken_numeric::{ExactBudget, ExactTracker};
 
 use crate::additive::{reconcile_additive_count, reconcile_additive_sum};
 use crate::branch_receipt::codec::{
-    compute_branch_delta_digest_hex, compute_branch_lineage_digest_hex,
-    compute_branch_trace_digest_hex,
+    canonical_resolution_profile_digest_hex, compute_branch_delta_digest_hex,
+    compute_branch_lineage_digest_hex, compute_branch_trace_digest_hex,
 };
 use crate::branch_receipt::error::BranchReceiptError;
 use crate::branch_receipt::verify::{
-    BranchVerificationInputs, classify_explanation_status, validate_sha256_hex,
-    verify_branch_receipt_against_artifacts, verify_scenario_identity,
+    BranchVerificationInputs, classify_explanation_status, validate_non_blank_no_nul,
+    validate_sha256_hex, verify_branch_receipt_against_artifacts, verify_scenario_identity,
 };
 use crate::branch_receipt::{
     BRANCH_DELTA_VERSION, BRANCH_RECEIPT_VERSION, BranchAttribution, BranchDeltaExplanation,
@@ -354,11 +354,25 @@ fn validate_token_against_executed(
             detail: "token decision digest disagreed with subject coverage binding".to_owned(),
         });
     }
+    validate_source_history_digest(token.source_history_digest())?;
 
     check_eq(
         "queryIrDigest",
         token.query_ir_digest(),
         &baseline.query_ir_digest,
+    )?;
+    check_eq(
+        "providerKind",
+        &subject.provider_kind,
+        request.overlay.provider(),
+    )?;
+    check_eq("namespace", &subject.namespace, request.overlay.namespace())?;
+    let expected_resolution_profile_digest =
+        canonical_resolution_profile_digest_hex(&subject.resolver_version)?;
+    check_eq(
+        "resolutionProfileDigest",
+        &expected_resolution_profile_digest,
+        request.resolution_profile_digest,
     )?;
     check_eq(
         "baseCutDigest",
@@ -370,13 +384,10 @@ fn validate_token_against_executed(
         &subject.catalog_digest,
         &baseline.catalog_digest,
     )?;
-    if let Some(subj_ev_cat) = subject.evidence_catalog_digest.as_deref() {
-        check_eq(
-            "evidenceCatalogDigest",
-            subj_ev_cat,
-            request.evidence_catalog_digest,
-        )?;
-    }
+    validate_subject_evidence_catalog_digest(
+        subject.evidence_catalog_digest.as_deref(),
+        request.evidence_catalog_digest,
+    )?;
     check_eq(
         "numericProfileId",
         &subject.numeric_profile_id,
@@ -432,6 +443,8 @@ fn build_delta_outcome(
     let baseline = &executed.baseline_receipt;
 
     if let BranchDeltaStrategy::Unsupported { measure, reason } = request.strategy {
+        validate_non_blank_no_nul(measure, "unsupported.measure")?;
+        validate_non_blank_no_nul(reason, "unsupported.reason")?;
         let refusal = BranchUnsupportedDecomposition::new(
             measure,
             scenario_digest,
@@ -665,6 +678,34 @@ fn extract_rank_keys(
     Ok(keys)
 }
 
+fn validate_source_history_digest(
+    source_history_digest: Option<&str>,
+) -> Result<(), BranchReceiptError> {
+    let Some(digest) = source_history_digest else {
+        return Err(BranchReceiptError::OperationTokenRejected {
+            detail: "source rehearsal admission token must bind sourceHistoryDigest".to_owned(),
+        });
+    };
+    validate_sha256_hex(digest, "token.sourceHistoryDigest")
+}
+
+fn validate_subject_evidence_catalog_digest(
+    subject_evidence_catalog_digest: Option<&str>,
+    expected_evidence_catalog_digest: &str,
+) -> Result<(), BranchReceiptError> {
+    let Some(subj_ev_cat) = subject_evidence_catalog_digest else {
+        return Err(BranchReceiptError::OperationTokenRejected {
+            detail: "source rehearsal admission token subject must bind evidenceCatalogDigest"
+                .to_owned(),
+        });
+    };
+    check_eq(
+        "evidenceCatalogDigest",
+        subj_ev_cat,
+        expected_evidence_catalog_digest,
+    )
+}
+
 fn check_eq(field: &'static str, expected: &str, observed: &str) -> Result<(), BranchReceiptError> {
     if observed != expected {
         return Err(BranchReceiptError::BindingMismatch {
@@ -674,4 +715,37 @@ fn check_eq(field: &'static str, expected: &str, observed: &str) -> Result<(), B
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i4_missing_source_history_digest_and_evidence_catalog_digest_fail_closed() {
+        let valid_digest = "ab".repeat(32);
+        let alt_digest = "cd".repeat(32);
+
+        assert!(matches!(
+            validate_source_history_digest(None),
+            Err(BranchReceiptError::OperationTokenRejected { .. })
+        ));
+        assert!(validate_source_history_digest(Some("not-hex")).is_err());
+        assert!(validate_source_history_digest(Some(&valid_digest)).is_ok());
+
+        assert!(matches!(
+            validate_subject_evidence_catalog_digest(None, &valid_digest),
+            Err(BranchReceiptError::OperationTokenRejected { .. })
+        ));
+        assert!(matches!(
+            validate_subject_evidence_catalog_digest(Some(&alt_digest), &valid_digest),
+            Err(BranchReceiptError::BindingMismatch {
+                field: "evidenceCatalogDigest",
+                ..
+            })
+        ));
+        assert!(
+            validate_subject_evidence_catalog_digest(Some(&valid_digest), &valid_digest).is_ok()
+        );
+    }
 }

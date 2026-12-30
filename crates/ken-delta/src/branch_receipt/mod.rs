@@ -1214,17 +1214,8 @@ pub(crate) fn aggregate_contribution_totals(
 ) -> Result<BTreeMap<String, ExactBigInt>, BranchReceiptError> {
     let mut totals: BTreeMap<String, ExactBigInt> = BTreeMap::new();
     for (idx, c) in contributions.iter().enumerate() {
-        if c.delta.type_tag != ken_canon::EXACT_INT_TAG {
-            return Err(BranchReceiptError::StructuralViolation {
-                field: format!("contributions[{idx}].delta.$type"),
-                reason: format!(
-                    "expected {:?}, found {:?}",
-                    ken_canon::EXACT_INT_TAG,
-                    c.delta.type_tag
-                ),
-            });
-        }
-        let parsed = ExactBigInt::parse_str(&c.delta.value, tracker).map_err(DeltaError::from)?;
+        let parsed =
+            verify::parse_tagged_int(&c.delta, &format!("contributions[{idx}].delta"), tracker)?;
         let entry = totals
             .entry(c.group_key.clone())
             .or_insert_with(ExactBigInt::zero);
