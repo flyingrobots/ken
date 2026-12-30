@@ -12,6 +12,7 @@
 //!   identity across relocation without conflating external references with
 //!   missing local entries.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read as _;
@@ -543,6 +544,14 @@ pub enum BundleV2Error {
         /// Duplicated path string.
         path: String,
     },
+    /// Two manifest entry paths conflict as a file and a descendant directory entry.
+    #[error("conflicting v2 bundle path {path:?} is a directory prefix of {descendant:?}")]
+    PathPrefixConflict {
+        /// Shorter entry path that conflicts as a file/directory prefix.
+        path: String,
+        /// Longer entry path nested underneath `path`.
+        descendant: String,
+    },
     /// A singleton semantic role appeared more than once.
     #[error("duplicate singleton bundle role {role:?}")]
     DuplicateSingletonRole {
@@ -684,8 +693,8 @@ pub enum BundleV2Error {
 /// # Errors
 ///
 /// Returns [`BundleV2Error`] on missing mandatory roles, duplicate singleton roles,
-/// duplicate paths, unsafe paths, forbidden roles, cycles, digest/parent mismatches,
-/// exceeded limits, or canonical encoding errors.
+/// duplicate paths, path prefix conflicts, unsafe paths, forbidden roles, cycles,
+/// digest/parent mismatches, exceeded limits, or canonical encoding errors.
 pub fn export_bundle_v2(
     kind: BundleKindV2,
     parent: Option<ParentRefV2>,
@@ -832,6 +841,8 @@ fn collect_export_inputs(
             }
         }
     }
+
+    validate_no_path_prefix_conflicts(&seen_paths)?;
 
     Ok(CollectedExportInputs {
         entries,
@@ -1298,6 +1309,28 @@ fn validate_manifest_entries(
         prev_key = Some(order_key);
     }
 
+    validate_no_path_prefix_conflicts(&seen_paths)?;
+
+    Ok(())
+}
+
+fn validate_no_path_prefix_conflicts<S>(paths: &BTreeSet<S>) -> Result<(), BundleV2Error>
+where
+    S: Borrow<str> + Ord,
+{
+    for entry in paths {
+        let path = entry.borrow();
+        for (slash_idx, _) in path.match_indices('/') {
+            if let Some(prefix) = path.get(..slash_idx)
+                && paths.contains(prefix)
+            {
+                return Err(BundleV2Error::PathPrefixConflict {
+                    path: prefix.to_owned(),
+                    descendant: path.to_owned(),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
