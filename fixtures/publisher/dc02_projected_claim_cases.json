@@ -1,0 +1,102 @@
+{
+  "description": "Synthetic DC02 / U06 paired private-history projection, fresh-cut independent replay, and parent-link boundary fixtures using invented identifiers only.",
+  "publicInputs": {
+    "publicRelation": "published_payroll_cells",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "approvedLabels": [
+      {
+        "sourceField": "department",
+        "publicLabel": "department",
+        "semanticType": "string"
+      },
+      {
+        "sourceField": "quarter",
+        "publicLabel": "quarter",
+        "semanticType": "string"
+      }
+    ],
+    "approvedMeasures": [
+      {
+        "sourceField": "payroll_total_cents",
+        "publicLabel": "total_comp_cents",
+        "semanticType": "exact_int"
+      }
+    ],
+    "expectedCells": [
+      {
+        "department": "engineering",
+        "quarter": "2026-Q1",
+        "total_comp_cents": "100000"
+      },
+      {
+        "department": "operations",
+        "quarter": "2026-Q1",
+        "total_comp_cents": "150000"
+      }
+    ],
+    "expectedGrandTotalCents": "250000"
+  },
+  "pairedHistories": {
+    "historyAlpha": {
+      "label": "private-history-alpha",
+      "cutDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "witnessSegmentPrefix": "seg.alpha.2026q1",
+      "issuerKeyId": "key-u06-alpha-2026",
+      "issuerSecretHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "invocationId": "inv-alpha-9001",
+      "physicalPlanId": "plan-alpha-hash-agg",
+      "elapsedMs": 42,
+      "cacheHit": false,
+      "admittedAt": "2026-06-15T12:00:00Z",
+      "dispatchedAt": "2026-06-15T12:01:00Z",
+      "privateNote": "alpha-only audit note: prior observation obs-alpha-000 superseded",
+      "records": [
+        { "grainId": "alpha.g.01", "employeeId": "emp.alpha.001", "department": "operations", "quarter": "2026-Q1", "amountCents": 30000, "evidenceRef": "ev://private/alpha/obs-01", "internalCode": "CC-ALPHA-9" },
+        { "grainId": "alpha.g.02", "employeeId": "emp.alpha.002", "department": "operations", "quarter": "2026-Q1", "amountCents": 30000, "evidenceRef": "ev://private/alpha/obs-02", "internalCode": "CC-ALPHA-9" },
+        { "grainId": "alpha.g.03", "employeeId": "emp.alpha.003", "department": "operations", "quarter": "2026-Q1", "amountCents": 30000, "evidenceRef": "ev://private/alpha/obs-03", "internalCode": "CC-ALPHA-9" },
+        { "grainId": "alpha.g.04", "employeeId": "emp.alpha.004", "department": "operations", "quarter": "2026-Q1", "amountCents": 30000, "evidenceRef": "ev://private/alpha/obs-04", "internalCode": "CC-ALPHA-9" },
+        { "grainId": "alpha.g.05", "employeeId": "emp.alpha.005", "department": "operations", "quarter": "2026-Q1", "amountCents": 30000, "evidenceRef": "ev://private/alpha/obs-05", "internalCode": "CC-ALPHA-9" },
+        { "grainId": "alpha.g.06", "employeeId": "emp.alpha.006", "department": "engineering", "quarter": "2026-Q1", "amountCents": 20000, "evidenceRef": "ev://private/alpha/obs-06", "internalCode": "CC-ALPHA-1" },
+        { "grainId": "alpha.g.07", "employeeId": "emp.alpha.007", "department": "engineering", "quarter": "2026-Q1", "amountCents": 20000, "evidenceRef": "ev://private/alpha/obs-07", "internalCode": "CC-ALPHA-1" },
+        { "grainId": "alpha.g.08", "employeeId": "emp.alpha.008", "department": "engineering", "quarter": "2026-Q1", "amountCents": 20000, "evidenceRef": "ev://private/alpha/obs-08", "internalCode": "CC-ALPHA-1" },
+        { "grainId": "alpha.g.09", "employeeId": "emp.alpha.009", "department": "engineering", "quarter": "2026-Q1", "amountCents": 20000, "evidenceRef": "ev://private/alpha/obs-09", "internalCode": "CC-ALPHA-1" },
+        { "grainId": "alpha.g.10", "employeeId": "emp.alpha.010", "department": "engineering", "quarter": "2026-Q1", "amountCents": 20000, "evidenceRef": "ev://private/alpha/obs-10", "internalCode": "CC-ALPHA-1" }
+      ]
+    },
+    "historyBeta": {
+      "label": "private-history-beta",
+      "cutDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "witnessSegmentPrefix": "seg.beta.alt-shard",
+      "issuerKeyId": "key-u06-beta-2026",
+      "issuerSecretHex": "201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201",
+      "invocationId": "inv-beta-7777",
+      "physicalPlanId": "plan-beta-sort-agg",
+      "elapsedMs": 198,
+      "cacheHit": true,
+      "admittedAt": "2026-06-20T08:30:00Z",
+      "dispatchedAt": "2026-06-20T08:35:00Z",
+      "privateNote": "beta-only note: completely distinct worker roster and payout split",
+      "records": [
+        { "grainId": "beta.tx.901", "employeeId": "worker.beta.z01", "department": "engineering", "quarter": "2026-Q1", "amountCents": 15000, "evidenceRef": "ev://private/beta/rec-901", "internalCode": "CC-BETA-X" },
+        { "grainId": "beta.tx.902", "employeeId": "worker.beta.z02", "department": "engineering", "quarter": "2026-Q1", "amountCents": 25000, "evidenceRef": "ev://private/beta/rec-902", "internalCode": "CC-BETA-X" },
+        { "grainId": "beta.tx.903", "employeeId": "worker.beta.z03", "department": "engineering", "quarter": "2026-Q1", "amountCents": 18000, "evidenceRef": "ev://private/beta/rec-903", "internalCode": "CC-BETA-X" },
+        { "grainId": "beta.tx.904", "employeeId": "worker.beta.z04", "department": "engineering", "quarter": "2026-Q1", "amountCents": 22000, "evidenceRef": "ev://private/beta/rec-904", "internalCode": "CC-BETA-X" },
+        { "grainId": "beta.tx.905", "employeeId": "worker.beta.z05", "department": "engineering", "quarter": "2026-Q1", "amountCents": 20000, "evidenceRef": "ev://private/beta/rec-905", "internalCode": "CC-BETA-X" },
+        { "grainId": "beta.tx.906", "employeeId": "worker.beta.z06", "department": "operations", "quarter": "2026-Q1", "amountCents": 24000, "evidenceRef": "ev://private/beta/rec-906", "internalCode": "CC-BETA-Y" },
+        { "grainId": "beta.tx.907", "employeeId": "worker.beta.z07", "department": "operations", "quarter": "2026-Q1", "amountCents": 36000, "evidenceRef": "ev://private/beta/rec-907", "internalCode": "CC-BETA-Y" },
+        { "grainId": "beta.tx.908", "employeeId": "worker.beta.z08", "department": "operations", "quarter": "2026-Q1", "amountCents": 28000, "evidenceRef": "ev://private/beta/rec-908", "internalCode": "CC-BETA-Y" },
+        { "grainId": "beta.tx.909", "employeeId": "worker.beta.z09", "department": "operations", "quarter": "2026-Q1", "amountCents": 32000, "evidenceRef": "ev://private/beta/rec-909", "internalCode": "CC-BETA-Y" },
+        { "grainId": "beta.tx.910", "employeeId": "worker.beta.z10", "department": "operations", "quarter": "2026-Q1", "amountCents": 30000, "evidenceRef": "ev://private/beta/rec-910", "internalCode": "CC-BETA-Y" }
+      ]
+    }
+  },
+  "branchBoundary": {
+    "privateParentCutDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "privateParentDerivationDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "privateOverlayDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "privateScenarioId": "scenario.private.retract-vip-cohort",
+    "privateBranchNote": "CONFIDENTIAL-BRANCH-NOTE-DO-NOT-EXPORT",
+    "parentReferenceDomain": "ken.private-branch-parent/v1"
+  }
+}
