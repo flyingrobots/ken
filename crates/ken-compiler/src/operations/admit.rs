@@ -259,6 +259,105 @@ impl OperationRefusalReason {
     }
 }
 
+/// Verified per-subject coverage binding recorded on an [`OperationAdmissionToken`] (`F08`: `EF07`).
+///
+/// Ordered 1-to-1 with [`OperationAdmissionToken::ordered_subjects`] (`[subject]` for
+/// single-subject operations; `[before, after]` for `EXPLAIN DELTA`). Every field is
+/// private so downstream consumers cannot forge or mutate coverage bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct AdmittedSubjectCoverageBinding {
+    footprint_digest: String,
+    manifest_digest: String,
+    decision_digest: String,
+    selected_alternative_id: String,
+    accepted_witness_digests: Vec<String>,
+    selected_segment_ids: Vec<String>,
+    requested_observations: Vec<ObservationKind>,
+    scope_digest: String,
+}
+
+impl AdmittedSubjectCoverageBinding {
+    fn from_checked_context(ctx: &CheckedExecutionContext) -> Self {
+        Self {
+            footprint_digest: ctx.footprint_digest().to_owned(),
+            manifest_digest: ctx.manifest_digest().to_owned(),
+            decision_digest: ctx.decision_digest().to_owned(),
+            selected_alternative_id: ctx.selected_alternative_id().to_owned(),
+            accepted_witness_digests: ctx.accepted_witness_digests().to_vec(),
+            selected_segment_ids: ctx.selected_segment_ids().to_vec(),
+            requested_observations: ctx.requested_observations().to_vec(),
+            scope_digest: ctx.subject().scope_digest.clone(),
+        }
+    }
+
+    fn from_proposal(
+        proposal: &CoveragePlanProposal,
+        decision_digest: String,
+        requested_observations: Vec<ObservationKind>,
+        scope_digest: String,
+    ) -> Self {
+        Self {
+            footprint_digest: proposal.footprint_digest().to_owned(),
+            manifest_digest: proposal.manifest_digest().to_owned(),
+            decision_digest,
+            selected_alternative_id: proposal.selected_alternative_id().to_owned(),
+            accepted_witness_digests: proposal.accepted_witness_digests().to_vec(),
+            selected_segment_ids: proposal.selected_segment_ids().to_vec(),
+            requested_observations,
+            scope_digest,
+        }
+    }
+
+    /// Canonical `ken.evidence-footprint/v1` digest bound for this subject.
+    #[must_use]
+    pub fn footprint_digest(&self) -> &str {
+        &self.footprint_digest
+    }
+
+    /// Canonical `ken.coverage-manifest/v1` digest bound for this subject.
+    #[must_use]
+    pub fn manifest_digest(&self) -> &str {
+        &self.manifest_digest
+    }
+
+    /// Canonical `ken.coverage-decision/v1` digest bound for this subject.
+    #[must_use]
+    pub fn decision_digest(&self) -> &str {
+        &self.decision_digest
+    }
+
+    /// Selected plan alternative ID from the established decision for this subject.
+    #[must_use]
+    pub fn selected_alternative_id(&self) -> &str {
+        &self.selected_alternative_id
+    }
+
+    /// Canonical UTF-8 sorted unique accepted witness digests discharging this subject.
+    #[must_use]
+    pub fn accepted_witness_digests(&self) -> &[String] {
+        &self.accepted_witness_digests
+    }
+
+    /// Canonical UTF-8 sorted unique selected segment IDs covering this subject.
+    #[must_use]
+    pub fn selected_segment_ids(&self) -> &[String] {
+        &self.selected_segment_ids
+    }
+
+    /// Canonical ordered requested observations bound for this subject.
+    #[must_use]
+    pub fn requested_observations(&self) -> &[ObservationKind] {
+        &self.requested_observations
+    }
+
+    /// Canonical `ken.evidence-scope/v1` digest bound for this subject.
+    #[must_use]
+    pub fn scope_digest(&self) -> &str {
+        &self.scope_digest
+    }
+}
+
 /// Private, unforgeable operation-scoped admission token (`F08`: `EF07`).
 ///
 /// Every field is private, no public constructor or `Deserialize` implementation exists,
@@ -292,6 +391,11 @@ pub struct OperationAdmissionToken {
     source_history_digest: Option<String>,
     decision_digests: Vec<String>,
     accepted_witness_digests: Vec<String>,
+    audience: String,
+    scope_digest: String,
+    trust_snapshot_digest: String,
+    admission_policy_digest: String,
+    subject_coverage_bindings: Vec<AdmittedSubjectCoverageBinding>,
     checked_context: Option<Box<CheckedExecutionContext>>,
 }
 
@@ -379,6 +483,37 @@ impl OperationAdmissionToken {
     #[must_use]
     pub fn accepted_witness_digests(&self) -> &[String] {
         &self.accepted_witness_digests
+    }
+
+    /// Entitled target audience bound at admission.
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
+    /// Canonical `ken.evidence-scope/v1` digest bound at admission.
+    #[must_use]
+    pub fn scope_digest(&self) -> &str {
+        &self.scope_digest
+    }
+
+    /// Canonical `ken.trust-snapshot/v1` digest bound at admission.
+    #[must_use]
+    pub fn trust_snapshot_digest(&self) -> &str {
+        &self.trust_snapshot_digest
+    }
+
+    /// Canonical admission policy digest bound at admission.
+    #[must_use]
+    pub fn admission_policy_digest(&self) -> &str {
+        &self.admission_policy_digest
+    }
+
+    /// Ordered per-subject verified coverage bindings matching [`Self::ordered_subjects`]
+    /// (`[subject]` for single-subject operations; `[before, after]` for `ExplainDelta`).
+    #[must_use]
+    pub fn subject_coverage_bindings(&self) -> &[AdmittedSubjectCoverageBinding] {
+        &self.subject_coverage_bindings
     }
 
     /// Borrows the F07 [`CheckedExecutionContext`] **exclusively** when `operation == OperationKind::Query`.
@@ -851,18 +986,23 @@ fn admit_value_query(
 
     match admit_checked_query(&checked_req, verifier, content_adapter) {
         CheckedAdmissionOutcome::Admitted(ctx) => {
-            let decision_digests = vec![ctx.decision_digest().to_owned()];
-            let witness_digests = ctx.accepted_witness_digests().to_vec();
-            let query_ir_digest = ctx.query_ir_digest().to_owned();
+            let binding = AdmittedSubjectCoverageBinding::from_checked_context(&ctx);
             mint_token(
                 analysis,
-                query_ir_digest,
-                vec![subject.clone()],
-                Vec::new(),
-                None,
-                decision_digests,
-                witness_digests,
-                Some(ctx),
+                TokenMintInputs {
+                    query_ir_digest: ctx.query_ir_digest().to_owned(),
+                    ordered_subjects: vec![subject.clone()],
+                    delta_grain_fields: Vec::new(),
+                    source_history_digest: None,
+                    decision_digests: vec![binding.decision_digest.clone()],
+                    accepted_witness_digests: binding.accepted_witness_digests.clone(),
+                    audience: ctx.audience().to_owned(),
+                    scope_digest: binding.scope_digest.clone(),
+                    trust_snapshot_digest: ctx.trust_snapshot_digest().to_owned(),
+                    admission_policy_digest: ctx.admission_policy_digest().to_owned(),
+                    subject_coverage_bindings: vec![binding],
+                    checked_context: Some(ctx),
+                },
                 policy,
             )
         }
@@ -1138,15 +1278,28 @@ fn admit_established_history_with_inventory(
         return requires_evidence_op(op, deferred_reason, None, None, policy);
     }
 
+    let binding = AdmittedSubjectCoverageBinding::from_proposal(
+        proposal,
+        decision_digest.clone(),
+        analysis.footprint.requested_observations.clone(),
+        subject.scope_digest.clone(),
+    );
     mint_token(
         analysis,
-        query_ir_digest,
-        vec![subject.clone()],
-        Vec::new(),
-        Some(history_digest),
-        vec![decision_digest],
-        proposal.accepted_witness_digests().to_vec(),
-        None,
+        TokenMintInputs {
+            query_ir_digest,
+            ordered_subjects: vec![subject.clone()],
+            delta_grain_fields: Vec::new(),
+            source_history_digest: Some(history_digest),
+            decision_digests: vec![decision_digest],
+            accepted_witness_digests: binding.accepted_witness_digests.clone(),
+            audience: request.authorization.audience.clone(),
+            scope_digest: subject.scope_digest.clone(),
+            trust_snapshot_digest: request.solver_config.trust_profile_digest.clone(),
+            admission_policy_digest: request.solver_config.admission_policy_digest.clone(),
+            subject_coverage_bindings: vec![binding],
+            checked_context: None,
+        },
         policy,
     )
 }
@@ -1261,25 +1414,25 @@ fn finalize_explain_delta_admission(
     request: &OperationAdmissionRequest<'_>,
     analysis: &OperationFootprintAnalysis,
     spec: &DeltaComparisonSpec,
-    before_result: Result<(String, Vec<String>), Box<OperationAdmissionOutcome>>,
-    after_result: Result<(String, Vec<String>), Box<OperationAdmissionOutcome>>,
+    before_result: Result<AdmittedSubjectCoverageBinding, Box<OperationAdmissionOutcome>>,
+    after_result: Result<AdmittedSubjectCoverageBinding, Box<OperationAdmissionOutcome>>,
     deferred_requires_evidence: Vec<OperationRefusalReason>,
 ) -> OperationAdmissionOutcome {
     let op = OperationKind::ExplainDelta;
     let policy = request.authorization.disclosure_policy;
-    let ((before_decision_digest, before_witnesses), (after_decision_digest, after_witnesses)) =
-        match combine_delta_outcomes(before_result, after_result) {
-            Ok(pair) => pair,
-            Err(outcome) => {
-                if outcome.status() == CoverageDecisionStatus::Rejected {
-                    return *outcome;
-                }
-                if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
-                    return requires_evidence_op(op, deferred_reason, None, None, policy);
-                }
+    let (before_binding, after_binding) = match combine_delta_outcomes(before_result, after_result)
+    {
+        Ok(pair) => pair,
+        Err(outcome) => {
+            if outcome.status() == CoverageDecisionStatus::Rejected {
                 return *outcome;
             }
-        };
+            if let Some(deferred_reason) = deferred_requires_evidence.into_iter().next() {
+                return requires_evidence_op(op, deferred_reason, None, None, policy);
+            }
+            return *outcome;
+        }
+    };
 
     let query_ir_digest = match query_ir_digest_hex(request.ir) {
         Ok(d) => d,
@@ -1300,18 +1453,33 @@ fn finalize_explain_delta_admission(
         return requires_evidence_op(op, deferred_reason, None, None, policy);
     }
 
-    let mut all_witnesses: BTreeSet<String> = before_witnesses.into_iter().collect();
-    all_witnesses.extend(after_witnesses);
+    let mut all_witnesses: BTreeSet<String> = before_binding
+        .accepted_witness_digests
+        .iter()
+        .cloned()
+        .collect();
+    all_witnesses.extend(after_binding.accepted_witness_digests.iter().cloned());
+    let decision_digests = vec![
+        before_binding.decision_digest.clone(),
+        after_binding.decision_digest.clone(),
+    ];
 
     mint_token(
         analysis,
-        query_ir_digest,
-        vec![spec.before_subject.clone(), spec.after_subject.clone()],
-        spec.grain_fields.clone(),
-        None,
-        vec![before_decision_digest, after_decision_digest],
-        all_witnesses.into_iter().collect(),
-        None,
+        TokenMintInputs {
+            query_ir_digest,
+            ordered_subjects: vec![spec.before_subject.clone(), spec.after_subject.clone()],
+            delta_grain_fields: spec.grain_fields.clone(),
+            source_history_digest: None,
+            decision_digests,
+            accepted_witness_digests: all_witnesses.into_iter().collect(),
+            audience: request.authorization.audience.clone(),
+            scope_digest: spec.before_subject.scope_digest.clone(),
+            trust_snapshot_digest: request.solver_config.trust_profile_digest.clone(),
+            admission_policy_digest: request.solver_config.admission_policy_digest.clone(),
+            subject_coverage_bindings: vec![before_binding, after_binding],
+            checked_context: None,
+        },
         policy,
     )
 }
@@ -1342,7 +1510,7 @@ fn evaluate_delta_side(
     scope_binding: &ScopeBinding,
     request: &OperationAdmissionRequest<'_>,
     verifier: &dyn EvidenceVerifier,
-) -> Result<(String, Vec<String>), Box<OperationAdmissionOutcome>> {
+) -> Result<AdmittedSubjectCoverageBinding, Box<OperationAdmissionOutcome>> {
     match side_input {
         Some(input) => solve_delta_side(
             slot,
@@ -1401,7 +1569,7 @@ fn solve_delta_side(
     scope_binding: &ScopeBinding,
     request: &OperationAdmissionRequest<'_>,
     verifier: &dyn EvidenceVerifier,
-) -> Result<(String, Vec<String>), Box<OperationAdmissionOutcome>> {
+) -> Result<AdmittedSubjectCoverageBinding, Box<OperationAdmissionOutcome>> {
     let policy = request.authorization.disclosure_policy;
     let solve_req = VerifyAndSolveRequest {
         footprint: side_fp,
@@ -1435,9 +1603,11 @@ fn solve_delta_side(
             decision_digest,
             proposal,
             ..
-        } => Ok((
+        } => Ok(AdmittedSubjectCoverageBinding::from_proposal(
+            &proposal,
             decision_digest,
-            proposal.accepted_witness_digests().to_vec(),
+            side_fp.requested_observations.clone(),
+            scope_binding.scope_digest().to_owned(),
         )),
         CoverageSolveOutcome::RequiresEvidence {
             decision,
@@ -2020,36 +2190,62 @@ fn check_operation_disjointness_obligations(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "private operation-token minting helper assembling immutable verified bindings"
-)]
-fn mint_token(
-    analysis: &OperationFootprintAnalysis,
+struct TokenMintInputs {
     query_ir_digest: String,
     ordered_subjects: Vec<EvidenceSubject>,
     delta_grain_fields: Vec<String>,
     source_history_digest: Option<String>,
     decision_digests: Vec<String>,
     accepted_witness_digests: Vec<String>,
+    audience: String,
+    scope_digest: String,
+    trust_snapshot_digest: String,
+    admission_policy_digest: String,
+    subject_coverage_bindings: Vec<AdmittedSubjectCoverageBinding>,
     checked_context: Option<Box<CheckedExecutionContext>>,
+}
+
+fn mint_token(
+    analysis: &OperationFootprintAnalysis,
+    inputs: TokenMintInputs,
     policy: DiagnosticDisclosurePolicy,
 ) -> OperationAdmissionOutcome {
+    let bindings_json: Vec<serde_json::Value> = inputs
+        .subject_coverage_bindings
+        .iter()
+        .map(|b| {
+            json!({
+                "acceptedWitnessDigests": b.accepted_witness_digests,
+                "decisionDigest": b.decision_digest,
+                "footprintDigest": b.footprint_digest,
+                "manifestDigest": b.manifest_digest,
+                "requestedObservations": b.requested_observations,
+                "scopeDigest": b.scope_digest,
+                "selectedAlternativeId": b.selected_alternative_id,
+                "selectedSegmentIds": b.selected_segment_ids,
+            })
+        })
+        .collect();
     let payload = json!({
-        "acceptedWitnessDigests": accepted_witness_digests,
-        "decisionDigests": decision_digests,
-        "deltaGrainFields": delta_grain_fields,
+        "acceptedWitnessDigests": inputs.accepted_witness_digests,
+        "admissionPolicyDigest": inputs.admission_policy_digest,
+        "audience": inputs.audience,
+        "decisionDigests": inputs.decision_digests,
+        "deltaGrainFields": inputs.delta_grain_fields,
         "explanationVersion": analysis.explanation_version,
         "footprintDigest": analysis.footprint_digest,
         "format": OPERATION_ADMISSION_TOKEN_DOMAIN,
         "operation": analysis.operation,
         "operationBindingDigest": analysis.operation_binding_digest,
-        "orderedSubjects": ordered_subjects,
-        "queryIrDigest": query_ir_digest,
+        "orderedSubjects": inputs.ordered_subjects,
+        "queryIrDigest": inputs.query_ir_digest,
         "requestedObservations": analysis.footprint.requested_observations,
         "scenarioDigest": analysis.scenario_digest,
+        "scopeDigest": inputs.scope_digest,
         "selectorDigest": analysis.selector_digest,
-        "sourceHistoryDigest": source_history_digest,
+        "sourceHistoryDigest": inputs.source_history_digest,
+        "subjectCoverageBindings": bindings_json,
+        "trustSnapshotDigest": inputs.trust_snapshot_digest,
     });
     let binding_digest = match domain_digest_hex(OPERATION_ADMISSION_TOKEN_DOMAIN, &payload) {
         Ok(d) => d,
@@ -2069,19 +2265,24 @@ fn mint_token(
     OperationAdmissionOutcome::Admitted(Box::new(OperationAdmissionToken {
         binding_digest,
         operation: analysis.operation,
-        query_ir_digest,
+        query_ir_digest: inputs.query_ir_digest,
         footprint_digest: analysis.footprint_digest.clone(),
         operation_binding_digest: analysis.operation_binding_digest.clone(),
-        ordered_subjects,
+        ordered_subjects: inputs.ordered_subjects,
         requested_observations: analysis.footprint.requested_observations.clone(),
         explanation_version: analysis.explanation_version.clone(),
         selector_digest: analysis.selector_digest.clone(),
         scenario_digest: analysis.scenario_digest.clone(),
-        delta_grain_fields,
-        source_history_digest,
-        decision_digests,
-        accepted_witness_digests,
-        checked_context,
+        delta_grain_fields: inputs.delta_grain_fields,
+        source_history_digest: inputs.source_history_digest,
+        decision_digests: inputs.decision_digests,
+        accepted_witness_digests: inputs.accepted_witness_digests,
+        audience: inputs.audience,
+        scope_digest: inputs.scope_digest,
+        trust_snapshot_digest: inputs.trust_snapshot_digest,
+        admission_policy_digest: inputs.admission_policy_digest,
+        subject_coverage_bindings: inputs.subject_coverage_bindings,
+        checked_context: inputs.checked_context,
     }))
 }
 
