@@ -171,9 +171,9 @@ pub fn produce_join_evidence(
         scope_binding.scope_digest(),
     );
     let (left_witness, left_proof) = build_signed_relation_coverage_witness(
-        &format!("w-left-{}", &typed_plan.query_ir_digest[..12]),
+        &format!("w-left-{}", &typed_plan.query_ir_digest()[..12]),
         &left_subject_ev,
-        &typed_plan.left_relation,
+        typed_plan.left_relation(),
         &demand.left_raw_content_digest,
         request.producer_auth,
         &request.checked_authorization.audience,
@@ -182,22 +182,22 @@ pub fn produce_join_evidence(
     let join = request.ir.join_node();
     let right_filters = join.right.local_filters();
     let right_predicates_digest = compute_local_predicates_digest(
-        &typed_plan.right_relation,
+        typed_plan.right_relation(),
         &right_filters,
         &request.ir.parameters,
     )?;
     let match_obligation_id = typed_plan
-        .pending_obligations
+        .pending_obligations()
         .iter()
-        .find(|o| o.kind == JoinObligationKind::AlignedMatchCoverage)
-        .map(|o| o.id.clone())
+        .find(|o| *o.kind() == JoinObligationKind::AlignedMatchCoverage)
+        .map(|o| o.id().to_owned())
         .ok_or_else(|| {
             JoinCoverageError::InvalidShape(
                 "typed join plan lacked AlignedMatchCoverage obligation".to_owned(),
             )
         })?;
     let key_domains: Vec<JoinKeyDomainBinding> = typed_plan
-        .resolved_key_pairs
+        .resolved_key_pairs()
         .iter()
         .map(JoinKeyDomainBinding::from)
         .collect();
@@ -270,7 +270,7 @@ fn produce_non_empty_right_evidence(
 ) -> Result<ProducedJoinEvidence, JoinCoverageError> {
     let right_filters = request.ir.join_node().right.local_filters();
     let right_key_specs: Vec<(String, SemanticType)> = typed_plan
-        .resolved_key_pairs
+        .resolved_key_pairs()
         .iter()
         .map(|p| (p.right_field.clone(), p.semantic_type))
         .collect();
@@ -296,7 +296,7 @@ fn produce_non_empty_right_evidence(
         &right_rows,
         &right_filters,
         &right_key_specs,
-        &typed_plan.right_relation,
+        typed_plan.right_relation(),
         &demand.demanded_keys,
     )?;
 
@@ -389,26 +389,26 @@ fn validate_producer_preconditions(
     if !request
         .checked_authorization
         .authorized_relations
-        .contains(&typed_plan.left_relation)
+        .contains(typed_plan.left_relation())
     {
         return Err(JoinCoverageError::ProducerAccessDenied {
             reason: AccessDenialKind::RelationScopeDenied,
             detail: format!(
                 "left relation {:?} is not in authorized_relations",
-                typed_plan.left_relation
+                typed_plan.left_relation()
             ),
         });
     }
     if !request
         .checked_authorization
         .authorized_relations
-        .contains(&typed_plan.right_relation)
+        .contains(typed_plan.right_relation())
     {
         return Err(JoinCoverageError::ProducerAccessDenied {
             reason: AccessDenialKind::RelationScopeDenied,
             detail: format!(
                 "right relation {:?} is not in authorized_relations",
-                typed_plan.right_relation
+                typed_plan.right_relation()
             ),
         });
     }
@@ -498,9 +498,9 @@ fn collect_right_evidence(
             scope_digest,
         );
         let right_cov = build_signed_relation_coverage_witness(
-            &format!("w-right-full-{}", &typed_plan.query_ir_digest[..12]),
+            &format!("w-right-full-{}", &typed_plan.query_ir_digest()[..12]),
             &right_subject_ev,
-            &typed_plan.right_relation,
+            typed_plan.right_relation(),
             &full_digest,
             request.producer_auth,
             &request.checked_authorization.audience,
@@ -635,15 +635,15 @@ fn build_signed_match_witness(
     };
     let mut witness = JoinMatchWitness {
         format: JOIN_MATCH_WITNESS_DOMAIN.to_owned(),
-        witness_id: format!("w-match-{}", &typed_plan.query_ir_digest[..12]),
+        witness_id: format!("w-match-{}", &typed_plan.query_ir_digest()[..12]),
         obligation_id: obligation_id.to_owned(),
-        query_ir_digest: typed_plan.query_ir_digest.clone(),
-        relationship: typed_plan.relationship.clone(),
-        join_kind: typed_plan.kind,
-        direction: typed_plan.direction,
+        query_ir_digest: typed_plan.query_ir_digest().to_owned(),
+        relationship: typed_plan.relationship().to_owned(),
+        join_kind: typed_plan.kind(),
+        direction: typed_plan.direction(),
         ordered_subjects: [request.left_subject.clone(), request.right_subject.clone()],
-        base_catalog_digest: typed_plan.base_catalog_digest.clone(),
-        evidence_catalog_digest: typed_plan.companion_digest.clone(),
+        base_catalog_digest: typed_plan.base_catalog_digest().to_owned(),
+        evidence_catalog_digest: typed_plan.companion_digest().to_owned(),
         numeric_profile_id: request.ir.numeric_profile.clone(),
         numeric_profile_digest: numeric_profile_digest.to_owned(),
         execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),

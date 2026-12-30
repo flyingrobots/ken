@@ -92,14 +92,15 @@ fn revalidate_authorization(
     contracts: &CheckedJoinDispatchContracts<'_>,
 ) -> Result<(), JoinDispatchError> {
     let plan = checked.typed_plan();
-    if !contracts
-        .join_authorization
-        .is_authorized(&plan.relationship, plan.kind, plan.direction)
-    {
+    if !contracts.join_authorization.is_authorized(
+        plan.relationship(),
+        plan.kind(),
+        plan.direction(),
+    ) {
         return Err(JoinDispatchError::UnauthorizedRelationship {
-            relationship: plan.relationship.clone(),
-            kind: plan.kind,
-            direction: plan.direction,
+            relationship: plan.relationship().to_owned(),
+            kind: plan.kind(),
+            direction: plan.direction(),
         });
     }
 
@@ -135,8 +136,8 @@ fn revalidate_authorization(
             detail: "authorized relation set changed after join admission".to_owned(),
         });
     }
-    if !auth.authorized_relations.contains(&plan.left_relation)
-        || !auth.authorized_relations.contains(&plan.right_relation)
+    if !auth.authorized_relations.contains(plan.left_relation())
+        || !auth.authorized_relations.contains(plan.right_relation())
     {
         return Err(JoinDispatchError::AccessDenied {
             reason: AccessDenialKind::RelationScopeDenied,
@@ -264,7 +265,7 @@ fn revalidate_plan_and_predicates(
     }
     let join = ir.join_node();
     let left_pred = compute_local_predicates_digest(
-        &checked.typed_plan().left_relation,
+        checked.typed_plan().left_relation(),
         &join.left.local_filters(),
         &ir.parameters,
     )
@@ -281,7 +282,7 @@ fn revalidate_plan_and_predicates(
         });
     }
     let right_pred = compute_local_predicates_digest(
-        &checked.typed_plan().right_relation,
+        checked.typed_plan().right_relation(),
         &join.right.local_filters(),
         &ir.parameters,
     )

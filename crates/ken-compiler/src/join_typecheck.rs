@@ -570,6 +570,13 @@ impl TypedJoinPlan {
         &self.pending_obligations
     }
 
+    pub(crate) fn mark_pending_obligations_established(&mut self, reason: &str) {
+        for obl in &mut self.pending_obligations {
+            obl.status = ObligationStatus::Established;
+            reason.clone_into(&mut obl.reason);
+        }
+    }
+
     /// Returns `true` when any pending obligation has not been established.
     ///
     /// Always returns `true` for plans produced by `V02`, because aligned match

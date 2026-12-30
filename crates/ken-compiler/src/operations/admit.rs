@@ -989,7 +989,7 @@ fn finalize_history_solve_outcome(
             source_history,
             decision,
             decision_digest,
-            proposal.accepted_witness_digests,
+            proposal.accepted_witness_digests().to_vec(),
         ),
     }
 }
@@ -1269,7 +1269,10 @@ fn solve_delta_side(
             decision_digest,
             proposal,
             ..
-        } => Ok((decision_digest, proposal.accepted_witness_digests)),
+        } => Ok((
+            decision_digest,
+            proposal.accepted_witness_digests().to_vec(),
+        )),
         CoverageSolveOutcome::RequiresEvidence {
             decision,
             decision_digest,

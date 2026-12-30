@@ -186,7 +186,7 @@ impl CheckedJoinExecutionContext {
     /// Canonical `data-query-ir/v2` SHA-256 hex digest of the admitted join plan.
     #[must_use]
     pub fn query_ir_digest(&self) -> &str {
-        &self.typed_plan.query_ir_digest
+        self.typed_plan.query_ir_digest()
     }
 
     /// Statically verified `V02` join plan with discharged obligations.
@@ -500,15 +500,15 @@ pub fn admit_join_checked(
     );
 
     if !rejections.is_empty() {
-        return build_rejected(&rejections, &prep.typed_plan.query_ir_digest, policy);
+        return build_rejected(&rejections, prep.typed_plan.query_ir_digest(), policy);
     }
     if !gaps.is_empty() {
-        return build_requires_evidence(&gaps, &prep.typed_plan.query_ir_digest, policy);
+        return build_requires_evidence(&gaps, prep.typed_plan.query_ir_digest(), policy);
     }
 
     let (Some(left_ok), Some(right_ok)) = (left_verified, right_verified) else {
         gaps.push(JoinCoverageGapReason::MissingMatchWitness);
-        return build_requires_evidence(&gaps, &prep.typed_plan.query_ir_digest, policy);
+        return build_requires_evidence(&gaps, prep.typed_plan.query_ir_digest(), policy);
     };
 
     finalize_admitted(request, prep, left_ok, right_ok, policy)
@@ -639,40 +639,43 @@ fn check_admission_static_plan(
         }
     };
 
-    if request.left_subject.relation != plan.left_relation {
+    if request.left_subject.relation != plan.left_relation() {
         rejections.push(JoinCoverageRejectionReason::OrderedSubjectMismatch {
             side: JoinSide::Left,
             field: "relation",
-            expected: plan.left_relation.clone(),
+            expected: plan.left_relation().to_owned(),
             observed: request.left_subject.relation.clone(),
         });
     }
-    if request.right_subject.relation != plan.right_relation {
+    if request.right_subject.relation != plan.right_relation() {
         rejections.push(JoinCoverageRejectionReason::OrderedSubjectMismatch {
             side: JoinSide::Right,
             field: "relation",
-            expected: plan.right_relation.clone(),
+            expected: plan.right_relation().to_owned(),
             observed: request.right_subject.relation.clone(),
         });
     }
     if !request
         .checked_authorization
         .authorized_relations
-        .contains(&plan.left_relation)
+        .contains(plan.left_relation())
     {
         rejections.push(JoinCoverageRejectionReason::AccessDenied {
             reason: AccessDenialKind::RelationScopeDenied,
-            detail: format!("left relation {:?} is not authorized", plan.left_relation),
+            detail: format!("left relation {:?} is not authorized", plan.left_relation()),
         });
     }
     if !request
         .checked_authorization
         .authorized_relations
-        .contains(&plan.right_relation)
+        .contains(plan.right_relation())
     {
         rejections.push(JoinCoverageRejectionReason::AccessDenied {
             reason: AccessDenialKind::RelationScopeDenied,
-            detail: format!("right relation {:?} is not authorized", plan.right_relation),
+            detail: format!(
+                "right relation {:?} is not authorized",
+                plan.right_relation()
+            ),
         });
     }
     Some(plan)
@@ -703,34 +706,34 @@ fn build_prepared_admission(
 
     let join = request.ir.join_node();
     let left_predicates_digest = compute_local_predicates_digest(
-        &typed_plan.left_relation,
+        typed_plan.left_relation(),
         &join.left.local_filters(),
         &request.ir.parameters,
     )
     .map_err(|e| malformed(e.to_string()))?;
     let right_predicates_digest = compute_local_predicates_digest(
-        &typed_plan.right_relation,
+        typed_plan.right_relation(),
         &join.right.local_filters(),
         &request.ir.parameters,
     )
     .map_err(|e| malformed(e.to_string()))?;
 
     let key_domains: Vec<JoinKeyDomainBinding> = typed_plan
-        .resolved_key_pairs
+        .resolved_key_pairs()
         .iter()
         .map(JoinKeyDomainBinding::from)
         .collect();
 
     let left_obligation_id = typed_plan
-        .pending_obligations
+        .pending_obligations()
         .iter()
-        .find(|o| o.kind == JoinObligationKind::LeftPopulationCoverage)
-        .map_or_else(|| "join.coverage.left".to_owned(), |o| o.id.clone());
+        .find(|o| *o.kind() == JoinObligationKind::LeftPopulationCoverage)
+        .map_or_else(|| "join.coverage.left".to_owned(), |o| o.id().to_owned());
     let match_obligation_id = typed_plan
-        .pending_obligations
+        .pending_obligations()
         .iter()
-        .find(|o| o.kind == JoinObligationKind::AlignedMatchCoverage)
-        .map_or_else(|| "join.coverage.match".to_owned(), |o| o.id.clone());
+        .find(|o| *o.kind() == JoinObligationKind::AlignedMatchCoverage)
+        .map_or_else(|| "join.coverage.match".to_owned(), |o| o.id().to_owned());
 
     Ok(PreparedAdmission {
         typed_plan,
@@ -768,7 +771,7 @@ fn verify_left_input(
         request.left_subject,
         prep,
         &request.ir.numeric_profile,
-        &prep.typed_plan.left_relation,
+        prep.typed_plan.left_relation(),
         &left_ev.witness.authority_ref.verifier_profile_id,
         &request.checked_authorization.audience,
         &demand.left_raw_content_digest,
@@ -1032,8 +1035,8 @@ fn check_forward_cardinality(
     normalized: &JoinMatchWitness,
     rejections: &mut Vec<JoinCoverageRejectionReason>,
 ) {
-    if prep.typed_plan.direction == JoinDirection::Forward
-        && prep.typed_plan.cardinality == RelationshipCardinality::ManyToOne
+    if prep.typed_plan.direction() == JoinDirection::Forward
+        && prep.typed_plan.cardinality() == RelationshipCardinality::ManyToOne
     {
         for entry in &normalized.key_multiplicities {
             if entry.right_match_count > 1 {
@@ -1125,27 +1128,27 @@ fn check_match_witness_bindings(
     }
     check_binding(
         "queryIrDigest",
-        &prep.typed_plan.query_ir_digest,
+        prep.typed_plan.query_ir_digest(),
         &witness.query_ir_digest,
         rejections,
     );
     check_binding(
         "relationship",
-        &prep.typed_plan.relationship,
+        prep.typed_plan.relationship(),
         &witness.relationship,
         rejections,
     );
-    if witness.join_kind != prep.typed_plan.kind {
+    if witness.join_kind != prep.typed_plan.kind() {
         rejections.push(JoinCoverageRejectionReason::BindingMismatch {
             field: "joinKind",
-            expected: format!("{:?}", prep.typed_plan.kind),
+            expected: format!("{:?}", prep.typed_plan.kind()),
             observed: format!("{:?}", witness.join_kind),
         });
     }
-    if witness.direction != prep.typed_plan.direction {
+    if witness.direction != prep.typed_plan.direction() {
         rejections.push(JoinCoverageRejectionReason::BindingMismatch {
             field: "direction",
-            expected: format!("{:?}", prep.typed_plan.direction),
+            expected: format!("{:?}", prep.typed_plan.direction()),
             observed: format!("{:?}", witness.direction),
         });
     }
@@ -1365,7 +1368,7 @@ fn verify_full_right_f05_witness(
         subject: expected_right_subject,
         catalog_pair: prep.catalog_pair.clone(),
         layer: Layer::Silver,
-        relation: prep.typed_plan.right_relation.clone(),
+        relation: prep.typed_plan.right_relation().to_owned(),
         claim_kind: CompletenessKind::CompleteRelation,
         temporal_axis: None,
         verifier_profile_id: right_cov_w.authority_ref.verifier_profile_id.clone(),
@@ -1422,16 +1425,14 @@ fn finalize_admitted(
         Err(status) => {
             return build_requires_evidence(
                 &[JoinCoverageGapReason::StaleEffectiveWindow { status }],
-                &prep.typed_plan.query_ir_digest,
+                prep.typed_plan.query_ir_digest(),
                 policy,
             );
         }
     };
 
-    for obl in &mut prep.typed_plan.pending_obligations {
-        obl.status = ObligationStatus::Established;
-        "discharged by verified aligned join coverage".clone_into(&mut obl.reason);
-    }
+    prep.typed_plan
+        .mark_pending_obligations_established("discharged by verified aligned join coverage");
 
     let obligations = build_established_obligations(&prep, &left_ok, &right_ok);
     let (decision_digest, binding_digest) =
@@ -1440,7 +1441,7 @@ fn finalize_admitted(
             Err(detail) => {
                 return build_rejected(
                     &[JoinCoverageRejectionReason::MalformedInput { detail }],
-                    &prep.typed_plan.query_ir_digest,
+                    prep.typed_plan.query_ir_digest(),
                     policy,
                 );
             }
@@ -1518,7 +1519,7 @@ fn build_established_obligations(
         JoinEstablishedObligation {
             obligation_id: prep.left_obligation_id.clone(),
             kind: JoinObligationKind::LeftPopulationCoverage,
-            relation: prep.typed_plan.left_relation.clone(),
+            relation: prep.typed_plan.left_relation().to_owned(),
             status: ObligationStatus::Established,
             reason_code: "OK_LEFT_COMPLETE".to_owned(),
             accepted_witness_digests: vec![left_ok.checked_witness.witness_digest().to_owned()],
@@ -1526,7 +1527,7 @@ fn build_established_obligations(
         JoinEstablishedObligation {
             obligation_id: prep.match_obligation_id.clone(),
             kind: JoinObligationKind::AlignedMatchCoverage,
-            relation: prep.typed_plan.right_relation.clone(),
+            relation: prep.typed_plan.right_relation().to_owned(),
             status: ObligationStatus::Established,
             reason_code: match right_ok.coverage_mode {
                 JoinMatchCoverageMode::FullRightRelation => "OK_ALIGNED_FULL_RIGHT".to_owned(),
@@ -1548,7 +1549,7 @@ fn compute_admitted_digests(
     validity_window: ValidityWindow,
 ) -> Result<(String, String), String> {
     let decision_payload = json!({
-        "queryIrDigest": prep.typed_plan.query_ir_digest,
+        "queryIrDigest": prep.typed_plan.query_ir_digest(),
         "status": "established",
         "leftWitnessDigest": left_ok.checked_witness.witness_digest(),
         "matchWitnessDigest": right_ok.match_witness_digest,
@@ -1561,7 +1562,7 @@ fn compute_admitted_digests(
         domain_digest_hex(JOIN_DECISION_DOMAIN, &decision_payload).map_err(|e| e.to_string())?;
 
     let binding_payload = json!({
-        "queryIrDigest": prep.typed_plan.query_ir_digest,
+        "queryIrDigest": prep.typed_plan.query_ir_digest(),
         "leftSubject": request.left_subject,
         "rightSubject": request.right_subject,
         "baseCatalogDigest": prep.catalog_pair.base_catalog_digest(),
