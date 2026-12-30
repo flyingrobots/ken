@@ -511,22 +511,7 @@ fn dispatch_same_policy_delta(
         REDACTED_FAILURE_DETAIL.clone_into(reason);
     }
 
-    let is_unsupported = matches!(
-        measure_delta,
-        ComparisonMeasureDelta::UnsupportedDecomposition { .. }
-    );
-    let reconciled = match &measure_delta {
-        ComparisonMeasureDelta::AdditiveSum { all_reconciled, .. }
-        | ComparisonMeasureDelta::AdditiveCount { all_reconciled, .. }
-        | ComparisonMeasureDelta::AdditiveWithRankBoundary { all_reconciled, .. } => {
-            *all_reconciled
-        }
-        ComparisonMeasureDelta::SilverOnly
-        | ComparisonMeasureDelta::Avg { .. }
-        | ComparisonMeasureDelta::OrderStat { .. }
-        | ComparisonMeasureDelta::RankBoundary { .. } => true,
-        ComparisonMeasureDelta::UnsupportedDecomposition { .. } => false,
-    };
+    let (reconciled, comparison_status) = same_policy_reconciliation_status(&measure_delta);
 
     let comparison_delta_digest = compute_comparison_delta_digest(
         &silver_report.delta_digest,
@@ -546,12 +531,6 @@ fn dispatch_same_policy_delta(
         measure_delta,
     };
 
-    let comparison_status = if is_unsupported {
-        ComparisonStatus::UnsupportedDecomposition
-    } else {
-        ComparisonStatus::Reconciled
-    };
-
     ComparisonFacts {
         comparison_status,
         is_private: true,
@@ -565,6 +544,31 @@ fn dispatch_same_policy_delta(
         cross_policy_delta: None,
         refusals: Vec::new(),
     }
+}
+
+/// Derives `(same_policy_reconciled, comparison_status)` from `measure_delta`, enforcing
+/// the invariant `same_policy_reconciled == (comparison_status == ComparisonStatus::Reconciled)`.
+fn same_policy_reconciliation_status(
+    measure_delta: &ComparisonMeasureDelta,
+) -> (bool, ComparisonStatus) {
+    let reconciled = match measure_delta {
+        ComparisonMeasureDelta::AdditiveSum { all_reconciled, .. }
+        | ComparisonMeasureDelta::AdditiveCount { all_reconciled, .. }
+        | ComparisonMeasureDelta::AdditiveWithRankBoundary { all_reconciled, .. } => {
+            *all_reconciled
+        }
+        ComparisonMeasureDelta::SilverOnly
+        | ComparisonMeasureDelta::Avg { .. }
+        | ComparisonMeasureDelta::OrderStat { .. }
+        | ComparisonMeasureDelta::RankBoundary { .. } => true,
+        ComparisonMeasureDelta::UnsupportedDecomposition { .. } => false,
+    };
+    let status = if reconciled {
+        ComparisonStatus::Reconciled
+    } else {
+        ComparisonStatus::UnsupportedDecomposition
+    };
+    (reconciled, status)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -612,26 +616,9 @@ fn compute_measure_delta(
     let mut tracker = ExactTracker::new(policy.exact_budget);
 
     match group_opt {
-        None => {
-            if let Some(limit) = limit_opt {
-                let rank_field = grain_refs.first().copied().unwrap_or("fact_id");
-                let before_keys = extract_rank_keys(&left.active_output_rows, rank_field);
-                let after_keys = extract_rank_keys(&right.active_output_rows, rank_field);
-                let rb = explain_rank_boundary_delta(&before_keys, &after_keys, limit);
-                return ComparisonMeasureDelta::RankBoundary {
-                    rank_boundary: ComparisonRankBoundaryDelta {
-                        rank_field: rank_field.to_owned(),
-                        limit: rb.limit,
-                        before_top_k: rb.before_ranking,
-                        after_top_k: rb.after_ranking,
-                        entrants: rb.entered,
-                        departures: rb.exited,
-                        reordered: rb.reordered,
-                    },
-                };
-            }
-            ComparisonMeasureDelta::SilverOnly
-        }
+        // Ungrouped queries with `QueryNode::Limit` already fail closed in
+        // `extract_silver_where_predicates` above.
+        None => ComparisonMeasureDelta::SilverOnly,
         Some((keys, measures)) => {
             let [measure] = measures else {
                 return ComparisonMeasureDelta::UnsupportedDecomposition {
@@ -701,8 +688,27 @@ fn compute_measure_delta(
                         encode_additive_report(&add_rep, grain_evidence_map);
 
                     if let Some(limit) = limit_opt {
-                        let before_keys = extract_rank_keys(&left.active_output_rows, group_field);
-                        let after_keys = extract_rank_keys(&right.active_output_rows, group_field);
+                        let Some(rank_field) =
+                            resolve_group_rank_output_field(&left.inputs.ir.root)
+                        else {
+                            return ComparisonMeasureDelta::UnsupportedDecomposition {
+                                code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                                measure: measure.alias.clone(),
+                                reason: "rank-boundary attribution requires the group key to remain projected in the query output".to_owned(),
+                            };
+                        };
+                        let (Some(before_keys), Some(after_keys)) = (
+                            extract_rank_keys(&left.active_output_rows, &rank_field),
+                            extract_rank_keys(&right.active_output_rows, &rank_field),
+                        ) else {
+                            return ComparisonMeasureDelta::UnsupportedDecomposition {
+                                code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                                measure: measure.alias.clone(),
+                                reason: format!(
+                                    "rank-boundary attribution failed: output rows are missing projected rank field {rank_field:?}"
+                                ),
+                            };
+                        };
                         let rb = explain_rank_boundary_delta(&before_keys, &after_keys, limit);
                         ComparisonMeasureDelta::AdditiveWithRankBoundary {
                             group_field: group_field.to_owned(),
@@ -711,7 +717,7 @@ fn compute_measure_delta(
                             contributions,
                             group_reconciliations,
                             rank_boundary: ComparisonRankBoundaryDelta {
-                                rank_field: group_field.to_owned(),
+                                rank_field,
                                 limit: rb.limit,
                                 before_top_k: rb.before_ranking,
                                 after_top_k: rb.after_ranking,
@@ -1101,10 +1107,45 @@ fn filter_rows(rows: &[Row], pred: impl Fn(&Row) -> bool) -> Vec<Row> {
     rows.iter().filter(|r| pred(r)).cloned().collect()
 }
 
-fn extract_rank_keys(rows: &[Row], rank_field: &str) -> Vec<String> {
+fn extract_rank_keys(rows: &[Row], rank_field: &str) -> Option<Vec<String>> {
     rows.iter()
-        .filter_map(|r| r.fields.get(rank_field).map(fmt_val))
+        .map(|r| r.fields.get(rank_field).map(fmt_val))
         .collect()
+}
+
+/// Resolves the output column name carrying the single group key produced by
+/// [`QueryNode::Group`], tracking `GroupKey.alias` (or input `field_id` if empty)
+/// through any enclosing [`QueryNode::Project`] nodes above `Group`.
+///
+/// Returns `None` if no single-field `Group` exists or if any enclosing `Project`
+/// drops or transforms the group key instead of directly projecting it.
+fn resolve_group_rank_output_field(node: &QueryNode) -> Option<String> {
+    match node {
+        QueryNode::Scan { .. } => None,
+        QueryNode::Group { keys, .. } => match keys.as_slice() {
+            [only] => match &only.expr {
+                Expr::Field { field_id, .. } => {
+                    if only.alias.is_empty() {
+                        Some(field_id.clone())
+                    } else {
+                        Some(only.alias.clone())
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => resolve_group_rank_output_field(input),
+        QueryNode::Project { input, fields } => {
+            let incoming = resolve_group_rank_output_field(input)?;
+            fields.iter().find_map(|f| match &f.expr {
+                Expr::Field { field_id, .. } if field_id == &incoming => Some(f.alias.clone()),
+                _ => None,
+            })
+        }
+    }
 }
 
 fn extract_top_limit(node: &QueryNode) -> Option<usize> {
@@ -1180,5 +1221,219 @@ fn fmt_val(v: &Value) -> String {
         Value::ExactInt(i) => i.to_canonical_string(),
         Value::ExactRational(r) => format!("{}/{}", r.num_string(), r.den_string()),
         Value::Binary64Finite(f) => f.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::{
+        GroupKey, Layer, Measure, NullsOrder, ProjectedField, RelationRef, SemanticType,
+        SortDirection, SortKey,
+    };
+
+    fn base_group_node(group_alias: &str) -> QueryNode {
+        QueryNode::Group {
+            input: Box::new(QueryNode::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "metrics".to_owned(),
+                    schema_digest: None,
+                },
+            }),
+            keys: vec![GroupKey {
+                alias: group_alias.to_owned(),
+                expr: Expr::Field {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            }],
+            measures: vec![Measure {
+                alias: "total".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(Expr::Field {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        }
+    }
+
+    #[test]
+    fn non_reconciled_measure_delta_never_maps_to_reconciled_status() {
+        let cases = [
+            ComparisonMeasureDelta::AdditiveSum {
+                group_field: "group".to_owned(),
+                measure_field: "value".to_owned(),
+                all_reconciled: false,
+                contributions: vec![],
+                group_reconciliations: vec![],
+            },
+            ComparisonMeasureDelta::AdditiveCount {
+                group_field: "group".to_owned(),
+                all_reconciled: false,
+                contributions: vec![],
+                group_reconciliations: vec![],
+            },
+            ComparisonMeasureDelta::AdditiveWithRankBoundary {
+                group_field: "group".to_owned(),
+                measure_field: "value".to_owned(),
+                all_reconciled: false,
+                contributions: vec![],
+                group_reconciliations: vec![],
+                rank_boundary: ComparisonRankBoundaryDelta {
+                    rank_field: "grp".to_owned(),
+                    limit: 1,
+                    before_top_k: vec!["g2".to_owned()],
+                    after_top_k: vec!["g1".to_owned()],
+                    entrants: vec!["g1".to_owned()],
+                    departures: vec!["g2".to_owned()],
+                    reordered: vec![],
+                },
+            },
+            ComparisonMeasureDelta::UnsupportedDecomposition {
+                code: CODE_DECOMPOSITION_UNSUPPORTED.to_owned(),
+                measure: "total".to_owned(),
+                reason: "dropped".to_owned(),
+            },
+        ];
+
+        for delta in cases {
+            let (reconciled, status) = same_policy_reconciliation_status(&delta);
+            assert!(!reconciled);
+            assert_eq!(status, ComparisonStatus::UnsupportedDecomposition);
+            assert_eq!(reconciled, status == ComparisonStatus::Reconciled);
+        }
+
+        let reconciled_sum = ComparisonMeasureDelta::AdditiveSum {
+            group_field: "group".to_owned(),
+            measure_field: "value".to_owned(),
+            all_reconciled: true,
+            contributions: vec![],
+            group_reconciliations: vec![],
+        };
+        assert_eq!(
+            same_policy_reconciliation_status(&reconciled_sum),
+            (true, ComparisonStatus::Reconciled)
+        );
+    }
+
+    #[test]
+    fn resolve_group_rank_output_field_tracks_group_and_project_aliases_and_fails_on_drop() {
+        // 1. Direct GroupKey alias without outer Project.
+        let direct = QueryNode::Limit {
+            count: 1,
+            input: Box::new(base_group_node("grp")),
+        };
+        assert_eq!(
+            resolve_group_rank_output_field(&direct).as_deref(),
+            Some("grp")
+        );
+
+        // 2. Empty GroupKey alias falls back to input field_id.
+        let empty_alias = base_group_node("");
+        assert_eq!(
+            resolve_group_rank_output_field(&empty_alias).as_deref(),
+            Some("group")
+        );
+
+        // 3. Chained GroupKey alias -> inner Project -> Sort -> Limit -> outer Project.
+        let chained = QueryNode::Project {
+            fields: vec![
+                ProjectedField {
+                    alias: "final_grp".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "mid_grp".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedField {
+                    alias: "total".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "total".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+            input: Box::new(QueryNode::Limit {
+                count: 1,
+                input: Box::new(QueryNode::Sort {
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "total".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                    input: Box::new(QueryNode::Project {
+                        fields: vec![
+                            ProjectedField {
+                                alias: "mid_grp".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "g_in".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "total".to_owned(),
+                                expr: Expr::AggregateRef {
+                                    alias: "total".to_owned(),
+                                    agg: AggregateOp::Sum,
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                        input: Box::new(base_group_node("g_in")),
+                    }),
+                }),
+            }),
+        };
+        assert_eq!(
+            resolve_group_rank_output_field(&chained).as_deref(),
+            Some("final_grp")
+        );
+
+        // 4. Outer Project drops group key -> None.
+        let dropped = QueryNode::Project {
+            fields: vec![ProjectedField {
+                alias: "total".to_owned(),
+                expr: Expr::Field {
+                    field_id: "total".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                semantic_type: SemanticType::ExactInt,
+            }],
+            input: Box::new(base_group_node("group")),
+        };
+        assert_eq!(resolve_group_rank_output_field(&dropped), None);
+    }
+
+    #[test]
+    fn extract_rank_keys_fails_closed_when_any_row_lacks_rank_field() {
+        assert_eq!(extract_rank_keys(&[], "grp"), Some(vec![]));
+
+        let row_with_grp = Row::new(BTreeMap::from([(
+            "grp".to_owned(),
+            Value::String("g1".to_owned()),
+        )]));
+        let row_without_grp = Row::new(BTreeMap::from([(
+            "total".to_owned(),
+            Value::String("10".to_owned()),
+        )]));
+
+        assert_eq!(
+            extract_rank_keys(std::slice::from_ref(&row_with_grp), "grp"),
+            Some(vec!["g1".to_owned()])
+        );
+        assert_eq!(
+            extract_rank_keys(&[row_with_grp, row_without_grp], "grp"),
+            None
+        );
     }
 }
