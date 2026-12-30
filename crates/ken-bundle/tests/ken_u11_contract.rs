@@ -23,8 +23,10 @@
 mod ken_u11_contract {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::io::{ErrorKind, Read};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Barrier, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -1385,21 +1387,206 @@ mod ken_u11_contract {
         }
     }
 
-    fn wait_child_with_timeout(
-        child: &mut Child,
+    enum ChildLifecycle {
+        Running,
+        Exited(ExitStatus),
+        Terminated,
+    }
+
+    /// RAII guard for an OS child process whose stdout and stderr are redirected
+    /// to per-child log files inside the test's scratch directory, avoiding unread
+    /// `Stdio::piped()` pipe-buffer deadlocks. Automatically kills and reaps the
+    /// child on drop if it has not already exited so panics never leak orphan
+    /// workers or race `TempStoreDir::drop()`.
+    struct ChildGuard {
+        child: Child,
+        label: String,
+        stdout_log: PathBuf,
+        stderr_log: PathBuf,
+        lifecycle: ChildLifecycle,
+    }
+
+    impl ChildGuard {
+        fn spawn(
+            cmd: &mut Command,
+            label: impl Into<String>,
+            stdout_log: PathBuf,
+            stderr_log: PathBuf,
+        ) -> Self {
+            let label = label.into();
+            if let Some(parent) = stdout_log.parent() {
+                fs::create_dir_all(parent).unwrap_or_else(|e| {
+                    panic!(
+                        "create stdout log parent dir {} for child {label}: {e}",
+                        parent.display()
+                    )
+                });
+            }
+            if let Some(parent) = stderr_log.parent() {
+                fs::create_dir_all(parent).unwrap_or_else(|e| {
+                    panic!(
+                        "create stderr log parent dir {} for child {label}: {e}",
+                        parent.display()
+                    )
+                });
+            }
+            let stdout_file = fs::File::create(&stdout_log).unwrap_or_else(|e| {
+                panic!(
+                    "create stdout log {} for child {label}: {e}",
+                    stdout_log.display()
+                )
+            });
+            let stderr_file = fs::File::create(&stderr_log).unwrap_or_else(|e| {
+                panic!(
+                    "create stderr log {} for child {label}: {e}",
+                    stderr_log.display()
+                )
+            });
+            let child = cmd
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .unwrap_or_else(|e| panic!("spawn child process {label}: {e}"));
+            Self {
+                child,
+                label,
+                stdout_log,
+                stderr_log,
+                lifecycle: ChildLifecycle::Running,
+            }
+        }
+
+        fn label(&self) -> &str {
+            &self.label
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            match self.lifecycle {
+                ChildLifecycle::Exited(status) => Ok(Some(status)),
+                ChildLifecycle::Terminated => Ok(None),
+                ChildLifecycle::Running => {
+                    let status = self.child.try_wait()?;
+                    if let Some(status) = status {
+                        self.lifecycle = ChildLifecycle::Exited(status);
+                    }
+                    Ok(status)
+                }
+            }
+        }
+
+        fn kill_and_reap(&mut self) {
+            if matches!(self.lifecycle, ChildLifecycle::Running) {
+                let _ = self.child.kill();
+                self.lifecycle = match self.child.wait() {
+                    Ok(status) => ChildLifecycle::Exited(status),
+                    Err(_) => ChildLifecycle::Terminated,
+                };
+            }
+        }
+
+        fn format_logs(&self) -> String {
+            let stdout = read_log_lossy(&self.stdout_log);
+            let stderr = read_log_lossy(&self.stderr_log);
+            format!(
+                "--- child {} stdout ({}) ---\n{stdout}\n--- child {} stderr ({}) ---\n{stderr}",
+                self.label,
+                self.stdout_log.display(),
+                self.label,
+                self.stderr_log.display(),
+            )
+        }
+
+        fn wait_with_timeout(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
+            loop {
+                if let Some(status) = self
+                    .try_wait()
+                    .unwrap_or_else(|e| panic!("try_wait child process {}: {e}", self.label))
+                {
+                    return Ok(status);
+                }
+                if Instant::now() >= deadline {
+                    self.kill_and_reap();
+                    return Err(format!(
+                        "child process {} exceeded bounded timeout and was killed\n{}",
+                        self.label,
+                        self.format_logs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_reap();
+        }
+    }
+
+    fn read_log_lossy(path: &Path) -> String {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if text.is_empty() {
+                    "<empty>".to_owned()
+                } else {
+                    text.into_owned()
+                }
+            }
+            Err(err) => format!("<unreadable: {err}>"),
+        }
+    }
+
+    /// Waits until every child's readiness file exists while polling each child's
+    /// `try_wait()` on every iteration so an early crash fails immediately with
+    /// exit status and captured stdout/stderr logs instead of burning the timeout.
+    fn wait_for_children_ready(
+        children: &mut [(&mut ChildGuard, &Path)],
         deadline: Instant,
-        label: &str,
-    ) -> std::process::ExitStatus {
+        context: &str,
+    ) -> Result<(), String> {
         loop {
-            if let Some(status) = child.try_wait().expect("try_wait child process") {
-                return status;
+            let mut all_ready = true;
+            for (guard, ready_path) in children.iter_mut() {
+                if let Some(status) = guard
+                    .try_wait()
+                    .unwrap_or_else(|e| panic!("try_wait child process {}: {e}", guard.label()))
+                {
+                    return Err(format!(
+                        "child process {} exited early with status {status} before readiness ({context}, ready_exists={})\n{}",
+                        guard.label(),
+                        ready_path.exists(),
+                        guard.format_logs()
+                    ));
+                }
+                if !ready_path.exists() {
+                    all_ready = false;
+                }
+            }
+            if all_ready {
+                return Ok(());
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("child process {label} exceeded bounded timeout and was killed");
+                for (guard, _) in children.iter_mut() {
+                    guard.kill_and_reap();
+                }
+                let diagnostics = children
+                    .iter()
+                    .map(|(guard, ready_path)| {
+                        format!(
+                            "child {} (ready_exists={}):\n{}",
+                            guard.label(),
+                            ready_path.exists(),
+                            guard.format_logs()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(format!(
+                    "bounded timeout exceeded while waiting for: {context}\n{diagnostics}"
+                ));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -2866,9 +3053,11 @@ mod ken_u11_contract {
                 let go_file = barrier_dir.join("go");
                 let deadline = Instant::now() + timeout;
 
-                let spawn_worker = |role: &str, yields: usize, result_path: &Path| -> Child {
-                    Command::new(&current_exe)
-                        .arg("--exact")
+                let spawn_worker = |role: &str, yields: usize, result_path: &Path| -> ChildGuard {
+                    let stdout_log = tmp.path().join(format!("round-{round}-{role}.stdout.log"));
+                    let stderr_log = tmp.path().join(format!("round-{round}-{role}.stderr.log"));
+                    let mut cmd = Command::new(&current_exe);
+                    cmd.arg("--exact")
                         .arg("process_worker::ken_u11_process_worker_entrypoint")
                         .arg("--nocapture")
                         .env("KEN_U11_CHILD_ROLE", role)
@@ -2880,38 +3069,49 @@ mod ken_u11_contract {
                         .env(
                             "KEN_U11_TIMEOUT_MS",
                             fx.stress_config.bounded_timeout_ms.to_string(),
-                        )
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .unwrap_or_else(|e| panic!("spawn child process {role}: {e}"))
+                        );
+                    ChildGuard::spawn(
+                        &mut cmd,
+                        format!("round-{round}-{role}"),
+                        stdout_log,
+                        stderr_log,
+                    )
                 };
 
+                // Declare ChildGuards after `tmp` so Rust drops (kills and reaps) both
+                // child processes before `TempStoreDir::drop` deletes `tmp.path()`.
                 let mut child_b = spawn_worker("B", yield_b, &result_b);
                 let mut child_c = spawn_worker("C", yield_c, &result_c);
 
                 // Wait until BOTH distinct OS processes have read the shared post-A
                 // snapshot and completed preflight_evaluate before releasing the barrier.
-                wait_until(
+                wait_for_children_ready(
+                    &mut [(&mut child_b, &ready_b), (&mut child_c, &ready_c)],
                     deadline,
-                    || ready_b.exists() && ready_c.exists(),
                     &format!("round {round} child processes B and C ready at barrier"),
-                );
+                )
+                .unwrap_or_else(|e| panic!("round {round} (seed={seed}): {e}"));
 
                 // Release both OS processes simultaneously!
                 let go_tmp = barrier_dir.join("go.tmp");
                 fs::write(&go_tmp, b"go\n").expect("write go.tmp");
                 fs::rename(&go_tmp, &go_file).expect("atomic publish go barrier");
 
-                let status_b = wait_child_with_timeout(&mut child_b, deadline, "B");
-                let status_c = wait_child_with_timeout(&mut child_c, deadline, "C");
+                let status_b = child_b
+                    .wait_with_timeout(deadline)
+                    .unwrap_or_else(|e| panic!("round {round} (seed={seed}): {e}"));
+                let status_c = child_c
+                    .wait_with_timeout(deadline)
+                    .unwrap_or_else(|e| panic!("round {round} (seed={seed}): {e}"));
                 assert!(
                     status_b.success(),
-                    "child process B failed in round {round} (seed={seed}): {status_b}"
+                    "child process B failed in round {round} (seed={seed}): {status_b}\n{}",
+                    child_b.format_logs()
                 );
                 assert!(
                     status_c.success(),
-                    "child process C failed in round {round} (seed={seed}): {status_c}"
+                    "child process C failed in round {round} (seed={seed}): {status_c}\n{}",
+                    child_c.format_logs()
                 );
 
                 let ev_b: WriterRaceEvidence = serde_json::from_str(
@@ -2955,11 +3155,225 @@ mod ken_u11_contract {
                 assert!(winner == "B" || winner == "C");
             }
         }
+
+        #[test]
+        fn child_readiness_wait_fails_fast_on_early_exit_with_logs_and_guard_kills_live_sibling_on_drop()
+         {
+            // Oracle: U11 harness negative control (F-4/R-4).
+            // Verifies that (1) an immediately-crashing child fails the readiness
+            // barrier well before the 20s timeout with exit status + stdout/stderr
+            // log contents, and (2) dropping the still-running sibling's ChildGuard
+            // kills and reaps it immediately without leaking an orphan process.
+            let current_exe = std::env::current_exe().expect("current test executable path");
+            let tmp = TempStoreDir::new("harness-early-exit");
+            let barrier_dir = tmp.path().join("barrier");
+            fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback hold listener");
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking on hold listener");
+            let hold_addr = listener.local_addr().expect("listener local addr");
+
+            let ready_hold = barrier_dir.join("ready.hold");
+            let ready_crash = barrier_dir.join("ready.crash");
+
+            let mut hold_cmd = Command::new(&current_exe);
+            hold_cmd
+                .arg("--exact")
+                .arg("process_worker::ken_u11_process_worker_entrypoint")
+                .arg("--nocapture")
+                .env("KEN_U11_CHILD_ROLE", "HARNESS_HOLD_UNTIL_GO")
+                .env("KEN_U11_BARRIER_DIR", &barrier_dir)
+                .env("KEN_U11_HOLD_TCP_ADDR", hold_addr.to_string())
+                .env("KEN_U11_TIMEOUT_MS", "20000");
+            let mut child_hold = ChildGuard::spawn(
+                &mut hold_cmd,
+                "harness-hold",
+                tmp.path().join("harness-hold.stdout.log"),
+                tmp.path().join("harness-hold.stderr.log"),
+            );
+
+            // Wait until the live sibling connects and reaches the barrier so we
+            // know it is alive and blocked waiting on `go` for up to 20s.
+            let setup_deadline = Instant::now() + Duration::from_secs(10);
+            let mut peer_stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if let Some(status) = child_hold.try_wait().expect("try_wait hold child") {
+                            panic!(
+                                "hold sibling exited before connecting: {status}\n{}",
+                                child_hold.format_logs()
+                            );
+                        }
+                        assert!(
+                            Instant::now() < setup_deadline,
+                            "timed out waiting for hold sibling TCP connection\n{}",
+                            child_hold.format_logs()
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => panic!("accept hold sibling TCP connection: {err}"),
+                }
+            };
+            wait_for_children_ready(
+                &mut [(&mut child_hold, &ready_hold)],
+                setup_deadline,
+                "hold sibling ready at barrier",
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+
+            let mut crash_cmd = Command::new(&current_exe);
+            crash_cmd
+                .arg("--exact")
+                .arg("process_worker::ken_u11_process_worker_entrypoint")
+                .arg("--nocapture")
+                .env("KEN_U11_CHILD_ROLE", "HARNESS_EARLY_EXIT");
+            let mut child_crash = ChildGuard::spawn(
+                &mut crash_cmd,
+                "harness-early-exit",
+                tmp.path().join("harness-early-exit.stdout.log"),
+                tmp.path().join("harness-early-exit.stderr.log"),
+            );
+
+            let start = Instant::now();
+            let full_timeout_deadline = start + Duration::from_secs(20);
+            let err = wait_for_children_ready(
+                &mut [
+                    (&mut child_crash, &ready_crash),
+                    (&mut child_hold, &ready_hold),
+                ],
+                full_timeout_deadline,
+                "early-exit readiness negative control",
+            )
+            .expect_err("early-exiting child must fail readiness wait immediately");
+            let elapsed = start.elapsed();
+
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "early exit must be detected well before the 20s timeout (elapsed={elapsed:?}): {err}"
+            );
+            assert!(
+                err.contains("exited early"),
+                "error must report early exit: {err}"
+            );
+            assert!(
+                err.contains("harness-early-exit"),
+                "error must identify failed child label: {err}"
+            );
+            assert!(
+                err.contains("ken-u11-early-exit-stdout-marker"),
+                "error must include captured stdout log: {err}"
+            );
+            assert!(
+                err.contains("ken-u11-early-exit-stderr-marker"),
+                "error must include captured stderr log: {err}"
+            );
+
+            // Dropping the still-running sibling's ChildGuard must kill and reap it
+            // immediately, closing its held loopback socket without waiting 20s.
+            let drop_start = Instant::now();
+            drop(child_hold);
+            drop(child_crash);
+            assert!(
+                drop_start.elapsed() < Duration::from_secs(5),
+                "dropping ChildGuard must kill and reap live child immediately"
+            );
+
+            peer_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout on sibling peer socket");
+            let mut buf = [0u8; 16];
+            match peer_stream.read(&mut buf) {
+                Ok(0) => {}
+                Err(read_err)
+                    if matches!(
+                        read_err.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                    ) => {}
+                other => panic!(
+                    "expected sibling TCP socket to close immediately after ChildGuard::drop, got: {other:?}"
+                ),
+            }
+        }
+
+        #[test]
+        fn child_guard_file_backed_stdio_handles_large_output_without_pipe_deadlock() {
+            // Oracle: U11 harness negative control (F-4/R-4).
+            // Writing 256 KiB each to stdout and stderr exceeds OS pipe buffer sizes
+            // (64 KiB on Linux, 16-64 KiB on macOS) and would deadlock unread
+            // `Stdio::piped()`. File-backed `ChildGuard` logs must complete promptly.
+            let current_exe = std::env::current_exe().expect("current test executable path");
+            let tmp = TempStoreDir::new("harness-loud-stdio");
+            let barrier_dir = tmp.path().join("barrier");
+            fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+
+            let stdout_log = tmp.path().join("loud.stdout.log");
+            let stderr_log = tmp.path().join("loud.stderr.log");
+            let ready_loud = barrier_dir.join("ready.loud");
+            let go_file = barrier_dir.join("go");
+            let deadline = Instant::now() + Duration::from_secs(10);
+
+            let mut cmd = Command::new(&current_exe);
+            cmd.arg("--exact")
+                .arg("process_worker::ken_u11_process_worker_entrypoint")
+                .arg("--nocapture")
+                .env("KEN_U11_CHILD_ROLE", "HARNESS_LOUD_OUTPUT")
+                .env("KEN_U11_BARRIER_DIR", &barrier_dir)
+                .env("KEN_U11_TIMEOUT_MS", "10000");
+
+            let mut child = ChildGuard::spawn(
+                &mut cmd,
+                "harness-loud",
+                stdout_log.clone(),
+                stderr_log.clone(),
+            );
+
+            wait_for_children_ready(
+                &mut [(&mut child, &ready_loud)],
+                deadline,
+                "loud stdio child ready at barrier",
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+
+            let go_tmp = barrier_dir.join("go.tmp");
+            fs::write(&go_tmp, b"go\n").expect("write go.tmp");
+            fs::rename(&go_tmp, &go_file).expect("publish go barrier");
+
+            let status = child
+                .wait_with_timeout(deadline)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                status.success(),
+                "loud stdio child failed: {status}\n{}",
+                child.format_logs()
+            );
+
+            let stdout_len = fs::metadata(&stdout_log)
+                .expect("stat loud stdout log")
+                .len();
+            let stderr_len = fs::metadata(&stderr_log)
+                .expect("stat loud stderr log")
+                .len();
+            assert!(
+                stdout_len >= 256 * 1024,
+                "expected >= 256 KiB captured stdout, got {stdout_len}"
+            );
+            assert!(
+                stderr_len >= 256 * 1024,
+                "expected >= 256 KiB captured stderr, got {stderr_len}"
+            );
+        }
     }
 }
 
 mod process_worker {
     use std::fs;
+    use std::io::Write;
+    use std::net::TcpStream;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -2980,6 +3394,74 @@ mod process_worker {
             assert_eq!(fx.serial_schedules.len(), 2);
             return;
         };
+
+        if role == "HARNESS_EARLY_EXIT" {
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stdout, "ken-u11-early-exit-stdout-marker");
+            let _ = stdout.flush();
+            let _ = writeln!(stderr, "ken-u11-early-exit-stderr-marker");
+            let _ = stderr.flush();
+            panic!("synthetic early exit before readiness barrier");
+        }
+
+        if role == "HARNESS_HOLD_UNTIL_GO" {
+            let barrier_dir =
+                PathBuf::from(std::env::var("KEN_U11_BARRIER_DIR").expect("BARRIER_DIR"));
+            let hold_addr = std::env::var("KEN_U11_HOLD_TCP_ADDR").expect("HOLD_TCP_ADDR");
+            let timeout_ms: u64 = std::env::var("KEN_U11_TIMEOUT_MS")
+                .expect("TIMEOUT_MS")
+                .parse()
+                .expect("parse timeout_ms");
+            let _held_stream = TcpStream::connect(&hold_addr).expect("connect hold tcp listener");
+            let ready_tmp = barrier_dir.join("ready.hold.tmp");
+            let ready_file = barrier_dir.join("ready.hold");
+            fs::write(&ready_tmp, format!("pid={}\n", std::process::id()))
+                .expect("write ready.hold tmp");
+            fs::rename(&ready_tmp, &ready_file).expect("publish ready.hold");
+            let go_file = barrier_dir.join("go");
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            wait_until(
+                deadline,
+                || go_file.exists(),
+                "harness hold worker waiting for go barrier",
+            );
+            return;
+        }
+
+        if role == "HARNESS_LOUD_OUTPUT" {
+            let barrier_dir =
+                PathBuf::from(std::env::var("KEN_U11_BARRIER_DIR").expect("BARRIER_DIR"));
+            let timeout_ms: u64 = std::env::var("KEN_U11_TIMEOUT_MS")
+                .expect("TIMEOUT_MS")
+                .parse()
+                .expect("parse timeout_ms");
+            // 256 KiB exceeds both Linux (64 KiB) and macOS (16-64 KiB) pipe buffers.
+            let chunk = "X".repeat(1024);
+            {
+                let mut stdout = std::io::stdout().lock();
+                let mut stderr = std::io::stderr().lock();
+                for _ in 0..256 {
+                    writeln!(stdout, "{chunk}").expect("write loud stdout");
+                    writeln!(stderr, "{chunk}").expect("write loud stderr");
+                }
+                stdout.flush().expect("flush loud stdout");
+                stderr.flush().expect("flush loud stderr");
+            }
+            let ready_tmp = barrier_dir.join("ready.loud.tmp");
+            let ready_file = barrier_dir.join("ready.loud");
+            fs::write(&ready_tmp, format!("pid={}\n", std::process::id()))
+                .expect("write ready.loud tmp");
+            fs::rename(&ready_tmp, &ready_file).expect("publish ready.loud");
+            let go_file = barrier_dir.join("go");
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            wait_until(
+                deadline,
+                || go_file.exists(),
+                "harness loud worker waiting for go barrier",
+            );
+            return;
+        }
 
         let store_dir = PathBuf::from(std::env::var("KEN_U11_STORE_DIR").expect("STORE_DIR"));
         let barrier_dir = PathBuf::from(std::env::var("KEN_U11_BARRIER_DIR").expect("BARRIER_DIR"));
