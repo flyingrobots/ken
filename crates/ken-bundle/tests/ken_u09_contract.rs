@@ -29,17 +29,17 @@ mod ken_u09_contract {
         CommitStatement, ContributionBounds, ContributionRecord, DeliveryIntentState,
         DisclosureClassifier, DisclosureContext, EffectiveInterval, ExactContributionBounds,
         FaultPlan, FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
-        HistoryWatermarkCheck, IntegrityViolation, OverlapEdge, OverlapIndex, OverlapIndexSpec,
-        OverlapResolution, PreaggregationMode, ProtectionUnitSpec, PublicReleaseStatus,
-        PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthRequest,
-        ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy,
-        ReleasePolicySpec, ReleaseVerdict, RendererApproval, RestrictedAggregateRules,
-        RestrictedCompositionInput, STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, SeparationEvidence,
-        SessionExportState, SnapshotConflictReason, SourceFanout, StagedCandidateInput,
-        StagedCarrierKind, StagedPublicationCandidate, StagingLimits, StagingOutcome,
-        StagingRequest, StagingTarget, StoreError, StoreInitConfig, TrustedPolicyRegistry,
-        UnitKeyValue, UnitMapping, UnitResolutionOutcome, resolve_cell_contributions,
-        stage_publication,
+        HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation, OverlapEdge,
+        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode, ProtectionUnitSpec,
+        PublicReleaseStatus, PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE,
+        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode,
+        ReleasePolicy, ReleasePolicySpec, ReleaseVerdict, RendererApproval,
+        RestrictedAggregateRules, RestrictedCompositionInput, STORE_HEAD_DOMAIN,
+        STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState, SnapshotConflictReason,
+        SourceFanout, StagedCandidateInput, StagedCarrierKind, StagedPublicationCandidate,
+        StagingLimits, StagingOutcome, StagingRequest, StagingTarget, StoreError, StoreInitConfig,
+        TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
+        resolve_cell_contributions, resolve_history_snapshot, stage_publication,
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, PortableBundleV2,
@@ -454,24 +454,19 @@ mod ken_u09_contract {
         .expect("export bundle v2")
     }
 
-    fn stage_candidate(
+    fn stage_candidate_with_context(
         pair: &CheckedCatalogPair,
         policy: &ReleasePolicy,
         auth_req: &ReleaseAuthRequest,
         query: &CandidateQuerySpec,
+        context: &DisclosureContext,
         bundle_tag: &str,
     ) -> StagedPublicationCandidate {
         let mut reg = TrustedPolicyRegistry::new([ISSUER_ID]);
         reg.register_policy(policy.clone()).expect("register");
         let authorizer = ReleaseAuthorizer::new(reg);
         let disclosure = DisclosureClassifier::new()
-            .evaluate(
-                pair,
-                &authorizer,
-                auth_req,
-                query,
-                &DisclosureContext::default(),
-            )
+            .evaluate(pair, &authorizer, auth_req, query, context)
             .expect("disclosure eval");
         assert_eq!(disclosure.verdict(), ReleaseVerdict::Allow);
 
@@ -513,6 +508,50 @@ mod ken_u09_contract {
                 "staging unexpectedly blocked ({verdict:?}): deny={deny_reasons:?} review={review_reasons:?}"
             ),
         }
+    }
+
+    fn stage_candidate(
+        pair: &CheckedCatalogPair,
+        policy: &ReleasePolicy,
+        auth_req: &ReleaseAuthRequest,
+        query: &CandidateQuerySpec,
+        bundle_tag: &str,
+    ) -> StagedPublicationCandidate {
+        stage_candidate_with_context(
+            pair,
+            policy,
+            auth_req,
+            query,
+            &DisclosureContext::default(),
+            bundle_tag,
+        )
+    }
+
+    fn stage_candidate_for_store(
+        store: &PublisherStore,
+        pair: &CheckedCatalogPair,
+        policy: &ReleasePolicy,
+        auth_req: &ReleaseAuthRequest,
+        history_req: &HistoryQueryRequest,
+        query: &CandidateQuerySpec,
+        bundle_tag: &str,
+    ) -> StagedPublicationCandidate {
+        let snap = store.read_snapshot().expect("snapshot for staging");
+        let prior_releases =
+            match resolve_history_snapshot(snap.overlap_index(), snap.ledger(), history_req)
+                .expect("resolve history for staging")
+            {
+                HistoryResolutionOutcome::Resolved(hist) => hist.prior_release_summaries(),
+                HistoryResolutionOutcome::Blocked { reasons, .. } => {
+                    panic!("history unexpectedly blocked during staging: {reasons:?}")
+                }
+            };
+        let context = DisclosureContext {
+            prior_releases,
+            auxiliary_associations: Vec::new(),
+            trusted_association_labels: BTreeMap::new(),
+        };
+        stage_candidate_with_context(pair, policy, auth_req, query, &context, bundle_tag)
     }
 
     fn build_checked_cell(trace: &WorkedTraceFixture, key: &str) -> CheckedCellContributions {
@@ -1083,7 +1122,15 @@ mod ken_u09_contract {
 
             // Commit A and B first (both Allow).
             for (req_id, key, tag) in [("req.A", "A", "tag-a"), ("req.B", "B", "tag-b")] {
-                let staged = stage_candidate(&pair, &policy, &auth_req, &queries[0], tag);
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy,
+                    &auth_req,
+                    &history_req,
+                    &queries[0],
+                    tag,
+                );
                 let restricted = build_restricted_input(
                     &fx.worked_trace,
                     key,
@@ -1115,7 +1162,15 @@ mod ken_u09_contract {
             assert_eq!(snap_before.delivery_intents().len(), 2);
 
             // 1) Candidate C isolates unit 11 -> Deny! Must record ONLY refusal decision.
-            let staged_c = stage_candidate(&pair, &policy, &auth_req, &queries[0], "tag-c");
+            let staged_c = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "tag-c",
+            );
             let restricted_c = build_restricted_input(
                 &fx.worked_trace,
                 "C",
@@ -1153,7 +1208,15 @@ mod ken_u09_contract {
             );
 
             // 2) Candidate with restored earlier winner -> Review! Must record ONLY refusal decision.
-            let staged_rev = stage_candidate(&pair, &policy, &auth_req, &queries[0], "tag-rev");
+            let staged_rev = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "tag-rev",
+            );
             let restricted_rev = build_restricted_input(
                 &fx.worked_trace,
                 "A",
@@ -1664,7 +1727,15 @@ mod ken_u09_contract {
                 HistoryWatermarkCheck::LedgerOnly,
             );
             for (req_id, key, tag) in [("req.b.A", "A", "b-a"), ("req.b.B", "B", "b-b")] {
-                let staged = stage_candidate(&pair, &policy_b, &auth_b, &queries[0], tag);
+                let staged = stage_candidate_for_store(
+                    &store,
+                    &pair,
+                    &policy_b,
+                    &auth_b,
+                    &hreq_b,
+                    &queries[0],
+                    tag,
+                );
                 let restricted = build_restricted_input(
                     &fx.worked_trace,
                     key,
@@ -2102,10 +2173,12 @@ mod ken_u09_contract {
                     HistoryWatermarkCheck::LedgerOnly,
                 );
 
-                let staged_first = stage_candidate(
+                let staged_first = stage_candidate_for_store(
+                    &conn1,
                     &pair,
                     &policy_a,
                     &auth_a,
+                    &hreq_a,
                     &queries[0],
                     &format!("race-{}", sched.first_winner),
                 );
@@ -2127,10 +2200,12 @@ mod ken_u09_contract {
                     &fx.worked_trace.cut_digest,
                 );
 
-                let staged_second = stage_candidate(
+                let staged_second = stage_candidate_for_store(
+                    &conn2,
                     &pair,
                     &policy_b,
                     &auth_b_aud,
+                    &hreq_b,
                     &queries[0],
                     &format!("race-{}", sched.second_loser),
                 );
@@ -2560,13 +2635,29 @@ mod ken_u09_contract {
                 "c.ken",
                 HistoryWatermarkCheck::LedgerOnly,
             );
-            let staged_b = stage_candidate(&pair, &policy_a, &auth_a, &queries[0], "th-b");
+            let staged_b = stage_candidate_for_store(
+                &init_store,
+                &pair,
+                &policy_a,
+                &auth_a,
+                &hreq_a,
+                &queries[0],
+                "th-b",
+            );
             let restricted_b = build_restricted_input(
                 &fx.worked_trace,
                 "B",
                 BranchValueBasis::FrozenContributions,
             );
-            let staged_c = stage_candidate(&pair, &policy_b, &auth_b, &queries[0], "th-c");
+            let staged_c = stage_candidate_for_store(
+                &init_store,
+                &pair,
+                &policy_b,
+                &auth_b,
+                &hreq_b,
+                &queries[0],
+                "th-c",
+            );
             let restricted_c = build_restricted_input(
                 &fx.worked_trace,
                 "C",
