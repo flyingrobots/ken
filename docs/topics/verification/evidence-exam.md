@@ -46,9 +46,9 @@ The keys on the right are local work items. Each family also has an acceptance r
 | EF05 | Evaluate 10 successes among 12 trials by exact division. Reject the mean of means, 7/10. Vary evidence references under identical output values. | F09 |
 | EF06 | Hide the runner-up and change the leader. A preview cannot justify first place. A non-total order cannot certify ambiguous lineage. | F10, T03 |
 | EF07 | With only complete Silver rows, distinguish the admitted value from an unanswerable explanation, comparison or historical branch. | F08, T10, Z01 |
-| EF08 | Bind a new cut after admission. Verify the checked dispatcher refuses. Static denial reads zero source rows. Cancellation produces no success receipt. | F07 |
+| EF08 | Bind a new cut after admission. Verify the checked dispatcher refuses. Static denial reads zero source rows. Cancellation produces no success receipt. Checked admission, dispatch mutation, cancellation, and budget fixtures: [`fixtures/evidence/ef08_ef10_checked_dispatch_cases.json`](../../../fixtures/evidence/ef08_ef10_checked_dispatch_cases.json), [`ken_f07_contract.rs`](../../../crates/ken-exec/tests/ken_f07_contract.rs). | F07 |
 | EF09 | Enumerate small-world pairs and compare every admitted observation to the full reference. Assert every observed logical dependency lies in the footprint. | F10 |
-| EF10 | Give the same complete answer to two proposed audiences with different grants. Only the entitled one may receive a file. | F07, U01, U13, Z03 |
+| EF10 | Give the same complete answer to two proposed audiences with different grants. Only the entitled one may receive a file. Checked execution audience grant and redacted diagnostic fixtures: [`fixtures/evidence/ef08_ef10_checked_dispatch_cases.json`](../../../fixtures/evidence/ef08_ef10_checked_dispatch_cases.json), [`ken_f07_contract.rs`](../../../crates/ken-exec/tests/ken_f07_contract.rs). | F07, U01, U13, Z03 |
 
 ### Contracts and joins
 

@@ -47,8 +47,12 @@ pub mod trust;
 pub mod typecheck;
 
 pub use admit::{
-    AdmissionError, AdmissionOutcome, AdmittedPlan, Obligation, ObligationEvidence, ObligationKind,
-    ObligationStatus, admit_query, run_if_admitted,
+    AccessDenialKind, AdmissionError, AdmissionOutcome, AdmittedPlan, AudienceGrant,
+    CHECKED_EXECUTION_CONTEXT_DOMAIN, CheckedAdmissionOutcome, CheckedAdmissionRequest,
+    CheckedAdmissionWithClaimsRequest, CheckedAuthorization, CheckedExecutionContext,
+    CheckedRefusalReason, ConsumerDiagnostic, DiagnosticDisclosurePolicy, Obligation,
+    ObligationEvidence, ObligationKind, ObligationStatus, admit_checked_query,
+    admit_checked_query_with_claims, admit_query, run_if_admitted, run_if_checked_admitted,
 };
 pub use containment::{
     AtomicCell, AxisAtom, CellAssignment, ClaimVerificationInput, ContainmentError, CoverageGap,
