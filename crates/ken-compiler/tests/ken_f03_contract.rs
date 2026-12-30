@@ -19,14 +19,14 @@ mod ken_f03_contract {
     use ken_canon::{ExactInt, ExactRational};
     use ken_compiler::domain::{
         DemandSatisfiability, DischargeRefusal, DischargeVerdict, DomainBudget, DomainError,
-        DomainNormalization, SliceSpec, WideningReason, check_slice_discharge,
-        compare_canonical_values, enumerate_iso_days, evaluate_population_domain, exact_int_next,
-        solve_demand_from_json, solve_query_demand,
+        DomainNormalization, SliceSpec, WideningReason, check_slice_discharge, enumerate_iso_days,
+        evaluate_population_domain, exact_int_next, solve_demand_from_json, solve_query_demand,
     };
     use ken_compiler::evidence::{
         CanonicalValue, CompletenessKind, EvidenceLimits, EvidenceSubject, FieldEquality,
-        FieldInterval, FieldNullConstraint, NullConstraintKind, ObservationKind, PlanStrategy,
-        PopulationDomain, TemporalAxis, footprint_digest_hex, validate_evidence_footprint,
+        FieldInterval, FieldKeySet, FieldNullConstraint, NullConstraintKind, ObservationKind,
+        PlanStrategy, PopulationDomain, TemporalAxis, footprint_digest_hex,
+        validate_evidence_footprint,
     };
     use ken_compiler::footprint::{FootprintError, FootprintRequest};
     use ken_compiler::{
@@ -320,6 +320,44 @@ mod ken_f03_contract {
         if b { TriBool::True } else { TriBool::False }
     }
 
+    fn oracle_compare_values(a: &CanonicalValue, b: &CanonicalValue) -> Option<Ordering> {
+        match (a, b) {
+            (CanonicalValue::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
+            (CanonicalValue::String(x), CanonicalValue::String(y)) => Some(x.cmp(y)),
+            (CanonicalValue::ExactInt(x), CanonicalValue::ExactInt(y)) => {
+                let xi: i128 = x.as_str().parse().expect("oracle ExactInt fits i128");
+                let yi: i128 = y.as_str().parse().expect("oracle ExactInt fits i128");
+                Some(xi.cmp(&yi))
+            }
+            (CanonicalValue::ExactRational(x), CanonicalValue::ExactRational(y)) => {
+                let xn: i128 = x.num().parse().expect("oracle rational num fits i128");
+                let xd: i128 = x.den().parse().expect("oracle rational den fits i128");
+                let yn: i128 = y.num().parse().expect("oracle rational num fits i128");
+                let yd: i128 = y.den().parse().expect("oracle rational den fits i128");
+                assert!(
+                    xd > 0 && yd > 0,
+                    "oracle rational denominators must be positive"
+                );
+                let lhs = xn
+                    .checked_mul(yd)
+                    .expect("oracle rational cross-mul fits i128");
+                let rhs = yn
+                    .checked_mul(xd)
+                    .expect("oracle rational cross-mul fits i128");
+                Some(lhs.cmp(&rhs))
+            }
+            (CanonicalValue::Binary64Finite(x), CanonicalValue::Binary64Finite(y)) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                let nx = if *x == 0.0 { 0.0 } else { *x };
+                let ny = if *y == 0.0 { 0.0 } else { *y };
+                nx.partial_cmp(&ny)
+            }
+            _ => None,
+        }
+    }
+
     fn oracle_eval_compare(
         cmp: CompareOp,
         left: &Expr,
@@ -331,7 +369,7 @@ mod ken_f03_contract {
         if matches!(l, CanonicalValue::Null) || matches!(r, CanonicalValue::Null) {
             return TriBool::Unknown;
         }
-        let ord = compare_canonical_values(&l, &r).expect("comparable values");
+        let ord = oracle_compare_values(&l, &r).expect("comparable values");
         tri_bool(match cmp {
             CompareOp::Eq => ord == Ordering::Equal,
             CompareOp::Ne => ord != Ordering::Equal,
@@ -400,7 +438,7 @@ mod ken_f03_contract {
         for v in values {
             let item = oracle_eval_expr_value(v, row);
             if !matches!(item, CanonicalValue::Null)
-                && compare_canonical_values(&cand, &item) == Some(Ordering::Equal)
+                && oracle_compare_values(&cand, &item) == Some(Ordering::Equal)
             {
                 found = true;
                 break;
@@ -1755,6 +1793,151 @@ mod ken_f03_contract {
             assert_eq!(from_json.scan_demand.domain, from_ir.scan_demand.domain);
         }
 
+        #[test]
+        fn c5_rejects_empty_non_unrestricted_slice_and_null_or_type_mismatched_slice_predicates() {
+            // Oracle: Baker Street C-5 (F03) — `parse_slice_axes` must reject malformed
+            // non-unrestricted slices with empty constraints, NULL values in value predicates,
+            // mismatched or heterogeneous value types, empty key sets, and inverted intervals.
+            let catalog = gh_profile_catalog();
+            let norm = solve_sql(RFC10_TWO_DAY_KEN_SQL);
+            let demand = &norm.scan_demand;
+
+            for (label, domain) in c5_malformed_slice_domains() {
+                let slice = SliceSpec {
+                    relation: "gh_profile_repo_daily".to_owned(),
+                    layer: Layer::Silver,
+                    domain,
+                    temporal_axis: None,
+                };
+                let result = check_slice_discharge(demand, &slice, &catalog);
+                assert!(
+                    matches!(result, Err(DomainError::InvalidSlice { .. })),
+                    "malformed slice `{label}` must return Err(DomainError::InvalidSlice), got {result:?}"
+                );
+            }
+
+            // Positive control: valid constrained and unrestricted slices continue to discharge.
+            assert_eq!(
+                check_slice_discharge(demand, &two_day_ken_event_time_slice(), &catalog)
+                    .expect("valid constrained slice"),
+                DischargeVerdict::Discharged
+            );
+            assert_eq!(
+                check_slice_discharge(demand, &full_relation_slice(), &catalog)
+                    .expect("valid unrestricted slice"),
+                DischargeVerdict::Discharged
+            );
+        }
+
+        fn empty_domain(temporal_role: Option<TemporalRole>) -> PopulationDomain {
+            PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role,
+                unrestricted: false,
+            }
+        }
+
+        fn eq_domain(field_id: &str, value: CanonicalValue) -> PopulationDomain {
+            PopulationDomain {
+                equalities: vec![FieldEquality {
+                    field_id: field_id.to_owned(),
+                    value,
+                }],
+                ..empty_domain(None)
+            }
+        }
+
+        fn ks_domain(field_id: &str, values: Vec<CanonicalValue>) -> PopulationDomain {
+            PopulationDomain {
+                key_sets: vec![FieldKeySet {
+                    field_id: field_id.to_owned(),
+                    values,
+                }],
+                ..empty_domain(None)
+            }
+        }
+
+        fn iv_domain(
+            field_id: &str,
+            lower_inclusive: Option<CanonicalValue>,
+            upper_exclusive: Option<CanonicalValue>,
+        ) -> PopulationDomain {
+            PopulationDomain {
+                intervals: vec![FieldInterval {
+                    field_id: field_id.to_owned(),
+                    lower_inclusive,
+                    upper_exclusive,
+                }],
+                ..empty_domain(None)
+            }
+        }
+
+        fn c5_malformed_slice_domains() -> Vec<(&'static str, PopulationDomain)> {
+            let int = |v: &str| CanonicalValue::ExactInt(ExactInt::parse(v).unwrap());
+            let s = |v: &str| CanonicalValue::String(v.to_owned());
+
+            vec![
+                ("empty non-unrestricted slice", empty_domain(None)),
+                (
+                    "empty non-unrestricted slice with temporal_role only",
+                    empty_domain(Some(TemporalRole::EventTime)),
+                ),
+                ("null equality", eq_domain("repo", CanonicalValue::Null)),
+                (
+                    "null member in key_set",
+                    ks_domain("repo", vec![s("flyingrobots/ken"), CanonicalValue::Null]),
+                ),
+                ("empty key_set values", ks_domain("repo", vec![])),
+                (
+                    "null lower interval bound",
+                    iv_domain("day", Some(CanonicalValue::Null), Some(s("2026-01-03"))),
+                ),
+                (
+                    "null upper interval bound",
+                    iv_domain("day", Some(s("2026-01-01")), Some(CanonicalValue::Null)),
+                ),
+                (
+                    "type mismatch in equality on demand field (int for string)",
+                    eq_domain("repo", int("42")),
+                ),
+                (
+                    "type mismatch in equality on demand measure field (string for int)",
+                    eq_domain("views", s("42")),
+                ),
+                (
+                    "type mismatch in equality on non-demand catalog field (bool for int)",
+                    eq_domain("clones", CanonicalValue::Bool(true)),
+                ),
+                (
+                    "heterogeneous key_set (string and int)",
+                    ks_domain("repo", vec![s("flyingrobots/ken"), int("1")]),
+                ),
+                (
+                    "type mismatch in key_set (strings for int field)",
+                    ks_domain("views", vec![s("1"), s("2")]),
+                ),
+                (
+                    "heterogeneous interval bounds (string lower, int upper)",
+                    iv_domain("day", Some(s("2026-01-01")), Some(int("20260103"))),
+                ),
+                (
+                    "type mismatch in interval (strings for int field)",
+                    iv_domain("views", Some(s("1")), Some(s("10"))),
+                ),
+                (
+                    "inverted interval (lower > upper)",
+                    iv_domain("day", Some(s("2026-01-03")), Some(s("2026-01-01"))),
+                ),
+                (
+                    "empty degenerate half-open interval (lower == upper)",
+                    iv_domain("day", Some(s("2026-01-01")), Some(s("2026-01-01"))),
+                ),
+            ]
+        }
+
         fn field(name: &str, ty: SemanticType) -> Expr {
             Expr::Field {
                 field_id: name.to_owned(),
@@ -1772,6 +1955,460 @@ mod ken_f03_contract {
                 left: Box::new(field(name, ty)),
                 right: Box::new(lit(value)),
             }
+        }
+
+        fn contradictory_slice_domains() -> Vec<(&'static str, PopulationDomain)> {
+            let int = |v: &str| CanonicalValue::ExactInt(ExactInt::parse(v).unwrap());
+            let s = |v: &str| CanonicalValue::String(v.to_owned());
+            let eq = |f: &str, v: CanonicalValue| FieldEquality {
+                field_id: f.to_owned(),
+                value: v,
+            };
+            let iv =
+                |f: &str, lo: Option<CanonicalValue>, hi: Option<CanonicalValue>| FieldInterval {
+                    field_id: f.to_owned(),
+                    lower_inclusive: lo,
+                    upper_exclusive: hi,
+                };
+            let nc = |f: &str, constraint: NullConstraintKind| FieldNullConstraint {
+                field_id: f.to_owned(),
+                constraint,
+            };
+
+            vec![
+                (
+                    "conflicting equalities on repo",
+                    PopulationDomain {
+                        equalities: vec![
+                            eq("repo", s("flyingrobots/ken")),
+                            eq("repo", s("flyingrobots/wesley")),
+                        ],
+                        ..empty_domain(None)
+                    },
+                ),
+                (
+                    "equality and IS NULL on repo",
+                    PopulationDomain {
+                        equalities: vec![eq("repo", s("flyingrobots/ken"))],
+                        null_constraints: vec![nc("repo", NullConstraintKind::IsNull)],
+                        ..empty_domain(None)
+                    },
+                ),
+                (
+                    "IS NULL and IS NOT NULL on repo",
+                    PopulationDomain {
+                        null_constraints: vec![
+                            nc("repo", NullConstraintKind::IsNull),
+                            nc("repo", NullConstraintKind::IsNotNull),
+                        ],
+                        ..empty_domain(None)
+                    },
+                ),
+                (
+                    "disjoint intervals on day",
+                    PopulationDomain {
+                        intervals: vec![
+                            iv("day", Some(s("2026-01-01")), Some(s("2026-01-03"))),
+                            iv("day", Some(s("2026-01-05")), Some(s("2026-01-07"))),
+                        ],
+                        ..empty_domain(Some(TemporalRole::EventTime))
+                    },
+                ),
+                (
+                    "equality disjoint from key_set on repo",
+                    PopulationDomain {
+                        equalities: vec![eq("repo", s("other/app"))],
+                        key_sets: vec![FieldKeySet {
+                            field_id: "repo".to_owned(),
+                            values: vec![s("flyingrobots/ken"), s("flyingrobots/wesley")],
+                        }],
+                        ..empty_domain(None)
+                    },
+                ),
+                (
+                    "equality outside interval on views",
+                    PopulationDomain {
+                        equalities: vec![eq("views", int("10"))],
+                        intervals: vec![iv("views", Some(int("1")), Some(int("5")))],
+                        ..empty_domain(None)
+                    },
+                ),
+                (
+                    "interval and IS NULL on day",
+                    PopulationDomain {
+                        intervals: vec![iv("day", Some(s("2026-01-01")), Some(s("2026-01-03")))],
+                        null_constraints: vec![nc("day", NullConstraintKind::IsNull)],
+                        ..empty_domain(Some(TemporalRole::EventTime))
+                    },
+                ),
+            ]
+        }
+
+        #[test]
+        fn cb2_rejects_contradictory_slice_predicates_even_for_unsatisfiable_demands() {
+            // Oracle: CB-2 — contradictory SliceSpec constraints yield an empty axis and must be
+            // rejected with Err(DomainError::InvalidSlice) so they can never vacuously discharge
+            // either satisfiable or unsatisfiable demands.
+            let catalog = gh_profile_catalog();
+            let sat_norm = solve_sql(RFC10_TWO_DAY_KEN_SQL);
+            let unsat_same_field = solve_sql(
+                "SELECT repo FROM gh_profile_repo_daily \
+                 WHERE repo = 'flyingrobots/ken' AND repo = 'flyingrobots/wesley'",
+            );
+            let unsat_false = solve_sql("SELECT repo FROM gh_profile_repo_daily WHERE FALSE");
+
+            for (demand_label, demand) in [
+                ("satisfiable", &sat_norm.scan_demand),
+                ("unsat_same_field", &unsat_same_field.scan_demand),
+                ("unsat_where_false", &unsat_false.scan_demand),
+            ] {
+                for (slice_label, domain) in contradictory_slice_domains() {
+                    let slice = SliceSpec {
+                        relation: "gh_profile_repo_daily".to_owned(),
+                        layer: Layer::Silver,
+                        domain,
+                        temporal_axis: None,
+                    };
+                    let result = check_slice_discharge(demand, &slice, &catalog);
+                    assert!(
+                        matches!(result, Err(DomainError::InvalidSlice { .. })),
+                        "contradictory slice `{slice_label}` against `{demand_label}` demand \
+                         must return Err(DomainError::InvalidSlice), got {result:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn cr6_unsatisfiable_demand_discharged_consistently_regardless_of_contradiction_location() {
+            // Oracle: CR-6 — every Unsatisfiable demand admits zero rows, so any valid
+            // non-contradictory slice on the matching relation/layer/temporal basis discharges it
+            // regardless of whether the contradiction was constant FALSE, on another field, or on
+            // the slice's own field.
+            let catalog = gh_profile_catalog();
+            let unsat_where_false = solve_sql("SELECT repo FROM gh_profile_repo_daily WHERE FALSE");
+            let unsat_const_cmp = solve_sql("SELECT repo FROM gh_profile_repo_daily WHERE 1 = 2");
+            let unsat_other_field =
+                solve_sql("SELECT repo FROM gh_profile_repo_daily WHERE views > 10 AND views < 5");
+            let unsat_same_field = solve_sql(
+                "SELECT repo FROM gh_profile_repo_daily \
+                 WHERE repo = 'flyingrobots/ken' AND repo = 'flyingrobots/wesley'",
+            );
+
+            let repo_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: eq_domain(
+                    "repo",
+                    CanonicalValue::String("flyingrobots/ken".to_owned()),
+                ),
+                temporal_axis: None,
+            };
+            let two_day_slice = two_day_ken_event_time_slice();
+
+            for (label, norm) in [
+                ("where_false", &unsat_where_false),
+                ("const_1_eq_2", &unsat_const_cmp),
+                ("other_field_views", &unsat_other_field),
+                ("same_field_repo", &unsat_same_field),
+            ] {
+                assert!(matches!(
+                    norm.scan_demand.satisfiability,
+                    DemandSatisfiability::Unsatisfiable { .. }
+                ));
+                assert_eq!(
+                    check_slice_discharge(&norm.scan_demand, &repo_slice, &catalog)
+                        .expect("discharge check against repo slice"),
+                    DischargeVerdict::Discharged,
+                    "valid repo slice must discharge unsatisfiable demand `{label}`"
+                );
+                assert_eq!(
+                    check_slice_discharge(&norm.scan_demand, &two_day_slice, &catalog)
+                        .expect("discharge check against two-day slice"),
+                    DischargeVerdict::Discharged,
+                    "valid two-day slice must discharge unsatisfiable demand `{label}`"
+                );
+            }
+
+            // Relation, layer, and temporal basis mismatches must STILL be refused before Discharged.
+            let mut wrong_rel_slice = repo_slice.clone();
+            wrong_rel_slice.relation = "other_relation".to_owned();
+            assert!(matches!(
+                check_slice_discharge(&unsat_where_false.scan_demand, &wrong_rel_slice, &catalog)
+                    .expect("relation mismatch"),
+                DischargeVerdict::Refused(DischargeRefusal::RelationMismatch { .. })
+            ));
+
+            let mut bronze_slice = repo_slice;
+            bronze_slice.layer = Layer::Bronze;
+            assert!(matches!(
+                check_slice_discharge(&unsat_where_false.scan_demand, &bronze_slice, &catalog)
+                    .expect("layer mismatch"),
+                DischargeVerdict::Refused(DischargeRefusal::LayerMismatch { .. })
+            ));
+
+            let mut unsat_with_event_role = unsat_where_false.scan_demand.clone();
+            unsat_with_event_role.domain.temporal_role = Some(TemporalRole::EventTime);
+            let obs_slice = observation_time_two_day_slice();
+            assert!(matches!(
+                check_slice_discharge(&unsat_with_event_role, &obs_slice, &catalog)
+                    .expect("temporal basis mismatch"),
+                DischargeVerdict::Refused(DischargeRefusal::MixedTemporalBasis {
+                    demand_role: TemporalRole::EventTime,
+                    slice_role: TemporalRole::ObservationTime,
+                })
+            ));
+        }
+
+        #[test]
+        fn cr7_slice_discharge_checks_against_normalized_widened_dense_domain() {
+            // Oracle: CR-7 — dense-bound lowering widens `ratio > 1/2 AND ratio <= 3/4` to
+            // `[1/2, +inf)` and `ratio <= 3/4` to `IS NOT NULL`; check_slice_discharge and
+            // demand.axes must stay consistent with the normalized demand.domain so bounded slices
+            // excluding widened values are refused.
+            let catalog = gh_profile_catalog();
+            let subject = sample_subject();
+            let req = FootprintRequest::query(&subject, &catalog, vec![ObservationKind::Values]);
+            let rat = |n: i128, d: i128| {
+                CanonicalValue::ExactRational(ExactRational::from_i128(n, d).unwrap())
+            };
+
+            // Case 1: ratio > 1/2 AND ratio <= 3/4 -> normalized to [1/2, +inf).
+            let dense_ir = make_query(QueryNode::Filter {
+                input: Box::new(scan_daily()),
+                predicate: Expr::Boolean {
+                    bool_op: BooleanOp::And,
+                    args: vec![
+                        cmp_lit(
+                            "clone_to_view_ratio",
+                            SemanticType::ExactRational,
+                            CompareOp::Gt,
+                            LiteralValue::ExactRational("1/2".to_owned()),
+                        ),
+                        cmp_lit(
+                            "clone_to_view_ratio",
+                            SemanticType::ExactRational,
+                            CompareOp::Lte,
+                            LiteralValue::ExactRational("3/4".to_owned()),
+                        ),
+                    ],
+                },
+            });
+            let dense_norm =
+                solve_query_demand(&dense_ir, &req, &DomainBudget::DEFAULT).expect("solve dense");
+            let demand = &dense_norm.scan_demand;
+
+            let row_two = BTreeMap::from([("clone_to_view_ratio".to_owned(), rat(2, 1))]);
+            let row_half = BTreeMap::from([("clone_to_view_ratio".to_owned(), rat(1, 2))]);
+            assert!(demand.contains_row(&row_two));
+            assert!(demand.contains_row(&row_half));
+            let axis = demand
+                .axes
+                .get("clone_to_view_ratio")
+                .expect("ratio axis present");
+            assert!(
+                axis.contains_value(&rat(2, 1)),
+                "demand.axes must match widened demand.domain and include 2/1"
+            );
+            assert!(
+                axis.contains_value(&rat(1, 2)),
+                "demand.axes must match widened demand.domain and include 1/2"
+            );
+            // Residual predicate still rejects ratio=2 and ratio=1/2 at execution time.
+            assert!(
+                !demand
+                    .residual_predicates
+                    .iter()
+                    .all(|r| oracle_passes(&r.predicate, &row_two))
+            );
+            assert!(
+                !demand
+                    .residual_predicates
+                    .iter()
+                    .all(|r| oracle_passes(&r.predicate, &row_half))
+            );
+
+            // Slice [0, 1) excludes ratio=2 -> MUST be refused!
+            let bounded_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: iv_domain("clone_to_view_ratio", Some(rat(0, 1)), Some(rat(1, 1))),
+                temporal_axis: None,
+            };
+            assert!(
+                matches!(
+                    check_slice_discharge(demand, &bounded_slice, &catalog)
+                        .expect("discharge check [0, 1)"),
+                    DischargeVerdict::Refused(DischargeRefusal::DemandWiderThanSlice {
+                        ref field_id,
+                        ..
+                    }) if field_id == "clone_to_view_ratio"
+                ),
+                "slice [0, 1) must NOT discharge widened demand [1/2, +inf)"
+            );
+
+            // Slice [3/5, +inf) excludes widened lower endpoint 1/2 -> MUST be refused!
+            let tighter_lower_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: iv_domain("clone_to_view_ratio", Some(rat(3, 5)), None),
+                temporal_axis: None,
+            };
+            assert!(matches!(
+                check_slice_discharge(demand, &tighter_lower_slice, &catalog)
+                    .expect("discharge check [3/5, +inf)"),
+                DischargeVerdict::Refused(DischargeRefusal::DemandWiderThanSlice {
+                    ref field_id,
+                    ..
+                }) if field_id == "clone_to_view_ratio"
+            ));
+
+            // Slice [0, +inf) covers [1/2, +inf) -> MUST discharge!
+            let unbounded_upper_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: iv_domain("clone_to_view_ratio", Some(rat(0, 1)), None),
+                temporal_axis: None,
+            };
+            assert_eq!(
+                check_slice_discharge(demand, &unbounded_upper_slice, &catalog)
+                    .expect("discharge check [0, +inf)"),
+                DischargeVerdict::Discharged
+            );
+        }
+
+        #[test]
+        fn cr7_upper_only_closed_dense_bound_widens_to_not_null_for_discharge() {
+            // Oracle: CR-7 — upper-only closed dense bound (`<= 3/4`) widens to IS NOT NULL;
+            // bounded slice `[0, 1)` must be refused while `IS NOT NULL` discharges it.
+            let catalog = gh_profile_catalog();
+            let subject = sample_subject();
+            let req = FootprintRequest::query(&subject, &catalog, vec![ObservationKind::Values]);
+            let rat = |n: i128, d: i128| {
+                CanonicalValue::ExactRational(ExactRational::from_i128(n, d).unwrap())
+            };
+            let bounded_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: iv_domain("clone_to_view_ratio", Some(rat(0, 1)), Some(rat(1, 1))),
+                temporal_axis: None,
+            };
+
+            let upper_only_ir = make_query(QueryNode::Filter {
+                input: Box::new(scan_daily()),
+                predicate: cmp_lit(
+                    "clone_to_view_ratio",
+                    SemanticType::ExactRational,
+                    CompareOp::Lte,
+                    LiteralValue::ExactRational("3/4".to_owned()),
+                ),
+            });
+            let upper_only_norm = solve_query_demand(&upper_only_ir, &req, &DomainBudget::DEFAULT)
+                .expect("solve upper-only dense");
+            assert!(matches!(
+                check_slice_discharge(&upper_only_norm.scan_demand, &bounded_slice, &catalog)
+                    .expect("discharge check upper-only vs [0, 1)"),
+                DischargeVerdict::Refused(DischargeRefusal::DemandWiderThanSlice {
+                    ref field_id,
+                    ..
+                }) if field_id == "clone_to_view_ratio"
+            ));
+            let not_null_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: PopulationDomain {
+                    null_constraints: vec![FieldNullConstraint {
+                        field_id: "clone_to_view_ratio".to_owned(),
+                        constraint: NullConstraintKind::IsNotNull,
+                    }],
+                    ..empty_domain(None)
+                },
+                temporal_axis: None,
+            };
+            assert_eq!(
+                check_slice_discharge(&upper_only_norm.scan_demand, &not_null_slice, &catalog)
+                    .expect("discharge check upper-only vs IS NOT NULL"),
+                DischargeVerdict::Discharged
+            );
+            let upper_only_axis = upper_only_norm
+                .scan_demand
+                .axes
+                .get("clone_to_view_ratio")
+                .expect("upper-only ratio axis present");
+            assert!(upper_only_axis.contains_value(&rat(2, 1)));
+            assert!(!upper_only_axis.contains_value(&CanonicalValue::Null));
+        }
+
+        #[test]
+        fn cr7_strict_lower_dense_bound_relaxes_to_half_open_for_discharge() {
+            // Oracle: CR-7 — strict lower + open upper (`> 1/2 AND < 3/4`) relaxes to `[1/2, 3/4)`;
+            // slices missing `1/2` must be refused while `[1/2, 3/4)` discharges it.
+            let catalog = gh_profile_catalog();
+            let subject = sample_subject();
+            let req = FootprintRequest::query(&subject, &catalog, vec![ObservationKind::Values]);
+            let rat = |n: i128, d: i128| {
+                CanonicalValue::ExactRational(ExactRational::from_i128(n, d).unwrap())
+            };
+
+            let strict_lower_open_upper_ir = make_query(QueryNode::Filter {
+                input: Box::new(scan_daily()),
+                predicate: Expr::Boolean {
+                    bool_op: BooleanOp::And,
+                    args: vec![
+                        cmp_lit(
+                            "clone_to_view_ratio",
+                            SemanticType::ExactRational,
+                            CompareOp::Gt,
+                            LiteralValue::ExactRational("1/2".to_owned()),
+                        ),
+                        cmp_lit(
+                            "clone_to_view_ratio",
+                            SemanticType::ExactRational,
+                            CompareOp::Lt,
+                            LiteralValue::ExactRational("3/4".to_owned()),
+                        ),
+                    ],
+                },
+            });
+            let strict_lower_norm =
+                solve_query_demand(&strict_lower_open_upper_ir, &req, &DomainBudget::DEFAULT)
+                    .expect("solve strict lower + open upper");
+            let strict_axis = strict_lower_norm
+                .scan_demand
+                .axes
+                .get("clone_to_view_ratio")
+                .expect("strict lower ratio axis present");
+            assert!(strict_axis.contains_value(&rat(1, 2)));
+            assert!(!strict_axis.contains_value(&rat(3, 4)));
+            let exact_half_open_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: iv_domain("clone_to_view_ratio", Some(rat(1, 2)), Some(rat(3, 4))),
+                temporal_axis: None,
+            };
+            assert_eq!(
+                check_slice_discharge(
+                    &strict_lower_norm.scan_demand,
+                    &exact_half_open_slice,
+                    &catalog
+                )
+                .expect("discharge check [1/2, 3/4)"),
+                DischargeVerdict::Discharged
+            );
+            let misses_half_slice = SliceSpec {
+                relation: "gh_profile_repo_daily".to_owned(),
+                layer: Layer::Silver,
+                domain: iv_domain("clone_to_view_ratio", Some(rat(5, 8)), Some(rat(3, 4))),
+                temporal_axis: None,
+            };
+            assert!(matches!(
+                check_slice_discharge(&strict_lower_norm.scan_demand, &misses_half_slice, &catalog)
+                    .expect("discharge check [5/8, 3/4)"),
+                DischargeVerdict::Refused(DischargeRefusal::DemandWiderThanSlice {
+                    ref field_id,
+                    ..
+                }) if field_id == "clone_to_view_ratio"
+            ));
         }
     }
 }

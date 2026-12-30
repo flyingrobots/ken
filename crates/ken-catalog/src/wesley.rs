@@ -698,15 +698,13 @@ fn lower_object_field(
     for (directive, val) in &field.directives {
         match directive.as_str() {
             "kenField" => {}
-            "measure" | "temporal" => {
-                // Existing G0 directives remain valid alongside KEN evidence annotations.
-                if !val.is_object() {
-                    return Err(WesleyLoweringError::MalformedDirective {
-                        coordinate,
-                        directive: directive.clone(),
-                        detail: "expected directive argument object".to_owned(),
-                    });
-                }
+            "measure" => {
+                // Existing G0 @measure directive remains valid alongside KEN evidence annotations.
+                validate_measure_directive(&coordinate, val, limits)?;
+            }
+            "temporal" => {
+                // Existing G0 @temporal directive remains valid alongside KEN evidence annotations.
+                validate_temporal_directive(&coordinate, val)?;
             }
             _ => {
                 return Err(WesleyLoweringError::UnsupportedDirective {
@@ -753,6 +751,77 @@ fn parse_ken_field_directive(
         )?,
     };
     Ok((domain, roles))
+}
+
+fn validate_temporal_directive(coordinate: &str, value: &Value) -> Result<(), WesleyLoweringError> {
+    let map = require_directive_object(coordinate, "temporal", value, &["role"])?;
+    let role = require_non_empty_string(coordinate, "temporal", map, "role")?;
+    match role.as_str() {
+        "EVENT_TIME" | "OBSERVATION_TIME" => Ok(()),
+        other => Err(WesleyLoweringError::MalformedDirective {
+            coordinate: coordinate.to_owned(),
+            directive: "temporal".to_owned(),
+            detail: format!(
+                "unsupported temporal role {other:?}; expected \"EVENT_TIME\" or \"OBSERVATION_TIME\""
+            ),
+        }),
+    }
+}
+
+fn validate_measure_directive(
+    coordinate: &str,
+    value: &Value,
+    limits: &WesleyLoweringLimits,
+) -> Result<(), WesleyLoweringError> {
+    let map = require_directive_object(
+        coordinate,
+        "measure",
+        value,
+        &["kind", "unit", "additiveAcross", "law"],
+    )?;
+    let _kind = require_non_empty_string(coordinate, "measure", map, "kind")?;
+    let _unit = require_non_empty_string(coordinate, "measure", map, "unit")?;
+    let law = require_non_empty_string(coordinate, "measure", map, "law")?;
+    let additive_across = require_string_list(
+        coordinate,
+        "measure",
+        map,
+        "additiveAcross",
+        limits.max_key_arity,
+        "max_key_arity",
+    )?;
+
+    let mut seen_dims = BTreeSet::new();
+    for dim in &additive_across {
+        if !seen_dims.insert(dim.as_str()) {
+            return Err(WesleyLoweringError::MalformedDirective {
+                coordinate: coordinate.to_owned(),
+                directive: "measure".to_owned(),
+                detail: format!("duplicate dimension {dim:?} in \"additiveAcross\""),
+            });
+        }
+    }
+
+    match law.as_str() {
+        "SUM" => Ok(()),
+        "NON_ADDITIVE" | "RATIO" => {
+            if !additive_across.is_empty() {
+                return Err(WesleyLoweringError::MalformedDirective {
+                    coordinate: coordinate.to_owned(),
+                    directive: "measure".to_owned(),
+                    detail: format!("measure law {law:?} requires empty \"additiveAcross\""),
+                });
+            }
+            Ok(())
+        }
+        other => Err(WesleyLoweringError::MalformedDirective {
+            coordinate: coordinate.to_owned(),
+            directive: "measure".to_owned(),
+            detail: format!(
+                "unsupported measure law {other:?}; expected \"SUM\", \"NON_ADDITIVE\", or \"RATIO\""
+            ),
+        }),
+    }
 }
 
 fn collect_object_links(
@@ -998,7 +1067,7 @@ fn require_domain_string(
     require_non_empty_string(coordinate, directive, map, key)
 }
 
-fn require_non_empty_string_list(
+fn require_string_list(
     coordinate: &str,
     directive: &str,
     map: &Map<String, Value>,
@@ -1006,20 +1075,20 @@ fn require_non_empty_string_list(
     max_len: usize,
     limit_name: &'static str,
 ) -> Result<Vec<String>, WesleyLoweringError> {
-    let items = map.get(key).and_then(Value::as_array).ok_or_else(|| {
-        WesleyLoweringError::MalformedDirective {
-            coordinate: coordinate.to_owned(),
-            directive: directive.to_owned(),
-            detail: format!("missing list argument {key:?}"),
-        }
-    })?;
-    if items.is_empty() {
+    let Some(raw) = map.get(key) else {
         return Err(WesleyLoweringError::MalformedDirective {
             coordinate: coordinate.to_owned(),
             directive: directive.to_owned(),
-            detail: format!("list argument {key:?} must be non-empty"),
+            detail: format!("missing list argument {key:?}"),
         });
-    }
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(WesleyLoweringError::MalformedDirective {
+            coordinate: coordinate.to_owned(),
+            directive: directive.to_owned(),
+            detail: format!("argument {key:?} must be a list of strings"),
+        });
+    };
     check_limit(limit_name, items.len(), max_len)?;
 
     let mut out = Vec::with_capacity(items.len());
@@ -1041,6 +1110,25 @@ fn require_non_empty_string_list(
             });
         }
         out.push(text.to_owned());
+    }
+    Ok(out)
+}
+
+fn require_non_empty_string_list(
+    coordinate: &str,
+    directive: &str,
+    map: &Map<String, Value>,
+    key: &str,
+    max_len: usize,
+    limit_name: &'static str,
+) -> Result<Vec<String>, WesleyLoweringError> {
+    let out = require_string_list(coordinate, directive, map, key, max_len, limit_name)?;
+    if out.is_empty() {
+        return Err(WesleyLoweringError::MalformedDirective {
+            coordinate: coordinate.to_owned(),
+            directive: directive.to_owned(),
+            detail: format!("list argument {key:?} must be non-empty"),
+        });
     }
     Ok(out)
 }

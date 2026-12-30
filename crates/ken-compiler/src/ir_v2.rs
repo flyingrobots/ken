@@ -238,6 +238,18 @@ pub enum IrV2Error {
         /// Repeated relation name.
         relation: String,
     },
+    /// Only `anti` joins may traverse a relationship in `reverse` direction (`RFC-11` §J03).
+    #[error(
+        "join on relationship {relationship:?} does not permit {kind:?} join in {direction:?} direction; only anti-joins may reverse"
+    )]
+    ReverseDirectionNotAllowed {
+        /// Relationship identifier declared on the join node.
+        relationship: String,
+        /// Disallowed join kind (`inner` or `left`).
+        kind: JoinKind,
+        /// Disallowed traversal direction (`reverse`).
+        direction: JoinDirection,
+    },
     /// A local operand filter referenced an aggregate measure before joining.
     #[error("join {side} local filter must not contain aggregate references")]
     AggregateInLocalFilter {
@@ -892,8 +904,9 @@ pub fn validate_ir_v2_with_limits(ir: &QueryIrV2, limits: &IrV2Limits) -> Result
 /// Computes the canonical `data-query-ir/v2` SHA-256 hex digest of `ir` under
 /// [`IrV2Limits::DEFAULT`].
 ///
-/// Normalizes `-0.0` to `0.0` in finite `binary64` literals on a cloned copy,
-/// preserves all array and expression ordering, and frames the payload via
+/// Validates `ir` against [`IrV2Limits::DEFAULT`] before cloning and
+/// normalizing `-0.0` to `0.0` in finite `binary64` literals, preserves all
+/// array and expression ordering, and frames the payload via
 /// [`ken_canon::domain_digest_hex`] under [`DATA_QUERY_IR_V2_DOMAIN`].
 ///
 /// # Errors
@@ -906,6 +919,10 @@ pub fn query_ir_v2_digest_hex(ir: &QueryIrV2) -> Result<String, IrV2Error> {
 /// Computes the canonical `data-query-ir/v2` SHA-256 hex digest of `ir` under
 /// explicit [`IrV2Limits`].
 ///
+/// Validates `ir` before cloning and normalizing so an over-deep in-memory AST
+/// fails fast with [`IrV2Error::LimitExceeded`] instead of recursively cloning
+/// unbounded trees.
+///
 /// # Errors
 ///
 /// Returns [`IrV2Error`] if validation, bounds checking, or JCS framing fails.
@@ -913,9 +930,9 @@ pub fn query_ir_v2_digest_hex_with_limits(
     ir: &QueryIrV2,
     limits: &IrV2Limits,
 ) -> Result<String, IrV2Error> {
+    validate_ir_v2_with_limits(ir, limits)?;
     let mut normalized = ir.clone();
     normalize_ir_v2(&mut normalized);
-    validate_ir_v2_with_limits(&normalized, limits)?;
     let value = serde_json::to_value(&normalized)
         .map_err(|err| IrV2Error::InvalidShape(err.to_string()))?;
     Ok(domain_digest_hex(DATA_QUERY_IR_V2_DOMAIN, &value)?)
@@ -928,8 +945,8 @@ fn decode_query_ir_v2_from_value(
     precheck_v2_value(&value, limits)?;
     let mut ir: QueryIrV2 =
         serde_json::from_value(value).map_err(|err| IrV2Error::InvalidShape(err.to_string()))?;
-    normalize_ir_v2(&mut ir);
     validate_ir_v2_with_limits(&ir, limits)?;
+    normalize_ir_v2(&mut ir);
     Ok(ir)
 }
 
@@ -1101,6 +1118,13 @@ fn validate_join_node(
     expr_nodes: &mut usize,
 ) -> Result<(), IrV2Error> {
     require_identifier(&join.relationship, "join.relationship", limits)?;
+    if join.direction == JoinDirection::Reverse && !matches!(join.kind, JoinKind::Anti) {
+        return Err(IrV2Error::ReverseDirectionNotAllowed {
+            relationship: join.relationship.clone(),
+            kind: join.kind,
+            direction: join.direction,
+        });
+    }
     validate_join_operand(&join.left, JoinSide::Left, limits, depth, expr_nodes)?;
     validate_join_operand(&join.right, JoinSide::Right, limits, depth, expr_nodes)?;
 

@@ -17,15 +17,19 @@ mod ken_u05_contract {
     use std::path::PathBuf;
 
     use ken_bundle::publisher::{
-        AnalysisLimits, AudienceRecord, DomainWatermark, ExposureKind, ExternalImportApproval,
-        ExternalImportScope, HistoryAvailability, HistoryQueryRequest, HistoryResolutionOutcome,
-        HistoryResolutionReason, HistoryWatermarkCheck, LedgerPartition, OverlapEdge, OverlapIndex,
-        OverlapIndexSpec, OverlapResolution, PartitionRestoreState, PriorExposureRecord,
-        PriorReleaseSummary, ProtectedHistoryLedger, PublicReleaseStatus, RELEASE_BLOCKED_CODE,
-        ReleaseMode, ReleaseVerdict, SeparationEvidence, SnapshotFreshness, StalenessReason,
-        WitnessAvailability, parse_release_policy_json, resolve_history_snapshot,
+        AnalysisLimits, AudienceRecord, DOMAIN_HEAD_DOMAIN, DomainWatermark, ExposureKind,
+        ExternalImportApproval, ExternalImportScope, HistoryAvailability, HistoryError,
+        HistoryQueryRequest, HistoryResolutionOutcome, HistoryResolutionReason,
+        HistoryWatermarkCheck, LedgerPartition, OverlapEdge, OverlapIndex, OverlapIndexSpec,
+        OverlapResolution, PartitionRestoreState, PriorExposureRecord, PriorReleaseSummary,
+        ProtectedHistoryLedger, PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseMode,
+        ReleaseVerdict, SeparationEvidence, SnapshotFreshness, SourceFieldRef, StableReference,
+        StableReferenceKind, StalenessReason, WitnessAvailability, parse_release_policy_json,
+        resolve_history_snapshot,
     };
+    use ken_canon::domain_digest_hex;
     use serde::Deserialize;
+    use serde_json::json;
 
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -305,19 +309,24 @@ mod ken_u05_contract {
         (index, ledger, req)
     }
 
-    fn build_oracle_adjacency(
+    fn build_oracle_adjacencies(
         public_domains: &BTreeSet<String>,
         audiences: &[AudienceRecord],
         edges: &[OverlapEdge],
-    ) -> BTreeMap<String, BTreeSet<String>> {
-        let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    ) -> (
+        BTreeMap<String, BTreeSet<String>>,
+        BTreeMap<String, BTreeSet<String>>,
+    ) {
+        let mut symmetric: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for rec in audiences {
-            adj.entry(rec.audience_id.clone()).or_default();
+            symmetric.entry(rec.audience_id.clone()).or_default();
             for alias in &rec.aliases {
-                adj.entry(rec.audience_id.clone())
+                symmetric
+                    .entry(rec.audience_id.clone())
                     .or_default()
                     .insert(alias.clone());
-                adj.entry(alias.clone())
+                symmetric
+                    .entry(alias.clone())
                     .or_default()
                     .insert(rec.audience_id.clone());
             }
@@ -338,56 +347,69 @@ mod ken_u05_contract {
                     .iter()
                     .any(|d| !public_domains.contains(d) && a_priv.contains(d));
                 if shared_collusion || shared_domain {
-                    adj.entry(a.audience_id.clone())
+                    symmetric
+                        .entry(a.audience_id.clone())
                         .or_default()
                         .insert(b.audience_id.clone());
-                    adj.entry(b.audience_id.clone())
+                    symmetric
+                        .entry(b.audience_id.clone())
                         .or_default()
                         .insert(a.audience_id.clone());
                 }
             }
         }
+        let mut forward_adj = symmetric.clone();
+        let mut backward_adj = symmetric;
         for edge in edges {
             match edge {
                 OverlapEdge::Alias {
                     from_audience,
                     to_audience,
                 } => {
-                    adj.entry(from_audience.clone())
-                        .or_default()
-                        .insert(to_audience.clone());
-                    adj.entry(to_audience.clone())
-                        .or_default()
-                        .insert(from_audience.clone());
+                    for adj in [&mut forward_adj, &mut backward_adj] {
+                        adj.entry(from_audience.clone())
+                            .or_default()
+                            .insert(to_audience.clone());
+                        adj.entry(to_audience.clone())
+                            .or_default()
+                            .insert(from_audience.clone());
+                    }
                 }
                 OverlapEdge::Collusion {
                     audience_a,
                     audience_b,
                     ..
                 } => {
-                    adj.entry(audience_a.clone())
-                        .or_default()
-                        .insert(audience_b.clone());
-                    adj.entry(audience_b.clone())
-                        .or_default()
-                        .insert(audience_a.clone());
+                    for adj in [&mut forward_adj, &mut backward_adj] {
+                        adj.entry(audience_a.clone())
+                            .or_default()
+                            .insert(audience_b.clone());
+                        adj.entry(audience_b.clone())
+                            .or_default()
+                            .insert(audience_a.clone());
+                    }
                 }
                 OverlapEdge::Forwarding {
                     from_audience,
                     to_audience,
                 } => {
-                    adj.entry(to_audience.clone())
+                    forward_adj
+                        .entry(from_audience.clone())
+                        .or_default()
+                        .insert(to_audience.clone());
+                    backward_adj
+                        .entry(to_audience.clone())
                         .or_default()
                         .insert(from_audience.clone());
                 }
                 OverlapEdge::Ambiguous { .. } => {}
             }
         }
-        adj
+        (forward_adj, backward_adj)
     }
 
-    /// Independent direct-scan reference oracle for verifying overlap closure and
-    /// exposure inclusion over synthetic histories.
+    /// Independent direct-scan reference oracle for verifying two-phase overlap closure
+    /// and exposure inclusion over synthetic histories.
     fn independent_direct_scan(
         public_domains: &BTreeSet<String>,
         audiences: &[AudienceRecord],
@@ -395,14 +417,28 @@ mod ken_u05_contract {
         all_exposures: &[PriorExposureRecord],
         target_audience: &str,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
-        let adj = build_oracle_adjacency(public_domains, audiences, edges);
-        let mut closure = BTreeSet::from([target_audience.to_owned()]);
+        let (forward_adj, backward_adj) =
+            build_oracle_adjacencies(public_domains, audiences, edges);
+        // Phase 1: downstream candidate recipients (symmetric + forward `from -> to`).
+        let mut recipients = BTreeSet::from([target_audience.to_owned()]);
         let mut queue = VecDeque::from([target_audience.to_owned()]);
         while let Some(curr) = queue.pop_front() {
-            if let Some(neighbors) = adj.get(&curr) {
+            if let Some(neighbors) = forward_adj.get(&curr) {
+                for next in neighbors {
+                    if recipients.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        // Phase 2: upstream observable audiences (symmetric + backward `to -> from`).
+        let mut closure = recipients.clone();
+        let mut back_queue: VecDeque<String> = recipients.into_iter().collect();
+        while let Some(curr) = back_queue.pop_front() {
+            if let Some(neighbors) = backward_adj.get(&curr) {
                 for next in neighbors {
                     if closure.insert(next.clone()) {
-                        queue.push_back(next.clone());
+                        back_queue.push_back(next.clone());
                     }
                 }
             }
@@ -1641,6 +1677,1210 @@ mod ken_u05_contract {
             assert_eq!(total_checked, 240);
             assert!(total_disjoint > 0);
             assert!(total_overlap > 0);
+        }
+
+        struct ExpectedResolution<'a> {
+            included_audiences: &'a [&'a str],
+            excluded_audiences: &'a [&'a str],
+            included_exposures: &'a [&'a str],
+            excluded_exposures: &'a [&'a str],
+        }
+
+        fn build_partitioned_ledger(
+            domains: &[&str],
+            exposures: &[PriorExposureRecord],
+        ) -> ProtectedHistoryLedger {
+            let mut ledger = ProtectedHistoryLedger::new();
+            for &domain in domains {
+                let mut part = LedgerPartition::empty(domain).unwrap();
+                for exp in exposures.iter().filter(|e| e.domain_id == domain) {
+                    part.append(exp.clone()).unwrap();
+                }
+                ledger.insert_partition(part).unwrap();
+            }
+            ledger
+        }
+
+        fn assert_resolved_matches(
+            index: &OverlapIndex,
+            ledger: &ProtectedHistoryLedger,
+            req: &HistoryQueryRequest,
+            expected: &ExpectedResolution<'_>,
+        ) {
+            let HistoryResolutionOutcome::Resolved(snap) =
+                resolve_history_snapshot(index, ledger, req).unwrap()
+            else {
+                panic!("expected resolved snapshot for {}", req.target_audience);
+            };
+            let desc = snap.descriptor();
+            for &aud in expected.included_audiences {
+                assert!(desc.resolved_audiences().contains(aud), "missing {aud}");
+            }
+            for &aud in expected.excluded_audiences {
+                assert!(!desc.resolved_audiences().contains(aud), "unexpected {aud}");
+            }
+            for &exp in expected.included_exposures {
+                assert!(desc.included_exposure_ids().contains(exp), "missing {exp}");
+            }
+            for &exp in expected.excluded_exposures {
+                assert!(
+                    !desc.included_exposure_ids().contains(exp),
+                    "unexpected {exp}"
+                );
+            }
+        }
+
+        fn forwarding_index(
+            generation: u64,
+            audience_names: &[&str],
+            forwarding_pairs: &[(&str, &str)],
+        ) -> OverlapIndex {
+            let audiences = audience_names
+                .iter()
+                .map(|&name| {
+                    make_audience(
+                        &format!("aud.{name}"),
+                        &[],
+                        &[&format!("comp.{name}")],
+                        &[],
+                        verified(name),
+                    )
+                })
+                .collect();
+            let edges = forwarding_pairs
+                .iter()
+                .map(|&(from, to)| OverlapEdge::Forwarding {
+                    from_audience: from.to_owned(),
+                    to_audience: to.to_owned(),
+                })
+                .collect();
+            OverlapIndex::from_spec(OverlapIndexSpec {
+                generation,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences,
+                edges,
+            })
+            .unwrap()
+        }
+
+        /// Regression (`C-1`): Directed `OverlapEdge::Forwarding` must detect downstream
+        /// and V-topology cross-audience composition leakage in both release orders without
+        /// conflating inverted-V topologies into undirected equivalence.
+        #[test]
+        fn c1_forwarding_downstream_and_v_topology_detect_composition_in_both_orders() {
+            // Part A: Downstream forwarding A -> B (both orders).
+            let index_ab = forwarding_index(1, &["a", "b", "disjoint"], &[("aud.a", "aud.b")]);
+            let ledger_ab = build_partitioned_ledger(
+                &["domain.public", "comp.a", "comp.b", "comp.disjoint"],
+                &[
+                    restricted_exposure("exp.a.1", "comp.a", 1, "aud.a"),
+                    restricted_exposure("exp.b.1", "comp.b", 1, "aud.b"),
+                    restricted_exposure("exp.disjoint.1", "comp.disjoint", 1, "aud.disjoint"),
+                ],
+            );
+            let ab_expected = ExpectedResolution {
+                included_audiences: &["aud.a", "aud.b"],
+                excluded_audiences: &["aud.disjoint"],
+                included_exposures: &["exp.a.1", "exp.b.1"],
+                excluded_exposures: &["exp.disjoint.1"],
+            };
+            assert_resolved_matches(
+                &index_ab,
+                &ledger_ab,
+                &query_for("aud.a", "comp.a"),
+                &ab_expected,
+            );
+            assert_resolved_matches(
+                &index_ab,
+                &ledger_ab,
+                &query_for("aud.b", "comp.b"),
+                &ab_expected,
+            );
+
+            // Part B: V-topology A -> B <- C (both orders: C then A, and A then C).
+            let index_v = forwarding_index(
+                2,
+                &["a", "b", "c", "disjoint"],
+                &[("aud.a", "aud.b"), ("aud.c", "aud.b")],
+            );
+            let ledger_v = build_partitioned_ledger(
+                &[
+                    "domain.public",
+                    "comp.a",
+                    "comp.b",
+                    "comp.c",
+                    "comp.disjoint",
+                ],
+                &[
+                    restricted_exposure("exp.va.1", "comp.a", 1, "aud.a"),
+                    restricted_exposure("exp.vc.1", "comp.c", 1, "aud.c"),
+                    restricted_exposure("exp.vd.1", "comp.disjoint", 1, "aud.disjoint"),
+                ],
+            );
+            let v_expected = ExpectedResolution {
+                included_audiences: &["aud.a", "aud.b", "aud.c"],
+                excluded_audiences: &["aud.disjoint"],
+                included_exposures: &["exp.va.1", "exp.vc.1"],
+                excluded_exposures: &["exp.vd.1"],
+            };
+            assert_resolved_matches(
+                &index_v,
+                &ledger_v,
+                &query_for("aud.a", "comp.a"),
+                &v_expected,
+            );
+            assert_resolved_matches(
+                &index_v,
+                &ledger_v,
+                &query_for("aud.c", "comp.c"),
+                &v_expected,
+            );
+
+            // Part C: Inverted-V (B -> A and B -> C) must NOT conflate A and C.
+            let index_inv = forwarding_index(
+                3,
+                &["a", "b", "c", "disjoint"],
+                &[("aud.b", "aud.a"), ("aud.b", "aud.c")],
+            );
+            let ledger_inv = build_partitioned_ledger(
+                &[
+                    "domain.public",
+                    "comp.a",
+                    "comp.b",
+                    "comp.c",
+                    "comp.disjoint",
+                ],
+                &[
+                    restricted_exposure("exp.ib.1", "comp.b", 1, "aud.b"),
+                    restricted_exposure("exp.ic.1", "comp.c", 1, "aud.c"),
+                ],
+            );
+            assert_resolved_matches(
+                &index_inv,
+                &ledger_inv,
+                &query_for("aud.a", "comp.a"),
+                &ExpectedResolution {
+                    included_audiences: &["aud.a", "aud.b"],
+                    excluded_audiences: &["aud.c"],
+                    included_exposures: &["exp.ib.1"],
+                    excluded_exposures: &["exp.ic.1"],
+                },
+            );
+        }
+
+        fn external_import_exposure(
+            id: &str,
+            domain: &str,
+            sequence: u64,
+            audience: &str,
+            scope: ExternalImportScope,
+        ) -> PriorExposureRecord {
+            build_exposure(ExposureSpec {
+                id,
+                domain,
+                sequence,
+                audience,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                mode: ReleaseMode::RestrictedAggregate,
+                kind: ExposureKind::ExternalImport {
+                    source_publisher: "ext.partner/v1".to_owned(),
+                    approval: ExternalImportApproval::Approved {
+                        approval_id: format!("appr.{id}"),
+                        approved_by: "ken.policy-owner.synthetic/v1".to_owned(),
+                    },
+                    scope,
+                },
+            })
+        }
+
+        fn assert_stale_with(
+            snap: &ken_bundle::publisher::ProtectedHistorySnapshot,
+            index: &OverlapIndex,
+            ledger: &ProtectedHistoryLedger,
+            expected: &StalenessReason,
+        ) {
+            let SnapshotFreshness::Stale { reasons } = snap.check_freshness(index, ledger).unwrap()
+            else {
+                panic!("expected Stale({expected:?}), got Fresh");
+            };
+            assert!(reasons.contains(expected), "reasons={reasons:?}");
+        }
+
+        /// Regression (`C-2`): `ProtectedHistorySnapshot::check_freshness` must detect
+        /// concurrent ledger mutations outside previously bound domain heads.
+        #[test]
+        fn c2_check_freshness_detects_concurrent_mutations_outside_bound_domain_heads() {
+            let index = forwarding_index(1, &["a", "b"], &[]);
+            let ledger = build_partitioned_ledger(
+                &["domain.public", "comp.a", "comp.b"],
+                &[restricted_exposure("exp.b.priv.1", "comp.b", 1, "aud.b")],
+            );
+
+            let HistoryResolutionOutcome::Resolved(snap) =
+                resolve_history_snapshot(&index, &ledger, &query_for("aud.a", "comp.a")).unwrap()
+            else {
+                panic!("expected resolved baseline snapshot");
+            };
+            assert!(
+                !snap
+                    .descriptor()
+                    .applicable_domain_heads()
+                    .contains_key("comp.b")
+            );
+            assert_eq!(
+                snap.check_freshness(&index, &ledger).unwrap(),
+                SnapshotFreshness::Fresh
+            );
+
+            // Disjoint private write in excluded partition comp.b stays Fresh.
+            let mut ledger_disjoint_priv = ledger.clone();
+            ledger_disjoint_priv
+                .partition_mut("comp.b")
+                .unwrap()
+                .append(restricted_exposure("exp.b.priv.2", "comp.b", 2, "aud.b"))
+                .unwrap();
+            assert_eq!(
+                snap.check_freshness(&index, &ledger_disjoint_priv).unwrap(),
+                SnapshotFreshness::Fresh
+            );
+
+            let comp_b_added = StalenessReason::ApplicableDomainSetChanged {
+                added_domain_id: "comp.b".to_owned(),
+            };
+            for concurrent_exp in [
+                public_exposure("exp.b.pub.2", "comp.b", 2, "aud.b"),
+                external_import_exposure(
+                    "exp.b.imp.a",
+                    "comp.b",
+                    2,
+                    "aud.b",
+                    ExternalImportScope::Audiences {
+                        audiences: BTreeSet::from(["aud.a".to_owned()]),
+                    },
+                ),
+                external_import_exposure(
+                    "exp.b.imp.global",
+                    "comp.b",
+                    2,
+                    "aud.b",
+                    ExternalImportScope::GlobalPublic,
+                ),
+                restricted_exposure("exp.b.unknown", "comp.b", 2, "aud.mystery"),
+            ] {
+                let mut mutated = ledger.clone();
+                mutated
+                    .partition_mut("comp.b")
+                    .unwrap()
+                    .append(concurrent_exp)
+                    .unwrap();
+                assert_stale_with(&snap, &index, &mutated, &comp_b_added);
+            }
+
+            let mut ledger_expected = ledger.clone();
+            ledger_expected
+                .register_expected_domain("comp.new_shared")
+                .unwrap();
+            assert_stale_with(
+                &snap,
+                &index,
+                &ledger_expected,
+                &StalenessReason::ApplicableDomainSetChanged {
+                    added_domain_id: "comp.new_shared".to_owned(),
+                },
+            );
+
+            let mut ledger_wm = ledger.clone();
+            ledger_wm
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.new_wm".to_owned(),
+                    min_expected_sequence: 1,
+                    expected_head_digest: None,
+                })
+                .unwrap();
+            assert_stale_with(
+                &snap,
+                &index,
+                &ledger_wm,
+                &StalenessReason::ApplicableDomainSetChanged {
+                    added_domain_id: "comp.new_wm".to_owned(),
+                },
+            );
+
+            let mut ledger_gen = ledger;
+            ledger_gen.set_min_expected_overlap_generation(2).unwrap();
+            assert_stale_with(
+                &snap,
+                &index,
+                &ledger_gen,
+                &StalenessReason::OverlapIndexGenerationChanged {
+                    snapshot_generation: 1,
+                    current_generation: 2,
+                },
+            );
+        }
+
+        /// Regression (`C-3`): Unprofiled edge-only audiences without alias-backed verified
+        /// separation and unindexed `ExternalImportScope::Audiences` members must fail closed.
+        #[test]
+        fn c3_edge_only_audiences_and_unindexed_external_import_members_fail_closed() {
+            let ledger_a = build_partitioned_ledger(&["domain.public", "comp.a"], &[]);
+
+            // Part A1: Unprofiled edge-only endpoint in Forwarding edge blocks both target queries.
+            let index_fwd_ghost = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![make_audience("aud.a", &[], &["comp.a"], &[], verified("a"))],
+                edges: vec![OverlapEdge::Forwarding {
+                    from_audience: "aud.edge_only".to_owned(),
+                    to_audience: "aud.a".to_owned(),
+                }],
+            })
+            .unwrap();
+            for target in ["aud.a", "aud.edge_only"] {
+                let outcome = resolve_history_snapshot(
+                    &index_fwd_ghost,
+                    &ledger_a,
+                    &query_for(target, "comp.a"),
+                )
+                .unwrap();
+                assert!(matches!(
+                    outcome,
+                    HistoryResolutionOutcome::Blocked {
+                        verdict: ReleaseVerdict::Review,
+                        ref reasons,
+                        public_status: PublicReleaseStatus::Blocked { code: RELEASE_BLOCKED_CODE },
+                    } if reasons.iter().any(|r| matches!(
+                        r,
+                        HistoryResolutionReason::AmbiguousAudienceOverlap { audience_id, .. }
+                            if audience_id == "aud.edge_only"
+                    ))
+                ));
+            }
+
+            // Part A2: Unprofiled orphan Alias edge also fails closed with AmbiguousAudienceOverlap.
+            let index_orphan_alias = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![make_audience("aud.a", &[], &["comp.a"], &[], verified("a"))],
+                edges: vec![OverlapEdge::Alias {
+                    from_audience: "aud.orphan_1".to_owned(),
+                    to_audience: "aud.orphan_2".to_owned(),
+                }],
+            })
+            .unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(
+                    &index_orphan_alias,
+                    &ledger_a,
+                    &query_for("aud.a", "comp.a")
+                )
+                .unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::AmbiguousAudienceOverlap { audience_id, .. }
+                        if audience_id == "aud.orphan_1" || audience_id == "aud.orphan_2"
+                ))
+            ));
+
+            // Part B: Unindexed member in ExternalImportScope::Audiences fails closed.
+            let index_clean = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![
+                    make_audience("aud.a", &[], &["comp.a"], &[], verified("a")),
+                    make_audience("aud.b", &[], &["comp.b"], &[], verified("b")),
+                ],
+                edges: vec![],
+            })
+            .unwrap();
+            let ledger_imp = build_partitioned_ledger(
+                &["domain.public", "comp.a", "comp.b"],
+                &[external_import_exposure(
+                    "exp.b.imp.unknown_member",
+                    "comp.b",
+                    1,
+                    "aud.b",
+                    ExternalImportScope::Audiences {
+                        audiences: BTreeSet::from([
+                            "aud.b".to_owned(),
+                            "aud.unindexed_member".to_owned(),
+                        ]),
+                    },
+                )],
+            );
+            assert!(matches!(
+                resolve_history_snapshot(&index_clean, &ledger_imp, &query_for("aud.a", "comp.a"))
+                    .unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::UnindexedExposureAudience {
+                        domain_id,
+                        audience_id,
+                    } if domain_id == "comp.b" && audience_id == "aud.unindexed_member"
+                ))
+            ));
+        }
+
+        fn compute_single_exposure_head(domain_id: &str, exp: &PriorExposureRecord) -> String {
+            let genesis = domain_digest_hex(
+                DOMAIN_HEAD_DOMAIN,
+                &json!({ "domainId": domain_id, "sequence": 0, "kind": "genesis" }),
+            )
+            .unwrap();
+            let exp_digest = exp.canonical_digest().unwrap();
+            domain_digest_hex(
+                DOMAIN_HEAD_DOMAIN,
+                &json!({
+                    "domainId": domain_id,
+                    "prevHeadDigest": genesis,
+                    "sequence": exp.sequence,
+                    "exposureDigest": exp_digest,
+                }),
+            )
+            .unwrap()
+        }
+
+        /// Regression (`C-7`): Work budget must be charged before SHA-256 partition chain
+        /// verification, `RestrictedAggregate` must reject `WitnessAvailability::NotRequired`,
+        /// and restored partitions must reject exposures whose `domain_id` disagrees with the
+        /// owning partition even when the claimed head digest matches.
+        #[test]
+        fn c7_budget_charged_before_chain_hash_restricted_aggregate_requires_witness_and_domain_id_checked()
+         {
+            let index = OverlapIndex::from_spec(OverlapIndexSpec {
+                generation: 1,
+                public_domains: BTreeSet::from(["domain.public".to_owned()]),
+                audiences: vec![make_audience("aud.a", &[], &["comp.a"], &[], verified("a"))],
+                edges: vec![],
+            })
+            .unwrap();
+
+            // Part 1: Budget must be charged BEFORE verify_partition_chain hashes exposures.
+            let restored_exposures: Vec<PriorExposureRecord> = (1..=20u64)
+                .map(|seq| {
+                    let mut exp = public_exposure(&format!("exp.b.{seq}"), "comp.a", seq, "aud.a");
+                    if seq == 1 {
+                        exp.policy_revision = 0;
+                    }
+                    exp
+                })
+                .collect();
+            let mut ledger_budget = build_partitioned_ledger(&["domain.public"], &[]);
+            ledger_budget
+                .insert_partition(
+                    LedgerPartition::from_restored_state(
+                        "comp.a",
+                        restored_exposures,
+                        20,
+                        "0".repeat(64),
+                        PartitionRestoreState::Complete,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut req_budget = query_for("aud.a", "comp.a");
+            req_budget.limits.max_work_steps = 30;
+            let outcome_budget = resolve_history_snapshot(&index, &ledger_budget, &req_budget)
+                .expect("budget check must trigger before verify_partition_chain");
+            assert!(matches!(
+                outcome_budget,
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::AnalysisBudgetExhausted { limit: "maxWorkSteps", .. }
+                ))
+            ));
+
+            // Part 2: RestrictedAggregate with WitnessAvailability::NotRequired yields Review.
+            let mut exp_no_wit = restricted_exposure("exp.no_wit", "comp.a", 1, "aud.a");
+            exp_no_wit.witness = WitnessAvailability::NotRequired;
+            let ledger_wit = build_partitioned_ledger(&["domain.public", "comp.a"], &[exp_no_wit]);
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_wit, &query_for("aud.a", "comp.a"))
+                    .unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::MissingExposureWitness { domain_id, exposure_id }
+                        if domain_id == "comp.a" && exposure_id == "exp.no_wit"
+                ))
+            ));
+
+            // Part 3: Restored partition with mismatched exp.domain_id fails even with valid head.
+            let exp_wrong_dom = public_exposure("exp.wrong_dom", "comp.other", 1, "aud.a");
+            let matching_head = compute_single_exposure_head("comp.a", &exp_wrong_dom);
+            let mut ledger_dom = build_partitioned_ledger(&["domain.public"], &[]);
+            ledger_dom
+                .insert_partition(
+                    LedgerPartition::from_restored_state(
+                        "comp.a",
+                        vec![exp_wrong_dom],
+                        1,
+                        matching_head,
+                        PartitionRestoreState::Complete,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(
+                resolve_history_snapshot(&index, &ledger_dom, &query_for("aud.a", "comp.a"))
+                    .unwrap(),
+                HistoryResolutionOutcome::Blocked {
+                    verdict: ReleaseVerdict::Review,
+                    ref reasons,
+                    ..
+                } if reasons.iter().any(|r| matches!(
+                    r,
+                    HistoryResolutionReason::CorruptedDomainHead { domain_id }
+                        if domain_id == "comp.a"
+                ))
+            ));
+        }
+
+        fn assert_blocked_review_with(
+            outcome: &HistoryResolutionOutcome,
+            pred: impl Fn(&HistoryResolutionReason) -> bool,
+            context: &str,
+        ) {
+            let HistoryResolutionOutcome::Blocked {
+                verdict,
+                reasons,
+                public_status,
+            } = outcome
+            else {
+                panic!("{context}: expected Blocked(Review), got {outcome:?}");
+            };
+            assert_eq!(*verdict, ReleaseVerdict::Review, "{context}");
+            assert_eq!(
+                *public_status,
+                PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE,
+                },
+                "{context}"
+            );
+            assert!(
+                reasons.iter().any(pred),
+                "{context}: expected matching reason, got {reasons:?}"
+            );
+        }
+
+        /// Regression (`CB-1` Part A): Sharing a non-public `candidate_composition_domain`
+        /// connects audiences symmetrically into `resolved_audiences` without breaking normal
+        /// exclusion on `excluded_only` partitions made applicable by targeted `ExternalImport`.
+        #[test]
+        fn cb1_shared_private_candidate_domain_connects_closure_and_preserves_excluded_imports() {
+            let index = forwarding_index(1, &["alpha", "beta"], &[]);
+
+            let ledger_shared_candidate = build_partitioned_ledger(
+                &["domain.public", "comp.alpha", "comp.beta"],
+                &[restricted_exposure(
+                    "exp.beta.priv.1",
+                    "comp.beta",
+                    1,
+                    "aud.beta",
+                )],
+            );
+            let HistoryResolutionOutcome::Resolved(snap) = resolve_history_snapshot(
+                &index,
+                &ledger_shared_candidate,
+                &query_for("aud.alpha", "comp.beta"),
+            )
+            .unwrap() else {
+                panic!("expected resolved snapshot when candidate shares private domain comp.beta");
+            };
+            assert!(snap.descriptor().resolved_audiences().contains("aud.alpha"));
+            assert!(snap.descriptor().resolved_audiences().contains("aud.beta"));
+            assert!(
+                !snap
+                    .descriptor()
+                    .excluded_disjoint_audiences()
+                    .contains("aud.beta")
+            );
+            assert!(
+                snap.descriptor()
+                    .included_exposure_ids()
+                    .contains("exp.beta.priv.1")
+            );
+
+            // Excluded-only partition becoming applicable via targeted ExternalImport
+            // still excludes aud.beta's private exposures without false AmbiguousAudienceOverlap.
+            let ledger_excluded_import = build_partitioned_ledger(
+                &["domain.public", "comp.alpha", "comp.beta"],
+                &[
+                    external_import_exposure(
+                        "exp.beta.imp.alpha",
+                        "comp.beta",
+                        1,
+                        "aud.beta",
+                        ExternalImportScope::Audiences {
+                            audiences: BTreeSet::from(["aud.alpha".to_owned()]),
+                        },
+                    ),
+                    restricted_exposure("exp.beta.priv.2", "comp.beta", 2, "aud.beta"),
+                ],
+            );
+            assert_resolved_matches(
+                &index,
+                &ledger_excluded_import,
+                &query_for("aud.alpha", "comp.alpha"),
+                &ExpectedResolution {
+                    included_audiences: &["aud.alpha"],
+                    excluded_audiences: &["aud.beta"],
+                    included_exposures: &["exp.beta.imp.alpha"],
+                    excluded_exposures: &["exp.beta.priv.2"],
+                },
+            );
+        }
+
+        /// Regression (`CB-1` Part B): Any non-public exposure (`FullDisclosure` /
+        /// `RestrictedAggregate`) in a non-public domain owned by `resolved_audiences` for an
+        /// audience outside `resolved_audiences` fails closed with `AmbiguousAudienceOverlap`.
+        #[test]
+        fn cb1_non_public_exposure_for_outside_audience_in_resolved_private_domain_yields_review() {
+            let index = forwarding_index(1, &["alpha", "beta"], &[]);
+
+            let ledger_cross_priv = build_partitioned_ledger(
+                &["domain.public", "comp.alpha", "comp.beta"],
+                &[restricted_exposure(
+                    "exp.alpha.leaked_beta",
+                    "comp.alpha",
+                    1,
+                    "aud.beta",
+                )],
+            );
+            let cross_outcome = resolve_history_snapshot(
+                &index,
+                &ledger_cross_priv,
+                &query_for("aud.alpha", "comp.alpha"),
+            )
+            .unwrap();
+            assert_blocked_review_with(
+                &cross_outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::AmbiguousAudienceOverlap { audience_id, .. }
+                            if audience_id == "aud.beta"
+                    )
+                },
+                "CB-1 owned private domain",
+            );
+
+            let ledger_unlisted = build_partitioned_ledger(
+                &[
+                    "domain.public",
+                    "comp.alpha",
+                    "comp.beta",
+                    "comp.unlisted_priv",
+                ],
+                &[build_exposure(ExposureSpec {
+                    id: "exp.unlisted.full",
+                    domain: "comp.unlisted_priv",
+                    sequence: 1,
+                    audience: "aud.beta",
+                    policy_id: "pol.beta",
+                    policy_revision: 1,
+                    mode: ReleaseMode::FullDisclosure,
+                    kind: ExposureKind::FullDisclosure,
+                })],
+            );
+            let unlisted_outcome = resolve_history_snapshot(
+                &index,
+                &ledger_unlisted,
+                &query_for("aud.alpha", "comp.unlisted_priv"),
+            )
+            .unwrap();
+            assert_blocked_review_with(
+                &unlisted_outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::AmbiguousAudienceOverlap { audience_id, .. }
+                            if audience_id == "aud.beta"
+                    )
+                },
+                "CB-1 unlisted candidate private domain",
+            );
+        }
+
+        fn import_record_with(
+            source_publisher: &str,
+            approval: ExternalImportApproval,
+            scope: ExternalImportScope,
+        ) -> PriorExposureRecord {
+            build_exposure(ExposureSpec {
+                id: "exp.imp",
+                domain: "comp.a",
+                sequence: 1,
+                audience: "aud.a",
+                policy_id: "pol.a",
+                policy_revision: 1,
+                mode: ReleaseMode::RestrictedAggregate,
+                kind: ExposureKind::ExternalImport {
+                    source_publisher: source_publisher.to_owned(),
+                    approval,
+                    scope,
+                },
+            })
+        }
+
+        /// Regression (`CB-3`): `validate_exposure_record` must reject empty, whitespace-only,
+        /// or NUL-containing nested witness and external-import identifiers.
+        #[test]
+        fn cb3_validate_exposure_record_rejects_invalid_nested_witness_and_import_identifiers() {
+            let mut bad_wit_id = restricted_exposure("exp.1", "comp.a", 1, "aud.a");
+            bad_wit_id.kind = ExposureKind::RestrictedAggregate {
+                membership_witness_id: "   ".to_owned(),
+            };
+            let mut bad_wit_digest = restricted_exposure("exp.2", "comp.a", 1, "aud.a");
+            bad_wit_digest.witness = WitnessAvailability::Present {
+                witness_digest: "abc\0def".to_owned(),
+            };
+            let mut bad_missing_detail = restricted_exposure("exp.3", "comp.a", 1, "aud.a");
+            bad_missing_detail.witness = WitnessAvailability::Missing {
+                detail: String::new(),
+            };
+
+            let valid_approved = || ExternalImportApproval::Approved {
+                approval_id: "appr.1".to_owned(),
+                approved_by: "ken.policy-owner.synthetic/v1".to_owned(),
+            };
+            let valid_scope = || ExternalImportScope::Audiences {
+                audiences: BTreeSet::from(["aud.a".to_owned()]),
+            };
+
+            let bad_cases = [
+                ("membership_witness_id", bad_wit_id),
+                ("witness_digest", bad_wit_digest),
+                ("witness.missing.detail", bad_missing_detail),
+                (
+                    "source_publisher",
+                    import_record_with(" ", valid_approved(), valid_scope()),
+                ),
+                (
+                    "approval_id",
+                    import_record_with(
+                        "ext.pub/v1",
+                        ExternalImportApproval::Approved {
+                            approval_id: String::new(),
+                            approved_by: "ken.policy-owner.synthetic/v1".to_owned(),
+                        },
+                        valid_scope(),
+                    ),
+                ),
+                (
+                    "approved_by",
+                    import_record_with(
+                        "ext.pub/v1",
+                        ExternalImportApproval::Approved {
+                            approval_id: "appr.1".to_owned(),
+                            approved_by: "owner\0bad".to_owned(),
+                        },
+                        valid_scope(),
+                    ),
+                ),
+                (
+                    "unverified_detail",
+                    import_record_with(
+                        "ext.pub/v1",
+                        ExternalImportApproval::Unverified {
+                            detail: " \t ".to_owned(),
+                        },
+                        valid_scope(),
+                    ),
+                ),
+                (
+                    "scope_audiences",
+                    import_record_with(
+                        "ext.pub/v1",
+                        valid_approved(),
+                        ExternalImportScope::Audiences {
+                            audiences: BTreeSet::from(["aud.a".to_owned(), String::new()]),
+                        },
+                    ),
+                ),
+            ];
+
+            for (label, record) in bad_cases {
+                assert!(
+                    matches!(
+                        record.canonical_digest(),
+                        Err(HistoryError::InvalidIdentifier { .. })
+                    ),
+                    "expected InvalidIdentifier from canonical_digest for {label}"
+                );
+                let mut part = LedgerPartition::empty("comp.a").unwrap();
+                assert!(
+                    matches!(
+                        part.append(record),
+                        Err(HistoryError::InvalidIdentifier { .. })
+                    ),
+                    "expected InvalidIdentifier from append for {label}"
+                );
+            }
+        }
+
+        /// Regression (`CR-1`): `ProtectedHistoryLedger::set_watermark` must preserve the
+        /// existing high-water sequence and pinned digest rather than allowing regression.
+        #[test]
+        fn cr1_set_watermark_preserves_monotonic_high_water_sequence_and_pinned_digest() {
+            let index = forwarding_index(1, &["a"], &[]);
+            let mut ledger = build_partitioned_ledger(
+                &["domain.public", "comp.a"],
+                &[restricted_exposure("exp.a.1", "comp.a", 1, "aud.a")],
+            );
+            let digest_seq_2 = "2".repeat(64);
+            let digest_seq_1 = "1".repeat(64);
+
+            // Equal-sequence upgrade fills in expected_head_digest when previously None.
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 2,
+                    expected_head_digest: None,
+                })
+                .unwrap();
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 2,
+                    expected_head_digest: Some(digest_seq_2.clone()),
+                })
+                .unwrap();
+
+            // Regressing update to sequence 1 must not downgrade the high-water mark.
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 1,
+                    expected_head_digest: Some(digest_seq_1),
+                })
+                .unwrap();
+            let wm = ledger.watermarks().get("comp.a").unwrap();
+            assert_eq!(wm.min_expected_sequence, 2);
+            assert_eq!(
+                wm.expected_head_digest.as_deref(),
+                Some(digest_seq_2.as_str())
+            );
+
+            // Equal-sequence update without digest or with conflicting digest keeps pinned digest.
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 2,
+                    expected_head_digest: None,
+                })
+                .unwrap();
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 2,
+                    expected_head_digest: Some("f".repeat(64)),
+                })
+                .unwrap();
+            let wm_after_eq = ledger.watermarks().get("comp.a").unwrap();
+            assert_eq!(wm_after_eq.min_expected_sequence, 2);
+            assert_eq!(
+                wm_after_eq.expected_head_digest.as_deref(),
+                Some(digest_seq_2.as_str())
+            );
+
+            // LedgerOnly query against sequence 1 must still detect UnexplainedHistoryDrop.
+            let drop_outcome =
+                resolve_history_snapshot(&index, &ledger, &query_for("aud.a", "comp.a")).unwrap();
+            assert_blocked_review_with(
+                &drop_outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::UnexplainedHistoryDrop {
+                            domain_id,
+                            expected_min_sequence: 2,
+                            observed_sequence: 1,
+                        } if domain_id == "comp.a"
+                    )
+                },
+                "CR-1 drop check",
+            );
+
+            // Advancing watermark monotonically to sequence 3 replaces the checkpoint.
+            let digest_seq_3 = "3".repeat(64);
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.a".to_owned(),
+                    min_expected_sequence: 3,
+                    expected_head_digest: Some(digest_seq_3.clone()),
+                })
+                .unwrap();
+            let wm_adv = ledger.watermarks().get("comp.a").unwrap();
+            assert_eq!(wm_adv.min_expected_sequence, 3);
+            assert_eq!(
+                wm_adv.expected_head_digest.as_deref(),
+                Some(digest_seq_3.as_str())
+            );
+        }
+
+        /// Regression (`CR-2` Part A): Missing or unhealthy partitions owned by verified-disjoint
+        /// audiences must NOT be silently excluded in `resolve_history_snapshot` or
+        /// `check_freshness`.
+        #[test]
+        fn cr2_missing_or_unhealthy_excluded_partition_fails_closed_in_resolve_and_freshness() {
+            let index = forwarding_index(1, &["alpha", "beta"], &[]);
+            let ledger = build_partitioned_ledger(
+                &["domain.public", "comp.alpha", "comp.beta"],
+                &[restricted_exposure(
+                    "exp.beta.priv.1",
+                    "comp.beta",
+                    1,
+                    "aud.beta",
+                )],
+            );
+
+            let req = query_for("aud.alpha", "comp.alpha");
+            let HistoryResolutionOutcome::Resolved(baseline) =
+                resolve_history_snapshot(&index, &ledger, &req).unwrap()
+            else {
+                panic!("healthy disjoint baseline must resolve");
+            };
+            assert!(
+                !baseline
+                    .descriptor()
+                    .applicable_domain_heads()
+                    .contains_key("comp.beta")
+            );
+            assert_eq!(
+                baseline.check_freshness(&index, &ledger).unwrap(),
+                SnapshotFreshness::Fresh
+            );
+
+            let mut ledger_missing = ledger.clone();
+            ledger_missing.remove_partition("comp.beta");
+            let missing_outcome = resolve_history_snapshot(&index, &ledger_missing, &req).unwrap();
+            assert_blocked_review_with(
+                &missing_outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::MissingLedgerPartition { domain_id }
+                            if domain_id == "comp.beta"
+                    )
+                },
+                "CR-2 missing excluded partition",
+            );
+            assert_stale_with(
+                &baseline,
+                &index,
+                &ledger_missing,
+                &StalenessReason::DomainPartitionMissing {
+                    domain_id: "comp.beta".to_owned(),
+                },
+            );
+
+            let mut ledger_incomplete = ledger;
+            ledger_incomplete
+                .partition_mut("comp.beta")
+                .unwrap()
+                .set_restore_state(PartitionRestoreState::IncompleteRestore {
+                    expected_sequence: 2,
+                    restored_sequence: 1,
+                });
+            let incomplete_outcome =
+                resolve_history_snapshot(&index, &ledger_incomplete, &req).unwrap();
+            assert_blocked_review_with(
+                &incomplete_outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::IncompleteRestore {
+                            domain_id,
+                            expected_sequence: 2,
+                            restored_sequence: 1,
+                        } if domain_id == "comp.beta"
+                    )
+                },
+                "CR-2 incomplete excluded partition",
+            );
+            assert_stale_with(
+                &baseline,
+                &index,
+                &ledger_incomplete,
+                &StalenessReason::DomainPartitionUnhealthy {
+                    domain_id: "comp.beta".to_owned(),
+                },
+            );
+        }
+
+        /// Regression (`CR-2` Part B): Watermark history drops on `Complete` partitions owned by
+        /// verified-disjoint audiences must fail closed under `LedgerOnly` and `check_freshness`.
+        #[test]
+        fn cr2_watermarked_drop_on_excluded_partition_fails_closed_in_resolve_and_freshness() {
+            let index = forwarding_index(1, &["alpha", "beta"], &[]);
+            let mut ledger = build_partitioned_ledger(
+                &["domain.public", "comp.alpha", "comp.beta"],
+                &[restricted_exposure(
+                    "exp.beta.priv.1",
+                    "comp.beta",
+                    1,
+                    "aud.beta",
+                )],
+            );
+            let req = query_for("aud.alpha", "comp.alpha");
+            let HistoryResolutionOutcome::Resolved(baseline) =
+                resolve_history_snapshot(&index, &ledger, &req).unwrap()
+            else {
+                panic!("healthy disjoint baseline must resolve");
+            };
+
+            ledger
+                .set_watermark(DomainWatermark {
+                    domain_id: "comp.beta".to_owned(),
+                    min_expected_sequence: 2,
+                    expected_head_digest: None,
+                })
+                .unwrap();
+            let dropped_outcome = resolve_history_snapshot(&index, &ledger, &req).unwrap();
+            assert_blocked_review_with(
+                &dropped_outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::UnexplainedHistoryDrop {
+                            domain_id,
+                            expected_min_sequence: 2,
+                            observed_sequence: 1,
+                        } if domain_id == "comp.beta"
+                    )
+                },
+                "CR-2 watermark drop on excluded partition",
+            );
+            assert_stale_with(
+                &baseline,
+                &index,
+                &ledger,
+                &StalenessReason::DomainPartitionUnhealthy {
+                    domain_id: "comp.beta".to_owned(),
+                },
+            );
+        }
+
+        fn oversized_nested_exposure_cases(big: &str) -> Vec<(&'static str, PriorExposureRecord)> {
+            let mut big_wit_id = restricted_exposure("e1", "comp.a", 1, "aud.a");
+            big_wit_id.kind = ExposureKind::RestrictedAggregate {
+                membership_witness_id: big.to_owned(),
+            };
+            let mut big_wit_digest = restricted_exposure("e2", "comp.a", 1, "aud.a");
+            big_wit_digest.witness = WitnessAvailability::Present {
+                witness_digest: big.to_owned(),
+            };
+            let big_import = import_record_with(
+                big,
+                ExternalImportApproval::Approved {
+                    approval_id: "a1".to_owned(),
+                    approved_by: "owner".to_owned(),
+                },
+                ExternalImportScope::GlobalPublic,
+            );
+            let mut big_summary = public_exposure("e4", "comp.a", 1, "aud.a");
+            big_summary.release_summary = Some(PriorReleaseSummary {
+                release_id: "r1".to_owned(),
+                dataset_id: "d1".to_owned(),
+                exposed_fields: BTreeSet::from([SourceFieldRef::new("Rel", "f")]),
+                exposed_quasi_fields: BTreeSet::new(),
+                exposed_domains: BTreeSet::from(["dom".to_owned()]),
+                stable_references: BTreeSet::from([StableReference {
+                    kind: StableReferenceKind::Pseudonym,
+                    domain: big.to_owned(),
+                    label: "lbl".to_owned(),
+                    value_fingerprint: None,
+                    source_fields: BTreeSet::new(),
+                }]),
+            });
+            vec![
+                ("membership_witness_id", big_wit_id),
+                ("witness_digest", big_wit_digest),
+                ("external_import.source_publisher", big_import),
+                ("release_summary.stable_references", big_summary),
+            ]
+        }
+
+        /// Regression (`CR-3`): Byte-budget accounting must include variable-size nested fields
+        /// (`kind`, `witness`, `release_summary`) and enforce `max_bytes` before hashing/cloning.
+        #[test]
+        fn cr3_byte_budget_accounts_for_nested_kind_witness_and_release_summary_before_clone() {
+            let index = forwarding_index(1, &["a"], &[]);
+            let big = "x".repeat(4_096);
+
+            for (label, exp) in oversized_nested_exposure_cases(&big) {
+                let ledger = build_partitioned_ledger(&["domain.public", "comp.a"], &[exp]);
+                let mut req = query_for("aud.a", "comp.a");
+                req.limits.max_bytes = 1_024;
+                let outcome = resolve_history_snapshot(&index, &ledger, &req).unwrap();
+                assert_blocked_review_with(
+                    &outcome,
+                    |r| {
+                        matches!(
+                            r,
+                            HistoryResolutionReason::AnalysisBudgetExhausted {
+                                limit: "maxBytes",
+                                ..
+                            }
+                        )
+                    },
+                    label,
+                );
+            }
+
+            // Prove max_bytes is enforced BEFORE verify_partition_chain inspects/hashes records.
+            let mut bad_rev_big = restricted_exposure("e5", "comp.a", 1, "aud.a");
+            bad_rev_big.kind = ExposureKind::RestrictedAggregate {
+                membership_witness_id: big,
+            };
+            bad_rev_big.policy_revision = 0;
+            let mut ledger_precheck = build_partitioned_ledger(&["domain.public"], &[]);
+            ledger_precheck
+                .insert_partition(
+                    LedgerPartition::from_restored_state(
+                        "comp.a",
+                        vec![bad_rev_big],
+                        1,
+                        "0".repeat(64),
+                        PartitionRestoreState::Complete,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut req = query_for("aud.a", "comp.a");
+            req.limits.max_bytes = 1_024;
+            let outcome = resolve_history_snapshot(&index, &ledger_precheck, &req)
+                .expect("max_bytes check must run before verify_partition_chain");
+            assert_blocked_review_with(
+                &outcome,
+                |r| {
+                    matches!(
+                        r,
+                        HistoryResolutionReason::AnalysisBudgetExhausted {
+                            limit: "maxBytes",
+                            ..
+                        }
+                    )
+                },
+                "CR-3 precheck",
+            );
         }
     }
 }

@@ -98,6 +98,7 @@ use super::authority::{PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseVerdict
 use super::policy::{AnalysisLimits, ReleasePolicy};
 use super::unit_resolution::{
     CheckedCellContributions, ExactContributionBounds, ProtectedUnitKey, ProtectionUnitSpec,
+    UnitKeyValue,
 };
 
 /// Domain separator for canonical trusted-publisher residual partition digests.
@@ -254,13 +255,14 @@ pub struct ResidualClassRequest {
 
 impl ResidualClassRequest {
     /// Builds a [`ResidualClassRequest`] inheriting `min_distinct_units`, `bounds`, and
-    /// `limits` from a validated `ken.release-policy/v1` [`ReleasePolicy`].
+    /// `limits` from a validated `ken.release-policy/v1` [`ReleasePolicy`] for single-field
+    /// `unitOfProtection` declarations.
     ///
     /// # Errors
     ///
     /// Returns [`ResidualClassError::RestrictedAggregateNotConfigured`] if `policy` does not
     /// configure `restrictedAggregate` or `unitOfProtection`, or if `unit_spec` disagrees with
-    /// the policy's declared `unitOfProtection`.
+    /// the policy's declared `unitOfProtection` or `identityDomains`.
     pub fn from_policy(
         policy: &ReleasePolicy,
         cut_digest: impl Into<String>,
@@ -280,11 +282,17 @@ impl ResidualClassRequest {
                 detail: "policy does not declare unitOfProtection",
             });
         };
-        let matches_unit = unit_spec.domain() == unit_name
-            || unit_spec.key_fields().iter().any(|f| f == unit_name);
-        if !matches_unit {
+        if !policy.spec().identity_domains.is_empty()
+            && !policy.spec().identity_domains.contains(unit_spec.domain())
+        {
             return Err(ResidualClassError::RestrictedAggregateNotConfigured {
-                detail: "unit_spec does not bind policy unitOfProtection",
+                detail: "unit_spec domain is not in policy identityDomains",
+            });
+        }
+        let matches_single_field = matches!(unit_spec.key_fields(), [field] if field == unit_name);
+        if !matches_single_field {
+            return Err(ResidualClassError::RestrictedAggregateNotConfigured {
+                detail: "unit_spec key tuple must match policy unitOfProtection exactly",
             });
         }
         Ok(Self {
@@ -592,7 +600,7 @@ pub fn evaluate_residual_classes(
     validate_request_config(request)?;
 
     let mut evaluator = PartitionEvaluator::new(request);
-    if !evaluator.check_cell_limit() {
+    if !evaluator.prepare_cells_and_metadata() {
         return evaluator.into_outcome(Vec::new());
     }
 
@@ -670,29 +678,29 @@ struct PartitionEvaluator<'a> {
     known_map: BTreeMap<&'a ProtectedUnitKey, Option<i128>>,
     seen_values: BTreeMap<&'a ProtectedUnitKey, i128>,
     residual_vectors: BTreeMap<&'a ProtectedUnitKey, Vec<u64>>,
+    residual_unit_count: usize,
     out_of_range_units: BTreeSet<&'a ProtectedUnitKey>,
     reasons: BTreeSet<ResidualClassReason>,
     work_steps: u64,
+    bytes_used: usize,
     budget_exceeded: bool,
 }
 
 impl<'a> PartitionEvaluator<'a> {
     fn new(request: &'a ResidualClassRequest) -> Self {
-        let mut ordered_cells: Vec<&'a ModeledCell> = request.cells.iter().collect();
-        ordered_cells.sort_by(|a, b| a.cell.cell_id().cmp(b.cell.cell_id()));
-        let words_per_vector = ordered_cells.len().div_ceil(64);
-        let bytes_per_vector = words_per_vector.saturating_mul(8);
         Self {
             request,
-            ordered_cells,
-            words_per_vector,
-            bytes_per_vector,
+            ordered_cells: Vec::new(),
+            words_per_vector: 0,
+            bytes_per_vector: 0,
             known_map: BTreeMap::new(),
             seen_values: BTreeMap::new(),
             residual_vectors: BTreeMap::new(),
+            residual_unit_count: 0,
             out_of_range_units: BTreeSet::new(),
             reasons: BTreeSet::new(),
             work_steps: 0,
+            bytes_used: 0,
             budget_exceeded: false,
         }
     }
@@ -713,17 +721,47 @@ impl<'a> PartitionEvaluator<'a> {
         true
     }
 
-    fn check_cell_limit(&mut self) -> bool {
-        if self.ordered_cells.len() > self.request.limits.max_cells {
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        let next = self.bytes_used.saturating_add(bytes);
+        if next > self.request.limits.max_bytes {
+            self.budget_exceeded = true;
+            self.reasons
+                .insert(ResidualClassReason::WorkBudgetExceeded {
+                    limit: "maxBytes",
+                    observed: u64::try_from(next).unwrap_or(u64::MAX),
+                    max: u64::try_from(self.request.limits.max_bytes).unwrap_or(u64::MAX),
+                });
+            return false;
+        }
+        self.bytes_used = next;
+        true
+    }
+
+    fn prepare_cells_and_metadata(&mut self) -> bool {
+        if self.request.cells.len() > self.request.limits.max_cells {
             self.budget_exceeded = true;
             self.reasons
                 .insert(ResidualClassReason::WorkBudgetExceeded {
                     limit: "maxCells",
-                    observed: u64::try_from(self.ordered_cells.len()).unwrap_or(u64::MAX),
+                    observed: u64::try_from(self.request.cells.len()).unwrap_or(u64::MAX),
                     max: u64::try_from(self.request.limits.max_cells).unwrap_or(u64::MAX),
                 });
             return false;
         }
+        let initial_bytes = estimate_request_metadata_bytes(self.request).saturating_add(
+            self.request
+                .cells
+                .len()
+                .saturating_mul(size_of::<&ModeledCell>()),
+        );
+        if !self.charge_bytes(initial_bytes) {
+            return false;
+        }
+        let mut ordered_cells: Vec<&'a ModeledCell> = self.request.cells.iter().collect();
+        ordered_cells.sort_by(|a, b| a.cell.cell_id().cmp(b.cell.cell_id()));
+        self.words_per_vector = ordered_cells.len().div_ceil(64);
+        self.bytes_per_vector = self.words_per_vector.saturating_mul(size_of::<u64>());
+        self.ordered_cells = ordered_cells;
         true
     }
 
@@ -731,6 +769,9 @@ impl<'a> PartitionEvaluator<'a> {
         let mut conflicts = 0usize;
         for disclosure in &self.request.known_units {
             if !self.charge_work(1) {
+                return;
+            }
+            if !self.charge_bytes(estimate_known_disclosure_bytes(disclosure)) {
                 return;
             }
             match self.known_map.get_mut(&disclosure.unit) {
@@ -759,9 +800,14 @@ impl<'a> PartitionEvaluator<'a> {
     }
 
     fn check_cell_bases(&mut self) {
-        let cells = self.ordered_cells.clone();
-        for modeled in cells {
+        for cell_idx in 0..self.ordered_cells.len() {
+            let Some(&modeled) = self.ordered_cells.get(cell_idx) else {
+                continue;
+            };
             if !self.charge_work(1) {
+                return;
+            }
+            if !self.charge_bytes(estimate_cell_metadata_bytes(modeled)) {
                 return;
             }
             let cell = &modeled.cell;
@@ -804,8 +850,10 @@ impl<'a> PartitionEvaluator<'a> {
     }
 
     fn scan_cell_memberships(&mut self) {
-        let cells = self.ordered_cells.clone();
-        for (cell_idx, modeled) in cells.into_iter().enumerate() {
+        for cell_idx in 0..self.ordered_cells.len() {
+            let Some(&modeled) = self.ordered_cells.get(cell_idx) else {
+                continue;
+            };
             self.scan_single_cell(cell_idx, modeled);
             if self.budget_exceeded {
                 break;
@@ -830,6 +878,9 @@ impl<'a> PartitionEvaluator<'a> {
 
         for (unit_key, &amount) in modeled.cell.unit_contributions() {
             if !self.charge_work(1) {
+                break;
+            }
+            if !self.charge_bytes(estimate_unit_entry_bytes(unit_key)) {
                 break;
             }
             if !self.request.bounds.contains(amount) {
@@ -911,16 +962,7 @@ impl<'a> PartitionEvaluator<'a> {
             }
             return true;
         }
-        let next_units = self.residual_vectors.len().saturating_add(1);
-        let projected_bytes = next_units.saturating_mul(self.bytes_per_vector);
-        if projected_bytes > self.request.limits.max_bytes {
-            self.budget_exceeded = true;
-            self.reasons
-                .insert(ResidualClassReason::WorkBudgetExceeded {
-                    limit: "maxBytes",
-                    observed: u64::try_from(projected_bytes).unwrap_or(u64::MAX),
-                    max: u64::try_from(self.request.limits.max_bytes).unwrap_or(u64::MAX),
-                });
+        if !self.charge_bytes(self.bytes_per_vector) {
             return false;
         }
         let mut bitset = vec![0u64; self.words_per_vector];
@@ -933,19 +975,24 @@ impl<'a> PartitionEvaluator<'a> {
 
     fn partition_and_check_classes(&mut self) -> Vec<ResidualClassSummary> {
         let mut grouped: BTreeMap<Vec<u64>, ClassAccumulator> = BTreeMap::new();
-        let residual_entries: Vec<(&'a ProtectedUnitKey, Vec<u64>)> = self
-            .residual_vectors
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
+        self.residual_unit_count = self.residual_vectors.len();
+        let residual_vectors = std::mem::take(&mut self.residual_vectors);
 
-        for (unit_key, bitset) in residual_entries {
+        for (unit_key, bitset) in residual_vectors {
             if !self.charge_work(1) {
                 return Vec::new();
             }
             let Some(&amount) = self.seen_values.get(unit_key) else {
                 continue;
             };
+            if !grouped.contains_key(&bitset) {
+                let class_alloc_bytes = self
+                    .bytes_per_vector
+                    .saturating_add(size_of::<ClassAccumulator>());
+                if !self.charge_bytes(class_alloc_bytes) {
+                    return Vec::new();
+                }
+            }
             let entry = grouped.entry(bitset).or_insert(ClassAccumulator {
                 member_count: 0,
                 class_total: 0,
@@ -965,13 +1012,15 @@ impl<'a> PartitionEvaluator<'a> {
             }
         }
 
-        let mut summaries = Vec::with_capacity(grouped.len());
+        let mut summaries = Vec::new();
         for (bitset, acc) in grouped {
             if !self.charge_work(1) {
                 return Vec::new();
             }
             if let Some(summary) = self.evaluate_single_class(&bitset, &acc) {
                 summaries.push(summary);
+            } else if self.budget_exceeded {
+                return Vec::new();
             }
         }
         summaries.sort_by(|a, b| a.cell_ids.cmp(&b.cell_ids));
@@ -983,6 +1032,11 @@ impl<'a> PartitionEvaluator<'a> {
         bitset: &[u64],
         acc: &ClassAccumulator,
     ) -> Option<ResidualClassSummary> {
+        let summary_bytes = estimate_decoded_cell_ids_bytes(bitset, &self.ordered_cells)
+            .saturating_add(size_of::<ResidualClassSummary>());
+        if !self.charge_bytes(summary_bytes) {
+            return None;
+        }
         let cell_ids = decode_cell_ids(bitset, &self.ordered_cells);
         let count_u64 = u64::try_from(acc.member_count).unwrap_or(u64::MAX);
         if count_u64 < self.request.min_distinct_units {
@@ -1000,23 +1054,20 @@ impl<'a> PartitionEvaluator<'a> {
         let upper_opt =
             count_i128.and_then(|n| n.checked_mul(self.request.bounds.max_minor_units()));
 
-        let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
-            self.reasons
-                .insert(ResidualClassReason::ArithmeticOverflow {
-                    context: "class_bounds",
-                });
-            return None;
-        };
-
         if !acc.overflowed {
-            if acc.class_total <= lower {
+            if let Some(lower) = lower_opt
+                && acc.class_total <= lower
+            {
                 self.reasons.insert(ResidualClassReason::ClassAtLowerBound {
                     cell_ids: cell_ids.clone(),
                     unit_count: acc.member_count,
                     class_total_minor_units: acc.class_total,
                     lower_bound_minor_units: lower,
                 });
-            } else if acc.class_total >= upper {
+            }
+            if let Some(upper) = upper_opt
+                && acc.class_total >= upper
+            {
                 self.reasons.insert(ResidualClassReason::ClassAtUpperBound {
                     cell_ids: cell_ids.clone(),
                     unit_count: acc.member_count,
@@ -1025,6 +1076,14 @@ impl<'a> PartitionEvaluator<'a> {
                 });
             }
         }
+
+        let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
+            self.reasons
+                .insert(ResidualClassReason::ArithmeticOverflow {
+                    context: "class_bounds",
+                });
+            return None;
+        };
 
         Some(ResidualClassSummary {
             cell_ids,
@@ -1067,7 +1126,7 @@ impl<'a> PartitionEvaluator<'a> {
             .map(|c| c.cell.cell_id().to_owned())
             .collect();
         let total_distinct_units = self.seen_values.len();
-        let residual_unit_count = self.residual_vectors.len();
+        let residual_unit_count = self.residual_unit_count;
         let removed_known_units = total_distinct_units.saturating_sub(residual_unit_count);
 
         let partition_digest = compute_partition_digest(
@@ -1099,6 +1158,77 @@ impl<'a> PartitionEvaluator<'a> {
             },
         )))
     }
+}
+
+fn estimate_unit_spec_bytes(spec: &ProtectionUnitSpec) -> usize {
+    let mut bytes = spec.domain().len();
+    for field in spec.key_fields() {
+        bytes = bytes.saturating_add(field.len());
+    }
+    bytes
+}
+
+fn estimate_unit_key_bytes(key: &ProtectedUnitKey) -> usize {
+    let mut bytes = key.domain().len();
+    for component in key.components() {
+        let component_bytes = match component {
+            UnitKeyValue::String(s) => s.len(),
+            UnitKeyValue::ExactInt(_) => size_of::<i128>(),
+            UnitKeyValue::Bool(_) => 1,
+        };
+        bytes = bytes.saturating_add(component_bytes);
+    }
+    bytes
+}
+
+fn estimate_request_metadata_bytes(request: &ResidualClassRequest) -> usize {
+    request
+        .cut_digest
+        .len()
+        .saturating_add(request.measure_name.len())
+        .saturating_add(request.time_basis.len())
+        .saturating_add(estimate_unit_spec_bytes(&request.unit_spec))
+        .saturating_add(size_of::<ExactContributionBounds>())
+        .saturating_add(size_of::<u64>())
+}
+
+fn estimate_known_disclosure_bytes(disclosure: &KnownUnitDisclosure) -> usize {
+    let value_bytes = if disclosure.known_contribution_minor_units.is_some() {
+        size_of::<i128>()
+    } else {
+        1
+    };
+    estimate_unit_key_bytes(&disclosure.unit).saturating_add(value_bytes)
+}
+
+fn estimate_cell_metadata_bytes(modeled: &ModeledCell) -> usize {
+    let cell = &modeled.cell;
+    cell.cell_id()
+        .len()
+        .saturating_add(cell.cut_digest().len())
+        .saturating_add(cell.measure_name().len())
+        .saturating_add(cell.time_basis().len())
+        .saturating_add(estimate_unit_spec_bytes(cell.unit_spec()))
+        .saturating_add(size_of::<ExactContributionBounds>())
+        .saturating_add(size_of::<ModeledCellRole>())
+}
+
+fn estimate_unit_entry_bytes(unit_key: &ProtectedUnitKey) -> usize {
+    estimate_unit_key_bytes(unit_key).saturating_add(size_of::<i128>())
+}
+
+fn estimate_decoded_cell_ids_bytes(bitset: &[u64], ordered_cells: &[&ModeledCell]) -> usize {
+    let mut bytes = 0usize;
+    for (cell_idx, modeled) in ordered_cells.iter().enumerate() {
+        let word_idx = cell_idx / 64;
+        let bit_mask = 1u64 << (cell_idx % 64);
+        if let Some(&word) = bitset.get(word_idx)
+            && (word & bit_mask) != 0
+        {
+            bytes = bytes.saturating_add(modeled.cell.cell_id().len());
+        }
+    }
+    bytes
 }
 
 fn decode_cell_ids(bitset: &[u64], ordered_cells: &[&ModeledCell]) -> Vec<String> {

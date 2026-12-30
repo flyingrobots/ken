@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::algebra::{
     AxisDomain, AxisSpec, DomainBudget, DomainConflict, DomainSatisfiability, IntervalBound,
-    NonNullDomain, evaluate_population_domain,
+    NonNullDomain, TypedInterval, evaluate_population_domain,
 };
 use crate::domain::error::DomainError;
 use crate::domain::order::{LiteralConversionFailure, literal_to_canonical_value};
@@ -1161,46 +1161,20 @@ fn lower_axes_to_domain(
                 }
             }
             (false, NonNullDomain::Interval(iv)) => {
-                let lower_inclusive = match &iv.lower {
-                    None => None,
-                    Some(b) if b.inclusive => Some(b.value.clone()),
-                    Some(b) => {
-                        state.record_widening(
-                            &field_id,
-                            WideningReason::StrictBoundRelaxedToHalfOpen {
-                                field_id: field_id.clone(),
-                            },
-                        );
-                        Some(b.value.clone())
-                    }
-                };
-                let upper_exclusive = match &iv.upper {
-                    None => None,
-                    Some(b) if !b.inclusive => Some(b.value.clone()),
-                    Some(_) => {
-                        state.record_widening(
-                            &field_id,
-                            WideningReason::ClosedUpperBoundWidened {
-                                field_id: field_id.clone(),
-                            },
-                        );
-                        None
-                    }
-                };
-                if lower_inclusive.is_none() && upper_exclusive.is_none() {
-                    null_constraints.push(FieldNullConstraint {
-                        field_id,
-                        constraint: NullConstraintKind::IsNotNull,
-                    });
-                } else {
-                    intervals.push(FieldInterval {
-                        field_id,
-                        lower_inclusive,
-                        upper_exclusive,
-                    });
-                }
+                lower_interval_axis(
+                    state,
+                    field_id,
+                    axis.spec,
+                    iv,
+                    &mut intervals,
+                    &mut null_constraints,
+                );
             }
-            _ => {}
+            _ => {
+                state
+                    .axes
+                    .insert(field_id, AxisDomain::unrestricted(axis.spec));
+            }
         }
     }
 
@@ -1217,6 +1191,74 @@ fn lower_axes_to_domain(
         temporal_role: if unrestricted { None } else { temporal_role },
         unrestricted,
     })
+}
+
+fn lower_interval_axis(
+    state: &mut SolverState<'_>,
+    field_id: String,
+    spec: AxisSpec,
+    iv: &TypedInterval,
+    intervals: &mut Vec<FieldInterval>,
+    null_constraints: &mut Vec<FieldNullConstraint>,
+) {
+    let lower_inclusive = match &iv.lower {
+        None => None,
+        Some(b) if b.inclusive => Some(b.value.clone()),
+        Some(b) => {
+            state.record_widening(
+                &field_id,
+                WideningReason::StrictBoundRelaxedToHalfOpen {
+                    field_id: field_id.clone(),
+                },
+            );
+            Some(b.value.clone())
+        }
+    };
+    let upper_exclusive = match &iv.upper {
+        None => None,
+        Some(b) if !b.inclusive => Some(b.value.clone()),
+        Some(_) => {
+            state.record_widening(
+                &field_id,
+                WideningReason::ClosedUpperBoundWidened {
+                    field_id: field_id.clone(),
+                },
+            );
+            None
+        }
+    };
+    if lower_inclusive.is_none() && upper_exclusive.is_none() {
+        state
+            .axes
+            .insert(field_id.clone(), AxisDomain::not_null(spec));
+        null_constraints.push(FieldNullConstraint {
+            field_id,
+            constraint: NullConstraintKind::IsNotNull,
+        });
+    } else {
+        state.axes.insert(
+            field_id.clone(),
+            AxisDomain {
+                spec,
+                allows_null: false,
+                non_null: NonNullDomain::Interval(TypedInterval {
+                    lower: lower_inclusive.clone().map(|value| IntervalBound {
+                        value,
+                        inclusive: true,
+                    }),
+                    upper: upper_exclusive.clone().map(|value| IntervalBound {
+                        value,
+                        inclusive: false,
+                    }),
+                }),
+            },
+        );
+        intervals.push(FieldInterval {
+            field_id,
+            lower_inclusive,
+            upper_exclusive,
+        });
+    }
 }
 
 fn sort_values_by_jcs(values: &[CanonicalValue]) -> Result<Vec<CanonicalValue>, DomainError> {

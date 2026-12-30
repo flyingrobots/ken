@@ -20,10 +20,10 @@ mod ken_u04_contract {
         AnalysisLimits, CellResolutionRequest, CheckedCellContributions, ContributionRecord,
         ExactContributionBounds, KnownUnitDisclosure, ModeledCell, ModeledCellRole,
         PreaggregationMode, ProtectedUnitKey, ProtectionUnitSpec, PublicReleaseStatus,
-        RELEASE_BLOCKED_CODE, ReleaseVerdict, ResidualClassError, ResidualClassOutcome,
-        ResidualClassReason, ResidualClassRequest, SourceFanout, UnitKeyValue, UnitMapping,
-        UnitResolutionOutcome, evaluate_residual_classes, parse_release_policy_json,
-        resolve_cell_contributions,
+        RELEASE_BLOCKED_CODE, ReleasePolicy, ReleaseVerdict, ResidualClassError,
+        ResidualClassOutcome, ResidualClassReason, ResidualClassRequest, SourceFanout,
+        UnitKeyValue, UnitMapping, UnitResolutionOutcome, evaluate_residual_classes,
+        parse_release_policy_json, resolve_cell_contributions,
     };
     use serde::Deserialize;
 
@@ -1570,6 +1570,362 @@ mod ken_u04_contract {
                     ResidualClassReason::ArithmeticOverflow { context: "class_total" }
                 ))
             ));
+        }
+
+        #[test]
+        fn c4_from_policy_enforces_identity_domains_and_rejects_composite_key_inflation() {
+            // Oracle: Baker Street C-4 (parity with CellResolutionRequest::from_policy, RFC 12 §4).
+            let policy_raw =
+                include_str!("../../../fixtures/publisher/dc01_release_policy_v1.json");
+            let policy = parse_release_policy_json(policy_raw).expect("parse dc01 policy");
+            let cut = sample_cut();
+            let build = |pol: &ReleasePolicy, domain: &str, keys: &[&str]| {
+                let spec =
+                    ProtectionUnitSpec::new(domain, keys.iter().map(|k| (*k).to_owned()).collect())
+                        .expect("syntactically valid spec");
+                ResidualClassRequest::from_policy(
+                    pol,
+                    &cut,
+                    "payroll_total",
+                    "EVENT_TIME",
+                    spec,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+
+            // Positive: exact single-field unit in policy identityDomains succeeds.
+            assert!(
+                build(&policy, "domain.employee", &["employee_id"]).is_ok(),
+                "exact single-field unit in policy identityDomains must be accepted"
+            );
+
+            // Negative 1: domain outside non-empty policy identityDomains is rejected.
+            let unapproved = build(&policy, "domain.unapproved", &["employee_id"]);
+            assert!(
+                matches!(
+                    unapproved,
+                    Err(ResidualClassError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject domain outside identityDomains: {unapproved:?}"
+            );
+
+            // Negative 2: composite key inflation (`["employee_id", "order_id"]`) is rejected.
+            let composite = build(&policy, "domain.employee", &["employee_id", "order_id"]);
+            assert!(
+                matches!(
+                    composite,
+                    Err(ResidualClassError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject composite key inflation: {composite:?}"
+            );
+
+            // Negative 3: domain-named unitOfProtection still rejects composite keys and unverified fields.
+            let mut domain_unit_spec = policy.to_spec();
+            domain_unit_spec.unit_of_protection = Some("domain.employee".to_owned());
+            let domain_unit_policy =
+                ReleasePolicy::from_spec(domain_unit_spec).expect("valid policy");
+            let domain_composite = build(
+                &domain_unit_policy,
+                "domain.employee",
+                &["employee_id", "order_id"],
+            );
+            assert!(
+                matches!(
+                    domain_composite,
+                    Err(ResidualClassError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject composite key when unitOfProtection names domain: {domain_composite:?}"
+            );
+
+            // Positive 2: empty policy identityDomains allows any domain with exact single-field key.
+            let mut open_domain_spec = policy.to_spec();
+            open_domain_spec.identity_domains.clear();
+            let open_domain_policy =
+                ReleasePolicy::from_spec(open_domain_spec).expect("valid open-domain policy");
+            assert!(
+                build(&open_domain_policy, "domain.custom", &["employee_id"]).is_ok(),
+                "empty identityDomains must allow any domain with exact single-field key"
+            );
+        }
+
+        #[test]
+        fn c6_single_sided_bound_overflow_still_emits_deny_when_known_bound_is_hit() {
+            // Oracle: Baker Street C-6 (RFC 12 §4.4 — Deny must prevail over Review when the
+            // non-overflowing bound proves exact extremal disclosure).
+            let cut = sample_cut();
+            let cases: &[(&str, i128, i128, i128, bool)] = &[
+                ("cell.lower_overflow", 0, i128::MAX, 0, true),
+                ("cell.upper_overflow", i128::MIN, 0, 0, false),
+                ("cell.nonzero_lower", 1, i128::MAX, 1, true),
+                ("cell.nonzero_upper", i128::MIN, -1, -1, false),
+            ];
+
+            for &(cell_id, min, max, val, expect_lower) in cases {
+                let bounds = ExactContributionBounds::new(min, max).unwrap();
+                let cell = resolve_buyer_cell(
+                    cell_id,
+                    &cut,
+                    "amt",
+                    "EVENT_TIME",
+                    2,
+                    bounds,
+                    &[("u1", val), ("u2", val)],
+                );
+                let outcome = evaluate_residual_classes(&ResidualClassRequest {
+                    cut_digest: cut.clone(),
+                    measure_name: "amt".to_owned(),
+                    time_basis: "EVENT_TIME".to_owned(),
+                    unit_spec: buyer_spec(),
+                    min_distinct_units: 2,
+                    bounds,
+                    limits: default_limits(),
+                    cells: vec![ModeledCell::candidate(cell)],
+                    known_units: vec![],
+                })
+                .unwrap();
+
+                let expected_reason = if expect_lower {
+                    ResidualClassReason::ClassAtLowerBound {
+                        cell_ids: vec![cell_id.to_owned()],
+                        unit_count: 2,
+                        class_total_minor_units: val * 2,
+                        lower_bound_minor_units: min * 2,
+                    }
+                } else {
+                    ResidualClassReason::ClassAtUpperBound {
+                        cell_ids: vec![cell_id.to_owned()],
+                        unit_count: 2,
+                        class_total_minor_units: val * 2,
+                        upper_bound_minor_units: max * 2,
+                    }
+                };
+                let ResidualClassOutcome::Blocked {
+                    verdict,
+                    reasons,
+                    public_status,
+                } = outcome
+                else {
+                    panic!("{cell_id}: extremal class with single-sided overflow must be denied");
+                };
+                assert_eq!(verdict, ReleaseVerdict::Deny, "{cell_id}: {reasons:?}");
+                assert_eq!(
+                    public_status,
+                    PublicReleaseStatus::Blocked {
+                        code: RELEASE_BLOCKED_CODE
+                    }
+                );
+                assert!(
+                    reasons.contains(&expected_reason),
+                    "{cell_id}: expected {expected_reason:?}, got {reasons:?}"
+                );
+                assert!(
+                    reasons.contains(&ResidualClassReason::ArithmeticOverflow {
+                        context: "class_bounds",
+                    }),
+                    "{cell_id}: expected ArithmeticOverflow(class_bounds), got {reasons:?}"
+                );
+            }
+        }
+
+        fn resolve_buyer_cell_with_limits(
+            cell_id: &str,
+            cut_digest: &str,
+            bounds: ExactContributionBounds,
+            limits: AnalysisLimits,
+            units: &[(&str, i128)],
+        ) -> CheckedCellContributions {
+            let records = units
+                .iter()
+                .enumerate()
+                .map(|(idx, (buyer_id, amt))| ContributionRecord {
+                    grain_id: format!("{cell_id}.g.{idx}"),
+                    mapping: UnitMapping::Resolved(BTreeMap::from([(
+                        "buyer_id".to_owned(),
+                        Some(UnitKeyValue::String((*buyer_id).to_owned())),
+                    )])),
+                    contribution_minor_units: *amt,
+                    source_fanout: SourceFanout::None,
+                })
+                .collect();
+            let req = CellResolutionRequest {
+                cell_id: cell_id.to_owned(),
+                cut_digest: cut_digest.to_owned(),
+                measure_name: "amt".to_owned(),
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_spec(),
+                min_distinct_units: 2,
+                bounds,
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                limits,
+                records,
+            };
+            match resolve_cell_contributions(&req).expect("valid U03 request") {
+                UnitResolutionOutcome::Checked(checked) => *checked,
+                UnitResolutionOutcome::Blocked {
+                    verdict, reasons, ..
+                } => panic!("{cell_id} unexpectedly blocked in U03 ({verdict:?}): {reasons:?}"),
+            }
+        }
+
+        fn assert_max_bytes_review(outcome: ResidualClassOutcome, max_bytes: u64, label: &str) {
+            let ResidualClassOutcome::Blocked {
+                verdict,
+                reasons,
+                public_status,
+            } = outcome
+            else {
+                panic!(
+                    "{label}: expected Blocked(Review, WorkBudgetExceeded(maxBytes)), got Passed"
+                );
+            };
+            assert_eq!(verdict, ReleaseVerdict::Review, "{label}: {reasons:?}");
+            assert_eq!(
+                public_status,
+                PublicReleaseStatus::Blocked {
+                    code: RELEASE_BLOCKED_CODE
+                },
+                "{label}"
+            );
+            assert!(
+                reasons.iter().any(|r| matches!(
+                    r,
+                    ResidualClassReason::WorkBudgetExceeded {
+                        limit: "maxBytes",
+                        observed,
+                        max,
+                    } if *observed > max_bytes && *max == max_bytes
+                )),
+                "{label}: expected WorkBudgetExceeded(maxBytes, observed > {max_bytes}, max: {max_bytes}), got {reasons:?}"
+            );
+        }
+
+        fn residual_request_for_cr4(
+            cut: &str,
+            measure_name: String,
+            bounds: ExactContributionBounds,
+            limits: AnalysisLimits,
+            cells: Vec<ModeledCell>,
+            known_units: Vec<KnownUnitDisclosure>,
+        ) -> ResidualClassRequest {
+            ResidualClassRequest {
+                cut_digest: cut.to_owned(),
+                measure_name,
+                time_basis: "EVENT_TIME".to_owned(),
+                unit_spec: buyer_spec(),
+                min_distinct_units: 2,
+                bounds,
+                limits,
+                cells,
+                known_units,
+            }
+        }
+
+        #[test]
+        fn cr4_max_bytes_charges_inspected_keys_and_metadata_not_only_membership_words() {
+            // Oracle: CodeRabbit CR-4 (`AnalysisLimits::max_bytes` bounds inspected bytes during
+            // analysis, including metadata, keys, known disclosures, and analysis allocations).
+            let cut = sample_cut();
+            let bounds = ExactContributionBounds::new(0, 50).unwrap();
+            let tight = AnalysisLimits {
+                max_units: 100,
+                max_cells: 16,
+                max_bytes: 1024,
+                max_work_steps: 1_000,
+            };
+            let (alpha_first, alpha_second) = ("a".repeat(256), "b".repeat(256));
+            let (beta_first, beta_second) = ("c".repeat(256), "d".repeat(256));
+
+            // Both disjoint two-unit candidate cells pass U03 individually under max_bytes = 1024.
+            let cell_alpha = resolve_buyer_cell_with_limits(
+                "cell.alpha",
+                &cut,
+                bounds,
+                tight,
+                &[(&alpha_first, 10), (&alpha_second, 20)],
+            );
+            let cell_beta = resolve_buyer_cell_with_limits(
+                "cell.beta",
+                &cut,
+                bounds,
+                tight,
+                &[(&beta_first, 10), (&beta_second, 20)],
+            );
+            let both_cells = vec![
+                ModeledCell::candidate(cell_alpha),
+                ModeledCell::candidate(cell_beta),
+            ];
+
+            // 1. Joint U04 evaluation over both cells exceeds 1024 inspected bytes (4 * 256-byte keys
+            //    plus cell/request metadata), even though membership bitsets alone are only 32 bytes.
+            let joint_req = residual_request_for_cr4(
+                &cut,
+                "amt".to_owned(),
+                bounds,
+                tight,
+                both_cells.clone(),
+                vec![],
+            );
+            assert_max_bytes_review(
+                evaluate_residual_classes(&joint_req).unwrap(),
+                1024,
+                "two 256-byte-key cells under max_bytes=1024",
+            );
+
+            // 2. Positive control: the same two cells pass when max_bytes accommodates inspected bytes.
+            let roomy = AnalysisLimits {
+                max_bytes: 4096,
+                ..tight
+            };
+            let roomy_req =
+                residual_request_for_cr4(&cut, "amt".to_owned(), bounds, roomy, both_cells, vec![]);
+            assert!(
+                matches!(
+                    evaluate_residual_classes(&roomy_req).unwrap(),
+                    ResidualClassOutcome::Passed(_)
+                ),
+                "same two cells must pass with roomy max_bytes"
+            );
+
+            // 3. Large known-unit disclosures charge against max_bytes.
+            let small_cell = resolve_buyer_cell_with_limits(
+                "cell.small",
+                &cut,
+                bounds,
+                tight,
+                &[("u1", 10), ("u2", 20)],
+            );
+            let known_req = residual_request_for_cr4(
+                &cut,
+                "amt".to_owned(),
+                bounds,
+                tight,
+                vec![ModeledCell::candidate(small_cell.clone())],
+                vec![
+                    KnownUnitDisclosure::with_value(buyer_key(&"k".repeat(600)), 10),
+                    KnownUnitDisclosure::opaque(buyer_key(&"m".repeat(600))),
+                ],
+            );
+            assert_max_bytes_review(
+                evaluate_residual_classes(&known_req).unwrap(),
+                1024,
+                "large known_units disclosures under max_bytes=1024",
+            );
+
+            // 4. Oversized request metadata charges against max_bytes before scanning cells.
+            let meta_req = residual_request_for_cr4(
+                &cut,
+                "m".repeat(1200),
+                bounds,
+                tight,
+                vec![ModeledCell::candidate(small_cell)],
+                vec![],
+            );
+            assert_max_bytes_review(
+                evaluate_residual_classes(&meta_req).unwrap(),
+                1024,
+                "oversized request metadata under max_bytes=1024",
+            );
         }
     }
 }
