@@ -46,6 +46,7 @@ pub mod join_coverage;
 pub mod join_typecheck;
 pub mod operations;
 pub mod sql;
+pub mod sufficient_stats;
 pub mod trust;
 pub mod typecheck;
 
@@ -54,8 +55,10 @@ pub use admit::{
     CHECKED_EXECUTION_CONTEXT_DOMAIN, CheckedAdmissionOutcome, CheckedAdmissionRequest,
     CheckedAdmissionWithClaimsRequest, CheckedAuthorization, CheckedExecutionContext,
     CheckedRefusalReason, ConsumerDiagnostic, DiagnosticDisclosurePolicy, Obligation,
-    ObligationEvidence, ObligationKind, ObligationStatus, admit_checked_query,
-    admit_checked_query_with_claims, admit_query, run_if_admitted, run_if_checked_admitted,
+    ObligationEvidence, ObligationKind, ObligationStatus, VerifiedSegmentBinding,
+    admit_checked_query, admit_checked_query_with_claims,
+    admit_checked_query_with_claims_and_rewrite, admit_checked_query_with_rewrite, admit_query,
+    run_if_admitted, run_if_checked_admitted,
 };
 pub use containment::{
     AtomicCell, AxisAtom, CellAssignment, ClaimVerificationInput, ContainmentError, CoverageGap,
@@ -137,6 +140,16 @@ pub use operations::{
     evaluate_operation_matrix,
 };
 pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
+pub use sufficient_stats::{
+    CohortDisjointness, CohortGroupStats, CohortMeasureStat, DEFAULT_MAX_COHORT_GROUPS,
+    DEFAULT_MAX_COHORTS, ExactPartialSum, SUFFICIENT_STATS_ALT_ID, SUFFICIENT_STATS_COHORT_DOMAIN,
+    SUFFICIENT_STATS_REWRITE_RULE_ID, SufficientStatsCohort, SufficientStatsError,
+    SufficientStatsGroupKeySpec, SufficientStatsMeasureKind, SufficientStatsMeasureSpec,
+    SufficientStatsRefusal, SufficientStatsRewriteAnalysis, SufficientStatsRewriteOutcome,
+    SufficientStatsRewritePlan, SufficientStatsRewritePolicy, ZeroDenominatorPolicyWire,
+    analyze_sufficient_stats_rewrite, canonical_sufficient_stats_cohort_digest_hex,
+    derive_query_output_schema, is_values_only_observation, validate_sufficient_stats_cohort,
+};
 pub use typecheck::{
     ERR_NON_ADDITIVE_SUM, FieldMeta, MeasureLaw, RatioCohort, RelationMeta, TemporalRole,
     TypeCheckError, ZeroDenominatorPolicy, rollup_ratio_cohorts, typecheck_query_ir,
