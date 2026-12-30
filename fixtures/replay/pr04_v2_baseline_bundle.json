@@ -1,0 +1,64 @@
+{
+  "kind": "baseline",
+  "parentArtifactDigest": null,
+  "entries": [
+    {
+      "role": "query",
+      "path": "query/query.ir.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"data-query-ir/v1\",\"relation\":\"items\"}"
+    },
+    {
+      "role": "baseCatalog",
+      "path": "catalog/base.catalog.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"format\":\"wesley-data-catalog/v2\",\"relations\":[\"items\"]}"
+    },
+    {
+      "role": "evidenceCatalog",
+      "path": "catalog/evidence.catalog.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"ken.evidence-catalog/v1\",\"relations\":[\"items\"]}"
+    },
+    {
+      "role": "numericProfile",
+      "path": "profiles/numeric.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"profile\":\"bunny.exact/v1\"}"
+    },
+    {
+      "role": "executionProfile",
+      "path": "profiles/execution.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"profile\":\"ken.exec/v1\"}"
+    },
+    {
+      "role": "coverageManifest",
+      "path": "evidence/coverage.manifest.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"version\":\"ken.coverage-manifest/v1\",\"segments\":[]}"
+    },
+    {
+      "role": "pinnedInput",
+      "path": "inputs/cut-items.jsonl",
+      "availability": "embedded",
+      "contentUtf8": "{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"val\":10}\n{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"val\":15}\n"
+    },
+    {
+      "role": "expectedResult",
+      "path": "expected/result.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"rows\":[{\"group\":\"g1\",\"sum\":15}]}"
+    },
+    {
+      "role": "expectedLineage",
+      "path": "expected/lineage.json",
+      "availability": "embedded",
+      "contentUtf8": "{\"rows\":[{\"ordinal\":0,\"refs\":[\"run-a:2\"]}]}"
+    }
+  ],
+  "expectedArtifactDigest": "895a199081f1bc2607f066584ca22bfbdc5430a95e9a6080ba2806c0e6a52b11",
+  "expectedCarrierSha256": "ade288df0563c4fcfbc97746b5f6c47fab71767400b2f5f2063be63bb1f6e12d",
+  "expectedOfflineComplete": true,
+  "expectedParentReplayAvailable": false
+}
