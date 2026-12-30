@@ -215,7 +215,7 @@ fn load_reader_carrier_context(
     let relation = loaded.branch_schema.relation.clone();
     cancel.check()?;
 
-    let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
+    let resolved = resolve_investigation_cut_cancellable(&loaded, &relation, limits, cancel)?;
     cancel.check()?;
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
     let baseline_match = compare_withheld_expected_commitments(
@@ -631,7 +631,7 @@ fn evaluate_filter_action(
     .map_err(WasmAdapterError::from_exec)?;
 
     let delta_summary =
-        compute_exact_group_deltas(&ctx.baseline.rows, &outcome.rehearsed_rows, limits);
+        compute_exact_group_deltas(&ctx.baseline.rows, &outcome.rehearsed_rows, limits)?;
     let hypothetical_label =
         format!("Hypothetical · {RESULT_FILTER_OPERATION_LABEL} ({scenario_id})");
 
@@ -866,7 +866,7 @@ fn execute_retracted_branch(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let delta_summary = compute_exact_group_deltas(&ctx.baseline.rows, &branch_rows, limits);
+    let delta_summary = compute_exact_group_deltas(&ctx.baseline.rows, &branch_rows, limits)?;
     let hypothetical_label =
         format!("Hypothetical · {RETRACT_SOURCE_ASSERTION_LABEL} ({scenario_id})");
 
@@ -1368,7 +1368,7 @@ fn compute_exact_group_deltas(
     baseline_rows: &[Row],
     current_rows: &[Row],
     limits: &WasmLimits,
-) -> Vec<ReaderGroupDelta> {
+) -> Result<Vec<ReaderGroupDelta>, WasmAdapterError> {
     let mut tracker = ExactTracker::new(limits.exact_budget);
     let mut base_map: BTreeMap<String, &Value> = BTreeMap::new();
     for row in baseline_rows {
@@ -1402,10 +1402,18 @@ fn compute_exact_group_deltas(
         match (base_val, curr_val) {
             (Some(b), Some(c)) => {
                 let delta = match (b, c) {
-                    (Value::ExactInt(bi), Value::ExactInt(ci)) => ci
-                        .sub(bi, &mut tracker)
-                        .ok()
-                        .map(|d| d.to_canonical_string()),
+                    (Value::ExactInt(bi), Value::ExactInt(ci)) => {
+                        let diff = ci
+                            .sub(bi, &mut tracker)
+                            .map_err(|e| WasmAdapterError::from_exact(&e))?;
+                        Some(diff.to_canonical_string())
+                    }
+                    (Value::ExactRational(br), Value::ExactRational(cr)) => {
+                        let diff = cr
+                            .sub(br, &mut tracker)
+                            .map_err(|e| WasmAdapterError::from_exact(&e))?;
+                        Some(format!("{}/{}", diff.num_string(), diff.den_string()))
+                    }
                     _ => None,
                 };
                 let b_str = format_exact_value(b);
@@ -1444,5 +1452,83 @@ fn compute_exact_group_deltas(
             (None, None) => {}
         }
     }
-    deltas
+    Ok(deltas)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget};
+
+    fn make_row(group: &str, total: Value) -> Row {
+        let mut fields = BTreeMap::new();
+        fields.insert("group".to_owned(), Value::String(group.to_owned()));
+        fields.insert("total".to_owned(), total);
+        Row {
+            fields,
+            evidence_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compute_exact_group_deltas_propagates_int_budget_overflow() {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        let base = vec![make_row(
+            "g1",
+            Value::ExactInt(ExactBigInt::from_i128(-8, &tracker).expect("-8")),
+        )];
+        let curr = vec![make_row(
+            "g1",
+            Value::ExactInt(ExactBigInt::from_i128(8, &tracker).expect("8")),
+        )];
+        let mut limits = WasmLimits::default();
+        limits.exact_budget.max_int_bits = 4;
+
+        let err = compute_exact_group_deltas(&base, &curr, &limits)
+            .expect_err("5-bit delta 16 must fail under 4-bit int budget");
+        assert_eq!(err.code, WasmErrorCode::BudgetExhausted);
+    }
+
+    #[test]
+    fn compute_exact_group_deltas_computes_exact_rational_delta_and_enforces_budget() {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        let fifteen = ExactBigInt::from_i128(15, &tracker).expect("15");
+        let ten = ExactBigInt::from_i128(10, &tracker).expect("10");
+        let two = ExactBigInt::from_i128(2, &tracker).expect("2");
+        let one = ExactBigInt::from_i128(1, &tracker).expect("1");
+
+        let r_base = ExactBigRational::from_ints(&fifteen, &two, &tracker).expect("15/2");
+        let r_curr = ExactBigRational::from_ints(&ten, &one, &tracker).expect("10/1");
+        let base = vec![make_row("g1", Value::ExactRational(r_base))];
+        let curr = vec![make_row("g1", Value::ExactRational(r_curr))];
+
+        let deltas = compute_exact_group_deltas(&base, &curr, &WasmLimits::default())
+            .expect("rational delta succeeds under default budget");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].baseline.as_deref(), Some("15/2"));
+        assert_eq!(deltas[0].current.as_deref(), Some("10/1"));
+        assert_eq!(deltas[0].delta.as_deref(), Some("5/2"));
+        assert_eq!(deltas[0].status, "changed");
+
+        let mut tight = WasmLimits::default();
+        tight.exact_budget.max_ops = 0;
+        let err = compute_exact_group_deltas(&base, &curr, &tight)
+            .expect_err("0-op budget must reject rational delta subtraction");
+        assert_eq!(err.code, WasmErrorCode::BudgetExhausted);
+
+        let neg_eight = ExactBigInt::from_i128(-8, &tracker).expect("-8");
+        let pos_eight = ExactBigInt::from_i128(8, &tracker).expect("8");
+        let r_neg = ExactBigRational::from_ints(&neg_eight, &one, &tracker).expect("-8/1");
+        let r_pos = ExactBigRational::from_ints(&pos_eight, &one, &tracker).expect("8/1");
+        let mut bit_tight = WasmLimits::default();
+        bit_tight.exact_budget.max_rational_bits = 4;
+        let bit_err = compute_exact_group_deltas(
+            &[make_row("g1", Value::ExactRational(r_neg))],
+            &[make_row("g1", Value::ExactRational(r_pos))],
+            &bit_tight,
+        )
+        .expect_err("5-bit rational delta 16/1 must fail under 4-bit rational budget");
+        assert_eq!(bit_err.code, WasmErrorCode::BudgetExhausted);
+    }
 }
