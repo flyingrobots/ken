@@ -2257,4 +2257,163 @@ mod ken_t02_contract {
             "expected TargetRelationMismatch, got {out:?}"
         );
     }
+
+    /// Oracle: GB-6 — Blank (empty or whitespace-only) and NUL-containing `authorization_scope`
+    /// must fail closed at precheck with `Rejected(ScopeBindingMismatch { field: "authorizationScope" })`
+    /// even when an otherwise-valid F08 `SourceRehearsal` admission token is supplied.
+    #[test]
+    fn blank_or_nul_authorization_scope_rejected_with_admission_token() {
+        let mounted = mount_pr02_fixture("/pr02-gb6-blank-with-token");
+        let source_history = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build authentic source history");
+        let (overlay, _value_tok, rehearsal_tok) = mint_f08_tokens(
+            &mounted,
+            &source_history,
+            "gb6-blank-scope-with-token",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+
+        let invalid_scopes = ["", "   \t\n", "scope:pr02\0evil", "\0"];
+        for bad_scope in invalid_scopes {
+            let mut req = default_request(
+                &mounted,
+                &overlay,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            req.authorization_scope = bad_scope;
+            req.source_history = Some(&source_history);
+            req.admission_token = Some(&rehearsal_tok);
+
+            let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+            assert_eq!(
+                out.status(),
+                CoverageDecisionStatus::Rejected,
+                "invalid authorization_scope {bad_scope:?} must be rejected"
+            );
+            assert!(
+                matches!(
+                    out.reason(),
+                    Some(ScenarioRefusalReason::ScopeBindingMismatch { field, .. })
+                        if *field == "authorizationScope"
+                ),
+                "expected ScopeBindingMismatch(authorizationScope) for {bad_scope:?}, got {out:?}"
+            );
+            let diag = out.consumer_diagnostic();
+            assert!(!diag.message.contains("scope:pr02"));
+            assert!(!diag.message.contains("evil"));
+            assert!(!diag.message.contains("authorizationScope"));
+        }
+    }
+
+    /// Oracle: GB-6 — Blank (empty or whitespace-only) and NUL-containing `authorization_scope`
+    /// must fail closed at precheck with `Rejected(ScopeBindingMismatch { field: "authorizationScope" })`
+    /// when no admission token is supplied.
+    #[test]
+    fn blank_or_nul_authorization_scope_rejected_without_admission_token() {
+        let mounted = mount_pr02_fixture("/pr02-gb6-blank-no-token");
+        let overlay = build_overlay(
+            &mounted,
+            "gb6-blank-scope-no-token",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+
+        let invalid_scopes = ["", "   \t\n", "scope:pr02\0evil", "\0"];
+        for bad_scope in invalid_scopes {
+            let mut req = default_request(
+                &mounted,
+                &overlay,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            req.authorization_scope = bad_scope;
+
+            let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+            assert_eq!(
+                out.status(),
+                CoverageDecisionStatus::Rejected,
+                "invalid authorization_scope {bad_scope:?} must be rejected"
+            );
+            assert!(
+                matches!(
+                    out.reason(),
+                    Some(ScenarioRefusalReason::ScopeBindingMismatch { field, .. })
+                        if *field == "authorizationScope"
+                ),
+                "expected ScopeBindingMismatch(authorizationScope) for {bad_scope:?}, got {out:?}"
+            );
+            let diag = out.consumer_diagnostic();
+            assert!(!diag.message.contains("scope:pr02"));
+            assert!(!diag.message.contains("evil"));
+            assert!(!diag.message.contains("authorizationScope"));
+        }
+    }
+
+    /// Oracle: GB-6 — A non-empty `authorization_scope` that disagrees with the F08
+    /// `OperationAdmissionToken`'s bound `(audience, populationScope)` digest must fail closed
+    /// with `Rejected(OperationTokenRejected)` while the matching scope resolves cleanly.
+    #[test]
+    fn mismatched_authorization_scope_against_admission_token_rejected() {
+        let mounted = mount_pr02_fixture("/pr02-gb6-mismatched-scope");
+        let source_history = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build authentic source history");
+        let (overlay, _value_tok, rehearsal_tok) = mint_f08_tokens(
+            &mounted,
+            &source_history,
+            "gb6-mismatched-scope",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+
+        // Control: exact matching authorization_scope succeeds.
+        let mut matching_req =
+            default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        matching_req.source_history = Some(&source_history);
+        matching_req.admission_token = Some(&rehearsal_tok);
+        let matching_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &matching_req);
+        assert_eq!(
+            matching_out.status(),
+            CoverageDecisionStatus::Established,
+            "matching authorization_scope must succeed, got {matching_out:?}"
+        );
+
+        let padded_scope = format!(" {} ", mounted.fixture.authorization_scope);
+        let mismatched_scopes = ["scope:other-tenant", padded_scope.as_str()];
+        for wrong_scope in mismatched_scopes {
+            let mut req = default_request(
+                &mounted,
+                &overlay,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            req.authorization_scope = wrong_scope;
+            req.source_history = Some(&source_history);
+            req.admission_token = Some(&rehearsal_tok);
+
+            let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+            assert_eq!(
+                out.status(),
+                CoverageDecisionStatus::Rejected,
+                "mismatched authorization_scope {wrong_scope:?} must be rejected"
+            );
+            assert!(
+                matches!(
+                    out.reason(),
+                    Some(ScenarioRefusalReason::OperationTokenRejected { .. })
+                ),
+                "expected OperationTokenRejected for {wrong_scope:?}, got {out:?}"
+            );
+            let diag = out.consumer_diagnostic();
+            assert!(!diag.message.contains("other-tenant"));
+            assert!(!diag.message.contains("audience:t02-test"));
+        }
+    }
 }

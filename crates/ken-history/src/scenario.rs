@@ -15,6 +15,7 @@ use ken_compiler::operations::{
     OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
     SourceRoleEntry,
 };
+use ken_compiler::trust::ScopeBinding;
 use ken_compiler::{ConsumerDiagnostic, DiagnosticDisclosurePolicy};
 use parley_vous_core::port::Filesystem;
 use thiserror::Error;
@@ -84,9 +85,12 @@ pub struct ScenarioResolutionRequest<'a> {
     pub relation: &'a str,
     /// Authorization/population scope label used to verify `overlay.scope_digest()`.
     ///
-    /// When `admission_token` is supplied, its bound `scope_digest` is verified directly
-    /// against `overlay.scope_digest()`. Otherwise, `compute_inventory_scope_digest(
-    /// &inventory.digest, authorization_scope)` is verified against `overlay.scope_digest()`.
+    /// Must be non-empty, non-blank, and free of NUL bytes. When `admission_token` is
+    /// supplied, `ScopeBinding::new(token.audience(), authorization_scope)` is verified
+    /// against `token.scope_digest()`, and both `token.scope_digest()` and the bound
+    /// subject's `scope_digest` are verified against `overlay.scope_digest()`. Otherwise,
+    /// `compute_inventory_scope_digest(&inventory.digest, authorization_scope)` is verified
+    /// against `overlay.scope_digest()`.
     pub authorization_scope: &'a str,
     /// Optional F08 per-role source-history inventory (`EF07`).
     ///
@@ -685,6 +689,18 @@ fn check_bindings_and_authority(
         )));
     }
 
+    if request.authorization_scope.trim().is_empty()
+        || request.authorization_scope.as_bytes().contains(&0)
+    {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::ScopeBindingMismatch {
+                field: "authorizationScope",
+                detail: "authorization scope must be non-empty and free of NUL".to_owned(),
+            },
+            policy,
+        )));
+    }
+
     validate_authoritative_inventory(request.inventory).map_err(|err| {
         Box::new(rejected(
             ScenarioRefusalReason::InvalidAuthorityOrManifest {
@@ -769,7 +785,19 @@ fn check_overlay_scope_bindings(
 
     let expected_scope_digest = if let Some(token) = request.admission_token {
         match token.ordered_subjects().first() {
-            Some(subj) => subj.scope_digest.clone(),
+            Some(subj) if subj.scope_digest == token.scope_digest() => {
+                token.scope_digest().to_owned()
+            }
+            Some(_) => {
+                return Err(Box::new(rejected(
+                    ScenarioRefusalReason::OperationTokenRejected {
+                        detail:
+                            "admission token scope_digest disagreed with bound subject scope_digest"
+                                .to_owned(),
+                    },
+                    policy,
+                )));
+            }
             None => {
                 return Err(Box::new(rejected(
                     ScenarioRefusalReason::OperationTokenRejected {
@@ -830,7 +858,6 @@ fn verify_admission_token(
     if subject.provider_kind != request.overlay.provider()
         || subject.namespace != request.overlay.namespace()
         || subject.native_cut_digest != request.overlay.base_cut_digest()
-        || subject.scope_digest != request.overlay.scope_digest()
     {
         return Err(Box::new(rejected(
             ScenarioRefusalReason::OperationTokenRejected {
@@ -839,6 +866,7 @@ fn verify_admission_token(
             policy,
         )));
     }
+    verify_admission_token_scope(request, token, &subject.scope_digest)?;
     if token.source_history_digest().is_none() {
         return Err(Box::new(rejected(
             ScenarioRefusalReason::OperationTokenRejected {
@@ -854,6 +882,49 @@ fn verify_admission_token(
                 detail:
                     "source rehearsal admission token requires a bound source_history inventory"
                         .to_owned(),
+            },
+            policy,
+        )));
+    }
+    Ok(())
+}
+
+fn verify_admission_token_scope(
+    request: &ScenarioResolutionRequest<'_>,
+    token: &OperationAdmissionToken,
+    subject_scope_digest: &str,
+) -> Result<(), Box<ScenarioResolutionOutcome>> {
+    let policy = request.disclosure_policy;
+    if subject_scope_digest != request.overlay.scope_digest() {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::OperationTokenRejected {
+                detail: "admission token subject disagreed with overlay binding".to_owned(),
+            },
+            policy,
+        )));
+    }
+    if token.scope_digest() != request.overlay.scope_digest() {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::OperationTokenRejected {
+                detail: "admission token scope_digest disagreed with overlay binding".to_owned(),
+            },
+            policy,
+        )));
+    }
+    let scope_binding =
+        ScopeBinding::new(token.audience(), request.authorization_scope).map_err(|err| {
+            Box::new(rejected(
+                ScenarioRefusalReason::OperationTokenRejected {
+                    detail: format!("failed to derive admission token scope binding: {err}"),
+                },
+                policy,
+            ))
+        })?;
+    if scope_binding.scope_digest() != token.scope_digest() {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::OperationTokenRejected {
+                detail: "request authorization_scope disagreed with admission token scope binding"
+                    .to_owned(),
             },
             policy,
         )));
