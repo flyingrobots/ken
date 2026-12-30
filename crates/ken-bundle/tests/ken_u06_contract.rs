@@ -19,17 +19,17 @@ mod ken_u06_contract {
     use std::path::PathBuf;
 
     use ken_bundle::publisher::{
-        AnalysisLimits, ApprovedColumnSpec, AuthorizedPublicParentRef, CandidateQuerySpec,
-        CatalogPairBinding, CellResolutionRequest, CheckedCellAnchor, ContributionRecord,
-        DisclosureClassifier, DisclosureContext, DisclosureDecision, ExactContributionBounds,
-        HistoryAvailability, IndependentSummaryAssessment, OverlapResolution,
-        ParentLinkDisposition, PreaggregationMode, PrivateBranchProvenance, ProjectedClaim,
-        ProjectedPublicationKind, ProjectedScalar, ProjectionOutcome, ProjectionReason,
-        ProjectionRequest, ProjectionSpec, ProtectionUnitSpec, PublicReleaseStatus,
-        PublicationTarget, QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthRequest,
-        ReleaseAuthorizer, ReleaseMode, ReleaseVerdict, SessionExportState, SourceFanout,
-        StableReference, StableReferenceKind, SurfaceAttachment, SurfaceKind,
-        TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
+        AnalysisLimits, ApprovedColumnSpec, AuthorizedPublicParentRef, AuxiliaryAssociation,
+        CandidateQuerySpec, CatalogPairBinding, CellResolutionRequest, CheckedCellAnchor,
+        ContributionRecord, DisclosureClassifier, DisclosureContext, DisclosureDecision,
+        ExactContributionBounds, HistoryAvailability, IndependentSummaryAssessment,
+        OverlapResolution, ParentLinkDisposition, PreaggregationMode, PrivateBranchProvenance,
+        ProjectedClaim, ProjectedPublicationKind, ProjectedScalar, ProjectionOutcome,
+        ProjectionReason, ProjectionRequest, ProjectionSpec, ProtectionUnitSpec,
+        PublicReleaseStatus, PublicationTarget, QueryAccessState, RELEASE_BLOCKED_CODE,
+        ReleaseAuthRequest, ReleaseAuthorizer, ReleaseMode, ReleaseVerdict, SessionExportState,
+        SourceFanout, SourceFieldRef, StableReference, StableReferenceKind, SurfaceAttachment,
+        SurfaceKind, TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
         build_projected_claim, parse_release_policy_json, replay_projected_claim_bytes,
         resolve_cell_contributions,
     };
@@ -3373,6 +3373,675 @@ mod ken_u06_contract {
                     }
                 }
             }
+        }
+
+        fn public_material_branch_fixture() -> (
+            FixtureFile,
+            CheckedCatalogPair,
+            DisclosureDecision,
+            CheckedExecutionResult,
+            ProjectionSpec,
+            PrivateBranchProvenance,
+        ) {
+            let fixture = load_fixture();
+            let base = json!({
+                "format": "wesley-data-catalog/v2",
+                "semanticProfile": "ken.semantic/v1",
+                "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+                "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+                "relations": [
+                    {
+                        "name": "PrivatePayroll",
+                        "layer": "silver",
+                        "grain": ["grain_id", "department", "quarter"],
+                        "fields": [
+                            {
+                                "id": "grain_id",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "Identifier",
+                                    "unit": "unitless",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "employee_id",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "Identifier",
+                                    "unit": "unitless",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "department",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "Dimension",
+                                    "unit": "unitless",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "quarter",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "Dimension",
+                                    "unit": "unitless",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "payroll_total_cents",
+                                "physicalType": "Int64",
+                                "semanticType": {
+                                    "quantityKind": "Money",
+                                    "unit": "USD_CENTS",
+                                    "currency": "USD",
+                                    "temporalRole": null,
+                                    "law": "SUM",
+                                    "additiveAcross": ["grain_id", "department", "quarter"],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "internal_code",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "Identifier",
+                                    "unit": "unitless",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            }
+                        ]
+                    }
+                ]
+            });
+            let base_str = serde_json::to_string(&base).expect("serialize base catalog");
+            let parsed_base =
+                ken_catalog::load_catalog_v2_json(&base_str).expect("parse base catalog");
+            let base_digest =
+                ken_catalog::catalog_digest_hex(&parsed_base).expect("digest base catalog");
+            let companion = json!({
+                "format": "ken.evidence-catalog/v1",
+                "baseCatalogDigest": base_digest,
+                "relations": {
+                    "PrivatePayroll": {
+                        "privacyUnit": {
+                            "domain": "domain.employee.synthetic",
+                            "key": ["employee_id"]
+                        },
+                        "fields": {
+                            "grain_id": {
+                                "nullable": false,
+                                "domain": "domain.grain.synthetic",
+                                "roles": ["direct"]
+                            },
+                            "employee_id": {
+                                "nullable": false,
+                                "domain": "domain.employee.synthetic",
+                                "roles": ["direct"]
+                            },
+                            "department": {
+                                "nullable": false,
+                                "domain": null,
+                                "roles": ["public"]
+                            },
+                            "quarter": {
+                                "nullable": false,
+                                "domain": null,
+                                "roles": ["public"]
+                            },
+                            "payroll_total_cents": {
+                                "nullable": false,
+                                "domain": null,
+                                "roles": ["public"]
+                            },
+                            "internal_code": {
+                                "nullable": false,
+                                "domain": "domain.internal-code.synthetic",
+                                "roles": ["direct"]
+                            }
+                        }
+                    }
+                },
+                "relationships": {}
+            });
+            let companion_str = serde_json::to_string(&companion).expect("serialize companion");
+            let pair =
+                load_checked_catalog_pair_json(&base_str, &companion_str).expect("load pair");
+
+            let allowed_fields = ["department", "quarter", "payroll_total_cents"];
+            let grant_json = json!({
+                "grantId": "grant-public-material-branch",
+                "effect": "allow",
+                "effectiveInterval": {
+                    "notBeforeEpochSecs": 1_767_225_600,
+                    "notAfterEpochSecs": 1_798_761_600
+                },
+                "mode": "public_material",
+                "principals": ["analyst.alice"],
+                "audience": AUDIENCE_RESTRICTED,
+                "purpose": "purpose.restricted-summary",
+                "destination": "dest.partner-drop",
+                "operations": ["export_summary"],
+                "catalogPair": {
+                    "baseCatalogDigest": pair.base_digest(),
+                    "sidecarDigest": pair.companion_digest()
+                },
+                "scopes": ["PrivatePayroll"],
+                "allowedFields": allowed_fields,
+                "allowedRelationships": ["rel.public_branch_parent"],
+                "allowedOutputShapes": ["claim.projected/v1"],
+                "allowedTemplates": ["template.restricted-sum/v1"],
+                "distributionConditions": ["cond.no-redistribution"]
+            });
+            let classifications_json = json!({
+                "department": "public",
+                "quarter": "public",
+                "payroll_total_cents": "public",
+                "employee_id": "forbidden",
+                "grain_id": "forbidden",
+                "internal_code": "forbidden"
+            });
+            let limits_json = json!({
+                "maxUnits": 10000,
+                "maxCells": 128,
+                "maxBytes": 1_048_576,
+                "maxWorkSteps": 200_000
+            });
+            let policy_json = json!({
+                "version": "ken.release-policy/v1",
+                "policyId": "policy.dc02.u06.public-branch",
+                "revision": 1,
+                "issuer": "ken.policy-owner.synthetic/v1",
+                "effectiveInterval": {
+                    "notBeforeEpochSecs": 1_767_225_600,
+                    "notAfterEpochSecs": 1_798_761_600
+                },
+                "permittedPrincipals": ["analyst.alice"],
+                "permittedAudiences": [AUDIENCE_RESTRICTED],
+                "permittedPurposes": ["purpose.restricted-summary"],
+                "permittedDestinations": ["dest.partner-drop"],
+                "distributionConditions": ["cond.no-redistribution"],
+                "catalogPair": {
+                    "baseCatalogDigest": pair.base_digest(),
+                    "sidecarDigest": pair.companion_digest()
+                },
+                "providerNamespaces": [NAMESPACE],
+                "permittedCutScopes": ["PrivatePayroll"],
+                "unitOfProtection": "employee_id",
+                "identityDomains": ["domain.employee.synthetic"],
+                "exportableFields": allowed_fields,
+                "exportableRelationships": ["rel.public_branch_parent"],
+                "permittedTransformations": ["identity", "group_key", "agg_sum", "surface_attachment"],
+                "permittedOperations": ["export_summary"],
+                "permittedOutputShapes": ["claim.projected/v1"],
+                "permittedTemplates": ["template.restricted-sum/v1"],
+                "auxiliaryKnowledgeAssumptions": ["aux.none-declared"],
+                "compositionDomain": "domain.synthetic.payroll-2026",
+                "restrictedAggregate": {
+                    "minDistinctUnits": 5,
+                    "contributionBounds": {
+                        "minMinorUnits": 0,
+                        "maxMinorUnits": 50000
+                    }
+                },
+                "protectedFacts": ["fact.individual-salary"],
+                "reviewTriggers": [],
+                "analysisLimits": limits_json,
+                "fieldClassifications": classifications_json,
+                "grants": [grant_json]
+            });
+            let policy =
+                parse_release_policy_json(&policy_json.to_string()).expect("parse public policy");
+            let mut registry = TrustedPolicyRegistry::new(["ken.policy-owner.synthetic/v1"]);
+            registry.register_policy(policy).expect("register policy");
+            let authorizer = ReleaseAuthorizer::new(registry);
+
+            let candidate = CandidateQuerySpec {
+                dataset_id: "PrivatePayrollSummary".to_owned(),
+                query: private_aggregate_query(),
+                hidden_joins: Vec::new(),
+                extra_surfaces: Vec::new(),
+                stable_references: Vec::new(),
+            };
+            let auth_req = ReleaseAuthRequest {
+                policy_id: "policy.dc02.u06.public-branch".to_owned(),
+                policy_revision: 1,
+                principal: "analyst.alice".to_owned(),
+                audience: AUDIENCE_RESTRICTED.to_owned(),
+                purpose: "purpose.restricted-summary".to_owned(),
+                destination: "dest.partner-drop".to_owned(),
+                operation: "export_summary".to_owned(),
+                catalog_pair: CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+                    .expect("catalog pair binding"),
+                provider_namespace: NAMESPACE.to_owned(),
+                scope: "PrivatePayroll".to_owned(),
+                mode: ReleaseMode::PublicMaterial,
+                requested_fields: BTreeSet::from([
+                    "department".to_owned(),
+                    "quarter".to_owned(),
+                    "payroll_total_cents".to_owned(),
+                ]),
+                requested_relationships: BTreeSet::from(["rel.public_branch_parent".to_owned()]),
+                requested_transformations: BTreeSet::from([
+                    "identity".to_owned(),
+                    "group_key".to_owned(),
+                    "agg_sum".to_owned(),
+                ]),
+                output_shape: "claim.projected/v1".to_owned(),
+                template: "template.restricted-sum/v1".to_owned(),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+                evaluated_at_epoch_secs: 1_775_000_000,
+                query_access: QueryAccessState::Established,
+                session_export: SessionExportState::Authorized,
+                overlap_resolution: OverlapResolution::Resolved,
+                history_availability: HistoryAvailability::Available,
+                active_review_triggers: BTreeSet::new(),
+            };
+            let context = DisclosureContext {
+                prior_releases: Vec::new(),
+                auxiliary_associations: vec![AuxiliaryAssociation {
+                    association_id: "public_branch_parent".to_owned(),
+                    left_domains: BTreeSet::new(),
+                    right_domains: BTreeSet::new(),
+                    left_fields: BTreeSet::from([SourceFieldRef::new(
+                        "PrivatePayroll",
+                        "department",
+                    )]),
+                    right_fields: BTreeSet::from([SourceFieldRef::new(
+                        "PrivatePayroll",
+                        "department",
+                    )]),
+                    roles: BTreeSet::from([EvidenceRole::Public]),
+                    policy_relationship_label: Some("rel.public_branch_parent".to_owned()),
+                }],
+                trusted_association_labels: BTreeMap::new(),
+            };
+            let disclosure = DisclosureClassifier::new()
+                .evaluate(&pair, &authorizer, &auth_req, &candidate, &context)
+                .expect("evaluate U02 disclosure for PublicMaterial branch");
+            assert_eq!(
+                disclosure.verdict(),
+                ReleaseVerdict::Allow,
+                "PublicMaterial disclosure must Allow: deny={:?}, review={:?}",
+                disclosure.deny_reasons(),
+                disclosure.review_reasons()
+            );
+
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let public_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let spec = build_spec(
+                &fixture,
+                public_query,
+                resolve_u03_anchors(&fixture.paired_histories.history_alpha),
+            );
+            let branch_provenance = PrivateBranchProvenance {
+                parent_cut_digest: fixture.branch_boundary.private_parent_cut_digest.clone(),
+                parent_derivation_digest: fixture
+                    .branch_boundary
+                    .private_parent_derivation_digest
+                    .clone(),
+                overlay_digest: Some(fixture.branch_boundary.private_overlay_digest.clone()),
+                rehearsal_digest: Some("d".repeat(64)),
+                scenario_id: fixture.branch_boundary.private_scenario_id.clone(),
+                branch_note: Some(fixture.branch_boundary.private_branch_note.clone()),
+                parent_reference_domain: fixture.branch_boundary.parent_reference_domain.clone(),
+                parent_link_required_for_full_replay: true,
+            };
+
+            (
+                fixture,
+                pair,
+                disclosure,
+                exec_alpha,
+                spec,
+                branch_provenance,
+            )
+        }
+
+        /// FB-2 regression: in `PublicMaterial` mode, smuggling swapped private parent digests,
+        /// overlay/rehearsal digests, or private receipt digests via `AuthorizedPublicParentRef`
+        /// MUST return `Blocked(Deny)` (while a fresh public parent ref stages cleanly).
+        #[test]
+        fn public_material_replayable_branch_rejects_smuggled_private_digests_in_parent_ref() {
+            let (_fixture, _pair, disclosure, exec_alpha, spec, bp) =
+                public_material_branch_fixture();
+
+            let fresh_public_cut = "1".repeat(64);
+            let fresh_public_claim = "2".repeat(64);
+
+            // Control: legitimate fresh public parent digests stage cleanly in PublicMaterial mode.
+            let control = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::PublicMaterial,
+                spec: spec.clone(),
+                target: PublicationTarget::ReplayableBranch {
+                    authorized_parent: Some(AuthorizedPublicParentRef {
+                        parent_projected_cut_digest: fresh_public_cut.clone(),
+                        parent_claim_digest: fresh_public_claim.clone(),
+                        public_branch_label: "public-branch-v1".to_owned(),
+                        authorized_relationship: "rel.public_branch_parent".to_owned(),
+                    }),
+                },
+                branch_provenance: Some(bp.clone()),
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate control PublicMaterial ReplayableBranch");
+            assert!(
+                matches!(control, ProjectionOutcome::Staged(_)),
+                "legitimate public parent ref should stage in PublicMaterial mode, got {control:?}"
+            );
+
+            let orig = &exec_alpha.receipt;
+            let orig_deriv = &orig.derivation_receipt;
+            let overlay = bp.overlay_digest.clone().expect("overlay digest");
+            let rehearsal = bp.rehearsal_digest.clone().expect("rehearsal digest");
+            let witness = orig
+                .accepted_witness_digests
+                .first()
+                .expect("witness digest")
+                .clone();
+
+            let smuggling_cases: Vec<(&str, String, String)> = vec![
+                (
+                    "swapped bp.parent_derivation_digest / bp.parent_cut_digest",
+                    bp.parent_derivation_digest.clone(),
+                    bp.parent_cut_digest.clone(),
+                ),
+                (
+                    "bp.parent_derivation_digest in parent_projected_cut_digest",
+                    bp.parent_derivation_digest.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "bp.parent_cut_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    bp.parent_cut_digest.clone(),
+                ),
+                (
+                    "bp.overlay_digest in parent_projected_cut_digest",
+                    overlay.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "bp.overlay_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    overlay,
+                ),
+                (
+                    "bp.rehearsal_digest in parent_projected_cut_digest",
+                    rehearsal.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "bp.rehearsal_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    rehearsal,
+                ),
+                (
+                    "orig.derivation_receipt.cut_digest in parent_projected_cut_digest",
+                    orig_deriv.cut_digest.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "orig.derivation_receipt.cut_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    orig_deriv.cut_digest.clone(),
+                ),
+                (
+                    "orig.checked_receipt_digest in parent_projected_cut_digest",
+                    orig.checked_receipt_digest.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "orig.checked_receipt_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    orig.checked_receipt_digest.clone(),
+                ),
+                (
+                    "orig.trust_snapshot_digest in parent_projected_cut_digest",
+                    orig.trust_snapshot_digest.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "orig.admission_policy_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    orig.admission_policy_digest.clone(),
+                ),
+                (
+                    "orig.scope_digest in parent_projected_cut_digest",
+                    orig.scope_digest.clone(),
+                    fresh_public_claim.clone(),
+                ),
+                (
+                    "orig.derivation_receipt.query_ir_digest in parent_claim_digest",
+                    fresh_public_cut.clone(),
+                    orig_deriv.query_ir_digest.clone(),
+                ),
+                (
+                    "orig.accepted_witness_digests[0] in parent_projected_cut_digest",
+                    witness,
+                    fresh_public_claim,
+                ),
+            ];
+
+            for (case_name, cut_digest, claim_digest) in smuggling_cases {
+                let outcome = build_projected_claim(&ProjectionRequest {
+                    private_source: &exec_alpha,
+                    disclosure_decision: &disclosure,
+                    release_mode: ReleaseMode::PublicMaterial,
+                    spec: spec.clone(),
+                    target: PublicationTarget::ReplayableBranch {
+                        authorized_parent: Some(AuthorizedPublicParentRef {
+                            parent_projected_cut_digest: cut_digest,
+                            parent_claim_digest: claim_digest,
+                            public_branch_label: "public-branch-v1".to_owned(),
+                            authorized_relationship: "rel.public_branch_parent".to_owned(),
+                        }),
+                    },
+                    branch_provenance: Some(bp.clone()),
+                    limits: default_limits(),
+                    exec_budget: ExactBudget::default(),
+                })
+                .expect("evaluate private digest smuggling via AuthorizedPublicParentRef");
+
+                match outcome {
+                    ProjectionOutcome::Blocked {
+                        verdict,
+                        deny_reasons,
+                        ..
+                    } => {
+                        assert_eq!(
+                            verdict,
+                            ReleaseVerdict::Deny,
+                            "case `{case_name}` must yield Deny"
+                        );
+                        assert!(
+                            deny_reasons.iter().any(|r| matches!(
+                                r,
+                                ProjectionReason::ForbiddenParentLink { .. }
+                                    | ProjectionReason::PrivateDigestLeakDetected { .. }
+                            )),
+                            "case `{case_name}` must cite ForbiddenParentLink or PrivateDigestLeakDetected, got {deny_reasons:?}"
+                        );
+                    }
+                    ProjectionOutcome::Staged(_) => {
+                        panic!(
+                            "FB-2 regression: smuggled private digest `{case_name}` staged in PublicMaterial mode"
+                        );
+                    }
+                }
+            }
+
+            // Defense-in-depth: smuggling a private digest via `public_branch_label` must also be
+            // caught by `check_no_private_digest_leak` in `PublicMaterial` mode.
+            let label_smuggle = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::PublicMaterial,
+                spec,
+                target: PublicationTarget::ReplayableBranch {
+                    authorized_parent: Some(AuthorizedPublicParentRef {
+                        parent_projected_cut_digest: fresh_public_cut,
+                        parent_claim_digest: "3".repeat(64),
+                        public_branch_label: format!(
+                            "branch-{}",
+                            bp.overlay_digest.as_deref().unwrap_or("")
+                        ),
+                        authorized_relationship: "rel.public_branch_parent".to_owned(),
+                    }),
+                },
+                branch_provenance: Some(bp),
+                limits: default_limits(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate private digest smuggling in public_branch_label");
+
+            assert!(
+                matches!(
+                    label_smuggle,
+                    ProjectionOutcome::Blocked {
+                        verdict: ReleaseVerdict::Deny,
+                        ..
+                    }
+                ),
+                "smuggling private overlay digest in public_branch_label must be Denied, got {label_smuggle:?}"
+            );
+        }
+
+        /// FB-11 regression: when `projected_bytes.len() > limits.max_bytes` AND the staged bytes
+        /// leak a private digest, `Deny` MUST take precedence over `Review` (preserving `Review`
+        /// when oversized with no private digest leak).
+        #[test]
+        fn oversized_projected_bytes_with_private_digest_leak_returns_deny_over_review() {
+            let fixture = load_fixture();
+            let pair = synthetic_payroll_catalog_pair();
+            let authorizer = synthetic_restricted_policy(&pair);
+            let disclosure = evaluate_u02_disclosure(
+                &pair,
+                &authorizer,
+                Vec::new(),
+                Vec::new(),
+                "analyst.alice",
+            );
+            let exec_alpha =
+                execute_private_history_checked(&pair, &fixture.paired_histories.history_alpha);
+            let anchors = resolve_u03_anchors(&fixture.paired_histories.history_alpha);
+
+            let tiny_byte_limits = AnalysisLimits {
+                max_units: 100,
+                max_cells: 128,
+                max_bytes: 64,
+                max_work_steps: 100_000,
+            };
+
+            // Oversized + private digest leak -> Blocked(Deny), preserving both reasons.
+            let leaky_relation = format!(
+                "PublicSummary_{}",
+                exec_alpha.receipt.derivation_receipt.cut_digest
+            );
+            let leaky_query = public_replay_query(&leaky_relation);
+            let mut leaky_spec = build_spec(&fixture, leaky_query, anchors.clone());
+            leaky_spec.public_relation = leaky_relation;
+
+            let leaky_outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec: leaky_spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: tiny_byte_limits,
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate oversized + private digest leak");
+
+            match leaky_outcome {
+                ProjectionOutcome::Blocked {
+                    verdict,
+                    deny_reasons,
+                    review_reasons,
+                    ..
+                } => {
+                    assert_eq!(
+                        verdict,
+                        ReleaseVerdict::Deny,
+                        "Deny must take precedence over Review when oversized candidate leaks private digest"
+                    );
+                    assert!(
+                        deny_reasons.iter().any(|r| matches!(
+                            r,
+                            ProjectionReason::PrivateDigestLeakDetected { detail }
+                                if detail.contains("originalCutDigest")
+                        )),
+                        "expected PrivateDigestLeakDetected in deny_reasons, got {deny_reasons:?}"
+                    );
+                    assert!(
+                        review_reasons.iter().any(|r| matches!(
+                            r,
+                            ProjectionReason::AnalysisBudgetExhausted {
+                                limit_kind: "bytes",
+                                ..
+                            }
+                        )),
+                        "expected bytes AnalysisBudgetExhausted in review_reasons, got {review_reasons:?}"
+                    );
+                }
+                ProjectionOutcome::Staged(_) => {
+                    panic!("oversized candidate with private digest leak must never stage");
+                }
+            }
+
+            // Control: oversized with NO private digest leak still returns Blocked(Review).
+            let clean_query = public_replay_query(&fixture.public_inputs.public_relation);
+            let clean_spec = build_spec(&fixture, clean_query, anchors);
+            let clean_outcome = build_projected_claim(&ProjectionRequest {
+                private_source: &exec_alpha,
+                disclosure_decision: &disclosure,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                spec: clean_spec,
+                target: PublicationTarget::RestrictedAggregateReport,
+                branch_provenance: None,
+                limits: tiny_byte_limits,
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("evaluate clean oversized candidate");
+
+            assert!(
+                matches!(
+                    clean_outcome,
+                    ProjectionOutcome::Blocked {
+                        verdict: ReleaseVerdict::Review,
+                        ..
+                    }
+                ),
+                "oversized candidate without private digest leak should preserve Review, got {clean_outcome:?}"
+            );
         }
     }
 }
