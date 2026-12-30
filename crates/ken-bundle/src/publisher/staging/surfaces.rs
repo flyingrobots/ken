@@ -8,13 +8,15 @@ use std::collections::BTreeSet;
 
 use serde_json::Value as JsonValue;
 
-use crate::html::decode_base64_bounded;
+use crate::html::{HtmlCarrierError, decode_base64_bounded};
 use crate::v2::BundleRoleV2;
 
 use super::super::projection::StagedProjection;
 use super::inventory::{
-    StagedCarrierKind, StagingBlockReason, StagingLimits, SurfaceCategory, SurfaceViolationKind,
+    RendererApproval, StagedByteRegion, StagedCarrierKind, StagingBlockReason, StagingLimits,
+    SurfaceCategory, SurfaceViolationKind,
 };
+use super::reparser::reparse_ken_bytes_recursive;
 
 /// Base64 prefix of the 8-byte `.ken` carrier magic `b"KENBUND\0"` (`"S0VOQlVORA"`).
 const KEN_MAGIC_BASE64_PREFIX: &str = "S0VOQlVORA";
@@ -212,6 +214,7 @@ pub(crate) fn inspect_text_surface(
             | SurfaceCategory::HtmlComment
             | SurfaceCategory::HtmlAttribute
             | SurfaceCategory::Metadata
+            | SurfaceCategory::NestedFile
     ) && text.contains('&')
     {
         let decoded = decode_html_entities_bounded(text, text.len());
@@ -453,10 +456,12 @@ pub(crate) fn inspect_json_entry_bytes(
     role: BundleRoleV2,
     entry_path: &str,
     carrier_nesting_depth: usize,
-    allow_nested_carriers: bool,
+    inventory_depth: usize,
+    renderer: &RendererApproval,
     matcher: &MarkerMatcher,
     limits: &StagingLimits,
     budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
 ) {
     if !budget.tick() {
         return;
@@ -470,14 +475,13 @@ pub(crate) fn inspect_json_entry_bytes(
         return;
     }
     let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            let surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
-                SurfaceCategory::NestedFile
-            } else {
-                SurfaceCategory::BundlePayload
-            };
-            inspect_text_surface(text, surface, entry_path, matcher, budget);
-        }
+        let text = String::from_utf8_lossy(bytes);
+        let surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
+            SurfaceCategory::NestedFile
+        } else {
+            SurfaceCategory::BundlePayload
+        };
+        inspect_text_surface(&text, surface, entry_path, matcher, budget);
         return;
     };
     let base_surface = if carrier_nesting_depth > 0 || role == BundleRoleV2::ParentManifest {
@@ -491,12 +495,14 @@ pub(crate) fn inspect_json_entry_bytes(
         entry_path,
         base_surface,
         carrier_nesting_depth,
-        allow_nested_carriers,
+        inventory_depth,
         false,
         0,
+        renderer,
         matcher,
         limits,
         budget,
+        regions,
     );
 }
 
@@ -507,12 +513,14 @@ fn walk_json_value(
     location: &str,
     surface: SurfaceCategory,
     carrier_nesting_depth: usize,
-    allow_nested_carriers: bool,
+    inventory_depth: usize,
     in_query_literal: bool,
     depth: usize,
+    renderer: &RendererApproval,
     matcher: &MarkerMatcher,
     limits: &StagingLimits,
     budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
 ) {
     if !budget.tick() {
         return;
@@ -540,10 +548,12 @@ fn walk_json_value(
                 s,
                 location,
                 carrier_nesting_depth,
-                allow_nested_carriers,
+                inventory_depth,
+                renderer,
                 matcher,
                 limits,
                 budget,
+                regions,
             );
         }
         JsonValue::Array(items) => {
@@ -558,12 +568,14 @@ fn walk_json_value(
                     &child_loc,
                     surface,
                     carrier_nesting_depth,
-                    allow_nested_carriers,
+                    inventory_depth,
                     in_query_literal,
                     depth.saturating_add(1),
+                    renderer,
                     matcher,
                     limits,
                     budget,
+                    regions,
                 );
             }
         }
@@ -596,12 +608,14 @@ fn walk_json_value(
                     &child_loc,
                     child_surface,
                     carrier_nesting_depth,
-                    allow_nested_carriers,
+                    inventory_depth,
                     child_in_literal,
                     depth.saturating_add(1),
+                    renderer,
                     matcher,
                     limits,
                     budget,
+                    regions,
                 );
             }
         }
@@ -669,20 +683,23 @@ fn classify_json_key_surface(
     inherited
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_possible_base64_nested_carrier(
     text: &str,
     location: &str,
     carrier_nesting_depth: usize,
-    allow_nested_carriers: bool,
+    inventory_depth: usize,
+    renderer: &RendererApproval,
     matcher: &MarkerMatcher,
     limits: &StagingLimits,
     budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
 ) {
     let trimmed = text.trim();
     if !trimmed.starts_with(KEN_MAGIC_BASE64_PREFIX) {
         return;
     }
-    if !allow_nested_carriers {
+    if !renderer.allow_nested_carriers {
         budget.push_deny(StagingBlockReason::DisallowedNestedCarrier {
             path: location.to_owned(),
         });
@@ -700,11 +717,58 @@ fn inspect_possible_base64_nested_carrier(
     if !budget.reserve_decoded_bytes(est_decoded, "total_decoded_bytes") {
         return;
     }
-    if let Ok(decoded) = decode_base64_bounded(
+    let decoded_cap = est_decoded
+        .min(limits.html.effective_decoded_limit())
+        .min(limits.bundle.max_carrier_bytes);
+    let decoded = match decode_base64_bounded(
         trimmed.as_bytes(),
         limits.html.max_encoded_payload_bytes,
-        est_decoded,
+        decoded_cap,
     ) {
+        Ok(bytes) => bytes,
+        Err(HtmlCarrierError::LimitExceeded {
+            kind,
+            limit,
+            actual,
+        }) => {
+            budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
+                limit_kind: kind,
+                limit,
+                actual,
+            });
+            return;
+        }
+        Err(err) => {
+            budget.push_deny(StagingBlockReason::MalformedStagedCarrier {
+                detail: format!("base64 nested .ken carrier decode failed at {location}: {err}"),
+            });
+            return;
+        }
+    };
+    if renderer.allow_nested_carriers {
+        if reparse_ken_bytes_recursive(
+            &decoded,
+            next_depth,
+            inventory_depth.saturating_add(1),
+            Some(location),
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        )
+        .is_none()
+        {
+            let lossy = String::from_utf8_lossy(&decoded);
+            inspect_text_surface(
+                &lossy,
+                SurfaceCategory::NestedFile,
+                location,
+                matcher,
+                budget,
+            );
+        }
+    } else {
         let lossy = String::from_utf8_lossy(&decoded);
         inspect_text_surface(
             &lossy,
@@ -716,9 +780,43 @@ fn inspect_possible_base64_nested_carrier(
     }
 }
 
+/// Execution-free HTML surface scan scope distinguishing top-level carriers from nested HTML.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HtmlSurfaceScope {
+    /// Top-level inert or offline-reader HTML publication.
+    TopLevel,
+    /// Nested HTML document without a verified inert `#ken-investigation-payload` carrier.
+    NestedUnverified,
+    /// Nested HTML document whose single inert `#ken-investigation-payload` carrier verified and
+    /// will be recursively reparsed.
+    NestedVerifiedInertPayload,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedScriptState {
+    TopLevel,
+    InspectAllScripts,
+    SkipOneVerifiedInertPayload,
+    AlreadySkippedVerifiedInertPayload,
+}
+
+impl NestedScriptState {
+    const fn from_scope(scope: HtmlSurfaceScope) -> Self {
+        match scope {
+            HtmlSurfaceScope::TopLevel => Self::TopLevel,
+            HtmlSurfaceScope::NestedUnverified => Self::InspectAllScripts,
+            HtmlSurfaceScope::NestedVerifiedInertPayload => Self::SkipOneVerifiedInertPayload,
+        }
+    }
+
+    const fn is_nested_html(self) -> bool {
+        !matches!(self, Self::TopLevel)
+    }
+}
+
 struct HtmlSurfaceScanState {
     carrier_kind: StagedCarrierKind,
-    is_nested_html: bool,
+    nested_scripts: NestedScriptState,
     script_count: usize,
     style_count: usize,
     in_fallback_element: bool,
@@ -731,7 +829,7 @@ struct HtmlSurfaceScanState {
 pub(crate) fn inspect_html_document_surfaces(
     html: &str,
     carrier_kind: StagedCarrierKind,
-    is_nested_html: bool,
+    scope: HtmlSurfaceScope,
     matcher: &MarkerMatcher,
     budget: &mut StagingBudget,
 ) {
@@ -739,7 +837,7 @@ pub(crate) fn inspect_html_document_surfaces(
     let mut pos = 0usize;
     let mut state = HtmlSurfaceScanState {
         carrier_kind,
-        is_nested_html,
+        nested_scripts: NestedScriptState::from_scope(scope),
         script_count: 0,
         style_count: 0,
         in_fallback_element: false,
@@ -756,7 +854,7 @@ pub(crate) fn inspect_html_document_surfaces(
         else {
             if let Some(text) = html.get(pos..) {
                 let surface = fallback_or_nested(
-                    state.is_nested_html,
+                    state.nested_scripts.is_nested_html(),
                     state.in_fallback_element || state.in_noscript,
                 );
                 inspect_text_surface(text, surface, "html.text", matcher, budget);
@@ -768,7 +866,7 @@ pub(crate) fn inspect_html_document_surfaces(
             && let Some(text) = html.get(pos..lt)
         {
             let surface = fallback_or_nested(
-                state.is_nested_html,
+                state.nested_scripts.is_nested_html(),
                 state.in_fallback_element || state.in_noscript,
             );
             inspect_text_surface(text, surface, "html.text", matcher, budget);
@@ -776,7 +874,14 @@ pub(crate) fn inspect_html_document_surfaces(
 
         let tail = bytes.get(lt..).unwrap_or(&[]);
         if tail.starts_with(b"<!--") {
-            pos = scan_html_comment_surface(html, lt, tail, state.is_nested_html, matcher, budget);
+            pos = scan_html_comment_surface(
+                html,
+                lt,
+                tail,
+                state.nested_scripts.is_nested_html(),
+                matcher,
+                budget,
+            );
             continue;
         }
 
@@ -844,20 +949,21 @@ fn handle_html_tag_surface(
     let tag_name = extract_tag_name(tag_slice.get(1..).unwrap_or(""));
     let attrs = extract_tag_attributes(tag_slice);
 
-    if tag_name == "template" && !state.is_nested_html {
+    let is_nested_html = state.nested_scripts.is_nested_html();
+    if tag_name == "template" && !is_nested_html {
         budget.push_deny(StagingBlockReason::UnusedBlob {
             location: format!("html.template@{lt}"),
             detail: "<template> element is forbidden in staged publications".to_owned(),
         });
     }
-    if attrs.iter().any(|(k, _)| k == "hidden") && !state.is_nested_html {
+    if attrs.iter().any(|(k, _)| k == "hidden") && !is_nested_html {
         budget.push_deny(StagingBlockReason::HiddenAlternateRepresentation {
             location: format!("html.{tag_name}@{lt}"),
             detail: "hidden attribute element is forbidden in staged publications".to_owned(),
         });
     }
 
-    inspect_html_tag_attributes(&tag_name, &attrs, state.is_nested_html, matcher, budget);
+    inspect_html_tag_attributes(&tag_name, &attrs, is_nested_html, matcher, budget);
 
     if matches!(tag_name.as_str(), "title" | "h1" | "p") {
         state.in_fallback_element = true;
@@ -898,14 +1004,36 @@ fn scan_script_body_surface(
     let body_end = close_end.map_or(html.len(), |(s, _)| s);
     let next_pos = close_end.map_or(html.len(), |(_, e)| e);
 
-    if !state.is_nested_html
-        && !is_approved_script_slot(
-            state.carrier_kind,
-            script_id,
-            script_type,
-            state.script_count,
-        )
-    {
+    if state.nested_scripts.is_nested_html() {
+        if state.nested_scripts == NestedScriptState::SkipOneVerifiedInertPayload
+            && is_verified_inert_payload_script(attrs)
+        {
+            state.nested_scripts = NestedScriptState::AlreadySkippedVerifiedInertPayload;
+            return next_pos;
+        }
+        if is_executable_nested_script(attrs) {
+            budget.push_deny(StagingBlockReason::UnusedBlob {
+                location: format!("html.script#{}@{lt}", state.script_count),
+                detail: format!(
+                    "executable <script> element is forbidden in nested HTML (id={script_id:?}, type={script_type:?})"
+                ),
+            });
+        }
+        if let Some(body) = html.get(tag_end..body_end) {
+            inspect_text_surface(
+                body,
+                SurfaceCategory::NestedFile,
+                &format!("html.script#{}", state.script_count),
+                matcher,
+                budget,
+            );
+        }
+    } else if !is_approved_script_slot(
+        state.carrier_kind,
+        script_id,
+        script_type,
+        state.script_count,
+    ) {
         budget.push_deny(StagingBlockReason::UnusedBlob {
             location: format!("html.script#{}@{lt}", state.script_count),
             detail: format!("unexpected <script> element (id={script_id:?}, type={script_type:?})"),
@@ -923,6 +1051,48 @@ fn scan_script_body_surface(
     next_pos
 }
 
+fn is_verified_inert_payload_script(attrs: &[(String, String)]) -> bool {
+    let attr = |name: &str| {
+        attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    attr("id") == Some(crate::html::HTML_PAYLOAD_ELEMENT_ID)
+        && attr("type") == Some(crate::html::HTML_PAYLOAD_MIME_TYPE)
+        && attr(crate::html::HTML_PAYLOAD_PROFILE_ATTR)
+            == Some(crate::html::HTML_CARRIER_PROFILE_V1)
+        && attr(crate::html::HTML_PAYLOAD_ENCODING_ATTR)
+            == Some(crate::html::HTML_PAYLOAD_ENCODING_BASE64)
+}
+
+fn is_executable_nested_script(attrs: &[(String, String)]) -> bool {
+    if attrs.iter().any(|(k, _)| k == "src") {
+        return true;
+    }
+    let Some((_, raw_type)) = attrs.iter().find(|(k, _)| k == "type") else {
+        return true;
+    };
+    let essence = raw_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence.is_empty()
+        || essence.contains("javascript")
+        || essence.contains("ecmascript")
+        || matches!(
+            essence.as_str(),
+            "module"
+                | "importmap"
+                | "speculationrules"
+                | "text/jscript"
+                | "text/livescript"
+                | "text/vbscript"
+        )
+}
+
 fn scan_style_body_surface(
     html: &str,
     lt: usize,
@@ -935,7 +1105,8 @@ fn scan_style_body_surface(
     let close_end = find_close_tag_ci(html, tag_end, "</style>");
     let body_end = close_end.map_or(html.len(), |(s, _)| s);
     let next_pos = close_end.map_or(html.len(), |(_, e)| e);
-    if !state.is_nested_html
+    let is_nested_html = state.nested_scripts.is_nested_html();
+    if !is_nested_html
         && (state.carrier_kind == StagedCarrierKind::HtmlInertV1 || state.style_count > 1)
     {
         budget.push_deny(StagingBlockReason::UnusedBlob {
@@ -944,7 +1115,7 @@ fn scan_style_body_surface(
         });
     }
     if let Some(body) = html.get(tag_end..body_end) {
-        let surf = if state.is_nested_html {
+        let surf = if is_nested_html {
             SurfaceCategory::NestedFile
         } else {
             SurfaceCategory::Style
