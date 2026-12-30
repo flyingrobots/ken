@@ -14,16 +14,17 @@ use crate::admit::{
     admit_query,
 };
 use crate::containment::{
-    ClaimVerificationInput, CoverageGap, CoverageGapKind, CoverageRejection, CoverageSolveOutcome,
-    CoverageSolverConfig, SegmentContentAdapter, VerifyAndSolveRequest, verify_and_solve_coverage,
+    CellAssignment, ClaimVerificationInput, CoverageGap, CoverageGapKind, CoveragePlanProposal,
+    CoverageRejection, CoverageSolveOutcome, CoverageSolverConfig, SegmentContentAdapter,
+    VerifyAndSolveRequest, verify_and_solve_coverage,
 };
-use crate::domain::DomainBudget;
+use crate::domain::{DomainBudget, DomainError};
 use crate::evidence::{
-    CoverageDecision, CoverageDecisionStatus, CoverageManifest, EvidenceSubject, ObservationKind,
-    OperationKind,
+    CompletenessKind, CoverageDecision, CoverageDecisionStatus, CoverageManifest, EvidenceSubject,
+    ObservationKind, OperationKind,
 };
-use crate::footprint::FootprintLimits;
-use crate::ir::{QueryIr, SemanticType, query_ir_digest_hex};
+use crate::footprint::{FootprintError, FootprintLimits};
+use crate::ir::{Layer, QueryIr, SemanticType, query_ir_digest_hex};
 use crate::operations::spec::{
     DeltaComparisonSpec, DeltaSubjectSlot, OperationError, OperationFootprintAnalysis,
     OperationFootprintVariant, SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec,
@@ -33,7 +34,7 @@ use crate::trust::{
     EvidenceVerifier, FreshnessPolicy, PinnedCatalogPair, ScopeBinding, TrustSnapshot,
     UtcTimestamp, WindowStatus, trust_snapshot_digest_hex, validate_trust_snapshot,
 };
-use crate::typecheck::RelationMeta;
+use crate::typecheck::{RelationMeta, typecheck_query_ir};
 
 /// Canonical digest domain for private operation-scoped admission tokens (`F08`).
 pub const OPERATION_ADMISSION_TOKEN_DOMAIN: &str = "ken.operation-admission-token/v1";
@@ -706,26 +707,7 @@ pub fn admit_operation(
         request.domain_budget,
     ) {
         Ok(a) => a,
-        Err(OperationError::IncompatibleDeltaContract { field, detail }) => {
-            return rejected_op(
-                op,
-                OperationRefusalReason::IncompatibleDeltaContract { field, detail },
-                None,
-                None,
-                policy,
-            );
-        }
-        Err(err) => {
-            return rejected_op(
-                op,
-                OperationRefusalReason::InvalidOperationSpec {
-                    detail: err.to_string(),
-                },
-                None,
-                None,
-                policy,
-            );
-        }
+        Err(err) => return map_footprint_error(op, err, policy),
     };
 
     match request.variant {
@@ -751,6 +733,71 @@ pub fn admit_operation(
             &spec.baseline_subject,
             Some(spec),
             verifier,
+        ),
+    }
+}
+
+fn map_footprint_error(
+    op: OperationKind,
+    err: OperationError,
+    policy: DiagnosticDisclosurePolicy,
+) -> OperationAdmissionOutcome {
+    match err {
+        OperationError::IncompatibleDeltaContract { field, detail } => rejected_op(
+            op,
+            OperationRefusalReason::IncompatibleDeltaContract { field, detail },
+            None,
+            None,
+            policy,
+        ),
+        OperationError::Footprint(FootprintError::TypeCheck(tc_err))
+        | OperationError::Domain(DomainError::Footprint(FootprintError::TypeCheck(tc_err))) => {
+            rejected_op(
+                op,
+                OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::StaticTypeCheckFailed {
+                        detail: tc_err.to_string(),
+                    },
+                },
+                None,
+                None,
+                policy,
+            )
+        }
+        OperationError::Footprint(FootprintError::ProfileMismatch { field, subject, ir })
+        | OperationError::Domain(DomainError::Footprint(FootprintError::ProfileMismatch {
+            field,
+            subject,
+            ir,
+        })) => {
+            let contract_field = if field == "numericProfile" {
+                "numericProfileId"
+            } else {
+                field
+            };
+            rejected_op(
+                op,
+                OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::ContractBindingMismatch {
+                        field: contract_field,
+                        detail: format!(
+                            "subject.{contract_field} ({subject:?}) disagreed with query IR ({ir:?})"
+                        ),
+                    },
+                },
+                None,
+                None,
+                policy,
+            )
+        }
+        other => rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: other.to_string(),
+            },
+            None,
+            None,
+            policy,
         ),
     }
 }
@@ -989,7 +1036,7 @@ fn finalize_history_solve_outcome(
             source_history,
             decision,
             decision_digest,
-            proposal.accepted_witness_digests().to_vec(),
+            &proposal,
         ),
     }
 }
@@ -1006,7 +1053,7 @@ fn admit_established_history_with_inventory(
     source_history: Option<&SourceHistoryInventory>,
     decision: CoverageDecision,
     decision_digest: String,
-    accepted_witness_digests: Vec<String>,
+    proposal: &CoveragePlanProposal,
 ) -> OperationAdmissionOutcome {
     let op = analysis.operation;
     let policy = request.authorization.disclosure_policy;
@@ -1030,17 +1077,24 @@ fn admit_established_history_with_inventory(
         );
     };
 
-    let history_digest =
-        match verify_source_history_inventory(analysis, subject, inventory, rehearsal_spec) {
-            Ok(digest) => digest,
-            Err((is_rejected, reason)) => {
-                return if is_rejected {
-                    rejected_op(op, reason, Some(decision), Some(decision_digest), policy)
-                } else {
-                    requires_evidence_op(op, reason, Some(decision), Some(decision_digest), policy)
-                };
-            }
-        };
+    let verified_history_digests = collect_verified_history_digests(analysis, proposal);
+
+    let history_digest = match verify_source_history_inventory(
+        analysis,
+        subject,
+        inventory,
+        rehearsal_spec,
+        &verified_history_digests,
+    ) {
+        Ok(digest) => digest,
+        Err((is_rejected, reason)) => {
+            return if is_rejected {
+                rejected_op(op, reason, Some(decision), Some(decision_digest), policy)
+            } else {
+                requires_evidence_op(op, reason, Some(decision), Some(decision_digest), policy)
+            };
+        }
+    };
 
     let query_ir_digest = match query_ir_digest_hex(request.ir) {
         Ok(d) => d,
@@ -1064,10 +1118,33 @@ fn admit_established_history_with_inventory(
         Vec::new(),
         Some(history_digest),
         vec![decision_digest],
-        accepted_witness_digests,
+        proposal.accepted_witness_digests().to_vec(),
         None,
         policy,
     )
+}
+
+fn collect_verified_history_digests<'a>(
+    analysis: &OperationFootprintAnalysis,
+    proposal: &'a CoveragePlanProposal,
+) -> BTreeSet<&'a str> {
+    let history_req_ids: BTreeSet<&str> = analysis
+        .footprint
+        .requirements
+        .iter()
+        .filter(|req| req.layer == Layer::Bronze && req.kind == CompletenessKind::ResolutionHistory)
+        .map(|req| req.id.as_str())
+        .collect();
+    proposal
+        .requirement_plans()
+        .iter()
+        .filter(|plan| history_req_ids.contains(plan.requirement_id()))
+        .flat_map(|plan| plan.assignments().iter())
+        .filter(|assignment| {
+            assignment.supplier_completeness_kind() == CompletenessKind::ResolutionHistory
+        })
+        .map(CellAssignment::supplier_content_digest)
+        .collect()
 }
 
 fn admit_explain_delta_operation(
@@ -1096,21 +1173,13 @@ fn admit_explain_delta_operation(
         );
     };
 
-    let (scope_binding, validated_snapshot) =
-        match check_common_auth_and_trust(request, analysis, &spec.before_subject) {
-            Ok(v) => v,
-            Err(outcome) => return *outcome,
-        };
-    if let Err(outcome) = check_common_auth_and_trust(request, analysis, &spec.after_subject) {
-        return *outcome;
-    }
-
-    let agg_equal = observed_values_equal.unwrap_or(false);
-    let (before_input, after_input) =
-        match require_both_delta_populations(before, after, agg_equal, policy) {
-            Ok(pair) => pair,
-            Err(outcome) => return *outcome,
-        };
+    let ((scope_binding, validated_snapshot), _) = match combine_delta_outcomes(
+        check_common_auth_and_trust(request, analysis, &spec.before_subject),
+        check_common_auth_and_trust(request, analysis, &spec.after_subject),
+    ) {
+        Ok(pair) => pair,
+        Err(outcome) => return *outcome,
+    };
 
     let (Some(before_fp), Some(after_fp)) = (&analysis.before_footprint, &analysis.after_footprint)
     else {
@@ -1125,31 +1194,33 @@ fn admit_explain_delta_operation(
         );
     };
 
-    let (before_decision_digest, before_witnesses) = match solve_delta_side(
+    let agg_equal = observed_values_equal.unwrap_or(false);
+    let before_result = evaluate_delta_side(
         DeltaSubjectSlot::Before,
         before_fp,
-        before_input,
+        before,
+        agg_equal,
         &validated_snapshot,
         &scope_binding,
         request,
         verifier,
-    ) {
-        Ok(res) => res,
-        Err(outcome) => return *outcome,
-    };
-
-    let (after_decision_digest, after_witnesses) = match solve_delta_side(
+    );
+    let after_result = evaluate_delta_side(
         DeltaSubjectSlot::After,
         after_fp,
-        after_input,
+        after,
+        agg_equal,
         &validated_snapshot,
         &scope_binding,
         request,
         verifier,
-    ) {
-        Ok(res) => res,
-        Err(outcome) => return *outcome,
-    };
+    );
+
+    let ((before_decision_digest, before_witnesses), (after_decision_digest, after_witnesses)) =
+        match combine_delta_outcomes(before_result, after_result) {
+            Ok(pair) => pair,
+            Err(outcome) => return *outcome,
+        };
 
     let query_ir_digest = match query_ir_digest_hex(request.ir) {
         Ok(d) => d,
@@ -1182,39 +1253,71 @@ fn admit_explain_delta_operation(
     )
 }
 
-fn require_both_delta_populations<'a>(
-    before: Option<SubjectEvidenceInput<'a>>,
-    after: Option<SubjectEvidenceInput<'a>>,
+fn combine_delta_outcomes<T>(
+    before: Result<T, Box<OperationAdmissionOutcome>>,
+    after: Result<T, Box<OperationAdmissionOutcome>>,
+) -> Result<(T, T), Box<OperationAdmissionOutcome>> {
+    match (before, after) {
+        (Ok(b), Ok(a)) => Ok((b, a)),
+        (Err(out), _) | (_, Err(out)) if out.status() == CoverageDecisionStatus::Rejected => {
+            Err(out)
+        }
+        (Err(out), _) | (_, Err(out)) => Err(out),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private delta-side evaluator preserving Rejected-over-RequiresEvidence precedence"
+)]
+fn evaluate_delta_side(
+    slot: DeltaSubjectSlot,
+    side_fp: &crate::evidence::EvidenceFootprint,
+    side_input: Option<SubjectEvidenceInput<'_>>,
+    agg_equal: bool,
+    validated_snapshot: &TrustSnapshot,
+    scope_binding: &ScopeBinding,
+    request: &OperationAdmissionRequest<'_>,
+    verifier: &dyn EvidenceVerifier,
+) -> Result<(String, Vec<String>), Box<OperationAdmissionOutcome>> {
+    match side_input {
+        Some(input) => solve_delta_side(
+            slot,
+            side_fp,
+            input,
+            validated_snapshot,
+            scope_binding,
+            request,
+            verifier,
+        ),
+        None => Err(Box::new(missing_delta_population_outcome(
+            slot,
+            agg_equal,
+            request.authorization.disclosure_policy,
+        ))),
+    }
+}
+
+fn missing_delta_population_outcome(
+    slot: DeltaSubjectSlot,
     agg_equal: bool,
     policy: DiagnosticDisclosurePolicy,
-) -> Result<(SubjectEvidenceInput<'a>, SubjectEvidenceInput<'a>), Box<OperationAdmissionOutcome>> {
-    let Some(before_input) = before else {
-        return Err(Box::new(requires_evidence_op(
-            OperationKind::ExplainDelta,
-            OperationRefusalReason::MissingDeltaPopulation {
-                slot: DeltaSubjectSlot::Before,
-                aggregate_totals_equal: agg_equal,
-                detail: missing_delta_pop_message("before", agg_equal),
-            },
-            None,
-            None,
-            policy,
-        )));
+) -> OperationAdmissionOutcome {
+    let side = match slot {
+        DeltaSubjectSlot::Before => "before",
+        DeltaSubjectSlot::After => "after",
     };
-    let Some(after_input) = after else {
-        return Err(Box::new(requires_evidence_op(
-            OperationKind::ExplainDelta,
-            OperationRefusalReason::MissingDeltaPopulation {
-                slot: DeltaSubjectSlot::After,
-                aggregate_totals_equal: agg_equal,
-                detail: missing_delta_pop_message("after", agg_equal),
-            },
-            None,
-            None,
-            policy,
-        )));
-    };
-    Ok((before_input, after_input))
+    requires_evidence_op(
+        OperationKind::ExplainDelta,
+        OperationRefusalReason::MissingDeltaPopulation {
+            slot,
+            aggregate_totals_equal: agg_equal,
+            detail: missing_delta_pop_message(side, agg_equal),
+        },
+        None,
+        None,
+        policy,
+    )
 }
 
 fn missing_delta_pop_message(side: &str, agg_equal: bool) -> String {
@@ -1313,6 +1416,7 @@ fn verify_source_history_inventory(
     subject: &EvidenceSubject,
     inventory: &SourceHistoryInventory,
     rehearsal_spec: Option<&SourceRehearsalSpec>,
+    verified_history_digests: &BTreeSet<&str>,
 ) -> Result<String, (bool, OperationRefusalReason)> {
     let canonical = inventory.canonicalize().map_err(|err| {
         (
@@ -1343,6 +1447,28 @@ fn verify_source_history_inventory(
         ));
     }
 
+    let history_digest = canonical.canonical_digest_hex().map_err(|err| {
+        (
+            true,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+        )
+    })?;
+    if !verified_history_digests.contains(history_digest.as_str()) {
+        return Err((
+            true,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ContractBindingMismatch {
+                    field: "sourceHistoryDigest",
+                    detail: format!(
+                        "source history inventory digest {history_digest} is not covered by any verified Bronze ResolutionHistory witness"
+                    ),
+                },
+            },
+        ));
+    }
+
     let fact_ids = collect_required_history_facts(analysis, &canonical, expected_rel)?;
     verify_fact_roles(&canonical, &fact_ids, &analysis.required_source_roles)?;
 
@@ -1365,14 +1491,7 @@ fn verify_source_history_inventory(
         }
     }
 
-    canonical.canonical_digest_hex().map_err(|err| {
-        (
-            true,
-            OperationRefusalReason::InvalidOperationSpec {
-                detail: err.to_string(),
-            },
-        )
-    })
+    Ok(history_digest)
 }
 
 fn collect_required_history_facts<'a>(
@@ -1465,8 +1584,21 @@ fn check_common_auth_and_trust(
     let op = analysis.operation;
     let policy = request.authorization.disclosure_policy;
     let scope_binding = check_operation_authorization(request, analysis, subject, op, policy)?;
-    let validated_snapshot = check_operation_trust_snapshot(request, op, policy)?;
+    typecheck_query_ir(request.ir, request.catalog).map_err(|err| {
+        Box::new(rejected_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::StaticTypeCheckFailed {
+                    detail: err.to_string(),
+                },
+            },
+            None,
+            None,
+            policy,
+        ))
+    })?;
     check_subject_contract_bindings(request, op, subject, policy)?;
+    let validated_snapshot = check_operation_trust_snapshot(request, op, policy)?;
     check_operation_disjointness_obligations(request, op, subject, policy)?;
     Ok((scope_binding, validated_snapshot))
 }
@@ -1659,85 +1791,83 @@ fn check_subject_contract_bindings(
     policy: DiagnosticDisclosurePolicy,
 ) -> Result<(), Box<OperationAdmissionOutcome>> {
     if subject.catalog_digest != request.catalog_pair.base_catalog_digest() {
-        return Err(Box::new(rejected_op(
+        return Err(contract_binding_mismatch(
             op,
-            OperationRefusalReason::CheckedAdmissionRefused {
-                reason: CheckedRefusalReason::ContractBindingMismatch {
-                    field: "catalogDigest",
-                    detail: "subject.catalogDigest disagreed with pinned base catalog digest"
-                        .to_owned(),
-                },
-            },
-            None,
-            None,
+            "catalogDigest",
+            "subject.catalogDigest disagreed with pinned base catalog digest",
             policy,
-        )));
+        ));
     }
     if subject.evidence_catalog_digest.as_deref()
         != Some(request.catalog_pair.evidence_catalog_digest())
     {
-        return Err(Box::new(rejected_op(
+        return Err(contract_binding_mismatch(
             op,
-            OperationRefusalReason::CheckedAdmissionRefused {
-                reason: CheckedRefusalReason::ContractBindingMismatch {
-                    field: "evidenceCatalogDigest",
-                    detail: "subject.evidenceCatalogDigest disagreed with pinned companion digest"
-                        .to_owned(),
-                },
-            },
-            None,
-            None,
+            "evidenceCatalogDigest",
+            "subject.evidenceCatalogDigest disagreed with pinned companion digest",
             policy,
-        )));
+        ));
+    }
+    if subject.numeric_profile_id != request.ir.numeric_profile {
+        return Err(contract_binding_mismatch(
+            op,
+            "numericProfileId",
+            "subject.numericProfileId disagreed with query IR numericProfile",
+            policy,
+        ));
+    }
+    if subject.execution_profile != request.ir.execution_profile {
+        return Err(contract_binding_mismatch(
+            op,
+            "executionProfile",
+            "subject.executionProfile disagreed with query IR executionProfile",
+            policy,
+        ));
     }
     let profile = match request.ir.numeric_profile.as_str() {
         EXACT_PROFILE_ID => NumericProfile::ExactV1,
         KEN_BINARY64_PROFILE_ID => NumericProfile::Binary64FiniteV1,
         other => {
-            return Err(Box::new(rejected_op(
+            return Err(contract_binding_mismatch(
                 op,
-                OperationRefusalReason::CheckedAdmissionRefused {
-                    reason: CheckedRefusalReason::ContractBindingMismatch {
-                        field: "numericProfileId",
-                        detail: format!("unsupported numeric profile {other:?}"),
-                    },
-                },
-                None,
-                None,
+                "numericProfileId",
+                format!("unsupported numeric profile {other:?}"),
                 policy,
-            )));
+            ));
         }
     };
     let expected_numeric_digest = profile_digest_hex(profile).map_err(|err| {
-        Box::new(rejected_op(
-            op,
-            OperationRefusalReason::CheckedAdmissionRefused {
-                reason: CheckedRefusalReason::ContractBindingMismatch {
-                    field: "numericProfileDigest",
-                    detail: err.to_string(),
-                },
-            },
-            None,
-            None,
-            policy,
-        ))
+        contract_binding_mismatch(op, "numericProfileDigest", err.to_string(), policy)
     })?;
     if subject.numeric_profile_digest != expected_numeric_digest {
-        return Err(Box::new(rejected_op(
+        return Err(contract_binding_mismatch(
             op,
-            OperationRefusalReason::CheckedAdmissionRefused {
-                reason: CheckedRefusalReason::ContractBindingMismatch {
-                    field: "numericProfileDigest",
-                    detail: "subject.numericProfileDigest disagreed with canonical profile digest"
-                        .to_owned(),
-                },
-            },
-            None,
-            None,
+            "numericProfileDigest",
+            "subject.numericProfileDigest disagreed with canonical profile digest",
             policy,
-        )));
+        ));
     }
     Ok(())
+}
+
+fn contract_binding_mismatch(
+    op: OperationKind,
+    field: &'static str,
+    detail: impl Into<String>,
+    policy: DiagnosticDisclosurePolicy,
+) -> Box<OperationAdmissionOutcome> {
+    Box::new(rejected_op(
+        op,
+        OperationRefusalReason::CheckedAdmissionRefused {
+            reason: CheckedRefusalReason::ContractBindingMismatch {
+                field,
+                detail: detail.into(),
+            },
+        },
+        None,
+        None,
+        policy,
+    ))
 }
 
 fn check_operation_disjointness_obligations(
@@ -1873,5 +2003,434 @@ fn requires_evidence_op(
         decision,
         decision_digest,
         disclosure_policy,
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests fail loudly"
+)]
+mod tests {
+    use super::*;
+    use crate::containment::{CutBoundSegmentStore, ProofBudget};
+    use crate::evidence::{
+        AuthorityKind, CompletenessKind, DEFAULT_EVIDENCE_RULESET_VERSION,
+        EVIDENCE_FOOTPRINT_DOMAIN, EVIDENCE_REQUIREMENT_DOMAIN, EvidenceLimits,
+        EvidenceRequirement, PopulationDomain, RequirementQualifiers,
+    };
+    use crate::ir::Layer;
+    use crate::sql::parse_sql_to_ir;
+    use crate::trust::{
+        AuthorityScope, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
+        TRUST_SNAPSHOT_DOMAIN, TrustedAuthority, TrustedKey,
+    };
+    use crate::typecheck::{FieldMeta, MeasureLaw};
+
+    const CUT_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const BASE_CAT: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const COMP_CAT: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const POLICY_DIGEST: &str = "6666666666666666666666666666666666666666666666666666666666666666";
+    const AUDIENCE: &str = "audience:internal-analytics";
+    const SCOPE: &str = "repo=flyingrobots/ken;layer=silver";
+    const VALID_FROM: &str = "2026-01-01T00:00:00Z";
+    const EVAL_TIME: &str = "2026-06-15T12:00:00Z";
+    const VALID_UNTIL: &str = "2026-12-31T23:59:59Z";
+    const KEY_SECRET: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+    fn sample_catalog_with_ratio() -> BTreeMap<String, RelationMeta> {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "day".to_owned(),
+            FieldMeta {
+                field_id: "day".to_owned(),
+                quantity_kind: "date".to_owned(),
+                unit: "day".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::NonAdditive,
+                additive_across: BTreeSet::new(),
+            },
+        );
+        fields.insert(
+            "views".to_owned(),
+            FieldMeta {
+                field_id: "views".to_owned(),
+                quantity_kind: "count".to_owned(),
+                unit: "count".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::Sum,
+                additive_across: BTreeSet::from(["day".to_owned()]),
+            },
+        );
+        fields.insert(
+            "ctr".to_owned(),
+            FieldMeta {
+                field_id: "ctr".to_owned(),
+                quantity_kind: "ratio".to_owned(),
+                unit: "1".to_owned(),
+                currency: None,
+                temporal_role: None,
+                law: MeasureLaw::Ratio,
+                additive_across: BTreeSet::new(),
+            },
+        );
+        BTreeMap::from([(
+            "metrics".to_owned(),
+            RelationMeta {
+                name: "metrics".to_owned(),
+                grain: vec!["day".to_owned()],
+                fields,
+            },
+        )])
+    }
+
+    fn sample_subject() -> EvidenceSubject {
+        let scope = ScopeBinding::new(AUDIENCE, SCOPE).unwrap();
+        EvidenceSubject {
+            provider_kind: "parley-vous".to_owned(),
+            namespace: "flyingrobots/ken".to_owned(),
+            native_cut_digest: CUT_DIGEST.to_owned(),
+            resolver_version: "ken.resolver/v1".to_owned(),
+            catalog_digest: BASE_CAT.to_owned(),
+            evidence_catalog_digest: Some(COMP_CAT.to_owned()),
+            numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+            numeric_profile_digest: profile_digest_hex(NumericProfile::ExactV1).unwrap(),
+            execution_profile: crate::ir::DEFAULT_EXECUTION_PROFILE.to_owned(),
+            scope_digest: scope.scope_digest().to_owned(),
+        }
+    }
+
+    fn sample_snapshot() -> (TrustSnapshot, String) {
+        let mut verifier = OfflineTrustVerifier::new();
+        let key_digest = verifier
+            .register_key("k1", KEN_HMAC_SHA256_ALG, KEY_SECRET)
+            .unwrap();
+        let mut snap = TrustSnapshot {
+            format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+            snapshot_id: "snap-1".to_owned(),
+            valid_from: VALID_FROM.to_owned(),
+            valid_until: VALID_UNTIL.to_owned(),
+            freshness_policy: FreshnessPolicy::OfflinePinned,
+            require_pinned_snapshot_digest: true,
+            require_witness_expiry: true,
+            authorities: vec![TrustedAuthority {
+                issuer_id: "issuer-1".to_owned(),
+                scope: AuthorityScope {
+                    allowed_authority_kinds: vec![AuthorityKind::Attested],
+                    allowed_verifier_profiles: vec!["vp-1".to_owned()],
+                    allowed_providers: vec!["parley-vous".to_owned()],
+                    allowed_namespaces: vec!["flyingrobots/ken".to_owned()],
+                    allowed_audiences: vec![AUDIENCE.to_owned()],
+                    allowed_layers: vec![Layer::Silver, Layer::Bronze],
+                    allowed_relations: vec!["metrics".to_owned()],
+                    allowed_claim_kinds: vec![CompletenessKind::ResolutionHistory],
+                    allowed_scope_digests: Vec::new(),
+                },
+                pinned_keys: vec![TrustedKey {
+                    key_id: "k1".to_owned(),
+                    algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                    key_digest,
+                    status: KeyStatus::Active,
+                }],
+                valid_from: Some(VALID_FROM.to_owned()),
+                valid_until: Some(VALID_UNTIL.to_owned()),
+                revoked: false,
+            }],
+            revoked_issuers: Vec::new(),
+            revoked_key_ids: Vec::new(),
+            snapshot_digest: None,
+        };
+        let digest = trust_snapshot_digest_hex(&snap).unwrap();
+        snap.snapshot_digest = Some(digest.clone());
+        (snap, digest)
+    }
+
+    fn sample_auth() -> CheckedAuthorization {
+        CheckedAuthorization {
+            audience: AUDIENCE.to_owned(),
+            population_scope: SCOPE.to_owned(),
+            grant: AudienceGrant::Entitled,
+            authorized_relations: BTreeSet::from(["metrics".to_owned()]),
+            permitted_observations: BTreeSet::from([
+                ObservationKind::Values,
+                ObservationKind::Lineage,
+                ObservationKind::ResolutionHistory,
+            ]),
+            disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+        }
+    }
+
+    fn sample_analysis(subject: &EvidenceSubject) -> OperationFootprintAnalysis {
+        let req = EvidenceRequirement {
+            format: EVIDENCE_REQUIREMENT_DOMAIN.to_owned(),
+            id: "a".repeat(64),
+            ir_path: "$.root".to_owned(),
+            kind: CompletenessKind::ResolutionHistory,
+            relation: "metrics".to_owned(),
+            layer: Layer::Bronze,
+            grain: vec!["day".to_owned()],
+            fields: Vec::new(),
+            domain: PopulationDomain {
+                equalities: Vec::new(),
+                key_sets: Vec::new(),
+                intervals: Vec::new(),
+                null_constraints: Vec::new(),
+                temporal_role: None,
+                unrestricted: true,
+            },
+            qualifiers: RequirementQualifiers::default(),
+            signatures: Vec::new(),
+            metadata: None,
+        };
+        let footprint = crate::evidence::EvidenceFootprint {
+            format: EVIDENCE_FOOTPRINT_DOMAIN.to_owned(),
+            operation: OperationKind::Why,
+            requested_observations: vec![
+                ObservationKind::Lineage,
+                ObservationKind::ResolutionHistory,
+                ObservationKind::Values,
+            ],
+            subjects: vec![subject.clone()],
+            query_ir_digest: "b".repeat(64),
+            rule_set_version: DEFAULT_EVIDENCE_RULESET_VERSION.to_owned(),
+            scenario_digest: None,
+            requirements: vec![req],
+            alternatives: Vec::new(),
+            footprint_digest: Some("c".repeat(64)),
+            signatures: Vec::new(),
+            metadata: None,
+        };
+        OperationFootprintAnalysis {
+            operation: OperationKind::Why,
+            footprint,
+            footprint_digest: "c".repeat(64),
+            operation_binding_digest: "d".repeat(64),
+            selector_digest: None,
+            explanation_version: Some("ken.why/v1".to_owned()),
+            scenario_digest: None,
+            required_source_roles: SourceHistoryRole::ALL.to_vec(),
+            required_fact_ids: Vec::new(),
+            before_footprint: None,
+            after_footprint: None,
+        }
+    }
+
+    fn dummy_manifest(subject: &EvidenceSubject) -> CoverageManifest {
+        CoverageManifest {
+            format: crate::evidence::COVERAGE_MANIFEST_DOMAIN.to_owned(),
+            subject: subject.clone(),
+            segments: Vec::new(),
+            coverage_claims: Vec::new(),
+            issuer_id: "issuer-1".to_owned(),
+            verifier_profile_id: "vp-1".to_owned(),
+            manifest_digest: None,
+            signatures: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn check_subject_contract_bindings_rejects_mismatched_numeric_profile_id() {
+        let ir = parse_sql_to_ir("SELECT SUM(views) FROM metrics").unwrap();
+        let catalog = sample_catalog_with_ratio();
+        let catalog_pair = PinnedCatalogPair::new(BASE_CAT, COMP_CAT).unwrap();
+        let mut subject = sample_subject();
+        // Mismatched numeric_profile_id even when numeric_profile_digest still matches IR.
+        subject.numeric_profile_id = KEN_BINARY64_PROFILE_ID.to_owned();
+        let (snap, trust_digest) = sample_snapshot();
+        let auth = sample_auth();
+        let config = CoverageSolverConfig {
+            admission_policy_digest: POLICY_DIGEST.to_owned(),
+            trust_profile_digest: trust_digest,
+            proof_budget: ProofBudget::DEFAULT,
+            evidence_limits: EvidenceLimits::DEFAULT,
+        };
+        let manifest = dummy_manifest(&subject);
+        let inputs = BTreeMap::new();
+        let store =
+            CutBoundSegmentStore::new("parley-vous", "flyingrobots/ken", CUT_DIGEST).unwrap();
+        let field_types = BTreeMap::new();
+        let disjoint = BTreeSet::new();
+        let variant = OperationFootprintVariant::ValueQuery {
+            subject: subject.clone(),
+            requested_observations: vec![ObservationKind::Values],
+        };
+        let req = OperationAdmissionRequest {
+            ir: &ir,
+            variant: &variant,
+            catalog: &catalog,
+            catalog_pair: &catalog_pair,
+            field_types: &field_types,
+            evidence: OperationEvidenceBundle::SingleSubject {
+                manifest: &manifest,
+                claim_inputs: &inputs,
+                content_adapter: &store,
+                source_history: None,
+            },
+            trust_snapshot: &snap,
+            authorization: &auth,
+            evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+            live_revocation_verified: false,
+            disjointness_evidence: &[],
+            required_disjointness_fields: &disjoint,
+            footprint_limits: FootprintLimits::DEFAULT,
+            domain_budget: DomainBudget::DEFAULT,
+            solver_config: &config,
+        };
+
+        let err = check_subject_contract_bindings(
+            &req,
+            OperationKind::Why,
+            &subject,
+            DiagnosticDisclosurePolicy::FullInternal,
+        )
+        .expect_err("mismatched numericProfileId must reject");
+        assert!(matches!(
+            *err,
+            OperationAdmissionOutcome::Rejected {
+                reason: OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::ContractBindingMismatch {
+                        field: "numericProfileId",
+                        ..
+                    }
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_subject_contract_bindings_rejects_mismatched_execution_profile() {
+        let ir = parse_sql_to_ir("SELECT SUM(views) FROM metrics").unwrap();
+        let catalog = sample_catalog_with_ratio();
+        let catalog_pair = PinnedCatalogPair::new(BASE_CAT, COMP_CAT).unwrap();
+        let mut subject = sample_subject();
+        subject.execution_profile = "ken.exec/v999".to_owned();
+        let (snap, trust_digest) = sample_snapshot();
+        let auth = sample_auth();
+        let config = CoverageSolverConfig {
+            admission_policy_digest: POLICY_DIGEST.to_owned(),
+            trust_profile_digest: trust_digest,
+            proof_budget: ProofBudget::DEFAULT,
+            evidence_limits: EvidenceLimits::DEFAULT,
+        };
+        let manifest = dummy_manifest(&subject);
+        let inputs = BTreeMap::new();
+        let store =
+            CutBoundSegmentStore::new("parley-vous", "flyingrobots/ken", CUT_DIGEST).unwrap();
+        let field_types = BTreeMap::new();
+        let disjoint = BTreeSet::new();
+        let variant = OperationFootprintVariant::ValueQuery {
+            subject: subject.clone(),
+            requested_observations: vec![ObservationKind::Values],
+        };
+        let req = OperationAdmissionRequest {
+            ir: &ir,
+            variant: &variant,
+            catalog: &catalog,
+            catalog_pair: &catalog_pair,
+            field_types: &field_types,
+            evidence: OperationEvidenceBundle::SingleSubject {
+                manifest: &manifest,
+                claim_inputs: &inputs,
+                content_adapter: &store,
+                source_history: None,
+            },
+            trust_snapshot: &snap,
+            authorization: &auth,
+            evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+            live_revocation_verified: false,
+            disjointness_evidence: &[],
+            required_disjointness_fields: &disjoint,
+            footprint_limits: FootprintLimits::DEFAULT,
+            domain_budget: DomainBudget::DEFAULT,
+            solver_config: &config,
+        };
+
+        let err = check_subject_contract_bindings(
+            &req,
+            OperationKind::Why,
+            &subject,
+            DiagnosticDisclosurePolicy::FullInternal,
+        )
+        .expect_err("mismatched executionProfile must reject");
+        assert!(matches!(
+            *err,
+            OperationAdmissionOutcome::Rejected {
+                reason: OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::ContractBindingMismatch {
+                        field: "executionProfile",
+                        ..
+                    }
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_common_auth_and_trust_unconditionally_typechecks_when_disjointness_empty() {
+        // Illegal SUM over MeasureLaw::Ratio with empty required_disjointness_fields.
+        let ir = parse_sql_to_ir("SELECT SUM(ctr) FROM metrics").unwrap();
+        let catalog = sample_catalog_with_ratio();
+        let catalog_pair = PinnedCatalogPair::new(BASE_CAT, COMP_CAT).unwrap();
+        let subject = sample_subject();
+        let analysis = sample_analysis(&subject);
+        let (snap, trust_digest) = sample_snapshot();
+        let auth = sample_auth();
+        let config = CoverageSolverConfig {
+            admission_policy_digest: POLICY_DIGEST.to_owned(),
+            trust_profile_digest: trust_digest,
+            proof_budget: ProofBudget::DEFAULT,
+            evidence_limits: EvidenceLimits::DEFAULT,
+        };
+        let manifest = dummy_manifest(&subject);
+        let inputs = BTreeMap::new();
+        let store =
+            CutBoundSegmentStore::new("parley-vous", "flyingrobots/ken", CUT_DIGEST).unwrap();
+        let field_types = BTreeMap::new();
+        let disjoint = BTreeSet::new();
+        let variant = OperationFootprintVariant::ValueQuery {
+            subject: subject.clone(),
+            requested_observations: vec![ObservationKind::Values],
+        };
+        let req = OperationAdmissionRequest {
+            ir: &ir,
+            variant: &variant,
+            catalog: &catalog,
+            catalog_pair: &catalog_pair,
+            field_types: &field_types,
+            evidence: OperationEvidenceBundle::SingleSubject {
+                manifest: &manifest,
+                claim_inputs: &inputs,
+                content_adapter: &store,
+                source_history: None,
+            },
+            trust_snapshot: &snap,
+            authorization: &auth,
+            evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+            live_revocation_verified: false,
+            disjointness_evidence: &[],
+            required_disjointness_fields: &disjoint,
+            footprint_limits: FootprintLimits::DEFAULT,
+            domain_budget: DomainBudget::DEFAULT,
+            solver_config: &config,
+        };
+
+        let err = check_common_auth_and_trust(&req, &analysis, &subject).expect_err(
+            "illegal SUM(ratio) must be statically rejected even with empty disjointness",
+        );
+        assert!(matches!(
+            *err,
+            OperationAdmissionOutcome::Rejected {
+                reason: OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::StaticTypeCheckFailed { .. }
+                },
+                ..
+            }
+        ));
     }
 }

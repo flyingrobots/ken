@@ -14,13 +14,13 @@ use ken_compiler::domain::DomainBudget;
 use ken_compiler::evidence::{EvidenceSubject, OperationKind};
 use ken_compiler::footprint::FootprintLimits;
 use ken_compiler::operations::{
-    DeltaComparisonSpec, OperationAdmissionOutcome, OperationAdmissionRequest,
+    DeltaComparisonSpec, DeltaSubjectSlot, OperationAdmissionOutcome, OperationAdmissionRequest,
     OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
     SubjectEvidenceInput, WhySelector, admit_operation,
 };
 use ken_compiler::trust::{EvidenceVerifier, PinnedCatalogPair, TrustSnapshot, UtcTimestamp};
 use ken_compiler::{CheckedAuthorization, ObligationEvidence, QueryIr, RelationMeta, SemanticType};
-use ken_exec::{DerivationReceipt, Row};
+use ken_exec::{DerivationReceipt, ExecError, Row, verify_derivation_receipt};
 use thiserror::Error;
 
 use crate::diff::{DeltaError, DeltaReport, EXPLAIN_DELTA_VERSION, explain_silver_delta};
@@ -63,6 +63,15 @@ pub enum CheckedDeltaError {
         admitted: Vec<String>,
         /// Ordered grain fields passed to execution.
         requested: Vec<String>,
+    },
+    /// Supplied derivation receipt failed integrity verification against its output rows.
+    #[error("derivation receipt verification failed for {slot:?} side: {source}")]
+    ReceiptIntegrityMismatch {
+        /// Ordered delta subject slot (`Before` or `After`).
+        slot: DeltaSubjectSlot,
+        /// Underlying receipt integrity verification failure.
+        #[source]
+        source: ExecError,
     },
     /// Underlying `EXPLAIN DELTA` contract validation or per-grain diff failed.
     #[error(transparent)]
@@ -234,6 +243,19 @@ pub fn explain_checked_silver_delta(
             requested: requested_grain,
         });
     }
+
+    verify_derivation_receipt(from, from_rows).map_err(|source| {
+        CheckedDeltaError::ReceiptIntegrityMismatch {
+            slot: DeltaSubjectSlot::Before,
+            source,
+        }
+    })?;
+    verify_derivation_receipt(to, to_rows).map_err(|source| {
+        CheckedDeltaError::ReceiptIntegrityMismatch {
+            slot: DeltaSubjectSlot::After,
+            source,
+        }
+    })?;
 
     let report = explain_silver_delta(from, from_rows, to, to_rows, grain_fields)?;
     Ok(CheckedDeltaReport {
