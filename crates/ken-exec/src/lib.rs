@@ -52,6 +52,7 @@
 
 pub mod aggregate;
 pub mod anti_join;
+pub mod branch;
 pub mod checked;
 pub mod exec;
 pub mod observed_values;
@@ -68,6 +69,13 @@ pub use anti_join::{
     AntiJoinOutcome, AntiJoinOutputRow, AntiJoinRowBasis, DEFAULT_MAX_ANTI_JOIN_COMPARISONS,
     DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS, NullKeyAbsence, WitnessedAbsence,
     canonical_anti_join_rows_digest_hex, execute_anti_join,
+};
+pub use branch::{
+    BranchCutProvider, BranchExecError, BranchExecutionCounts, BranchExecutionOutcome,
+    BranchRefusalReason, BranchRelationSchema, ExecutedBranch, ParleyBranchRequest,
+    PlanOperatorStep, ResolvedBranchRequest, decode_silver_rows, execute_resolved_scenario_branch,
+    format_silver_evidence_ref, orchestrate_parley_scenario_branch,
+    replay_baseline_with_withheld_expected, trace_query_plan, verify_replayed_baseline,
 };
 pub use checked::{
     CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION, CheckedDispatchContracts,
