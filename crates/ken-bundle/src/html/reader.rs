@@ -1558,4 +1558,45 @@ mod tests {
             "appendQuestionHistory modeTag must require both non-rejected status and Boolean(entry.resultDigest); saw:\n{history_body}"
         );
     }
+
+    #[test]
+    fn html_pr149_cr4_question_params_reject_duplicate_json_keys_before_parse() {
+        let ask_start = READER_JS
+            .find("function askQuestion(sqlText, options) {")
+            .unwrap_or_else(|| panic!("askQuestion missing from reader.js"));
+        let apply_theme_start = READER_JS[ask_start..]
+            .find("function applyTheme(theme) {")
+            .unwrap_or_else(|| panic!("applyTheme missing after askQuestion in reader.js"));
+        let ask_body = &READER_JS[ask_start..ask_start + apply_theme_start];
+
+        let validator_pos = ask_body
+            .find("assertNoDuplicateJsonKeys(")
+            .unwrap_or_else(|| {
+                panic!(
+                    "askQuestion must validate raw questionParamsInput text with assertNoDuplicateJsonKeys(...) before JSON.parse"
+                )
+            });
+        let parse_pos = ask_body
+            .find("JSON.parse(questionParamsInput.value)")
+            .unwrap_or_else(|| {
+                panic!("JSON.parse(questionParamsInput.value) missing from askQuestion")
+            });
+        assert!(
+            validator_pos < parse_pos,
+            "assertNoDuplicateJsonKeys must run BEFORE JSON.parse(questionParamsInput.value)"
+        );
+
+        let helper_start = READER_JS
+            .find("function assertNoDuplicateJsonKeys(")
+            .unwrap_or_else(|| panic!("assertNoDuplicateJsonKeys helper missing from reader.js"));
+        let helper_snippet = &READER_JS[helper_start..ask_start];
+        assert!(
+            helper_snippet.contains("Object.create(null)"),
+            "assertNoDuplicateJsonKeys must track seen keys with a prototype-free map (Object.create(null))"
+        );
+        assert!(
+            helper_snippet.contains("duplicate JSON object key"),
+            "assertNoDuplicateJsonKeys must throw on duplicate JSON object keys"
+        );
+    }
 }

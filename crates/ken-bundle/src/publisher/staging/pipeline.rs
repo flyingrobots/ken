@@ -395,6 +395,7 @@ fn assemble_staged_candidate(
             .inventory()
             .inventory_digest()
             .to_owned(),
+        query_ir_digest: request.disclosure_decision.query_ir_digest().to_owned(),
         private_derivation_mapping_digest: request
             .staged_projection
             .map(|p| p.private_mapping().mapping_digest().to_owned()),
@@ -670,9 +671,15 @@ fn check_staged_projection_binding(request: &StagingRequest<'_>, budget: &mut St
         || map.authority_subject_digest() != auth.subject_digest()
         || map.policy_id() != request.policy.policy_id()
         || map.policy_revision() != request.policy.revision()
+        || map
+            .original_checked_receipt()
+            .derivation_receipt
+            .query_ir_digest
+            != request.disclosure_decision.query_ir_digest()
     {
         budget.push_deny(StagingBlockReason::ProjectionBindingMismatch {
-            detail: "StagedProjection did not match bound policy or disclosure decision".to_owned(),
+            detail: "StagedProjection did not match bound policy, query IR, or disclosure decision"
+                .to_owned(),
         });
     }
 

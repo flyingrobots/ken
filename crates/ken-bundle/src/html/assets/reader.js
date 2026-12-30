@@ -869,11 +869,161 @@
     );
   }
 
+  function scanJsonStringEnd(src, startIdx) {
+    let i = startIdx + 1;
+    while (i < src.length) {
+      const ch = src.charCodeAt(i);
+      if (ch === 0x22) {
+        return i + 1;
+      }
+      if (ch === 0x5c) {
+        i += 2;
+        continue;
+      }
+      i += 1;
+    }
+    throw new Error("unterminated JSON string");
+  }
+
+  function assertNoDuplicateJsonKeys(rawText) {
+    const src = String(rawText);
+    const MAX_JSON_DEPTH = 64;
+    let pos = 0;
+
+    function skipWs() {
+      while (pos < src.length) {
+        const ch = src.charCodeAt(pos);
+        if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+          pos += 1;
+        } else {
+          break;
+        }
+      }
+    }
+
+    function parseStringToken() {
+      if (pos >= src.length || src.charCodeAt(pos) !== 0x22) {
+        throw new Error("expected JSON string");
+      }
+      const end = scanJsonStringEnd(src, pos);
+      const decoded = JSON.parse(src.slice(pos, end));
+      pos = end;
+      return decoded;
+    }
+
+    function parseValue(depth) {
+      if (depth > MAX_JSON_DEPTH) {
+        throw new Error("JSON nesting depth exceeded");
+      }
+      skipWs();
+      if (pos >= src.length) {
+        throw new Error("unexpected end of JSON input");
+      }
+      const ch = src.charCodeAt(pos);
+      if (ch === 0x7b) {
+        parseObject(depth + 1);
+        return;
+      }
+      if (ch === 0x5b) {
+        parseArray(depth + 1);
+        return;
+      }
+      if (ch === 0x22) {
+        parseStringToken();
+        return;
+      }
+      const start = pos;
+      while (pos < src.length) {
+        const c = src.charCodeAt(pos);
+        if (
+          c === 0x20 ||
+          c === 0x09 ||
+          c === 0x0a ||
+          c === 0x0d ||
+          c === 0x2c ||
+          c === 0x5d ||
+          c === 0x7d
+        ) {
+          break;
+        }
+        pos += 1;
+      }
+      if (pos === start) {
+        throw new Error("invalid JSON token");
+      }
+      JSON.parse(src.slice(start, pos));
+    }
+
+    function parseObject(depth) {
+      pos += 1;
+      skipWs();
+      const seen = Object.create(null);
+      if (pos < src.length && src.charCodeAt(pos) === 0x7d) {
+        pos += 1;
+        return;
+      }
+      while (true) {
+        skipWs();
+        const key = parseStringToken();
+        if (seen[key] === true) {
+          throw new Error("duplicate JSON object key: " + key);
+        }
+        seen[key] = true;
+        skipWs();
+        if (pos >= src.length || src.charCodeAt(pos) !== 0x3a) {
+          throw new Error("expected ':' after JSON object key");
+        }
+        pos += 1;
+        parseValue(depth);
+        skipWs();
+        if (pos < src.length && src.charCodeAt(pos) === 0x2c) {
+          pos += 1;
+          continue;
+        }
+        if (pos < src.length && src.charCodeAt(pos) === 0x7d) {
+          pos += 1;
+          return;
+        }
+        throw new Error("invalid JSON object syntax");
+      }
+    }
+
+    function parseArray(depth) {
+      pos += 1;
+      skipWs();
+      if (pos < src.length && src.charCodeAt(pos) === 0x5d) {
+        pos += 1;
+        return;
+      }
+      while (true) {
+        parseValue(depth);
+        skipWs();
+        if (pos < src.length && src.charCodeAt(pos) === 0x2c) {
+          pos += 1;
+          continue;
+        }
+        if (pos < src.length && src.charCodeAt(pos) === 0x5d) {
+          pos += 1;
+          return;
+        }
+        throw new Error("invalid JSON array syntax");
+      }
+    }
+
+    skipWs();
+    parseValue(0);
+    skipWs();
+    if (pos !== src.length) {
+      throw new Error("trailing JSON characters");
+    }
+  }
+
   function askQuestion(sqlText, options) {
     const opts = options || {};
     let parameters = opts.parameters && typeof opts.parameters === "object" ? opts.parameters : null;
     if (parameters === null && questionParamsInput && questionParamsInput.value.trim().length > 0) {
       try {
+        assertNoDuplicateJsonKeys(questionParamsInput.value);
         const parsed = JSON.parse(questionParamsInput.value);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new Error("typed parameters must be a JSON object");
