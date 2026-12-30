@@ -146,6 +146,11 @@ pub enum IntegrityViolation {
         /// Diagnostic detail.
         detail: String,
     },
+    /// Durable delivery attempt audit history referenced an unknown delivery intent.
+    OrphanDeliveryAttempt {
+        /// Unknown delivery intent identifier referenced in delivery attempts.
+        intent_id: String,
+    },
 }
 
 /// Reason a pre-evaluated snapshot was invalidated when entering a serializable commit
