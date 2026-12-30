@@ -607,6 +607,24 @@ mod ken_t14_contract {
         target_fact_id: &str,
         parent_salt: &str,
     ) -> (PortableBundleV2, StagedChildInvestigation) {
+        build_parent_and_staged_child_with_custom_entries(
+            fx,
+            scenario_id,
+            target_fact_id,
+            parent_salt,
+            format!("{{\"display_name\":\"Clinic A ({parent_salt})\"}}\n").into_bytes(),
+            br#"{"rows":[]}"#.to_vec(),
+        )
+    }
+
+    pub(super) fn build_parent_and_staged_child_with_custom_entries(
+        fx: &Pr07Fixture,
+        scenario_id: &str,
+        target_fact_id: &str,
+        parent_salt: &str,
+        pinned_input_bytes: Vec<u8>,
+        parent_expected_result_bytes: Vec<u8>,
+    ) -> (PortableBundleV2, StagedChildInvestigation) {
         let base_cut = fx.approved_child_scenario.base_cut_digest.clone();
         let scope_digest = fx.approved_child_scenario.scope_digest.clone();
         let res_profile_bytes = br#"{"version":"ken.resolution-profile/v1"}"#.to_vec();
@@ -654,13 +672,12 @@ mod ken_t14_contract {
             BundleEntryInputV2::Embedded {
                 role: BundleRoleV2::PinnedInput,
                 path: "inputs/roster.jsonl".to_owned(),
-                bytes: format!("{{\"display_name\":\"Clinic A\",\"salt\":\"{parent_salt}\"}}\n")
-                    .into_bytes(),
+                bytes: pinned_input_bytes,
             },
             BundleEntryInputV2::Embedded {
                 role: BundleRoleV2::ExpectedResult,
                 path: "expected/result.json".to_owned(),
-                bytes: br#"{"rows":[]}"#.to_vec(),
+                bytes: parent_expected_result_bytes,
             },
             BundleEntryInputV2::Embedded {
                 role: BundleRoleV2::ExpectedLineage,
@@ -5075,6 +5092,553 @@ mod ken_t14_contract {
             .expect("Delivered intent must pass verify_committed_child_release");
             assert_eq!(audit.intent_id, intent_id);
             assert_eq!(audit.exposure_ids.len(), 1);
+        }
+
+        #[test]
+        fn replayable_child_with_protected_inherited_input_field_blocked_under_public_material() {
+            let fx = load_pr07_fixture();
+            let pair = load_dc03_catalog_pair();
+            let dir = TempStoreDir::new("boundary-cr1-protected-inherited-input");
+
+            let policy = build_policy(
+                &fx,
+                &pair,
+                &fx.policy.policy_id,
+                &fx.identities.public_domain,
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                5,
+                0,
+                100,
+            );
+            let mut init = StoreInitConfig::new(
+                "store.pr07.cr1.protected-inherited",
+                BTreeSet::from([fx.policy.issuer_id.clone()]),
+                vec![policy.clone()],
+                build_overlap_index(&fx, false),
+            );
+            init.publication_enabled = true;
+            let store = PublisherStore::initialize(dir.path(), init).expect("init store");
+
+            let submitter_secret = SubmitterSecret::new("pr07-cr1-submitter");
+            let audit_secret = SubmitterSecret::new("pr07-cr1-audit");
+            let gate_cfg = ManagedGateConfig::opt_in()
+                .with_submitter(&fx.identities.submitter_id, submitter_secret.clone())
+                .with_audit_access_secret(audit_secret.clone());
+            let gate =
+                ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+            let publisher = ManagedChildPublisher::enabled(gate);
+
+            // Parent input carries protected ClinicRoster.visit_count with NO protected marker string,
+            // while candidate_queries projects ONLY public display_name under PublicMaterial.
+            let (parent, staged_child) = build_parent_and_staged_child_with_custom_entries(
+                &fx,
+                &fx.approved_child_scenario.scenario_id,
+                "fact.clinic.1",
+                "cr1-protected-parent",
+                b"{\"display_name\":\"Clinic A\",\"visit_count\":42}\n".to_vec(),
+                br#"{"rows":[]}"#.to_vec(),
+            );
+
+            let auth_public = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::PublicMaterial,
+                false,
+                true,
+            );
+            let queries = [build_candidate_query_spec()];
+            let trusted_labels = BTreeMap::new();
+            let history_req = build_history_request(
+                &fx,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_domain,
+            );
+            let renderer = renderer_for_branch(false);
+            let target = target_for_child(&fx, &staged_child, false);
+            let mut sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+
+            let outcome = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.cr1.protected-inherited-input".to_owned(),
+                    package_id: None,
+                    artifact_name: "cr1-protected-child.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_public,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: None,
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &staged_child,
+                        target: &target,
+                        renderer: &renderer,
+                        parent_link_policy: ChildParentLinkPolicy::AuthorizedParent {
+                            expected_parent_artifact_digest: parent.artifact_digest().to_owned(),
+                            authorized_relationship: fx
+                                .policy
+                                .authorized_parent_link_relationship
+                                .clone(),
+                        },
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut sink,
+                &mut audit_log,
+            );
+
+            assert_eq!(
+                outcome.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE),
+                "protected inherited input field ClinicRoster.visit_count must be refused under PublicMaterial"
+            );
+            assert_eq!(outcome.delivered_bytes_count, 0);
+            assert_eq!(sink.call_count(), 0);
+            assert_eq!(sink.total_bytes_written(), 0);
+            assert!(outcome.committed_intent_id.is_none());
+            assert!(outcome.committed_decision_id.is_none());
+            assert!(outcome.child_inventory.is_none());
+            assert_eq!(store.read_snapshot().unwrap().total_exposure_count(), 0);
+
+            let entries = audit_log
+                .read_authorized(&audit_secret)
+                .expect("read privileged audit log");
+            assert!(
+                entries.iter().any(|entry| matches!(
+                    &entry.reason,
+                    PrivilegedAuditReason::ReleaseDenied { reasons, .. }
+                        if reasons.iter().any(|r| r.contains("visit_count") || r.contains("ProtectedDependencyInPublicMode"))
+                )),
+                "expected ReleaseDenied citing visit_count / ProtectedDependencyInPublicMode in privileged audit log, got {entries:?}"
+            );
+        }
+
+        #[test]
+        fn replayable_child_with_unrecognized_or_unparseable_inherited_evidence_fails_closed() {
+            let fx = load_pr07_fixture();
+            let pair = load_dc03_catalog_pair();
+            let dir = TempStoreDir::new("boundary-cr1-unrecognized-inherited");
+
+            let policy = build_policy(
+                &fx,
+                &pair,
+                &fx.policy.policy_id,
+                &fx.identities.public_domain,
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                5,
+                0,
+                100,
+            );
+            let mut init = StoreInitConfig::new(
+                "store.pr07.cr1.unrecognized-inherited",
+                BTreeSet::from([fx.policy.issuer_id.clone()]),
+                vec![policy.clone()],
+                build_overlap_index(&fx, false),
+            );
+            init.publication_enabled = true;
+            let store = PublisherStore::initialize(dir.path(), init).expect("init store");
+
+            let submitter_secret = SubmitterSecret::new("pr07-cr1-unrec-submitter");
+            let audit_secret = SubmitterSecret::new("pr07-cr1-unrec-audit");
+            let gate_cfg = ManagedGateConfig::opt_in()
+                .with_submitter(&fx.identities.submitter_id, submitter_secret.clone())
+                .with_audit_access_secret(audit_secret.clone());
+            let gate =
+                ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+            let publisher = ManagedChildPublisher::enabled(gate);
+
+            let auth_public = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::PublicMaterial,
+                false,
+                true,
+            );
+            let queries = [build_candidate_query_spec()];
+            let trusted_labels = BTreeMap::new();
+            let history_req = build_history_request(
+                &fx,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_domain,
+            );
+            let renderer = renderer_for_branch(false);
+
+            let bad_cases: [(&str, Vec<u8>, Vec<u8>); 3] = [
+                (
+                    "unrecognized-field",
+                    b"{\"display_name\":\"Clinic A\",\"unlisted_secret\":\"hidden\"}\n".to_vec(),
+                    br#"{"rows":[]}"#.to_vec(),
+                ),
+                (
+                    "unparseable-input",
+                    b"not-valid-json-bytes\xff\x00".to_vec(),
+                    br#"{"rows":[]}"#.to_vec(),
+                ),
+                (
+                    "protected-in-parent-auxiliary-result",
+                    b"{\"display_name\":\"Clinic A\"}\n".to_vec(),
+                    br#"{"rows":[{"display_name":"Clinic A","visit_count":99}]}"#.to_vec(),
+                ),
+            ];
+
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+            for (idx, (label, pinned_bytes, parent_result_bytes)) in
+                bad_cases.into_iter().enumerate()
+            {
+                let (parent, staged_child) = build_parent_and_staged_child_with_custom_entries(
+                    &fx,
+                    &fx.approved_child_scenario.scenario_id,
+                    "fact.clinic.1",
+                    label,
+                    pinned_bytes,
+                    parent_result_bytes,
+                );
+                let target = target_for_child(&fx, &staged_child, false);
+                let mut sink = InstrumentedSink::new(&fx.identities.public_destination);
+
+                let outcome = publisher.publish_child(
+                    &ChildPublishRequest {
+                        interface: AdapterInterface::Cli,
+                        submitter_id: fx.identities.submitter_id.clone(),
+                        submitter_credential: &submitter_secret,
+                        session_export: SessionExportState::Authorized,
+                        request_id: format!("req.pr07.cr1.{label}.{idx}"),
+                        package_id: None,
+                        artifact_name: format!("cr1-{label}.ken"),
+                        policy: &policy,
+                        auth_request: &auth_public,
+                        catalog_pair: &pair,
+                        candidate_queries: &queries,
+                        auxiliary_associations: &[],
+                        trusted_association_labels: &trusted_labels,
+                        coverage: ReleaseCoverageBinding {
+                            query_access: QueryAccessState::Established,
+                            coverage_decision_digest: None,
+                            footprint_digest: None,
+                            operation_kind: Some("source_retraction".to_owned()),
+                        },
+                        source_cut_digests: BTreeSet::from([fx
+                            .approved_child_scenario
+                            .base_cut_digest
+                            .clone()]),
+                        history_request: &history_req,
+                        restricted_composition: None,
+                        cross_policy_comparison: None,
+                        non_restricted_witness: None,
+                        recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs
+                            + i64::try_from(idx).unwrap(),
+                        carrier: ChildCandidateCarrier::ReplayableBranch {
+                            staged_child: &staged_child,
+                            target: &target,
+                            renderer: &renderer,
+                            parent_link_policy: ChildParentLinkPolicy::AuthorizedParent {
+                                expected_parent_artifact_digest: parent
+                                    .artifact_digest()
+                                    .to_owned(),
+                                authorized_relationship: fx
+                                    .policy
+                                    .authorized_parent_link_relationship
+                                    .clone(),
+                            },
+                            candidate_bytes_override: None,
+                            protected_markers: BTreeSet::new(),
+                            staging_limits: StagingLimits::default(),
+                        },
+                    },
+                    &mut sink,
+                    &mut audit_log,
+                );
+
+                assert_eq!(
+                    outcome.public_response.blocked_code(),
+                    Some(RELEASE_BLOCKED_CODE),
+                    "case {label} must fail closed with RELEASE_BLOCKED"
+                );
+                assert_eq!(outcome.delivered_bytes_count, 0, "case {label}");
+                assert_eq!(sink.call_count(), 0, "case {label}");
+                assert!(outcome.committed_intent_id.is_none(), "case {label}");
+                assert!(outcome.child_inventory.is_none(), "case {label}");
+            }
+
+            assert_eq!(store.read_snapshot().unwrap().total_exposure_count(), 0);
+        }
+
+        #[test]
+        fn replayable_child_restricted_mode_allows_policy_authorized_inherited_fields_and_blocks_unauthorized()
+         {
+            let fx = load_pr07_fixture();
+            let pair = load_dc03_catalog_pair();
+            let dir = TempStoreDir::new("boundary-cr1-restricted-inherited-auth");
+
+            let policy = build_policy(
+                &fx,
+                &pair,
+                &fx.policy.policy_id,
+                &fx.identities.public_domain,
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                5,
+                0,
+                100,
+            );
+            let mut init = StoreInitConfig::new(
+                "store.pr07.cr1.restricted-inherited",
+                BTreeSet::from([fx.policy.issuer_id.clone()]),
+                vec![policy.clone()],
+                build_overlap_index(&fx, false),
+            );
+            init.publication_enabled = true;
+            let store = PublisherStore::initialize(dir.path(), init).expect("init store");
+
+            let submitter_secret = SubmitterSecret::new("pr07-cr1-restr-submitter");
+            let audit_secret = SubmitterSecret::new("pr07-cr1-restr-audit");
+            let gate_cfg = ManagedGateConfig::opt_in()
+                .with_submitter(&fx.identities.submitter_id, submitter_secret.clone())
+                .with_audit_access_secret(audit_secret.clone())
+                .with_restricted_aggregate_approved(true);
+            let gate =
+                ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+            let publisher = ManagedChildPublisher::enabled(gate);
+
+            let auth_restricted = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::RestrictedAggregate,
+                false,
+                true,
+            );
+            let queries = [build_candidate_query_spec()];
+            let trusted_labels = BTreeMap::new();
+            let history_req = build_history_request(
+                &fx,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_domain,
+            );
+            let renderer = renderer_for_branch(false);
+
+            let unit_spec =
+                ProtectionUnitSpec::new("domain.employee", vec!["employee_id".to_owned()]).unwrap();
+            let records: Vec<ContributionRecord> = (1..=6)
+                .map(|idx| ContributionRecord {
+                    grain_id: format!("rec-{idx}"),
+                    mapping: UnitMapping::Resolved(BTreeMap::from([(
+                        "employee_id".to_owned(),
+                        Some(UnitKeyValue::String(format!("emp-{idx}"))),
+                    )])),
+                    contribution_minor_units: 10,
+                    source_fanout: SourceFanout::None,
+                })
+                .collect();
+            let checked_cell = match resolve_cell_contributions(&CellResolutionRequest {
+                cell_id: "cell.cr1.restricted".to_owned(),
+                measure_name: "visit_count".to_owned(),
+                time_basis: "FISCAL_2026_Q2".to_owned(),
+                cut_digest: fx.approved_child_scenario.base_cut_digest.clone(),
+                unit_spec: unit_spec.clone(),
+                min_distinct_units: 5,
+                bounds: ExactContributionBounds::new(0, 100).unwrap(),
+                limits: default_analysis_limits(),
+                preaggregation: PreaggregationMode::OneRecordPerUnit,
+                records,
+            })
+            .unwrap()
+            {
+                UnitResolutionOutcome::Checked(cell) => *cell,
+                UnitResolutionOutcome::Blocked { reasons, .. } => {
+                    panic!("unexpected cell block: {reasons:?}")
+                }
+            };
+            let comp_input = RestrictedCompositionInput {
+                cut_digest: fx.approved_child_scenario.base_cut_digest.clone(),
+                measure_name: "visit_count".to_owned(),
+                time_basis: "FISCAL_2026_Q2".to_owned(),
+                unit_spec,
+                candidate_cells: vec![CandidateCellComponent::from_checked(
+                    "cell.cr1.restricted",
+                    CandidateCellRole::Baseline,
+                    BranchValueBasis::FrozenContributions,
+                    checked_cell,
+                )],
+                additional_known_units: Vec::new(),
+            };
+
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+
+            // 1. RestrictedAggregate allows inherited ClinicRoster.visit_count because policy + grant authorize it.
+            let (auth_parent, auth_child) = build_parent_and_staged_child_with_custom_entries(
+                &fx,
+                &fx.approved_child_scenario.scenario_id,
+                "fact.clinic.1",
+                "cr1-restr-ok",
+                b"{\"display_name\":\"Clinic A\",\"visit_count\":12}\n".to_vec(),
+                br#"{"rows":[]}"#.to_vec(),
+            );
+            let auth_target = target_for_child(&fx, &auth_child, false);
+            let mut ok_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let ok_outcome = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.cr1.restricted.authorized-visit-count".to_owned(),
+                    package_id: None,
+                    artifact_name: "cr1-restricted-ok.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_restricted,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: Some(&comp_input),
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &auth_child,
+                        target: &auth_target,
+                        renderer: &renderer,
+                        parent_link_policy: ChildParentLinkPolicy::AuthorizedParent {
+                            expected_parent_artifact_digest: auth_parent
+                                .artifact_digest()
+                                .to_owned(),
+                            authorized_relationship: fx
+                                .policy
+                                .authorized_parent_link_relationship
+                                .clone(),
+                        },
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut ok_sink,
+                &mut audit_log,
+            );
+            assert!(
+                ok_outcome.public_response.is_allowed(),
+                "RestrictedAggregate with authorized visit_count must succeed: {ok_outcome:?}, audit={:?}",
+                audit_log.read_authorized(&audit_secret)
+            );
+            assert_eq!(ok_sink.call_count(), 1);
+
+            // 2. RestrictedAggregate MUST STILL DENY inherited ClinicRoster.diagnosis_code (not in grant).
+            let (deny_parent, deny_child) = build_parent_and_staged_child_with_custom_entries(
+                &fx,
+                &fx.approved_child_scenario.scenario_id,
+                "fact.clinic.2",
+                "cr1-restr-deny",
+                b"{\"display_name\":\"Clinic A\",\"diagnosis_code\":\"D42\"}\n".to_vec(),
+                br#"{"rows":[]}"#.to_vec(),
+            );
+            let deny_target = target_for_child(&fx, &deny_child, false);
+            let mut deny_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let deny_outcome = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.cr1.restricted.unauthorized-diagnosis".to_owned(),
+                    package_id: None,
+                    artifact_name: "cr1-restricted-deny.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_restricted,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: Some(&comp_input),
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 1,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &deny_child,
+                        target: &deny_target,
+                        renderer: &renderer,
+                        parent_link_policy: ChildParentLinkPolicy::AuthorizedParent {
+                            expected_parent_artifact_digest: deny_parent
+                                .artifact_digest()
+                                .to_owned(),
+                            authorized_relationship: fx
+                                .policy
+                                .authorized_parent_link_relationship
+                                .clone(),
+                        },
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut deny_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                deny_outcome.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE),
+                "unauthorized inherited diagnosis_code must be denied even under RestrictedAggregate"
+            );
+            assert_eq!(deny_outcome.delivered_bytes_count, 0);
+            assert_eq!(deny_sink.call_count(), 0);
+            assert!(deny_outcome.committed_intent_id.is_none());
+            assert!(deny_outcome.child_inventory.is_none());
         }
     }
 }
