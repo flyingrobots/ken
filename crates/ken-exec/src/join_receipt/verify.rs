@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, decode_exact_rational};
+use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, decode_exact_rational, domain_digest_hex};
 use ken_compiler::containment::canonical_segment_rows_digest_hex;
 use ken_compiler::evidence::WitnessCheckResult;
 use ken_compiler::join_coverage::compute_demanded_keys_digest;
+use ken_compiler::trust::ScopeBinding;
 use ken_compiler::{
-    CheckedJoinExecutionContext, JOIN_EXECUTION_PROFILE_V2, JoinCoverageBudget, JoinDirection,
-    JoinKeyTuple, JoinKind, JoinMatchCoverageMode, JoinMatchWitness, JoinObligationKind, Layer,
-    join_match_witness_digest_hex, validate_join_match_witness,
+    CheckedJoinExecutionContext, JOIN_DECISION_DOMAIN, JOIN_EXECUTION_PROFILE_V2,
+    JoinCoverageBudget, JoinDirection, JoinKeyTuple, JoinKind, JoinMatchCoverageMode,
+    JoinMatchWitness, JoinObligationKind, Layer, join_match_witness_digest_hex,
+    validate_join_match_witness,
 };
 use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex};
 
@@ -51,6 +53,8 @@ pub fn verify_join_receipt(receipt: &JoinReceipt) -> Result<(), JoinReceiptError
     validate_ordered_subjects(receipt)?;
     validate_authorized_scope(receipt)?;
     validate_coverage_binding(receipt)?;
+    validate_output_rows_wire(&receipt.rows)?;
+    verify_digests(receipt)?;
 
     let (empty_bag_digest, _) =
         canonical_segment_rows_digest_hex(&[]).map_err(|err| JoinReceiptError::Codec {
@@ -58,7 +62,6 @@ pub fn verify_join_receipt(receipt: &JoinReceipt) -> Result<(), JoinReceiptError
         })?;
     let match_summary = validate_and_rebuild_match_evidence(receipt, &empty_bag_digest)?;
     validate_rows_and_lineages(receipt, &match_summary, &empty_bag_digest)?;
-    verify_digests(receipt)?;
     Ok(())
 }
 
@@ -86,34 +89,41 @@ pub fn verify_join_receipt_against_match_witness(
     receipt: &JoinReceipt,
     match_witness: &JoinMatchWitness,
 ) -> Result<(), JoinReceiptError> {
+    let _normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
+    Ok(())
+}
+
+fn verify_and_normalize_match_witness(
+    receipt: &JoinReceipt,
+    match_witness: &JoinMatchWitness,
+) -> Result<JoinMatchWitness, JoinReceiptError> {
     verify_join_receipt(receipt)?;
-    validate_join_match_witness(match_witness, &JoinCoverageBudget::DEFAULT).map_err(|err| {
-        JoinReceiptError::EvidenceMismatch {
+    let normalized = validate_join_match_witness(match_witness, &JoinCoverageBudget::DEFAULT)
+        .map_err(|err| JoinReceiptError::EvidenceMismatch {
             field: "matchWitness".to_owned(),
             reason: format!("supplied match witness failed validation: {err}"),
-        }
-    })?;
-    if match_witness.check_result != WitnessCheckResult::Verified {
+        })?;
+    if normalized.check_result != WitnessCheckResult::Verified {
         return Err(JoinReceiptError::EvidenceMismatch {
             field: "matchWitness.checkResult".to_owned(),
             reason: format!(
                 "supplied match witness checkResult must be Verified, found {:?}",
-                match_witness.check_result
+                normalized.check_result
             ),
         });
     }
-    let witness_digest = join_match_witness_digest_hex(match_witness, &JoinCoverageBudget::DEFAULT)
+    let witness_digest = join_match_witness_digest_hex(&normalized, &JoinCoverageBudget::DEFAULT)
         .map_err(|err| JoinReceiptError::Codec {
-            detail: format!("failed to compute match witness digest: {err}"),
-        })?;
+        detail: format!("failed to compute match witness digest: {err}"),
+    })?;
     check_eq(
         "coverage.matchWitnessDigest",
         &receipt.coverage.match_witness_digest,
         &witness_digest,
     )?;
-    verify_match_witness_header_bindings(receipt, match_witness)?;
-    verify_match_witness_coverage_bindings(receipt, match_witness)?;
-    Ok(())
+    verify_match_witness_header_bindings(receipt, &normalized)?;
+    verify_match_witness_coverage_bindings(receipt, &normalized)?;
+    Ok(normalized)
 }
 
 fn verify_match_witness_header_bindings(
@@ -292,7 +302,7 @@ fn verify_join_receipt_against_forward_result_with_subject(
     result: &ForwardJoinResult,
     expected_subject_kind: &JoinReceiptSubjectKind,
 ) -> Result<(), JoinReceiptError> {
-    verify_join_receipt_against_match_witness(receipt, match_witness)?;
+    let normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
     verify_receipt_against_checked_context(receipt, checked, expected_subject_kind)?;
     check_eq(
         "queryIrDigest",
@@ -318,7 +328,7 @@ fn verify_join_receipt_against_forward_result_with_subject(
     check_eq("joinKind", &receipt.join_kind, &result.kind)?;
     check_eq("direction", &receipt.direction, &result.direction)?;
 
-    let built = build_forward_receipt_rows(result, match_witness)?;
+    let built = build_forward_receipt_rows(result, &normalized)?;
     check_eq("rows", &receipt.rows, &built.rows)?;
     check_eq("rowLineages", &receipt.row_lineages, &built.row_lineages)?;
     check_eq("lineageRefs", &receipt.lineage_refs, &built.lineage_refs)?;
@@ -379,7 +389,7 @@ fn verify_join_receipt_against_anti_outcome_with_subject(
     outcome: &AntiJoinOutcome,
     expected_subject_kind: &JoinReceiptSubjectKind,
 ) -> Result<(), JoinReceiptError> {
-    verify_join_receipt_against_match_witness(receipt, match_witness)?;
+    let normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
     verify_receipt_against_checked_context(receipt, checked, expected_subject_kind)?;
     check_eq("joinKind", &receipt.join_kind, &JoinKind::Anti)?;
     check_eq(
@@ -400,7 +410,7 @@ fn verify_join_receipt_against_anti_outcome_with_subject(
     check_eq("relationship", &receipt.relationship, &outcome.relationship)?;
     check_eq("direction", &receipt.direction, &outcome.direction)?;
 
-    let built = build_anti_receipt_rows(checked, outcome, match_witness)?;
+    let built = build_anti_receipt_rows(checked, outcome, &normalized)?;
     check_eq("rows", &receipt.rows, &built.rows)?;
     check_eq("rowLineages", &receipt.row_lineages, &built.row_lineages)?;
     check_eq("lineageRefs", &receipt.lineage_refs, &built.lineage_refs)?;
@@ -506,6 +516,24 @@ fn validate_top_level_headers(receipt: &JoinReceipt) -> Result<(), JoinReceiptEr
     validate_non_blank_no_nul(&receipt.relationship, "relationship")?;
     validate_non_blank_no_nul(&receipt.audience, "audience")?;
     validate_non_blank_no_nul(&receipt.population_scope, "populationScope")?;
+
+    let scope_binding =
+        ScopeBinding::new(&receipt.audience, &receipt.population_scope).map_err(|err| {
+            JoinReceiptError::StructuralViolation {
+                field: "populationScope".to_owned(),
+                reason: format!("invalid scope binding: {err}"),
+            }
+        })?;
+    if scope_binding.scope_digest() != receipt.scope_digest {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "scopeDigest".to_owned(),
+            reason: format!(
+                "recomputed scopeDigest {} disagreed with receipt {}",
+                scope_binding.scope_digest(),
+                receipt.scope_digest
+            ),
+        });
+    }
 
     if matches!(receipt.join_kind, JoinKind::Inner | JoinKind::Left)
         && receipt.direction != JoinDirection::Forward
@@ -706,9 +734,37 @@ fn validate_coverage_binding(receipt: &JoinReceipt) -> Result<(), JoinReceiptErr
     validate_sha256_hex(&cov.demanded_keys_digest, "coverage.demandedKeysDigest")?;
     check_safe_u64(cov.left_filtered_row_count, "coverage.leftFilteredRowCount")?;
 
+    let expected_decision_digest = compute_expected_decision_digest(receipt)?;
+    if cov.decision_digest != expected_decision_digest {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "coverage.decisionDigest".to_owned(),
+            reason: format!(
+                "recomputed decisionDigest {expected_decision_digest} disagreed with receipt {}",
+                cov.decision_digest
+            ),
+        });
+    }
+
     validate_key_domains(cov)?;
     validate_obligations(receipt)?;
     Ok(())
+}
+
+fn compute_expected_decision_digest(receipt: &JoinReceipt) -> Result<String, JoinReceiptError> {
+    let cov = &receipt.coverage;
+    let payload = serde_json::json!({
+        "queryIrDigest": receipt.query_ir_digest,
+        "status": "established",
+        "leftWitnessDigest": cov.left_witness_digest,
+        "matchWitnessDigest": cov.match_witness_digest,
+        "demandedKeysDigest": cov.demanded_keys_digest,
+        "coverageMode": cov.coverage_mode,
+        "trustSnapshotDigest": cov.trust_snapshot_digest,
+        "admissionPolicyDigest": cov.admission_policy_digest,
+    });
+    domain_digest_hex(JOIN_DECISION_DOMAIN, &payload).map_err(|err| JoinReceiptError::Codec {
+        detail: format!("failed to recompute decisionDigest: {err}"),
+    })
 }
 
 fn validate_key_domains(
@@ -1113,11 +1169,15 @@ fn validate_match_evidence_mode(
     Ok(())
 }
 
-fn validate_rows_and_lineages(
-    receipt: &JoinReceipt,
-    match_summary: &MatchEvidenceSummary<'_>,
-    empty_bag_digest: &str,
-) -> Result<(), JoinReceiptError> {
+struct RowLineageCheckState<'a> {
+    seen_left_grains: BTreeSet<&'a GrainKey>,
+    expected_left_grain_fields: Option<&'a [String]>,
+    expected_right_grain_fields: Option<&'a [String]>,
+    total_contributors: u64,
+    null_key_contributors: u64,
+}
+
+fn validate_row_lineage_envelope(receipt: &JoinReceipt) -> Result<(), JoinReceiptError> {
     if receipt.row_count != receipt.rows.len() {
         return Err(JoinReceiptError::StructuralViolation {
             field: "rowCount".to_owned(),
@@ -1166,8 +1226,15 @@ fn validate_rows_and_lineages(
             field: "rowCount".to_owned(),
             reason: "rowCount exceeds u64".to_owned(),
         })?;
-    check_safe_u64(row_count_u64, "rowCount")?;
-    validate_output_rows_wire(&receipt.rows)?;
+    check_safe_u64(row_count_u64, "rowCount")
+}
+
+fn validate_rows_and_lineages(
+    receipt: &JoinReceipt,
+    match_summary: &MatchEvidenceSummary<'_>,
+    empty_bag_digest: &str,
+) -> Result<(), JoinReceiptError> {
+    validate_row_lineage_envelope(receipt)?;
 
     let left_key_fields: Vec<&str> = receipt
         .coverage
@@ -1176,29 +1243,47 @@ fn validate_rows_and_lineages(
         .map(|kd| kd.left_field.as_str())
         .collect();
     let mut all_refs = BTreeSet::new();
-    let mut seen_left_grains = BTreeSet::new();
-    let mut total_contributors: u64 = 0;
+    let mut state = RowLineageCheckState {
+        seen_left_grains: BTreeSet::new(),
+        expected_left_grain_fields: None,
+        expected_right_grain_fields: None,
+        total_contributors: 0,
+        null_key_contributors: 0,
+    };
 
     for (row_idx, row_lineage) in receipt.row_lineages.iter().enumerate() {
-        let count = validate_single_row_lineage(
+        validate_single_row_lineage(
             receipt,
             row_lineage,
             row_idx,
             &left_key_fields,
             match_summary,
             empty_bag_digest,
-            &mut seen_left_grains,
+            &mut state,
         )?;
-        total_contributors = total_contributors.saturating_add(count);
         all_refs.extend(row_lineage.evidence_refs.iter().cloned());
     }
 
-    if total_contributors > receipt.coverage.left_filtered_row_count {
+    if state.total_contributors > receipt.coverage.left_filtered_row_count {
         return Err(JoinReceiptError::EvidenceMismatch {
             field: "rowLineages".to_owned(),
             reason: format!(
-                "total contributors {total_contributors} exceeded leftFilteredRowCount {}",
-                receipt.coverage.left_filtered_row_count
+                "total contributors {} exceeded leftFilteredRowCount {}",
+                state.total_contributors, receipt.coverage.left_filtered_row_count
+            ),
+        });
+    }
+
+    let key_count =
+        u64::try_from(receipt.match_evidence.key_multiplicities.len()).unwrap_or(u64::MAX);
+    if key_count.saturating_add(state.null_key_contributors)
+        > receipt.coverage.left_filtered_row_count
+    {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "rowLineages".to_owned(),
+            reason: format!(
+                "demanded key count {key_count} plus NullJoinKey contributors {} exceeded leftFilteredRowCount {}",
+                state.null_key_contributors, receipt.coverage.left_filtered_row_count
             ),
         });
     }
@@ -1223,8 +1308,8 @@ fn validate_single_row_lineage<'a>(
     left_key_fields: &[&str],
     match_summary: &MatchEvidenceSummary<'_>,
     empty_bag_digest: &str,
-    seen_left_grains: &mut BTreeSet<&'a GrainKey>,
-) -> Result<u64, JoinReceiptError> {
+    state: &mut RowLineageCheckState<'a>,
+) -> Result<(), JoinReceiptError> {
     if !row_lineage.grouped && row_lineage.contributors.len() != 1 {
         return Err(JoinReceiptError::StructuralViolation {
             field: format!("rowLineages[{row_idx}].contributors"),
@@ -1232,6 +1317,15 @@ fn validate_single_row_lineage<'a>(
                 "ungrouped row must have exactly 1 contributor, found {}",
                 row_lineage.contributors.len()
             ),
+        });
+    }
+    if row_lineage.grouped && row_lineage.contributors.is_empty() && receipt.row_lineages.len() > 1
+    {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: format!("rowLineages[{row_idx}].contributors"),
+            reason:
+                "empty-contributor grouped row is permitted only as a single scalar aggregate row"
+                    .to_owned(),
         });
     }
     if (receipt.coverage.coverage_mode == JoinMatchCoverageMode::EmptyLeftNoScan
@@ -1259,6 +1353,7 @@ fn validate_single_row_lineage<'a>(
             left_key_fields,
             match_summary,
             empty_bag_digest,
+            state,
         )?;
         if c_idx > 0 && row_lineage.contributors[c_idx - 1].left_grain >= contrib.left_grain {
             return Err(JoinReceiptError::StructuralViolation {
@@ -1266,7 +1361,7 @@ fn validate_single_row_lineage<'a>(
                 reason: "contributors must be strictly sorted and unique by leftGrain".to_owned(),
             });
         }
-        if !seen_left_grains.insert(&contrib.left_grain) {
+        if !state.seen_left_grains.insert(&contrib.left_grain) {
             return Err(JoinReceiptError::EvidenceMismatch {
                 field: format!("rowLineages[{row_idx}].contributors[{c_idx}].leftGrain"),
                 reason:
@@ -1279,7 +1374,9 @@ fn validate_single_row_lineage<'a>(
     }
 
     validate_row_evidence_refs_union(receipt.join_kind, row_lineage, row_idx, contributor_refs)?;
-    Ok(u64::try_from(row_lineage.contributors.len()).unwrap_or(u64::MAX))
+    let row_contributors = u64::try_from(row_lineage.contributors.len()).unwrap_or(u64::MAX);
+    state.total_contributors = state.total_contributors.saturating_add(row_contributors);
+    Ok(())
 }
 
 fn validate_row_evidence_refs_union(
@@ -1316,17 +1413,44 @@ fn validate_row_evidence_refs_union(
     Ok(())
 }
 
-fn validate_contributor(
-    receipt: &JoinReceipt,
-    contrib: &JoinReceiptContributor,
+fn check_uniform_grain_fields<'a>(
+    expected_slot: &mut Option<&'a [String]>,
+    actual: &'a [String],
+    field_path: String,
+    label: &str,
+) -> Result<(), JoinReceiptError> {
+    match *expected_slot {
+        Some(expected) if actual != expected => Err(JoinReceiptError::StructuralViolation {
+            field: field_path,
+            reason: format!("{label} {actual:?} disagreed with earlier {label} {expected:?}"),
+        }),
+        Some(_) => Ok(()),
+        None => {
+            *expected_slot = Some(actual);
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_contributor<'a>(
+    receipt: &'a JoinReceipt,
+    contrib: &'a JoinReceiptContributor,
     row_idx: usize,
     c_idx: usize,
     left_key_fields: &[&str],
     match_summary: &MatchEvidenceSummary<'_>,
     empty_bag_digest: &str,
+    state: &mut RowLineageCheckState<'a>,
 ) -> Result<(), JoinReceiptError> {
     let prefix = format!("rowLineages[{row_idx}].contributors[{c_idx}]");
     validate_grain_key(&contrib.left_grain, &format!("{prefix}.leftGrain"))?;
+    check_uniform_grain_fields(
+        &mut state.expected_left_grain_fields,
+        contrib.left_grain.fields.as_slice(),
+        format!("{prefix}.leftGrain.fields"),
+        "leftGrain.fields",
+    )?;
     validate_string_list(
         &contrib.left_evidence_refs,
         &format!("{prefix}.leftEvidenceRefs"),
@@ -1358,6 +1482,12 @@ fn validate_contributor(
                 });
             }
             validate_grain_key(right_grain, &format!("{prefix}.evidence.rightGrain"))?;
+            check_uniform_grain_fields(
+                &mut state.expected_right_grain_fields,
+                right_grain.fields.as_slice(),
+                format!("{prefix}.evidence.rightGrain.fields"),
+                "rightGrain.fields",
+            )?;
         }
         JoinReceiptEvidenceState::VerifiedAbsence {
             demanded_key,
@@ -1394,6 +1524,7 @@ fn validate_contributor(
                 left_key_fields,
                 &format!("{prefix}.evidence.nullKeyFields"),
             )?;
+            state.null_key_contributors = state.null_key_contributors.saturating_add(1);
         }
     }
 

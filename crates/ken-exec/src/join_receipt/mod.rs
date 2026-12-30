@@ -370,15 +370,14 @@ pub fn emit_forward_join_receipt(
     result: &ForwardJoinResult,
     metadata: ExecutionMetadata,
 ) -> Result<JoinReceipt, JoinReceiptError> {
-    let (numeric_profile_id, numeric_profile_digest) =
-        validate_forward_emission_inputs(checked, match_witness, ir, exec_ctx, result)?;
-    let built = build_forward_receipt_rows(result, match_witness)?;
+    let validated = validate_forward_emission_inputs(checked, match_witness, ir, exec_ctx, result)?;
+    let built = build_forward_receipt_rows(result, &validated.normalized_witness)?;
     seal_join_receipt(
         checked,
-        match_witness,
+        &validated.normalized_witness,
         JoinReceiptSubjectKind::Observed,
-        numeric_profile_id,
-        numeric_profile_digest,
+        validated.numeric_profile_id,
+        validated.numeric_profile_digest,
         built,
         metadata,
     )
@@ -404,21 +403,20 @@ pub fn emit_hypothetical_forward_join_receipt(
     binding: HypotheticalJoinReceiptBinding<'_>,
     metadata: ExecutionMetadata,
 ) -> Result<JoinReceipt, JoinReceiptError> {
-    let (numeric_profile_id, numeric_profile_digest) =
-        validate_forward_emission_inputs(checked, match_witness, ir, exec_ctx, result)?;
+    let validated = validate_forward_emission_inputs(checked, match_witness, ir, exec_ctx, result)?;
     let subject_kind = validate_hypothetical_binding(
         checked,
-        &numeric_profile_id,
-        &numeric_profile_digest,
+        &validated.numeric_profile_id,
+        &validated.numeric_profile_digest,
         binding,
     )?;
-    let built = build_forward_receipt_rows(result, match_witness)?;
+    let built = build_forward_receipt_rows(result, &validated.normalized_witness)?;
     seal_join_receipt(
         checked,
-        match_witness,
+        &validated.normalized_witness,
         subject_kind,
-        numeric_profile_id,
-        numeric_profile_digest,
+        validated.numeric_profile_id,
+        validated.numeric_profile_digest,
         built,
         metadata,
     )
@@ -439,15 +437,14 @@ pub fn emit_anti_join_receipt(
     outcome: &AntiJoinOutcome,
     metadata: ExecutionMetadata,
 ) -> Result<JoinReceipt, JoinReceiptError> {
-    let (numeric_profile_id, numeric_profile_digest) =
-        validate_anti_emission_inputs(checked, match_witness, ir, exec_ctx, outcome)?;
-    let built = build_anti_receipt_rows(checked, outcome, match_witness)?;
+    let validated = validate_anti_emission_inputs(checked, match_witness, ir, exec_ctx, outcome)?;
+    let built = build_anti_receipt_rows(checked, outcome, &validated.normalized_witness)?;
     seal_join_receipt(
         checked,
-        match_witness,
+        &validated.normalized_witness,
         JoinReceiptSubjectKind::Observed,
-        numeric_profile_id,
-        numeric_profile_digest,
+        validated.numeric_profile_id,
+        validated.numeric_profile_digest,
         built,
         metadata,
     )
@@ -473,21 +470,20 @@ pub fn emit_hypothetical_anti_join_receipt(
     binding: HypotheticalJoinReceiptBinding<'_>,
     metadata: ExecutionMetadata,
 ) -> Result<JoinReceipt, JoinReceiptError> {
-    let (numeric_profile_id, numeric_profile_digest) =
-        validate_anti_emission_inputs(checked, match_witness, ir, exec_ctx, outcome)?;
+    let validated = validate_anti_emission_inputs(checked, match_witness, ir, exec_ctx, outcome)?;
     let subject_kind = validate_hypothetical_binding(
         checked,
-        &numeric_profile_id,
-        &numeric_profile_digest,
+        &validated.numeric_profile_id,
+        &validated.numeric_profile_digest,
         binding,
     )?;
-    let built = build_anti_receipt_rows(checked, outcome, match_witness)?;
+    let built = build_anti_receipt_rows(checked, outcome, &validated.normalized_witness)?;
     seal_join_receipt(
         checked,
-        match_witness,
+        &validated.normalized_witness,
         subject_kind,
-        numeric_profile_id,
-        numeric_profile_digest,
+        validated.numeric_profile_id,
+        validated.numeric_profile_digest,
         built,
         metadata,
     )
@@ -528,12 +524,18 @@ pub fn compare_join_receipts(
     })
 }
 
+struct ValidatedEmissionInputs {
+    normalized_witness: JoinMatchWitness,
+    numeric_profile_id: String,
+    numeric_profile_digest: String,
+}
+
 fn validate_common_emission_inputs(
     checked: &CheckedJoinExecutionContext,
     match_witness: &JoinMatchWitness,
     ir: &QueryIrV2,
     exec_ctx: &ExecContext,
-) -> Result<(String, String), JoinReceiptError> {
+) -> Result<ValidatedEmissionInputs, JoinReceiptError> {
     if ir.execution_profile != JOIN_EXECUTION_PROFILE_V2 {
         return Err(JoinReceiptError::EmissionMismatch {
             detail: format!(
@@ -551,15 +553,18 @@ fn validate_common_emission_inputs(
             detail: "QueryIrV2 digest disagreed with CheckedJoinExecutionContext".to_owned(),
         });
     }
-    validate_join_match_witness(match_witness, &JoinCoverageBudget::DEFAULT).map_err(|err| {
-        JoinReceiptError::EmissionMismatch {
-            detail: format!("match witness failed validation: {err}"),
-        }
-    })?;
-    let witness_digest = join_match_witness_digest_hex(match_witness, &JoinCoverageBudget::DEFAULT)
-        .map_err(|err| JoinReceiptError::Codec {
-            detail: format!("failed to digest match witness: {err}"),
-        })?;
+    let normalized_witness =
+        validate_join_match_witness(match_witness, &JoinCoverageBudget::DEFAULT).map_err(
+            |err| JoinReceiptError::EmissionMismatch {
+                detail: format!("match witness failed validation: {err}"),
+            },
+        )?;
+    let witness_digest =
+        join_match_witness_digest_hex(&normalized_witness, &JoinCoverageBudget::DEFAULT).map_err(
+            |err| JoinReceiptError::Codec {
+                detail: format!("failed to digest match witness: {err}"),
+            },
+        )?;
     if witness_digest != checked.match_witness_digest() {
         return Err(JoinReceiptError::EmissionMismatch {
             detail: "JoinMatchWitness digest disagreed with CheckedJoinExecutionContext".to_owned(),
@@ -583,14 +588,18 @@ fn validate_common_emission_inputs(
     let profile_digest = profile_digest_hex(profile).map_err(|err| JoinReceiptError::Codec {
         detail: format!("failed to compute numeric profile digest: {err}"),
     })?;
-    if match_witness.numeric_profile_id != profile.id()
-        || match_witness.numeric_profile_digest != profile_digest
+    if normalized_witness.numeric_profile_id != profile.id()
+        || normalized_witness.numeric_profile_digest != profile_digest
     {
         return Err(JoinReceiptError::EmissionMismatch {
             detail: "numeric profile disagreed with JoinMatchWitness".to_owned(),
         });
     }
-    Ok((profile.id().to_owned(), profile_digest))
+    Ok(ValidatedEmissionInputs {
+        normalized_witness,
+        numeric_profile_id: profile.id().to_owned(),
+        numeric_profile_digest: profile_digest,
+    })
 }
 
 fn validate_forward_emission_inputs(
@@ -599,8 +608,8 @@ fn validate_forward_emission_inputs(
     ir: &QueryIrV2,
     exec_ctx: &ExecContext,
     result: &ForwardJoinResult,
-) -> Result<(String, String), JoinReceiptError> {
-    let profile_pair = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
+) -> Result<ValidatedEmissionInputs, JoinReceiptError> {
+    let validated = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
     if !matches!(result.kind, JoinKind::Inner | JoinKind::Left)
         || result.direction != JoinDirection::Forward
     {
@@ -624,7 +633,7 @@ fn validate_forward_emission_inputs(
                 .to_owned(),
         });
     }
-    Ok(profile_pair)
+    Ok(validated)
 }
 
 fn validate_anti_emission_inputs(
@@ -633,8 +642,8 @@ fn validate_anti_emission_inputs(
     ir: &QueryIrV2,
     exec_ctx: &ExecContext,
     outcome: &AntiJoinOutcome,
-) -> Result<(String, String), JoinReceiptError> {
-    let profile_pair = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
+) -> Result<ValidatedEmissionInputs, JoinReceiptError> {
+    let validated = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
     if checked.typed_plan().kind() != JoinKind::Anti {
         return Err(JoinReceiptError::EmissionMismatch {
             detail: format!(
@@ -654,7 +663,7 @@ fn validate_anti_emission_inputs(
                 .to_owned(),
         });
     }
-    Ok(profile_pair)
+    Ok(validated)
 }
 
 fn validate_hypothetical_binding(

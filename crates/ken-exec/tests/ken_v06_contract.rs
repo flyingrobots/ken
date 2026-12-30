@@ -18,7 +18,7 @@ mod ken_v06_contract {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::AtomicBool;
 
-    use ken_canon::ExactInt;
+    use ken_canon::{ExactInt, domain_digest_hex};
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
     use ken_compiler::evidence::{
@@ -35,16 +35,16 @@ mod ken_v06_contract {
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
-        TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
-        trust_snapshot_digest_hex,
+        ScopeBinding, TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey,
+        UtcTimestamp, trust_snapshot_digest_hex,
     };
     use ken_compiler::{
         AdmittedPlan, AggregateOp, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_V2_VERSION,
         DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, ExprV2,
-        JOIN_EXECUTION_PROFILE_V2, JoinAuthorizationPolicy, JoinDirection, JoinEqualityPair,
-        JoinKind, JoinNode, JoinObligationKind, JoinOperand, JoinSide, Layer, MeasureV2,
-        ProjectedFieldV2, QueryIr, QueryIrV2, QueryNode, QueryNodeV2, RelationRef, SemanticType,
-        join_match_witness_digest_hex,
+        JOIN_DECISION_DOMAIN, JOIN_EXECUTION_PROFILE_V2, JoinAuthorizationPolicy, JoinDirection,
+        JoinEqualityPair, JoinKind, JoinNode, JoinObligationKind, JoinOperand, JoinSide, Layer,
+        MeasureV2, ProjectedFieldV2, QueryIr, QueryIrV2, QueryNode, QueryNodeV2, RelationRef,
+        SemanticType, join_match_witness_digest_hex,
     };
     use ken_exec::{
         AntiJoinBudget, AntiJoinDispatchRequest, AntiJoinOutcome, DERIVATION_RECEIPT_VERSION,
@@ -768,6 +768,21 @@ mod ken_v06_contract {
             exec_ctx,
             outcome,
         }
+    }
+
+    fn recompute_decision_digest(receipt: &JoinReceipt) -> String {
+        let cov = &receipt.coverage;
+        let payload = serde_json::json!({
+            "queryIrDigest": receipt.query_ir_digest,
+            "status": "established",
+            "leftWitnessDigest": cov.left_witness_digest,
+            "matchWitnessDigest": cov.match_witness_digest,
+            "demandedKeysDigest": cov.demanded_keys_digest,
+            "coverageMode": cov.coverage_mode,
+            "trustSnapshotDigest": cov.trust_snapshot_digest,
+            "admissionPolicyDigest": cov.admission_policy_digest,
+        });
+        domain_digest_hex(JOIN_DECISION_DOMAIN, &payload).expect("recompute decisionDigest")
     }
 
     fn resign_receipt(mut receipt: JoinReceipt) -> JoinReceipt {
@@ -2082,6 +2097,7 @@ mod ken_v06_contract {
 
                 let mut forged = base.clone();
                 forged.coverage.match_witness_digest = bad_digest.clone();
+                forged.coverage.decision_digest = recompute_decision_digest(&forged);
                 for obl in &mut forged.coverage.obligations {
                     if obl.kind == JoinObligationKind::AlignedMatchCoverage {
                         obl.accepted_witness_digests = vec![bad_digest.clone()];
@@ -2164,6 +2180,7 @@ mod ken_v06_contract {
                 &keys,
             )
             .expect("rebuild demanded keys digest");
+            forged.coverage.decision_digest = recompute_decision_digest(&forged);
             let forged = resign_receipt(forged);
 
             let err = verify_join_receipt(&forged)
@@ -2764,7 +2781,6 @@ mod ken_v06_contract {
                 );
             }
         }
-
         #[test]
         fn observed_receipt_rejects_hypothetical_branch_id_prefix_on_emit_and_verify() {
             // I-6: Observed JoinReceipts must NEVER carry branch:scenario:* subjects on emit or verify.
@@ -3146,6 +3162,600 @@ mod ken_v06_contract {
                     "expected StructuralViolation on {expected_field} for {label} JSON, got {err:?}"
                 );
             }
+        }
+
+        #[test]
+        fn population_scope_relabeling_fails_self_and_match_witness_verification() {
+            // HB-5: verify_join_receipt must recompute scopeDigest from (audience, populationScope)
+            // so relabeling populationScope or audience fails both self- and match-witness verification.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let ir = forward_detail_ir(JoinKind::Inner, &pair);
+            let b = run_forward_join(ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let base = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit base receipt");
+
+            // Case 1: Relabel populationScope while keeping genuine scopeDigest, then resign.
+            let mut relabeled_scope = base.clone();
+            "orders:all-including-pending".clone_into(&mut relabeled_scope.population_scope);
+            let relabeled_scope = resign_receipt(relabeled_scope);
+
+            let err = verify_join_receipt(&relabeled_scope)
+                .expect_err("relabeled populationScope must fail verify_join_receipt");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::EvidenceMismatch { field, .. } if field == "scopeDigest"
+                ),
+                "expected EvidenceMismatch on scopeDigest, got {err:?}"
+            );
+            let err_mw = verify_join_receipt_against_match_witness(
+                &relabeled_scope,
+                &b.produced.match_witness,
+            )
+            .expect_err(
+                "relabeled populationScope must fail verify_join_receipt_against_match_witness",
+            );
+            assert!(
+                matches!(
+                    &err_mw,
+                    JoinReceiptError::EvidenceMismatch { field, .. } if field == "scopeDigest"
+                ),
+                "expected EvidenceMismatch on scopeDigest, got {err_mw:?}"
+            );
+
+            // Case 2: Relabel audience while keeping genuine scopeDigest, then resign.
+            let mut relabeled_aud = base.clone();
+            "audience:external-unentitled".clone_into(&mut relabeled_aud.audience);
+            let relabeled_aud = resign_receipt(relabeled_aud);
+            let err_aud = verify_join_receipt(&relabeled_aud)
+                .expect_err("relabeled audience must fail verify_join_receipt");
+            assert!(
+                matches!(
+                    &err_aud,
+                    JoinReceiptError::EvidenceMismatch { field, .. } if field == "scopeDigest"
+                ),
+                "expected EvidenceMismatch on scopeDigest, got {err_aud:?}"
+            );
+
+            // Case 3: Relabel populationScope AND recompute scopeDigest — match witness still catches it.
+            let mut rebound = base;
+            "orders:all-including-pending".clone_into(&mut rebound.population_scope);
+            rebound.scope_digest = ScopeBinding::new(&rebound.audience, &rebound.population_scope)
+                .expect("recompute scope binding")
+                .scope_digest()
+                .to_owned();
+            let rebound = resign_receipt(rebound);
+            let err_rebound =
+                verify_join_receipt_against_match_witness(&rebound, &b.produced.match_witness)
+                    .expect_err("rebound scopeDigest must disagree with genuine match witness");
+            assert!(
+                matches!(
+                    &err_rebound,
+                    JoinReceiptError::EvidenceMismatch { field, .. } if field == "scopeDigest"
+                ),
+                "expected EvidenceMismatch on scopeDigest, got {err_rebound:?}"
+            );
+        }
+
+        #[test]
+        fn forged_coverage_decision_and_policy_bindings_fail_self_and_match_witness_verification() {
+            // HB-6: validate_coverage_binding must recompute coverage.decisionDigest under
+            // ken.join-coverage-decision/v1 so forged admissionPolicyDigest, trustSnapshotDigest,
+            // or decisionDigest fails both verify_join_receipt and verify_join_receipt_against_match_witness.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let ir = forward_detail_ir(JoinKind::Inner, &pair);
+            let b = run_forward_join(ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let base = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit base receipt");
+
+            let forged_digest = "f".repeat(64);
+            let cases: [ReceiptMutation; 3] = [
+                (
+                    "forged admissionPolicyDigest",
+                    Box::new({
+                        let d = forged_digest.clone();
+                        move |r| r.coverage.admission_policy_digest = d.clone()
+                    }),
+                ),
+                (
+                    "forged trustSnapshotDigest",
+                    Box::new({
+                        let d = forged_digest.clone();
+                        move |r| r.coverage.trust_snapshot_digest = d.clone()
+                    }),
+                ),
+                (
+                    "forged decisionDigest",
+                    Box::new({
+                        let d = forged_digest;
+                        move |r| r.coverage.decision_digest = d.clone()
+                    }),
+                ),
+            ];
+
+            for (label, mutate) in cases {
+                let mut forged = base.clone();
+                mutate(&mut forged);
+                let forged = resign_receipt(forged);
+
+                let err = verify_join_receipt(&forged)
+                    .expect_err(&format!("{label} must fail verify_join_receipt"));
+                assert!(
+                    matches!(
+                        &err,
+                        JoinReceiptError::EvidenceMismatch { field, .. }
+                            if field == "coverage.decisionDigest"
+                    ),
+                    "expected EvidenceMismatch on coverage.decisionDigest for {label}, got {err:?}"
+                );
+                let err_mw =
+                    verify_join_receipt_against_match_witness(&forged, &b.produced.match_witness)
+                        .expect_err(&format!(
+                            "{label} must fail verify_join_receipt_against_match_witness"
+                        ));
+                assert!(
+                    matches!(
+                        &err_mw,
+                        JoinReceiptError::EvidenceMismatch { field, .. }
+                            if field == "coverage.decisionDigest"
+                    ),
+                    "expected EvidenceMismatch on coverage.decisionDigest for {label}, got {err_mw:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn phantom_empty_contributor_grouped_row_rejected_when_multiple_rows_present() {
+            // HB-7: empty-contributor grouped row is valid only as a single scalar GROUP BY () row
+            // (row_lineages.len() == 1); any empty-contributor grouped row when row_lineages.len() > 1
+            // must be rejected.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let sum_ir = forward_sum_cents_ir(JoinKind::Left, &pair);
+            let b = run_forward_join(sum_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let base = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit grouped base receipt");
+            assert_eq!(base.row_lineages.len(), 1);
+            assert!(base.row_lineages[0].grouped);
+
+            // Append a phantom second grouped row with zero contributors.
+            let mut phantom = base.clone();
+            phantom.rows.push(JoinReceiptOutputRow {
+                fields: BTreeMap::from([("total_cents".to_owned(), seg_int(0))]),
+            });
+            phantom.row_lineages.push(JoinReceiptRowLineage {
+                grouped: true,
+                contributors: Vec::new(),
+                evidence_refs: Vec::new(),
+            });
+            phantom.row_count = 2;
+            let phantom = resign_receipt(phantom);
+
+            let err = verify_join_receipt(&phantom)
+                .expect_err("phantom empty-contributor grouped row with >1 rows must fail");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "rowLineages[1].contributors"
+                ),
+                "expected StructuralViolation on rowLineages[1].contributors, got {err:?}"
+            );
+
+            // Single scalar grouped row with zero contributors over non-empty left remains valid.
+            let mut single_empty_scalar = base;
+            single_empty_scalar.rows = vec![JoinReceiptOutputRow {
+                fields: BTreeMap::from([("total_cents".to_owned(), seg_int(0))]),
+            }];
+            single_empty_scalar.row_lineages = vec![JoinReceiptRowLineage {
+                grouped: true,
+                contributors: Vec::new(),
+                evidence_refs: Vec::new(),
+            }];
+            single_empty_scalar.lineage_refs = Vec::new();
+            single_empty_scalar.row_count = 1;
+            let single_empty_scalar = resign_receipt(single_empty_scalar);
+            verify_join_receipt(&single_empty_scalar)
+                .expect("single empty scalar grouped row must remain valid");
+        }
+
+        #[test]
+        fn forged_receipt_rejects_demanded_keys_plus_null_key_contributors_exceeding_left_rows() {
+            // HB-8: |K| + count(NullJoinKey) <= leftFilteredRowCount (disjoint pigeonhole bound).
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+
+            // Case 1: Reverse Anti join with 3 unique customers (|L| = 3, |K| = 3).
+            // Swapping customer B from VerifiedAbsence to NullJoinKey makes |K| + 1 = 4 > 3.
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let b_anti = run_anti_join(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                ord_exec,
+                ord_seg,
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let anti_base = emit_anti_join_receipt(
+                &b_anti.checked,
+                &b_anti.produced.match_witness,
+                &b_anti.ir,
+                &b_anti.exec_ctx,
+                &b_anti.outcome,
+                default_metadata(),
+            )
+            .expect("emit reverse anti receipt");
+            let mut forged_anti = anti_base;
+            forged_anti.row_lineages[0].contributors[0].evidence =
+                JoinReceiptEvidenceState::NullJoinKey {
+                    null_key_fields: vec!["id".to_owned()],
+                };
+            let forged_anti = resign_receipt(forged_anti);
+
+            let err = verify_join_receipt(&forged_anti)
+                .expect_err("forged reverse anti with |K| + count(NullJoinKey) > |L| must fail");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::EvidenceMismatch { field, .. } if field == "rowLineages"
+                ),
+                "expected EvidenceMismatch on rowLineages, got {err:?}"
+            );
+
+            // Case 2: Forward Left join over mixed orders (|L| = 4, |K| = 2, 1 NullJoinKey).
+            // Forging 2 more contributors into NullJoinKey gives 3 NullJoinKey contributors:
+            // |K| + count(NullJoinKey) = 2 + 3 = 5 > 4 == |L| even though total_contributors == 4.
+            let (ord_mix_exec, ord_mix_seg) = order_rows_mixed_null_and_absent("");
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b_left = run_forward_join(
+                left_ir,
+                CUT_A,
+                ord_mix_exec,
+                ord_mix_seg,
+                cust_exec,
+                cust_seg,
+            );
+            let left_base = emit_forward_join_receipt(
+                &b_left.checked,
+                &b_left.produced.match_witness,
+                &b_left.ir,
+                &b_left.exec_ctx,
+                &b_left.result,
+                default_metadata(),
+            )
+            .expect("emit forward left receipt");
+            let mut forged_left = left_base;
+            for idx in [0usize, 3usize] {
+                let rl = &mut forged_left.row_lineages[idx];
+                rl.contributors[0].evidence = JoinReceiptEvidenceState::NullJoinKey {
+                    null_key_fields: vec!["buyer".to_owned()],
+                };
+                rl.contributors[0].right_evidence_refs.clear();
+                rl.evidence_refs = rl.contributors[0].left_evidence_refs.clone();
+            }
+            let union_refs: BTreeSet<String> = forged_left
+                .row_lineages
+                .iter()
+                .flat_map(|rl| rl.evidence_refs.iter().cloned())
+                .collect();
+            forged_left.lineage_refs = union_refs.into_iter().collect();
+            let forged_left = resign_receipt(forged_left);
+
+            let err_left = verify_join_receipt(&forged_left)
+                .expect_err("forged forward left with |K| + count(NullJoinKey) > |L| must fail");
+            assert!(
+                matches!(
+                    &err_left,
+                    JoinReceiptError::EvidenceMismatch { field, .. } if field == "rowLineages"
+                ),
+                "expected EvidenceMismatch on rowLineages, got {err_left:?}"
+            );
+        }
+
+        #[test]
+        fn forged_receipt_rejects_non_uniform_left_or_right_grain_field_schemas() {
+            // HB-9: leftGrain.fields must be uniform across all contributors, and rightGrain.fields
+            // must be uniform across all Matched contributors.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+
+            let inner_ir = forward_detail_ir(JoinKind::Inner, &pair);
+            let b_inner = run_forward_join(
+                inner_ir,
+                CUT_A,
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let base = emit_forward_join_receipt(
+                &b_inner.checked,
+                &b_inner.produced.match_witness,
+                &b_inner.ir,
+                &b_inner.exec_ctx,
+                &b_inner.result,
+                default_metadata(),
+            )
+            .expect("emit inner receipt");
+            assert_eq!(base.row_lineages.len(), 2);
+
+            // Case 1: Mismatched leftGrain.fields across output rows.
+            let mut bad_left = base.clone();
+            bad_left.row_lineages[1].contributors[0].left_grain.fields =
+                vec!["order_pk".to_owned()];
+            let bad_left = resign_receipt(bad_left);
+            let err_left = verify_join_receipt(&bad_left)
+                .expect_err("non-uniform leftGrain.fields across rows must fail");
+            assert!(
+                matches!(
+                    &err_left,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "rowLineages[1].contributors[0].leftGrain.fields"
+                ),
+                "expected StructuralViolation on leftGrain.fields, got {err_left:?}"
+            );
+
+            // Case 2: Mismatched rightGrain.fields across Matched contributors.
+            let mut bad_right = base;
+            if let JoinReceiptEvidenceState::Matched { right_grain } =
+                &mut bad_right.row_lineages[1].contributors[0].evidence
+            {
+                right_grain.fields = vec!["customer_pk".to_owned()];
+            } else {
+                panic!("expected Matched contributor on row 1");
+            }
+            let bad_right = resign_receipt(bad_right);
+            let err_right = verify_join_receipt(&bad_right)
+                .expect_err("non-uniform rightGrain.fields across Matched contributors must fail");
+            assert!(
+                matches!(
+                    &err_right,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "rowLineages[1].contributors[0].evidence.rightGrain.fields"
+                ),
+                "expected StructuralViolation on rightGrain.fields, got {err_right:?}"
+            );
+
+            // Case 3: Mismatched leftGrain.fields across contributors inside a single grouped row.
+            let sum_ir = forward_sum_cents_ir(JoinKind::Inner, &pair);
+            let b_grp = run_forward_join(sum_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let grp_base = emit_forward_join_receipt(
+                &b_grp.checked,
+                &b_grp.produced.match_witness,
+                &b_grp.ir,
+                &b_grp.exec_ctx,
+                &b_grp.result,
+                default_metadata(),
+            )
+            .expect("emit grouped inner receipt");
+            assert!(grp_base.row_lineages[0].contributors.len() >= 2);
+            let mut bad_grp = grp_base;
+            bad_grp.row_lineages[0].contributors[1].left_grain = GrainKey {
+                fields: vec!["id".to_owned(), "extra".to_owned()],
+                values: vec![
+                    GrainScalar::String("2".to_owned()),
+                    GrainScalar::String("x".to_owned()),
+                ],
+            };
+            let bad_grp = resign_receipt(bad_grp);
+            let err_grp = verify_join_receipt(&bad_grp)
+                .expect_err("non-uniform leftGrain.fields inside grouped row must fail");
+            assert!(
+                matches!(
+                    &err_grp,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "rowLineages[0].contributors[1].leftGrain.fields"
+                ),
+                "expected StructuralViolation on grouped leftGrain.fields, got {err_grp:?}"
+            );
+        }
+
+        #[test]
+        fn reversed_forward_match_witness_normalizes_while_unsorted_receipt_rejected() {
+            // CR-6: validate_join_match_witness canonicalizes key_multiplicities order without
+            // altering canonical witness identity. Emission and external witness verification must
+            // use the normalized witness, while a JoinReceipt whose own
+            // matchEvidence.keyMultiplicities is unsorted must still be rejected.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+
+            // Forward Left join with 2 distinct demanded keys ("A", "D").
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b_fwd = run_forward_join(left_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            assert!(
+                b_fwd.produced.match_witness.key_multiplicities.len() >= 2,
+                "fixture must exercise at least 2 distinct demanded keys"
+            );
+
+            let canonical_fwd = emit_forward_join_receipt(
+                &b_fwd.checked,
+                &b_fwd.produced.match_witness,
+                &b_fwd.ir,
+                &b_fwd.exec_ctx,
+                &b_fwd.result,
+                default_metadata(),
+            )
+            .expect("emit canonical forward join receipt");
+
+            let mut reversed_fwd_witness = b_fwd.produced.match_witness.clone();
+            reversed_fwd_witness.key_multiplicities.reverse();
+            assert_ne!(
+                reversed_fwd_witness.key_multiplicities,
+                b_fwd.produced.match_witness.key_multiplicities
+            );
+
+            // 1. Emission succeeds with reversed valid witness and outputs canonically sorted keys.
+            let receipt_from_reversed_fwd = emit_forward_join_receipt(
+                &b_fwd.checked,
+                &reversed_fwd_witness,
+                &b_fwd.ir,
+                &b_fwd.exec_ctx,
+                &b_fwd.result,
+                default_metadata(),
+            )
+            .expect("emit_forward_join_receipt must normalize reversed valid match witness");
+            assert_eq!(
+                receipt_from_reversed_fwd.match_evidence.key_multiplicities,
+                canonical_fwd.match_evidence.key_multiplicities
+            );
+            assert_eq!(
+                receipt_from_reversed_fwd.receipt_digest,
+                canonical_fwd.receipt_digest
+            );
+
+            // 2. Self-verification succeeds.
+            verify_join_receipt(&receipt_from_reversed_fwd)
+                .expect("verify_join_receipt must accept normalized receipt");
+
+            // 3. External verification succeeds against the reversed valid witness.
+            verify_join_receipt_against_match_witness(
+                &receipt_from_reversed_fwd,
+                &reversed_fwd_witness,
+            )
+            .expect("verify_join_receipt_against_match_witness must accept reversed valid witness");
+            verify_join_receipt_against_forward_result(
+                &receipt_from_reversed_fwd,
+                &b_fwd.checked,
+                &reversed_fwd_witness,
+                &b_fwd.result,
+            )
+            .expect(
+                "verify_join_receipt_against_forward_result must accept reversed valid witness",
+            );
+
+            // 4. A JoinReceipt whose own matchEvidence.keyMultiplicities is unsorted is STILL rejected
+            //    even after re-signing its digests, both in-memory and via JSON verification.
+            let mut unsorted_receipt = canonical_fwd;
+            unsorted_receipt.match_evidence.key_multiplicities.reverse();
+            let unsorted_receipt = resign_receipt(unsorted_receipt);
+
+            let err = verify_join_receipt(&unsorted_receipt)
+                .expect_err("JoinReceipt with unsorted matchEvidence.keyMultiplicities must fail");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "matchEvidence.keyMultiplicities"
+                ),
+                "expected StructuralViolation on matchEvidence.keyMultiplicities, got {err:?}"
+            );
+
+            let unsorted_json =
+                encode_join_receipt_json(&unsorted_receipt).expect("encode unsorted receipt json");
+            let json_err = verify_join_receipt_json(&unsorted_json)
+                .expect_err("verify_join_receipt_json must reject unsorted keyMultiplicities");
+            assert!(
+                matches!(
+                    &json_err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "matchEvidence.keyMultiplicities"
+                ),
+                "expected StructuralViolation via JSON on matchEvidence.keyMultiplicities, got {json_err:?}"
+            );
+        }
+
+        #[test]
+        fn reversed_anti_match_witness_normalizes_for_emission_and_verification() {
+            // CR-6: anti-join emission and external verification also normalize valid witnesses
+            // whose key_multiplicities arrive out of canonical order.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let b_anti = run_anti_join(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                ord_exec,
+                ord_seg,
+                cust_exec,
+                cust_seg,
+            );
+            assert!(
+                b_anti.produced.match_witness.key_multiplicities.len() >= 3,
+                "anti-join fixture must exercise at least 3 distinct demanded keys"
+            );
+            let canonical_anti = emit_anti_join_receipt(
+                &b_anti.checked,
+                &b_anti.produced.match_witness,
+                &b_anti.ir,
+                &b_anti.exec_ctx,
+                &b_anti.outcome,
+                default_metadata(),
+            )
+            .expect("emit canonical anti-join receipt");
+
+            let mut reversed_anti_witness = b_anti.produced.match_witness.clone();
+            reversed_anti_witness.key_multiplicities.reverse();
+            assert_ne!(
+                reversed_anti_witness.key_multiplicities,
+                b_anti.produced.match_witness.key_multiplicities
+            );
+
+            let receipt_from_reversed_anti = emit_anti_join_receipt(
+                &b_anti.checked,
+                &reversed_anti_witness,
+                &b_anti.ir,
+                &b_anti.exec_ctx,
+                &b_anti.outcome,
+                default_metadata(),
+            )
+            .expect("emit_anti_join_receipt must normalize reversed valid match witness");
+            assert_eq!(
+                receipt_from_reversed_anti.match_evidence.key_multiplicities,
+                canonical_anti.match_evidence.key_multiplicities
+            );
+            assert_eq!(
+                receipt_from_reversed_anti.receipt_digest,
+                canonical_anti.receipt_digest
+            );
+            verify_join_receipt(&receipt_from_reversed_anti)
+                .expect("verify_join_receipt must accept normalized anti-join receipt");
+            verify_join_receipt_against_match_witness(
+                &receipt_from_reversed_anti,
+                &reversed_anti_witness,
+            )
+            .expect(
+                "anti-join verify_join_receipt_against_match_witness must accept reversed witness",
+            );
+            verify_join_receipt_against_anti_outcome(
+                &receipt_from_reversed_anti,
+                &b_anti.checked,
+                &reversed_anti_witness,
+                &b_anti.outcome,
+            )
+            .expect("verify_join_receipt_against_anti_outcome must accept reversed valid witness");
         }
     }
 }
