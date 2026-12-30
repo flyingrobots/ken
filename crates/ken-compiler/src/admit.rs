@@ -26,14 +26,19 @@ use crate::containment::{
     CoverageSolveOutcome, CoverageSolverConfig, ProofBudgetUsage, SegmentContentAdapter,
     VerifiedSegmentClaim, VerifyAndSolveRequest, solve_coverage, verify_and_solve_coverage,
 };
-use crate::domain::{DomainBudget, solve_query_demand};
+use crate::domain::DomainBudget;
 use crate::evidence::{
-    CoverageDecision, CoverageDecisionStatus, CoverageManifest, EvidenceSubject, ObservationKind,
-    OperationKind, witness_digest_hex,
+    CompletenessKind, ContentRef, CoverageDecision, CoverageDecisionStatus, CoverageManifest,
+    EvidenceSubject, ObservationKind, OperationKind, PlanStrategy, PopulationDomain,
+    witness_digest_hex,
 };
 use crate::footprint::{FootprintLimits, FootprintRequest};
 use crate::ir::{
     AggregateOp, Expr, IrError, QueryIr, QueryNode, RelationRef, SemanticType, query_ir_digest_hex,
+};
+use crate::sufficient_stats::{
+    SufficientStatsRewriteOutcome, SufficientStatsRewritePlan, SufficientStatsRewritePolicy,
+    analyze_sufficient_stats_rewrite,
 };
 use crate::trust::{
     EvidenceVerifier, FreshnessPolicy, PinnedCatalogPair, ScopeBinding, TrustError, TrustSnapshot,
@@ -634,8 +639,22 @@ pub struct CheckedAdmissionWithClaimsRequest<'a> {
     pub solver_config: &'a CoverageSolverConfig,
 }
 
+/// Verified manifest segment binding pinned inside [`CheckedExecutionContext`] so runtime
+/// execution validates exact content digests and domains against admitted segments (`F09`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedSegmentBinding {
+    /// Segment identifier selected by the admitted coverage plan.
+    pub segment_id: String,
+    /// Lowercase 64-hex SHA-256 content digest bound by `ContentRef::Local` and its verified witness.
+    pub content_digest: String,
+    /// Exact population domain declared by the verified segment descriptor.
+    pub domain: PopulationDomain,
+    /// Completeness kind established for this segment (`SufficientStatistics`, `EmptyCompleteRange`, etc.).
+    pub completeness_kind: CompletenessKind,
+}
+
 /// Private, unforgeable proof token authorizing checked execution of one exact admitted request
-/// (`F07`: `EF08`, `EF10`).
+/// (`F07`: `EF08`, `EF10`; `F09`: `EF05`).
 ///
 /// Every field is private, no public constructor or `Deserialize` implementation exists,
 /// and no conversion from legacy [`AdmittedPlan`] or publicly constructible
@@ -677,6 +696,8 @@ pub struct CheckedExecutionContext {
     validity_window: ValidityWindow,
     obligations: Vec<Obligation>,
     budget_usage: ProofBudgetUsage,
+    sufficient_stats_plan: Option<SufficientStatsRewritePlan>,
+    selected_segment_bindings: BTreeMap<String, VerifiedSegmentBinding>,
 }
 
 impl CheckedExecutionContext {
@@ -836,6 +857,27 @@ impl CheckedExecutionContext {
     pub const fn budget_usage(&self) -> &ProofBudgetUsage {
         &self.budget_usage
     }
+
+    /// Strategy of the selected admitted plan alternative (`FullScan`, `PartitionedCoverage`,
+    /// `SufficientStatistics`, or `SourceReplay`).
+    #[must_use]
+    pub const fn selected_strategy(&self) -> PlanStrategy {
+        self.proposal.strategy
+    }
+
+    /// Approved values-only exact sufficient-statistics rewrite plan iff
+    /// [`Self::selected_strategy`] is [`PlanStrategy::SufficientStatistics`] (`F09`).
+    #[must_use]
+    pub const fn sufficient_stats_plan(&self) -> Option<&SufficientStatsRewritePlan> {
+        self.sufficient_stats_plan.as_ref()
+    }
+
+    /// Verified manifest segment bindings (content digest, domain, completeness kind) keyed
+    /// by canonical `segment_id` for every selected supplier segment (`F09`).
+    #[must_use]
+    pub const fn selected_segment_bindings(&self) -> &BTreeMap<String, VerifiedSegmentBinding> {
+        &self.selected_segment_bindings
+    }
 }
 
 /// Outcome of pure checked execution admission (`F07`: `EF08`, `EF10`).
@@ -970,27 +1012,55 @@ pub fn run_if_checked_admitted<T>(
 /// Runs pure checked admission end-to-end (authorization, static IR & typecheck, S05 disjointness,
 /// F02/F03 footprint & demand normalization, F05 witness verification, and F06 containment solving)
 /// without ever invoking a `CutProvider` (`F07`: `EF08`, `EF10`).
+///
+/// Sufficient-statistics rewrites are disabled on this entry point; call
+/// [`admit_checked_query_with_rewrite`] to opt into the named F09 values-only rewrite.
 pub fn admit_checked_query(
     request: &CheckedAdmissionRequest<'_>,
     verifier: &dyn EvidenceVerifier,
     content_adapter: &dyn SegmentContentAdapter,
 ) -> CheckedAdmissionOutcome {
-    let pre = match run_checked_prechecks(&PrecheckInputs {
-        ir: request.ir,
-        operation: request.operation,
-        requested_observations: request.requested_observations,
-        subject: request.subject,
-        catalog: request.catalog,
-        catalog_pair: request.catalog_pair,
-        field_types: request.field_types,
-        trust_snapshot: request.trust_snapshot,
-        authorization: request.authorization,
-        disjointness_evidence: request.disjointness_evidence,
-        required_disjointness_fields: request.required_disjointness_fields,
-        footprint_limits: request.footprint_limits,
-        domain_budget: request.domain_budget,
-        solver_config: request.solver_config,
-    }) {
+    admit_checked_query_with_rewrite(
+        request,
+        SufficientStatsRewritePolicy::Disabled,
+        verifier,
+        content_adapter,
+    )
+}
+
+/// Runs pure checked admission end-to-end with an explicit [`SufficientStatsRewritePolicy`]
+/// (`F07`: `EF08`, `EF10`; `F09`: `EF05`).
+///
+/// When `rewrite_policy == SufficientStatsRewritePolicy::Enabled` and the query is eligible
+/// (exact profile `bunny.exact/v1`, values-only observations, supported exact aggregates), the
+/// approved rewrite alternative is preferred ahead of complete-scan fallbacks and bound into
+/// the private [`CheckedExecutionContext`]. When the rewrite is disabled or cannot be discharged,
+/// admitted complete-scan / partitioned-coverage fallbacks remain possible.
+pub fn admit_checked_query_with_rewrite(
+    request: &CheckedAdmissionRequest<'_>,
+    rewrite_policy: SufficientStatsRewritePolicy,
+    verifier: &dyn EvidenceVerifier,
+    content_adapter: &dyn SegmentContentAdapter,
+) -> CheckedAdmissionOutcome {
+    let pre = match run_checked_prechecks(
+        &PrecheckInputs {
+            ir: request.ir,
+            operation: request.operation,
+            requested_observations: request.requested_observations,
+            subject: request.subject,
+            catalog: request.catalog,
+            catalog_pair: request.catalog_pair,
+            field_types: request.field_types,
+            trust_snapshot: request.trust_snapshot,
+            authorization: request.authorization,
+            disjointness_evidence: request.disjointness_evidence,
+            required_disjointness_fields: request.required_disjointness_fields,
+            footprint_limits: request.footprint_limits,
+            domain_budget: request.domain_budget,
+            solver_config: request.solver_config,
+        },
+        rewrite_policy,
+    ) {
         Ok(pre) => pre,
         Err(outcome) => return *outcome,
     };
@@ -1025,6 +1095,7 @@ pub fn admit_checked_query(
     let witness_index = build_witness_horizon_index_from_inputs(request.claim_inputs);
     finalize_checked_admission(
         pre,
+        request.manifest,
         solve_outcome,
         &witness_index,
         request.catalog_pair,
@@ -1037,26 +1108,46 @@ pub fn admit_checked_query(
 
 /// Runs pure checked admission using caller-supplied F05 [`VerifiedSegmentClaim`]s
 /// (carrying private [`crate::trust::CheckedWitness`] tokens) (`F07`: `EF08`, `EF10`).
+///
+/// Sufficient-statistics rewrites are disabled on this entry point; call
+/// [`admit_checked_query_with_claims_and_rewrite`] to opt into the named F09 values-only rewrite.
 pub fn admit_checked_query_with_claims(
     request: &CheckedAdmissionWithClaimsRequest<'_>,
     content_adapter: &dyn SegmentContentAdapter,
 ) -> CheckedAdmissionOutcome {
-    let pre = match run_checked_prechecks(&PrecheckInputs {
-        ir: request.ir,
-        operation: request.operation,
-        requested_observations: request.requested_observations,
-        subject: request.subject,
-        catalog: request.catalog,
-        catalog_pair: request.catalog_pair,
-        field_types: request.field_types,
-        trust_snapshot: request.trust_snapshot,
-        authorization: request.authorization,
-        disjointness_evidence: request.disjointness_evidence,
-        required_disjointness_fields: request.required_disjointness_fields,
-        footprint_limits: request.footprint_limits,
-        domain_budget: request.domain_budget,
-        solver_config: request.solver_config,
-    }) {
+    admit_checked_query_with_claims_and_rewrite(
+        request,
+        SufficientStatsRewritePolicy::Disabled,
+        content_adapter,
+    )
+}
+
+/// Runs pure checked admission using pre-verified F05 [`VerifiedSegmentClaim`]s with an
+/// explicit [`SufficientStatsRewritePolicy`] (`F07`: `EF08`, `EF10`; `F09`: `EF05`).
+pub fn admit_checked_query_with_claims_and_rewrite(
+    request: &CheckedAdmissionWithClaimsRequest<'_>,
+    rewrite_policy: SufficientStatsRewritePolicy,
+    content_adapter: &dyn SegmentContentAdapter,
+) -> CheckedAdmissionOutcome {
+    let pre = match run_checked_prechecks(
+        &PrecheckInputs {
+            ir: request.ir,
+            operation: request.operation,
+            requested_observations: request.requested_observations,
+            subject: request.subject,
+            catalog: request.catalog,
+            catalog_pair: request.catalog_pair,
+            field_types: request.field_types,
+            trust_snapshot: request.trust_snapshot,
+            authorization: request.authorization,
+            disjointness_evidence: request.disjointness_evidence,
+            required_disjointness_fields: request.required_disjointness_fields,
+            footprint_limits: request.footprint_limits,
+            domain_budget: request.domain_budget,
+            solver_config: request.solver_config,
+        },
+        rewrite_policy,
+    ) {
         Ok(pre) => pre,
         Err(outcome) => return *outcome,
     };
@@ -1095,6 +1186,7 @@ pub fn admit_checked_query_with_claims(
     let witness_index = build_witness_horizon_index_from_claims(request.verified_claims);
     finalize_checked_admission(
         pre,
+        request.manifest,
         solve_outcome,
         &witness_index,
         request.catalog_pair,
@@ -1136,6 +1228,7 @@ struct PrecheckArtifacts {
     obligations: Vec<Obligation>,
     footprint: crate::evidence::EvidenceFootprint,
     footprint_digest: String,
+    candidate_sufficient_stats_plan: Option<SufficientStatsRewritePlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -1171,6 +1264,7 @@ fn requires_evidence_outcome(
 
 fn run_checked_prechecks(
     inputs: &PrecheckInputs<'_>,
+    rewrite_policy: SufficientStatsRewritePolicy,
 ) -> Result<PrecheckArtifacts, Box<CheckedAdmissionOutcome>> {
     let policy = inputs.authorization.disclosure_policy;
     let scope_binding = check_authorization_inputs(inputs, policy)?;
@@ -1188,17 +1282,22 @@ fn run_checked_prechecks(
     fp_request.field_types.clone_from(inputs.field_types);
     fp_request.limits = inputs.footprint_limits;
 
-    let norm =
-        solve_query_demand(inputs.ir, &fp_request, &inputs.domain_budget).map_err(|err| {
-            Box::new(rejected_outcome(
-                CheckedRefusalReason::DomainError {
-                    detail: err.to_string(),
-                },
-                policy,
-            ))
-        })?;
+    let rewrite_analysis = analyze_sufficient_stats_rewrite(
+        inputs.ir,
+        &fp_request,
+        &inputs.domain_budget,
+        rewrite_policy,
+    )
+    .map_err(|err| {
+        Box::new(rejected_outcome(
+            CheckedRefusalReason::DomainError {
+                detail: err.to_string(),
+            },
+            policy,
+        ))
+    })?;
 
-    if norm.footprint.query_ir_digest != query_ir_digest {
+    if rewrite_analysis.footprint.query_ir_digest != query_ir_digest {
         return Err(Box::new(rejected_outcome(
             CheckedRefusalReason::ContractBindingMismatch {
                 field: "queryIrDigest",
@@ -1208,6 +1307,11 @@ fn run_checked_prechecks(
         )));
     }
 
+    let candidate_sufficient_stats_plan = match rewrite_analysis.rewrite {
+        SufficientStatsRewriteOutcome::Eligible(plan) => Some(*plan),
+        SufficientStatsRewriteOutcome::Refused(_) => None,
+    };
+
     Ok(PrecheckArtifacts {
         query_ir_digest,
         scanned_relation,
@@ -1216,8 +1320,9 @@ fn run_checked_prechecks(
         trust_snapshot_digest,
         snapshot_window,
         obligations,
-        footprint: norm.footprint,
-        footprint_digest: norm.footprint_digest,
+        footprint: rewrite_analysis.footprint,
+        footprint_digest: rewrite_analysis.footprint_digest,
+        candidate_sufficient_stats_plan,
     })
 }
 
@@ -1664,6 +1769,7 @@ fn compute_effective_validity_window(
 )]
 fn finalize_checked_admission(
     pre: PrecheckArtifacts,
+    manifest: &CoverageManifest,
     solve_outcome: CoverageSolveOutcome,
     witness_index: &BTreeMap<String, WitnessHorizonMeta>,
     catalog_pair: &PinnedCatalogPair,
@@ -1709,6 +1815,7 @@ fn finalize_checked_admission(
             budget_usage,
         } => build_admitted_context(
             pre,
+            manifest,
             decision,
             decision_digest,
             *proposal,
@@ -1729,6 +1836,7 @@ fn finalize_checked_admission(
 )]
 fn build_admitted_context(
     pre: PrecheckArtifacts,
+    manifest: &CoverageManifest,
     decision: CoverageDecision,
     decision_digest: String,
     proposal: CoveragePlanProposal,
@@ -1741,31 +1849,18 @@ fn build_admitted_context(
     solver_config: &CoverageSolverConfig,
 ) -> CheckedAdmissionOutcome {
     let policy = authorization.disclosure_policy;
-    if decision.status != CoverageDecisionStatus::Established
-        || decision.footprint_digest != pre.footprint_digest
-        || proposal.decision_digest != decision_digest
-        || proposal.accepted_witness_digests.is_empty()
-    {
-        return rejected_outcome(
-            CheckedRefusalReason::ContractBindingMismatch {
-                field: "coverageDecision",
-                detail: "established coverage proposal failed internal consistency check"
-                    .to_owned(),
-            },
-            policy,
-        );
-    }
-
-    if pre.validated_snapshot.freshness_policy == FreshnessPolicy::RequireLiveRevocation
-        && !live_revocation_verified
-    {
-        return requires_evidence_outcome(
-            CheckedRefusalReason::ValidityWindowExpired {
-                detail: "live revocation freshness is required by trust snapshot policy".to_owned(),
-            },
-            policy,
-        );
-    }
+    let (sufficient_stats_plan, selected_segment_bindings) = match resolve_admitted_plan_bindings(
+        &pre,
+        manifest,
+        &decision,
+        &decision_digest,
+        &proposal,
+        live_revocation_verified,
+        policy,
+    ) {
+        Ok(v) => v,
+        Err(outcome) => return *outcome,
+    };
 
     let validity_window = match compute_effective_validity_window(
         &pre.validated_snapshot,
@@ -1797,6 +1892,9 @@ fn build_admitted_context(
         &solver_config.admission_policy_digest,
         evaluation_time,
         validity_window,
+        sufficient_stats_plan
+            .as_ref()
+            .map(|p| p.rewrite_digest.as_str()),
     ) {
         Ok(d) => d,
         Err(detail) => {
@@ -1837,7 +1935,120 @@ fn build_admitted_context(
         validity_window,
         obligations: pre.obligations,
         budget_usage,
+        sufficient_stats_plan,
+        selected_segment_bindings,
     }))
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "private tuple bundling optional rewrite plan with selected segment bindings"
+)]
+fn resolve_admitted_plan_bindings(
+    pre: &PrecheckArtifacts,
+    manifest: &CoverageManifest,
+    decision: &CoverageDecision,
+    decision_digest: &str,
+    proposal: &CoveragePlanProposal,
+    live_revocation_verified: bool,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<
+    (
+        Option<SufficientStatsRewritePlan>,
+        BTreeMap<String, VerifiedSegmentBinding>,
+    ),
+    Box<CheckedAdmissionOutcome>,
+> {
+    if decision.status != CoverageDecisionStatus::Established
+        || decision.footprint_digest != pre.footprint_digest
+        || proposal.decision_digest != decision_digest
+        || proposal.accepted_witness_digests.is_empty()
+    {
+        return Err(Box::new(rejected_outcome(
+            CheckedRefusalReason::ContractBindingMismatch {
+                field: "coverageDecision",
+                detail: "established coverage proposal failed internal consistency check"
+                    .to_owned(),
+            },
+            policy,
+        )));
+    }
+
+    if pre.validated_snapshot.freshness_policy == FreshnessPolicy::RequireLiveRevocation
+        && !live_revocation_verified
+    {
+        return Err(Box::new(requires_evidence_outcome(
+            CheckedRefusalReason::ValidityWindowExpired {
+                detail: "live revocation freshness is required by trust snapshot policy".to_owned(),
+            },
+            policy,
+        )));
+    }
+
+    let sufficient_stats_plan = if proposal.strategy == PlanStrategy::SufficientStatistics {
+        let Some(plan) = pre.candidate_sufficient_stats_plan.clone() else {
+            return Err(Box::new(rejected_outcome(
+                CheckedRefusalReason::ContractBindingMismatch {
+                    field: "sufficientStatsPlan",
+                    detail:
+                        "SufficientStatistics strategy selected without an approved rewrite plan"
+                            .to_owned(),
+                },
+                policy,
+            )));
+        };
+        Some(plan)
+    } else {
+        None
+    };
+
+    let selected_segment_bindings =
+        collect_selected_segment_bindings(&proposal.selected_segment_ids, manifest).map_err(
+            |detail| {
+                Box::new(rejected_outcome(
+                    CheckedRefusalReason::ContractBindingMismatch {
+                        field: "selectedSegmentBindings",
+                        detail,
+                    },
+                    policy,
+                ))
+            },
+        )?;
+    Ok((sufficient_stats_plan, selected_segment_bindings))
+}
+
+fn collect_selected_segment_bindings(
+    selected_segment_ids: &[String],
+    manifest: &CoverageManifest,
+) -> Result<BTreeMap<String, VerifiedSegmentBinding>, String> {
+    let seg_map: BTreeMap<&str, &crate::evidence::SegmentDescriptor> = manifest
+        .segments
+        .iter()
+        .map(|s| (s.segment_id.as_str(), s))
+        .collect();
+    let mut out = BTreeMap::new();
+    for seg_id in selected_segment_ids {
+        let Some(seg) = seg_map.get(seg_id.as_str()) else {
+            return Err(format!(
+                "selected segment {seg_id:?} absent from admitted manifest"
+            ));
+        };
+        let ContentRef::Local { content_digest, .. } = &seg.content_ref else {
+            return Err(format!(
+                "selected segment {seg_id:?} must carry a local contentDigest"
+            ));
+        };
+        out.insert(
+            seg_id.clone(),
+            VerifiedSegmentBinding {
+                segment_id: seg_id.clone(),
+                content_digest: content_digest.clone(),
+                domain: seg.domain.clone(),
+                completeness_kind: seg.completeness_kind,
+            },
+        );
+    }
+    Ok(out)
 }
 
 #[expect(
@@ -1857,6 +2068,7 @@ fn compute_checked_context_digest(
     admission_policy_digest: &str,
     admitted_at: UtcTimestamp,
     validity_window: ValidityWindow,
+    sufficient_stats_rewrite_digest: Option<&str>,
 ) -> Result<String, String> {
     let authorized_relations: Vec<&str> = authorization
         .authorized_relations
@@ -1869,7 +2081,7 @@ fn compute_checked_context_digest(
         .map(|o| o.as_wire_str())
         .collect();
     permitted_observations.sort_unstable();
-    let payload = json!({
+    let mut payload = json!({
         "acceptedWitnessDigests": proposal.accepted_witness_digests,
         "admissionPolicyDigest": admission_policy_digest,
         "admittedAt": admitted_at.to_canonical_string(),
@@ -1897,6 +2109,12 @@ fn compute_checked_context_digest(
         "validFrom": validity_window.valid_from().to_canonical_string(),
         "validUntil": validity_window.valid_until().to_canonical_string(),
     });
+    if let (Some(digest), Some(obj)) = (sufficient_stats_rewrite_digest, payload.as_object_mut()) {
+        obj.insert(
+            "sufficientStatsRewriteDigest".to_owned(),
+            serde_json::Value::String(digest.to_owned()),
+        );
+    }
     domain_digest_hex(CHECKED_EXECUTION_CONTEXT_DOMAIN, &payload).map_err(|e| e.to_string())
 }
 

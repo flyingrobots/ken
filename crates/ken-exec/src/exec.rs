@@ -401,6 +401,69 @@ pub(crate) fn eval_node(
     }
 }
 
+/// Evaluates all post-`Group` operators (`Filter`, `Project`, `Sort`, `Limit`) wrapping the
+/// single `QueryNode::Group` node in `node`, substituting `group_rows` for the `Group` output
+/// (`F09` sufficient-statistics execution).
+pub(crate) fn eval_post_group_node(
+    node: &QueryNode,
+    group_rows: Vec<Row>,
+    ctx: &ExecContext,
+    tracker: &mut ExactTracker,
+) -> Result<Vec<Row>, ExecError> {
+    ctx.check_cancelled()?;
+    match node {
+        QueryNode::Group { .. } => Ok(group_rows),
+        QueryNode::Filter { input, predicate } => {
+            let rows = eval_post_group_node(input, group_rows, ctx, tracker)?;
+            let mut out = Vec::new();
+            for row in rows {
+                ctx.check_cancelled()?;
+                if eval_predicate(predicate, &row, tracker, true)? {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
+        QueryNode::Project { input, fields } => {
+            let rows = eval_post_group_node(input, group_rows, ctx, tracker)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                ctx.check_cancelled()?;
+                let mut projected = BTreeMap::new();
+                for field in fields {
+                    let val = eval_expr(&field.expr, &row, tracker, true)?;
+                    projected.insert(field.alias.clone(), val);
+                }
+                out.push(Row::with_evidence(projected, row.evidence_refs));
+            }
+            Ok(out)
+        }
+        QueryNode::Sort { input, keys } => {
+            let mut rows = eval_post_group_node(input, group_rows, ctx, tracker)?;
+            let mut keyed = Vec::with_capacity(rows.len());
+            for row in rows.drain(..) {
+                ctx.check_cancelled()?;
+                let mut sort_vals = Vec::with_capacity(keys.len());
+                for key in keys {
+                    sort_vals.push(eval_expr(&key.expr, &row, tracker, true)?);
+                }
+                let tie = row.canonical_tie_key();
+                keyed.push((sort_vals, tie, row));
+            }
+            keyed.sort_by(|(a_vals, a_tie, _), (b_vals, b_tie, _)| {
+                compare_sort_tuples(a_vals, b_vals, keys).then_with(|| a_tie.cmp(b_tie))
+            });
+            Ok(keyed.into_iter().map(|(_, _, r)| r).collect())
+        }
+        QueryNode::Limit { input, count } => {
+            let rows = eval_post_group_node(input, group_rows, ctx, tracker)?;
+            let limit = usize::try_from(*count).unwrap_or(usize::MAX);
+            Ok(rows.into_iter().take(limit).collect())
+        }
+        QueryNode::Scan { .. } => Err(ExecError::UnsupportedOperator { op: "scan" }),
+    }
+}
+
 fn eval_predicate(
     expr: &Expr,
     row: &Row,
