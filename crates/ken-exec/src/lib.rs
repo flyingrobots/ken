@@ -56,6 +56,7 @@ pub mod branch;
 pub mod checked;
 pub mod exec;
 pub mod forward_join;
+pub mod join_branch;
 pub mod join_receipt;
 mod like;
 pub mod observed_values;
@@ -97,18 +98,30 @@ pub use forward_join::{
     ForwardJoinTracer, ForwardJoinUsage, GrainKey, GrainScalar, JoinMatchState, JoinRowLineage,
     JoinUnmatchedReason, execute_forward_join, execute_forward_join_traced,
 };
+pub use join_branch::{
+    ExecutedJoinBaseline, ExecutedJoinBranch, JOIN_BRANCH_ID_PREFIX, JOIN_SCENARIO_DOMAIN,
+    JoinBranchBudgets, JoinBranchCoverageSource, JoinBranchExecError, JoinBranchExecutionCounts,
+    JoinBranchExecutionOutput, JoinBranchOutcome, JoinBranchParleyInputs, JoinBranchPolicyInputs,
+    JoinBranchProvider, JoinBranchRefusalReason, JoinBranchWitnessLookupEvent,
+    JoinBranchWitnessLookupKey, JoinBranchWitnessStore, OBSERVED_JOIN_BRANCH_ID,
+    ParleyJoinBaselineRequest, ParleyJoinBranchRequest, SuppliedJoinBranchWitnesses,
+    branch_id_for_scenario, compute_join_scenario_digest, decode_join_operand_rows,
+    execute_parley_join_baseline, orchestrate_parley_join_branch,
+    orchestrate_parley_join_branch_with_store,
+};
 pub use join_receipt::{
-    JOIN_RECEIPT_DOMAIN, JOIN_RECEIPT_LINEAGE_DOMAIN, JOIN_RECEIPT_RESULT_DOMAIN,
-    JOIN_RECEIPT_VERSION, JoinReceipt, JoinReceiptComparison, JoinReceiptComparisonKind,
-    JoinReceiptContributor, JoinReceiptCoverageBinding, JoinReceiptError, JoinReceiptEvidenceState,
-    JoinReceiptMatchEvidence, JoinReceiptObligation, JoinReceiptObligationStatus,
-    JoinReceiptOutputRow, JoinReceiptRowLineage, JoinReceiptSubjectKind,
-    canonical_join_lineage_digest_hex, canonical_join_receipt_payload_bytes,
-    canonical_join_result_digest_hex, compare_join_receipts, compute_join_receipt_digest_hex,
-    decode_join_receipt_json, emit_anti_join_receipt, emit_forward_join_receipt,
-    encode_join_receipt_json, verify_join_receipt, verify_join_receipt_against_anti_outcome,
-    verify_join_receipt_against_forward_result, verify_join_receipt_against_match_witness,
-    verify_join_receipt_json,
+    HypotheticalJoinReceiptBinding, JOIN_RECEIPT_DOMAIN, JOIN_RECEIPT_LINEAGE_DOMAIN,
+    JOIN_RECEIPT_RESULT_DOMAIN, JOIN_RECEIPT_VERSION, JoinReceipt, JoinReceiptComparison,
+    JoinReceiptComparisonKind, JoinReceiptContributor, JoinReceiptCoverageBinding,
+    JoinReceiptError, JoinReceiptEvidenceState, JoinReceiptMatchEvidence, JoinReceiptObligation,
+    JoinReceiptObligationStatus, JoinReceiptOutputRow, JoinReceiptRowLineage,
+    JoinReceiptSubjectKind, canonical_join_lineage_digest_hex,
+    canonical_join_receipt_payload_bytes, canonical_join_result_digest_hex, compare_join_receipts,
+    compute_join_receipt_digest_hex, decode_join_receipt_json, emit_anti_join_receipt,
+    emit_forward_join_receipt, emit_hypothetical_anti_join_receipt,
+    emit_hypothetical_forward_join_receipt, encode_join_receipt_json, verify_join_receipt,
+    verify_join_receipt_against_anti_outcome, verify_join_receipt_against_forward_result,
+    verify_join_receipt_against_match_witness, verify_join_receipt_json,
 };
 pub use observed_values::{
     ObservationEquivalenceClaim, ObservedValueDiff, ObservedValuesComparison,
