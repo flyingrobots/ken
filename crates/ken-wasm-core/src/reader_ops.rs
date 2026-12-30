@@ -67,17 +67,17 @@ use serde_json::json;
 
 use crate::adapter::CancelSignal;
 use crate::carrier_replay::{
-    CARRIER_CLAIMS_PATH, CARRIER_SOURCE_HISTORY_PATH, CommitmentComparison, ExecutedInvestigation,
-    IN_MEMORY_CUT_ROOT, LoadedInvestigationInputs, compare_expected_lineage_bytes,
-    compare_expected_result_bytes, compare_withheld_expected_commitments, decode_base64_carrier_v2,
-    execute_resolved_investigation, load_investigation_evaluator_inputs, parse_pinned_inventory,
-    parse_singleton_role_json, resolve_investigation_cut_cancellable,
+    CARRIER_SOURCE_HISTORY_PATH, CommitmentComparison, ExecutedInvestigation, IN_MEMORY_CUT_ROOT,
+    LoadedInvestigationInputs, compare_expected_lineage_bytes, compare_expected_result_bytes,
+    compare_withheld_expected_commitments, decode_base64_carrier_v2,
+    execute_resolved_investigation, load_investigation_evaluator_inputs, parse_pinned_claims,
+    parse_pinned_inventory, parse_singleton_role_json, resolve_investigation_cut_cancellable,
 };
 use crate::protocol::{
     EvaluateReaderOperationRequest, EvaluateReaderOperationResult, OFFLINE_QUESTION_DOMAIN,
     ReaderActionRequest, ReaderCoverageStatus, ReaderGroupDelta, ReaderOperationCapability,
     ReaderRetractionTarget, ReaderVisibleTarget, ReplayMatchStatus, WasmAdapterError,
-    WasmClaimVerificationInput, WasmErrorCode, WasmLimits,
+    WasmErrorCode, WasmLimits,
 };
 use crate::value_codec::encode_rows_to_wire;
 
@@ -123,6 +123,8 @@ struct ReaderCoverageManifestSubjectView {
     native_cut_digest: Option<String>,
     #[serde(default)]
     catalog_digest: Option<String>,
+    #[serde(default, rename = "evidenceCatalogDigest")]
+    evidence_catalog_digest: Option<String>,
     #[serde(default)]
     numeric_profile_id: Option<String>,
     #[serde(default)]
@@ -310,10 +312,11 @@ fn load_reader_carrier_context(
     )?;
 
     let manifest_view = parse_coverage_manifest_view(&bundle, &files_by_path);
-    let (segments, coverage_claims, coverage_manifest_valid, coverage_manifest_scope_digest) =
+    let (segments, coverage_claims, manifest_valid, coverage_manifest_scope_digest) =
         validate_reader_coverage_manifest(&manifest_view, &loaded, &resolved.cut_id);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
-    let claim_inputs = parse_optional_claim_inputs(&pinned_entries);
+    let (claim_inputs, claim_inputs_valid) = parse_optional_claim_inputs(&pinned_entries);
+    let coverage_manifest_valid = manifest_valid && claim_inputs_valid;
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
 
@@ -480,6 +483,10 @@ fn validate_reader_coverage_manifest(
                 .as_deref()
                 .is_none_or(|v| v == loaded.base_catalog_digest)
             && subj
+                .evidence_catalog_digest
+                .as_deref()
+                .is_none_or(|v| v == loaded.evidence_catalog_digest)
+            && subj
                 .numeric_profile_id
                 .as_deref()
                 .is_none_or(|v| v == loaded.numeric_profile.id())
@@ -511,32 +518,12 @@ fn validate_reader_coverage_manifest(
 
 fn parse_optional_claim_inputs(
     pinned_entries: &BTreeMap<&str, &[u8]>,
-) -> BTreeMap<String, ClaimVerificationInput> {
-    let Some(bytes) = pinned_entries.get(CARRIER_CLAIMS_PATH).copied() else {
-        return BTreeMap::new();
-    };
-    let Ok(raw) = std::str::from_utf8(bytes) else {
-        return BTreeMap::new();
-    };
-    let Ok(val) = decode_strict_json(raw.as_bytes()) else {
-        return BTreeMap::new();
-    };
-    let Ok(wire_map) = serde_json::from_value::<BTreeMap<String, WasmClaimVerificationInput>>(val)
-    else {
-        return BTreeMap::new();
-    };
-    wire_map
-        .into_iter()
-        .map(|(claim_id, input)| {
-            (
-                claim_id,
-                ClaimVerificationInput {
-                    witness: input.witness,
-                    proof: input.proof.into(),
-                },
-            )
-        })
-        .collect()
+) -> (BTreeMap<String, ClaimVerificationInput>, bool) {
+    match parse_pinned_claims(pinned_entries) {
+        Ok(Some(claims)) => (claims, true),
+        Ok(None) => (BTreeMap::new(), true),
+        Err(_) => (BTreeMap::new(), false),
+    }
 }
 
 fn parse_optional_source_history(
@@ -1700,7 +1687,7 @@ fn refuse_question(
     );
     res.query_ir_digest = query_ir_digest;
     res.derived_question_digest = derived_digest;
-    res.is_preview = input.preview;
+    res.is_preview = false;
     Box::new(res)
 }
 
@@ -2607,23 +2594,29 @@ mod tests {
     }
 
     use ken_bundle::{BundleEntryV2, BundleManifestV2, EntryAvailabilityV2, RoleMapV2};
-    use ken_compiler::evidence::TypedFieldRef;
+    use ken_catalog::evidence_catalog_digest_hex;
+    use ken_compiler::evidence::{PopulationDomain, TypedFieldRef};
     use ken_compiler::{TemporalRole, parse_sql_to_ir, query_ir_digest_hex};
     use ken_exec::{
         BranchCutProvider, BranchRelationSchema, ExecContext, canonical_result_digest_hex,
         decode_silver_rows, emit_derivation_receipt, execute_with_budget,
     };
     use ken_history::{
-        CaptureInput, CutFileSource, capture_manifest, resolve_verified_cut, serialize_manifest_jcs,
+        CaptureInput, CutFileSource, capture_manifest, pin_authoritative_inventory_from_manifest,
+        reconstruct_segment_coverage, resolve_verified_cut, serialize_authoritative_inventory_jcs,
+        serialize_manifest_jcs,
     };
     use ken_numeric::{EXACT_PROFILE_ID, NumericProfile, profile_digest_hex};
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
 
     use crate::carrier_replay::{
-        BaselineCarrierInputs, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
-        CarrierResolutionProfileDoc, build_baseline_investigation_carrier_v2_base64,
+        BaselineCarrierInputs, CARRIER_CLAIMS_PATH, CARRIER_CUT_INVENTORY_PATH,
+        CarrierExecutionProfileDoc, CarrierNumericProfileDoc, CarrierResolutionProfileDoc,
+        build_baseline_investigation_carrier_v2_base64,
+        build_baseline_investigation_carrier_v2_with_pinned_inputs_base64,
     };
+    use crate::protocol::WasmWitnessProof;
 
     fn minimal_bundle_with_coverage_entries(entries: Vec<(String, Vec<u8>)>) -> PortableBundleV2 {
         let mut manifest_entries = Vec::new();
@@ -2955,6 +2948,486 @@ mod tests {
                 assert_eq!(out.rows.len(), 0);
                 assert!(out.result_digest.is_none());
                 assert_eq!(out.lineage_refs.len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_fact_selector_refusal_on_winners_only_carrier_sets_is_preview_false() {
+        let carrier_b64 =
+            build_minimal_carrier_with_coverage_manifest(br#"{"segments":[]}"#.to_vec());
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let preview_out = evaluate_reader_operation_from_carrier(
+            &EvaluateReaderOperationRequest {
+                carrier_base64: carrier_b64.clone(),
+                request: ReaderActionRequest::AskPortableQuestion {
+                    sql: sql.to_owned(),
+                    parameters: BTreeMap::new(),
+                    preview: true,
+                    fact_selector: vec!["f1".to_owned()],
+                },
+            },
+            &WasmLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("refusal must return structured response");
+
+        let non_preview_out = evaluate_reader_operation_from_carrier(
+            &EvaluateReaderOperationRequest {
+                carrier_base64: carrier_b64,
+                request: ReaderActionRequest::AskPortableQuestion {
+                    sql: sql.to_owned(),
+                    parameters: BTreeMap::new(),
+                    preview: false,
+                    fact_selector: vec!["f1".to_owned()],
+                },
+            },
+            &WasmLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("refusal must return structured response");
+
+        assert_eq!(
+            preview_out.evidence_coverage_status,
+            ReaderCoverageStatus::RequiresEvidence
+        );
+        assert!(
+            !preview_out.is_preview,
+            "refused preview fact_selector request must report is_preview == false"
+        );
+        assert_eq!(preview_out.rows.len(), 0);
+        assert!(preview_out.result_digest.is_none());
+        assert_ne!(
+            preview_out.derived_question_digest, non_preview_out.derived_question_digest,
+            "derived_question_digest must remain distinct for preview: true vs false"
+        );
+    }
+
+    #[test]
+    fn preview_unembedded_layer_refusal_sets_is_preview_false() {
+        let carrier_b64 =
+            build_minimal_carrier_with_coverage_manifest(br#"{"segments":[]}"#.to_vec());
+        for sql in [
+            "SELECT day, SUM(views) AS views FROM bronze.metrics GROUP BY day ORDER BY day ASC",
+            "SELECT day, SUM(views) AS views FROM gold.metrics GROUP BY day ORDER BY day ASC",
+        ] {
+            let preview_out = evaluate_reader_operation_from_carrier(
+                &EvaluateReaderOperationRequest {
+                    carrier_base64: carrier_b64.clone(),
+                    request: ReaderActionRequest::AskPortableQuestion {
+                        sql: sql.to_owned(),
+                        parameters: BTreeMap::new(),
+                        preview: true,
+                        fact_selector: Vec::new(),
+                    },
+                },
+                &WasmLimits::default(),
+                &AtomicBool::new(false),
+            )
+            .expect("layer refusal must return structured response");
+
+            let non_preview_out = evaluate_reader_operation_from_carrier(
+                &EvaluateReaderOperationRequest {
+                    carrier_base64: carrier_b64.clone(),
+                    request: ReaderActionRequest::AskPortableQuestion {
+                        sql: sql.to_owned(),
+                        parameters: BTreeMap::new(),
+                        preview: false,
+                        fact_selector: Vec::new(),
+                    },
+                },
+                &WasmLimits::default(),
+                &AtomicBool::new(false),
+            )
+            .expect("layer refusal must return structured response");
+
+            assert_eq!(
+                preview_out.evidence_coverage_status,
+                ReaderCoverageStatus::RequiresEvidence,
+                "unembedded layer SQL `{sql}` must return RequiresEvidence"
+            );
+            assert!(
+                !preview_out.is_preview,
+                "refused preview query on `{sql}` must report is_preview == false"
+            );
+            assert_eq!(preview_out.rows.len(), 0);
+            assert!(preview_out.result_digest.is_none());
+            assert_ne!(
+                preview_out.derived_question_digest, non_preview_out.derived_question_digest,
+                "derived_question_digest must remain distinct for `{sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_subject_evidence_catalog_digest_fails_closed_even_with_preview() {
+        let (_, evidence_catalog_json, _) = minimal_test_catalog_bytes();
+        let evidence_catalog: ken_catalog::EvidenceCatalogV1 =
+            serde_json::from_slice(&evidence_catalog_json).expect("parse evidence catalog");
+        let real_ev_digest =
+            evidence_catalog_digest_hex(&evidence_catalog).expect("evidence catalog digest");
+        let wrong_ev_digest = "0".repeat(64);
+        assert_ne!(real_ev_digest, wrong_ev_digest);
+
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let mismatched_manifest = serde_json::to_vec(&json!({
+            "subject": {
+                "evidenceCatalogDigest": wrong_ev_digest,
+            },
+            "segments": [],
+        }))
+        .expect("mismatched manifest json");
+        let mismatched_carrier = build_minimal_carrier_with_coverage_manifest(mismatched_manifest);
+
+        for preview in [false, true] {
+            let out = evaluate_reader_operation_from_carrier(
+                &EvaluateReaderOperationRequest {
+                    carrier_base64: mismatched_carrier.clone(),
+                    request: ReaderActionRequest::AskPortableQuestion {
+                        sql: sql.to_owned(),
+                        parameters: BTreeMap::new(),
+                        preview,
+                        fact_selector: Vec::new(),
+                    },
+                },
+                &WasmLimits::default(),
+                &AtomicBool::new(false),
+            )
+            .expect("mismatched evidenceCatalogDigest must return structured refusal");
+            assert_eq!(out.evidence_coverage_status, ReaderCoverageStatus::Rejected);
+            assert_eq!(
+                out.safe_reason.as_deref(),
+                Some(SAFE_MSG_QUESTION_COVERAGE_CONFLICT)
+            );
+            assert!(!out.is_preview);
+            assert_eq!(out.rows.len(), 0);
+            assert!(out.result_digest.is_none());
+        }
+
+        let matching_manifest = serde_json::to_vec(&json!({
+            "subject": {
+                "evidenceCatalogDigest": real_ev_digest,
+            },
+            "segments": [],
+        }))
+        .expect("matching manifest json");
+        let matching_carrier = build_minimal_carrier_with_coverage_manifest(matching_manifest);
+        let matching_preview = evaluate_reader_operation_from_carrier(
+            &EvaluateReaderOperationRequest {
+                carrier_base64: matching_carrier,
+                request: ReaderActionRequest::AskPortableQuestion {
+                    sql: sql.to_owned(),
+                    parameters: BTreeMap::new(),
+                    preview: true,
+                    fact_selector: Vec::new(),
+                },
+            },
+            &WasmLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("matching evidenceCatalogDigest preview succeeds");
+        assert!(matching_preview.is_preview);
+        assert_eq!(matching_preview.rows.len(), 1);
+    }
+
+    fn reconstruct_minimal_silver_witness(
+        fs: &MemoryFilesystem,
+        inventory: &AuthoritativeInventory,
+        cut_manifest: &ken_history::CutManifest,
+        base_digest: String,
+        evidence_digest: String,
+        num_digest: String,
+    ) -> ken_history::ReconstructedCoverage {
+        reconstruct_segment_coverage(
+            fs,
+            "/cut",
+            inventory,
+            cut_manifest,
+            &ReconstructionRequest {
+                segment_spec: SegmentSpec {
+                    segment_id: "seg-metrics-silver".to_owned(),
+                    witness_id: "wit-metrics-silver".to_owned(),
+                    layer: Layer::Silver,
+                    relation: "metrics".to_owned(),
+                    grain: vec!["day".to_owned()],
+                    fields: vec![
+                        TypedFieldRef {
+                            field_id: "day".to_owned(),
+                            semantic_type: SemanticType::String,
+                            unit: Some("day".to_owned()),
+                            currency: None,
+                            temporal_role: Some(TemporalRole::EventTime),
+                        },
+                        TypedFieldRef {
+                            field_id: "views".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                            unit: Some("count".to_owned()),
+                            currency: None,
+                            temporal_role: None,
+                        },
+                    ],
+                    domain: PopulationDomain {
+                        unrestricted: true,
+                        equalities: Vec::new(),
+                        key_sets: Vec::new(),
+                        intervals: Vec::new(),
+                        null_constraints: Vec::new(),
+                        temporal_role: None,
+                    },
+                    temporal_axis: None,
+                },
+                subject_binding: SubjectBinding {
+                    resolver_version: "ken.resolver/v1".to_owned(),
+                    catalog_digest: base_digest,
+                    evidence_catalog_digest: Some(evidence_digest),
+                    numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: num_digest,
+                    execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    authorization_scope: OFFLINE_SCOPE_LABEL.to_owned(),
+                },
+                authority: ReconstructionAuthority {
+                    issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
+                    verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
+                    trust_snapshot_digest: None,
+                    valid_from: None,
+                    valid_until: None,
+                    check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                },
+            },
+        )
+        .expect("reconstruct silver witness")
+    }
+
+    fn build_verified_silver_carrier_with_claims_pinned(
+        claims_pinned: BTreeMap<String, Vec<u8>>,
+    ) -> (String, CoverageWitness) {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(0));
+        fs.create_dir_all("/cut", Access::Default)
+            .expect("mkdir /cut");
+        let line = r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"day":"2026-01-01","views":10}}"#;
+        let content = format!("{line}\n");
+        fs.create_new("/cut/events.jsonl", content.as_bytes(), Access::Default)
+            .expect("write events.jsonl");
+        let cut_manifest = capture_manifest(
+            &fs,
+            "ns/test",
+            &[CaptureInput {
+                logical_name: "events.jsonl".to_owned(),
+                path: "/cut/events.jsonl".to_owned(),
+                source: CutFileSource::History,
+            }],
+        )
+        .expect("capture manifest");
+        let inventory =
+            pin_authoritative_inventory_from_manifest("ken.test-authority/v1", &cut_manifest)
+                .expect("pin inventory");
+        let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve cut");
+        let (base_catalog_json, evidence_catalog_json, base_digest) = minimal_test_catalog_bytes();
+        let evidence_catalog: ken_catalog::EvidenceCatalogV1 =
+            serde_json::from_slice(&evidence_catalog_json).expect("parse evidence catalog");
+        let evidence_digest =
+            evidence_catalog_digest_hex(&evidence_catalog).expect("evidence digest");
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let ir = parse_sql_to_ir(sql).expect("parse baseline sql");
+        let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("numeric digest");
+        let (result_digest, derivation_digest, lineage_refs) =
+            execute_minimal_baseline(&resolved, &ir, &base_digest);
+
+        let recon = reconstruct_minimal_silver_witness(
+            &fs,
+            &inventory,
+            &cut_manifest,
+            base_digest,
+            evidence_digest,
+            num_digest.clone(),
+        );
+
+        let coverage_manifest_json = serde_json::to_vec(&json!({
+            "subject": recon.witness.subject,
+            "segments": [recon.segment],
+            "coverageClaims": [{
+                "claimId": "claim-metrics-silver",
+                "segmentId": "seg-metrics-silver",
+                "witnessDigest": recon.witness_digest,
+                "establishmentKind": "reconstructed",
+            }],
+        }))
+        .expect("coverage manifest json");
+
+        let mut extra_pinned = claims_pinned;
+        extra_pinned.insert(
+            CARRIER_CUT_INVENTORY_PATH.to_owned(),
+            serialize_authoritative_inventory_jcs(&inventory)
+                .expect("inventory jcs")
+                .into_bytes(),
+        );
+
+        let inputs = BaselineCarrierInputs {
+            query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+            base_catalog_json,
+            evidence_catalog_json,
+            numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                profile: EXACT_PROFILE_ID.to_owned(),
+                digest: Some(num_digest),
+            })
+            .expect("numeric profile json"),
+            execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            })
+            .expect("execution profile json"),
+            resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                resolver_version: "ken.resolver/v1".to_owned(),
+            })
+            .expect("resolution profile json"),
+            coverage_manifest_json,
+            cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                .expect("cut manifest jcs")
+                .into_bytes(),
+            cut_files: BTreeMap::from([("events.jsonl".to_owned(), content.into_bytes())]),
+            expected_result_json: serde_json::to_vec(&json!({
+                "resultDigest": result_digest,
+                "derivationDigest": derivation_digest,
+            }))
+            .expect("expected result json"),
+            expected_lineage_json: serde_json::to_vec(&json!({
+                "lineageRefs": lineage_refs,
+            }))
+            .expect("expected lineage json"),
+        };
+        let (_, _, carrier_b64) =
+            build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                inputs,
+                extra_pinned,
+                &WasmLimits::default(),
+            )
+            .expect("build verified silver carrier");
+        (carrier_b64, recon.witness)
+    }
+
+    #[test]
+    fn reader_ops_verifies_valid_coverage_claim_proofs_compat_carrier() {
+        let (_, witness) = build_verified_silver_carrier_with_claims_pinned(BTreeMap::new());
+        let compat_bytes = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [{
+                "claimId": "claim-metrics-silver",
+                "witness": witness,
+                "proof": WasmWitnessProof::None,
+            }]
+        }))
+        .expect("compat claims json");
+        let (carrier_b64, _) =
+            build_verified_silver_carrier_with_claims_pinned(BTreeMap::from([(
+                "inputs/coverage-claims.json".to_owned(),
+                compat_bytes,
+            )]));
+
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        let out = evaluate_reader_operation_from_carrier(
+            &EvaluateReaderOperationRequest {
+                carrier_base64: carrier_b64,
+                request: ReaderActionRequest::AskPortableQuestion {
+                    sql: sql.to_owned(),
+                    parameters: BTreeMap::new(),
+                    preview: false,
+                    fact_selector: Vec::new(),
+                },
+            },
+            &WasmLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("reader operation over ken.coverage-claim-proofs/v1 carrier");
+        assert_eq!(
+            out.evidence_coverage_status,
+            ReaderCoverageStatus::Established,
+            "valid ken.coverage-claim-proofs/v1 carrier must establish coverage in reader_ops"
+        );
+        assert!(!out.is_preview);
+        assert_eq!(out.rows.len(), 1);
+        assert!(out.result_digest.is_some());
+    }
+
+    #[test]
+    fn reader_ops_rejects_duplicate_or_malformed_claim_proofs_even_with_preview() {
+        let (_, witness) = build_verified_silver_carrier_with_claims_pinned(BTreeMap::new());
+        let valid_compat = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [{
+                "claimId": "claim-metrics-silver",
+                "witness": witness,
+                "proof": WasmWitnessProof::None,
+            }]
+        }))
+        .expect("valid compat claims json");
+        let dup_claim_id_compat = serde_json::to_vec(&json!({
+            "format": "ken.coverage-claim-proofs/v1",
+            "claims": [
+                {
+                    "claimId": "claim-metrics-silver",
+                    "witness": witness,
+                    "proof": WasmWitnessProof::None,
+                },
+                {
+                    "claimId": "claim-metrics-silver",
+                    "witness": witness,
+                    "proof": WasmWitnessProof::None,
+                }
+            ]
+        }))
+        .expect("dup claimId compat json");
+
+        let cases = [
+            (
+                "duplicate-compat-entries",
+                BTreeMap::from([
+                    ("inputs/claims-1.json".to_owned(), valid_compat.clone()),
+                    ("inputs/claims-2.json".to_owned(), valid_compat),
+                ]),
+            ),
+            (
+                "duplicate-claim-id",
+                BTreeMap::from([(
+                    "inputs/coverage-claims.json".to_owned(),
+                    dup_claim_id_compat,
+                )]),
+            ),
+            (
+                "malformed-legacy-claims",
+                BTreeMap::from([(CARRIER_CLAIMS_PATH.to_owned(), b"{not valid json".to_vec())]),
+            ),
+        ];
+
+        let sql = "SELECT day, SUM(views) AS views FROM metrics GROUP BY day ORDER BY day ASC";
+        for (label, extra_pinned) in cases {
+            let (carrier_b64, _) = build_verified_silver_carrier_with_claims_pinned(extra_pinned);
+            for preview in [false, true] {
+                let out = evaluate_reader_operation_from_carrier(
+                    &EvaluateReaderOperationRequest {
+                        carrier_base64: carrier_b64.clone(),
+                        request: ReaderActionRequest::AskPortableQuestion {
+                            sql: sql.to_owned(),
+                            parameters: BTreeMap::new(),
+                            preview,
+                            fact_selector: Vec::new(),
+                        },
+                    },
+                    &WasmLimits::default(),
+                    &AtomicBool::new(false),
+                )
+                .expect("invalid claims carrier must return structured refusal");
+                assert_eq!(
+                    out.evidence_coverage_status,
+                    ReaderCoverageStatus::Rejected,
+                    "{label} (preview={preview}) must fail closed as Rejected"
+                );
+                assert_eq!(
+                    out.safe_reason.as_deref(),
+                    Some(SAFE_MSG_QUESTION_COVERAGE_CONFLICT),
+                    "{label} (preview={preview}) must report coverage conflict"
+                );
+                assert!(!out.is_preview);
+                assert_eq!(out.rows.len(), 0);
+                assert!(out.result_digest.is_none());
             }
         }
     }
