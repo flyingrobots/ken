@@ -1,0 +1,1009 @@
+//! Bounded WHATWG HTML5-aligned tokenizer and single-payload extractor (`RFC 13` §4, `T06`).
+//!
+//! Scans the entire UTF-8 HTML document as inert bytes (never executing scripts)
+//! and eliminates browser-vs-native parser differentials by:
+//! - Tracking HTML comments, raw-text/RCDATA elements, `<script>` data state
+//!   (rejecting HTML5 double-escaped `<!-- <script>` script comments), `<template>`,
+//!   `<noscript>`, and foreign `<svg>`/`<math>` contexts.
+//! - Rejecting `<plaintext>`, `<![CDATA[`, NUL bytes, non-UTF-8, unclosed elements,
+//!   duplicate attributes on `<script>` or marker-bearing elements, entity-obfuscated
+//!   payload markers, duplicate payload elements, and duplicate `id` attributes
+//!   across the entire document.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use super::base64::is_whatwg_ascii_whitespace;
+use super::{
+    HTML_PAYLOAD_ELEMENT_ID, HTML_PAYLOAD_ENCODING_ATTR, HTML_PAYLOAD_ENCODING_BASE64,
+    HTML_PAYLOAD_MIME_TYPE, HTML_PAYLOAD_PROFILE_ATTR, HtmlCarrierError, HtmlCarrierLimits,
+    HtmlCarrierProfile,
+};
+
+/// Exact byte offsets of the single verified inert payload text inside an HTML document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadSpan {
+    /// Inclusive start byte offset of the raw base64 text inside `<script ...>`.
+    pub body_start: usize,
+    /// Exclusive end byte offset of the raw base64 text before `</script>`.
+    pub body_end: usize,
+}
+
+/// Parsed representation of one HTML start tag.
+struct ParsedStartTag {
+    /// ASCII-lowercased element tag name.
+    tag: String,
+    /// Attribute map (first-wins stored, duplicates flagged in `first_duplicate`).
+    attrs: BTreeMap<String, String>,
+    /// First repeated lowercased attribute name on this start tag, if any.
+    first_duplicate: Option<String>,
+    /// True iff the start tag closed with a trailing `/` before `>`.
+    self_closing: bool,
+    /// Byte offset immediately following the closing `>`.
+    next_pos: usize,
+}
+
+/// Nesting depths for contexts that alter browser DOM visibility or parsing rules.
+#[derive(Default)]
+struct ContextDepths {
+    /// Active `<template>` nesting depth (separate `DocumentFragment` in browsers).
+    template: usize,
+    /// Active `<noscript>` nesting depth (RAWTEXT vs HTML depending on JS toggle).
+    noscript: usize,
+    /// Active `<svg>` / `<math>` foreign namespace nesting depth.
+    foreign: usize,
+}
+
+impl ContextDepths {
+    /// Returns the name of the innermost ambiguous container if currently inside one.
+    const fn active_ambiguous_container(&self) -> Option<&'static str> {
+        if self.template > 0 {
+            Some("template")
+        } else if self.noscript > 0 {
+            Some("noscript")
+        } else if self.foreign > 0 {
+            Some("foreign svg/math")
+        } else {
+            None
+        }
+    }
+}
+
+/// Scans an entire HTML document under `limits` and returns the byte span of the
+/// single unambiguous inert payload matching `expected_profile`.
+pub(crate) fn locate_single_inert_payload(
+    html_bytes: &[u8],
+    expected_profile: HtmlCarrierProfile,
+    limits: HtmlCarrierLimits,
+) -> Result<PayloadSpan, HtmlCarrierError> {
+    if html_bytes.len() > limits.max_document_bytes {
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "html_document_bytes",
+            limit: limits.max_document_bytes,
+            actual: html_bytes.len(),
+        });
+    }
+    let _ = std::str::from_utf8(html_bytes).map_err(|_| HtmlCarrierError::InvalidUtf8)?;
+    if html_bytes.contains(&0) {
+        return Err(HtmlCarrierError::MalformedHtml {
+            detail: "document must not contain NUL bytes".to_owned(),
+        });
+    }
+
+    let mut pos: usize = if html_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut depths = ContextDepths::default();
+    let mut found_payload: Option<PayloadSpan> = None;
+
+    while pos < html_bytes.len() {
+        let Some(lt_rel) = find_byte(html_bytes, pos, b'<') else {
+            break;
+        };
+        pos = lt_rel;
+        pos = dispatch_markup(
+            html_bytes,
+            pos,
+            expected_profile,
+            limits,
+            &mut depths,
+            &mut found_payload,
+        )?;
+    }
+
+    found_payload.ok_or(HtmlCarrierError::MissingPayload)
+}
+
+/// Dispatches one `<`-prefixed markup construct starting at `pos` and returns the next byte offset.
+fn dispatch_markup(
+    bytes: &[u8],
+    pos: usize,
+    expected_profile: HtmlCarrierProfile,
+    limits: HtmlCarrierLimits,
+    depths: &mut ContextDepths,
+    found_payload: &mut Option<PayloadSpan>,
+) -> Result<usize, HtmlCarrierError> {
+    let tail = bytes.get(pos..).unwrap_or(&[]);
+    if tail.starts_with(b"<!--") {
+        if depths.noscript > 0 {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: "html comment inside <noscript> diverges between scripting-enabled and scripting-disabled parsers".to_owned(),
+            });
+        }
+        return scan_html_comment(bytes, pos);
+    }
+    if starts_with_ignore_ascii_case(tail, b"<![CDATA[") {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: "cdata section is forbidden".to_owned(),
+        });
+    }
+    if tail.starts_with(b"<!") || tail.starts_with(b"<?") {
+        return scan_declaration_or_pi(bytes, pos, limits.max_tag_bytes);
+    }
+    if tail.starts_with(b"</") {
+        return scan_end_tag(bytes, pos, limits.max_tag_bytes, depths);
+    }
+    if let Some(&next_byte) = tail.get(1)
+        && next_byte.is_ascii_alphabetic()
+    {
+        return handle_start_tag(bytes, pos, expected_profile, limits, depths, found_payload);
+    }
+    pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+        detail: "offset overflow scanning markup".to_owned(),
+    })
+}
+
+/// Handles one parsed start tag, validating markers, contexts, and raw-text/script bodies.
+fn handle_start_tag(
+    bytes: &[u8],
+    pos: usize,
+    expected_profile: HtmlCarrierProfile,
+    limits: HtmlCarrierLimits,
+    depths: &mut ContextDepths,
+    found_payload: &mut Option<PayloadSpan>,
+) -> Result<usize, HtmlCarrierError> {
+    let parsed = parse_start_tag(bytes, pos, limits)?;
+    if parsed.tag == "plaintext" {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: "plaintext element is forbidden".to_owned(),
+        });
+    }
+
+    let marker_check = inspect_payload_markers(&parsed.attrs)?;
+    if (parsed.tag == "script" || marker_check.touches_any_marker)
+        && let Some(dup_attr) = parsed.first_duplicate
+    {
+        return Err(HtmlCarrierError::DuplicateAttribute {
+            tag: parsed.tag,
+            attribute: dup_attr,
+        });
+    }
+
+    if let Some(container) = depths.active_ambiguous_container()
+        && (marker_check.touches_any_marker || (depths.foreign > 0 && parsed.tag == "script"))
+    {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: format!(
+                "payload marker or script inside <{container}> creates browser-vs-native ambiguity"
+            ),
+        });
+    }
+
+    if parsed.tag == "script" {
+        return handle_script_element(
+            bytes,
+            &parsed,
+            marker_check,
+            expected_profile,
+            found_payload,
+        );
+    }
+
+    if marker_check.has_payload_id {
+        return Err(HtmlCarrierError::DuplicatePayloadId { tag: parsed.tag });
+    }
+    if marker_check.touches_any_marker {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: format!("payload marker attribute on non-script <{}>", parsed.tag),
+        });
+    }
+
+    update_open_container_depth(&parsed.tag, parsed.self_closing, depths)?;
+
+    if depths.foreign == 0 && is_raw_or_rcdata_tag(&parsed.tag) {
+        return scan_raw_text_element(bytes, parsed.next_pos, &parsed.tag);
+    }
+    Ok(parsed.next_pos)
+}
+
+/// Summary of payload marker attributes detected on a start tag.
+#[derive(Debug, Clone, Copy)]
+struct MarkerInspection {
+    /// True iff `id == HTML_PAYLOAD_ELEMENT_ID`.
+    has_payload_id: bool,
+    /// True iff the element carries any payload identity, MIME, or profile marker.
+    touches_any_marker: bool,
+    /// True iff the element carries `data-ken-encoding`.
+    has_encoding_attr: bool,
+}
+
+/// Inspects payload-relevant attributes, rejecting HTML character-reference obfuscation.
+fn inspect_payload_markers(
+    attrs: &BTreeMap<String, String>,
+) -> Result<MarkerInspection, HtmlCarrierError> {
+    let id_raw = attrs.get("id").map(String::as_str);
+    let type_raw = attrs.get("type").map(String::as_str);
+    let profile_raw = attrs.get(HTML_PAYLOAD_PROFILE_ATTR).map(String::as_str);
+    let encoding_raw = attrs.get(HTML_PAYLOAD_ENCODING_ATTR).map(String::as_str);
+
+    let id_decoded = id_raw.map(decode_html_entities);
+    let type_decoded = type_raw.map(decode_html_entities);
+    let profile_decoded = profile_raw.map(decode_html_entities);
+    let encoding_decoded = encoding_raw.map(decode_html_entities);
+
+    let id_is_payload = id_raw == Some(HTML_PAYLOAD_ELEMENT_ID)
+        || id_decoded.as_deref() == Some(HTML_PAYLOAD_ELEMENT_ID);
+    let type_is_carrier = type_raw.is_some_and(is_carrier_mime_prefix)
+        || type_decoded.as_deref().is_some_and(is_carrier_mime_prefix);
+    let has_profile = profile_raw.is_some();
+    let has_encoding = encoding_raw.is_some();
+
+    let touches_any_marker = id_is_payload || type_is_carrier || has_profile;
+
+    if touches_any_marker || has_encoding {
+        reject_if_entity_obfuscated("id", id_raw, id_decoded.as_deref())?;
+        reject_if_entity_obfuscated("type", type_raw, type_decoded.as_deref())?;
+        reject_if_entity_obfuscated(
+            HTML_PAYLOAD_PROFILE_ATTR,
+            profile_raw,
+            profile_decoded.as_deref(),
+        )?;
+        reject_if_entity_obfuscated(
+            HTML_PAYLOAD_ENCODING_ATTR,
+            encoding_raw,
+            encoding_decoded.as_deref(),
+        )?;
+    }
+
+    Ok(MarkerInspection {
+        has_payload_id: id_is_payload,
+        touches_any_marker,
+        has_encoding_attr: has_encoding,
+    })
+}
+
+/// Rejects an attribute whose decoded HTML entities differ from its literal text.
+fn reject_if_entity_obfuscated(
+    attr_name: &str,
+    raw: Option<&str>,
+    decoded: Option<&str>,
+) -> Result<(), HtmlCarrierError> {
+    if let (Some(r), Some(d)) = (raw, decoded)
+        && r != d
+    {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: format!("character-reference obfuscation in {attr_name:?} attribute"),
+        });
+    }
+    Ok(())
+}
+
+/// Validates and scans a `<script>` element (either the inert carrier or an ignored executable script).
+fn handle_script_element(
+    bytes: &[u8],
+    parsed: &ParsedStartTag,
+    markers: MarkerInspection,
+    expected_profile: HtmlCarrierProfile,
+    found_payload: &mut Option<PayloadSpan>,
+) -> Result<usize, HtmlCarrierError> {
+    let is_candidate = markers.touches_any_marker || markers.has_encoding_attr;
+    if !is_candidate {
+        let (_body_end, after_close) = scan_script_body(bytes, parsed.next_pos, false)?;
+        return Ok(after_close);
+    }
+
+    validate_payload_script_attrs(parsed, expected_profile)?;
+    let (body_end, after_close) = scan_script_body(bytes, parsed.next_pos, true)?;
+    if found_payload.is_some() {
+        return Err(HtmlCarrierError::DuplicatePayload { count: 2 });
+    }
+    *found_payload = Some(PayloadSpan {
+        body_start: parsed.next_pos,
+        body_end,
+    });
+    Ok(after_close)
+}
+
+/// Validates all required and forbidden attributes on the designated inert payload `<script>`.
+fn validate_payload_script_attrs(
+    parsed: &ParsedStartTag,
+    expected_profile: HtmlCarrierProfile,
+) -> Result<(), HtmlCarrierError> {
+    if parsed.self_closing {
+        return Err(HtmlCarrierError::MalformedPayloadElement {
+            detail: "self-closing <script .../> is forbidden on payload element".to_owned(),
+        });
+    }
+
+    for attr_name in parsed.attrs.keys() {
+        if is_forbidden_payload_attr(attr_name) {
+            return Err(HtmlCarrierError::MalformedPayloadElement {
+                detail: format!("forbidden attribute {attr_name:?} on inert payload element"),
+            });
+        }
+    }
+
+    if parsed.attrs.get("id").map(String::as_str) != Some(HTML_PAYLOAD_ELEMENT_ID) {
+        return Err(HtmlCarrierError::MalformedPayloadElement {
+            detail: format!("payload element must have id={HTML_PAYLOAD_ELEMENT_ID:?}"),
+        });
+    }
+
+    let Some(mime) = parsed.attrs.get("type").map(String::as_str) else {
+        return Err(HtmlCarrierError::MalformedPayloadElement {
+            detail: "inert payload <script> must declare explicit inert type attribute".to_owned(),
+        });
+    };
+    if !mime.eq_ignore_ascii_case(HTML_PAYLOAD_MIME_TYPE) {
+        return Err(HtmlCarrierError::MalformedPayloadElement {
+            detail: format!("payload element type {mime:?} must be {HTML_PAYLOAD_MIME_TYPE:?}"),
+        });
+    }
+
+    let Some(profile_raw) = parsed
+        .attrs
+        .get(HTML_PAYLOAD_PROFILE_ATTR)
+        .map(String::as_str)
+    else {
+        return Err(HtmlCarrierError::MalformedPayloadElement {
+            detail: format!("missing {HTML_PAYLOAD_PROFILE_ATTR:?} attribute on payload element"),
+        });
+    };
+    let parsed_profile = HtmlCarrierProfile::parse(profile_raw)?;
+    if parsed_profile != expected_profile {
+        return Err(HtmlCarrierError::UnsupportedProfile {
+            found: profile_raw.to_owned(),
+            expected: expected_profile.as_str(),
+        });
+    }
+
+    let encoding = parsed
+        .attrs
+        .get(HTML_PAYLOAD_ENCODING_ATTR)
+        .map(String::as_str);
+    if encoding != Some(HTML_PAYLOAD_ENCODING_BASE64) {
+        return Err(HtmlCarrierError::MalformedPayloadElement {
+            detail: format!(
+                "payload element must declare {HTML_PAYLOAD_ENCODING_ATTR}={HTML_PAYLOAD_ENCODING_BASE64:?}"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Returns `true` for executable/external script attributes forbidden on an inert carrier element.
+fn is_forbidden_payload_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "src"
+            | "async"
+            | "defer"
+            | "nomodule"
+            | "integrity"
+            | "crossorigin"
+            | "referrerpolicy"
+            | "fetchpriority"
+    ) || name.starts_with("on")
+}
+
+/// Returns `true` when `mime` starts with the KEN carrier MIME prefix (ASCII case-insensitive).
+fn is_carrier_mime_prefix(mime: &str) -> bool {
+    const PREFIX: &[u8] = b"application/vnd.ken.carrier";
+    starts_with_ignore_ascii_case(mime.trim_ascii().as_bytes(), PREFIX)
+}
+
+/// Updates `<template>`, `<noscript>`, and foreign `<svg>`/`<math>` nesting depths on open tags.
+fn update_open_container_depth(
+    tag: &str,
+    self_closing: bool,
+    depths: &mut ContextDepths,
+) -> Result<(), HtmlCarrierError> {
+    match tag {
+        "template" => {
+            depths.template =
+                depths
+                    .template
+                    .checked_add(1)
+                    .ok_or(HtmlCarrierError::AmbiguousHtml {
+                        detail: "template nesting depth overflow".to_owned(),
+                    })?;
+        }
+        "noscript" => {
+            depths.noscript =
+                depths
+                    .noscript
+                    .checked_add(1)
+                    .ok_or(HtmlCarrierError::AmbiguousHtml {
+                        detail: "noscript nesting depth overflow".to_owned(),
+                    })?;
+        }
+        "svg" | "math" if !self_closing => {
+            depths.foreign =
+                depths
+                    .foreign
+                    .checked_add(1)
+                    .ok_or(HtmlCarrierError::AmbiguousHtml {
+                        detail: "foreign namespace nesting depth overflow".to_owned(),
+                    })?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parses one start tag starting at `<` under `max_tag_bytes` and `max_attributes_per_tag`.
+fn parse_start_tag(
+    bytes: &[u8],
+    start: usize,
+    limits: HtmlCarrierLimits,
+) -> Result<ParsedStartTag, HtmlCarrierError> {
+    let tag_limit_end = start.saturating_add(limits.max_tag_bytes);
+    let mut pos = start
+        .checked_add(1)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "offset overflow at start tag".to_owned(),
+        })?;
+
+    let name_start = pos;
+    while let Some(&b) = bytes.get(pos) {
+        if is_whatwg_ascii_whitespace(b) || b == b'>' || b == b'/' {
+            break;
+        }
+        pos = checked_advance_tag(pos, start, tag_limit_end, limits.max_tag_bytes)?;
+    }
+    let tag_slice = bytes
+        .get(name_start..pos)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "invalid start tag name span".to_owned(),
+        })?;
+    let tag = std::str::from_utf8(tag_slice)
+        .map_err(|_| HtmlCarrierError::InvalidUtf8)?
+        .to_ascii_lowercase();
+
+    let mut attrs = BTreeMap::new();
+    let mut first_duplicate = None;
+    let mut attr_count: usize = 0;
+    let mut self_closing = false;
+
+    loop {
+        while let Some(&b) = bytes.get(pos) {
+            if !is_whatwg_ascii_whitespace(b) {
+                break;
+            }
+            pos = checked_advance_tag(pos, start, tag_limit_end, limits.max_tag_bytes)?;
+        }
+        let Some(&b) = bytes.get(pos) else {
+            return Err(HtmlCarrierError::MalformedHtml {
+                detail: format!("unterminated <{tag}> start tag before end of document"),
+            });
+        };
+        if b == b'>' {
+            let next_pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "offset overflow closing start tag".to_owned(),
+            })?;
+            return Ok(ParsedStartTag {
+                tag,
+                attrs,
+                first_duplicate,
+                self_closing,
+                next_pos,
+            });
+        }
+        if b == b'/' {
+            let next_pos = checked_advance_tag(pos, start, tag_limit_end, limits.max_tag_bytes)?;
+            if bytes.get(next_pos) == Some(&b'>') {
+                self_closing = true;
+                pos = next_pos;
+                continue;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        attr_count = attr_count
+            .checked_add(1)
+            .ok_or(HtmlCarrierError::LimitExceeded {
+                kind: "html_tag_attributes",
+                limit: limits.max_attributes_per_tag,
+                actual: usize::MAX,
+            })?;
+        if attr_count > limits.max_attributes_per_tag {
+            return Err(HtmlCarrierError::LimitExceeded {
+                kind: "html_tag_attributes",
+                limit: limits.max_attributes_per_tag,
+                actual: attr_count,
+            });
+        }
+
+        let (attr_name, attr_value, after_attr) =
+            parse_one_attribute(bytes, pos, start, tag_limit_end, limits.max_tag_bytes)?;
+        pos = after_attr;
+
+        match attrs.entry(attr_name) {
+            Entry::Occupied(entry) => {
+                if first_duplicate.is_none() {
+                    first_duplicate = Some(entry.key().clone());
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(attr_value);
+            }
+        }
+    }
+}
+
+/// Parses one HTML attribute (`name`, `name=val`, `name='val'`, `name="val"`).
+fn parse_one_attribute(
+    bytes: &[u8],
+    mut pos: usize,
+    tag_start: usize,
+    tag_limit_end: usize,
+    max_tag_bytes: usize,
+) -> Result<(String, String, usize), HtmlCarrierError> {
+    let name_start = pos;
+    while let Some(&b) = bytes.get(pos) {
+        if is_whatwg_ascii_whitespace(b) || b == b'=' || b == b'>' || b == b'/' {
+            break;
+        }
+        pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+    }
+    let name_slice = bytes
+        .get(name_start..pos)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "invalid attribute name span".to_owned(),
+        })?;
+    let attr_name = std::str::from_utf8(name_slice)
+        .map_err(|_| HtmlCarrierError::InvalidUtf8)?
+        .to_ascii_lowercase();
+
+    while let Some(&b) = bytes.get(pos) {
+        if !is_whatwg_ascii_whitespace(b) {
+            break;
+        }
+        pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+    }
+
+    if bytes.get(pos) != Some(&b'=') {
+        return Ok((attr_name, String::new(), pos));
+    }
+    pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+
+    while let Some(&b) = bytes.get(pos) {
+        if !is_whatwg_ascii_whitespace(b) {
+            break;
+        }
+        pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+    }
+
+    let Some(&quote_or_val) = bytes.get(pos) else {
+        return Err(HtmlCarrierError::MalformedHtml {
+            detail: "unexpected EOF after '=' in attribute".to_owned(),
+        });
+    };
+
+    if quote_or_val == b'"' || quote_or_val == b'\'' {
+        let quote = quote_or_val;
+        pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+        let val_start = pos;
+        while let Some(&b) = bytes.get(pos) {
+            if b == quote {
+                let val_slice =
+                    bytes
+                        .get(val_start..pos)
+                        .ok_or(HtmlCarrierError::MalformedHtml {
+                            detail: "invalid quoted attribute value span".to_owned(),
+                        })?;
+                let val = std::str::from_utf8(val_slice)
+                    .map_err(|_| HtmlCarrierError::InvalidUtf8)?
+                    .to_owned();
+                let next = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+                return Ok((attr_name, val, next));
+            }
+            pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+        }
+        return Err(HtmlCarrierError::MalformedHtml {
+            detail: format!("unclosed quoted value for attribute {attr_name:?}"),
+        });
+    }
+
+    let val_start = pos;
+    while let Some(&b) = bytes.get(pos) {
+        if is_whatwg_ascii_whitespace(b) || b == b'>' {
+            break;
+        }
+        if b == b'<' || b == b'"' || b == b'\'' || b == b'`' {
+            return Err(HtmlCarrierError::MalformedHtml {
+                detail: format!("illegal character in unquoted value for attribute {attr_name:?}"),
+            });
+        }
+        pos = checked_advance_tag(pos, tag_start, tag_limit_end, max_tag_bytes)?;
+    }
+    let val_slice = bytes
+        .get(val_start..pos)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "invalid unquoted attribute value span".to_owned(),
+        })?;
+    let val = std::str::from_utf8(val_slice)
+        .map_err(|_| HtmlCarrierError::InvalidUtf8)?
+        .to_owned();
+    Ok((attr_name, val, pos))
+}
+
+/// Advances `pos` by 1 byte while enforcing `max_tag_bytes` from `tag_start`.
+fn checked_advance_tag(
+    pos: usize,
+    tag_start: usize,
+    tag_limit_end: usize,
+    max_tag_bytes: usize,
+) -> Result<usize, HtmlCarrierError> {
+    let next = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+        detail: "tag byte offset overflow".to_owned(),
+    })?;
+    if next > tag_limit_end {
+        let actual = next.saturating_sub(tag_start);
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "html_tag_bytes",
+            limit: max_tag_bytes,
+            actual,
+        });
+    }
+    Ok(next)
+}
+
+/// Scans an HTML comment (`<!-- ... -->`, including WHATWG `<!-->`, `<!--->`, `--!>`).
+fn scan_html_comment(bytes: &[u8], start: usize) -> Result<usize, HtmlCarrierError> {
+    let mut pos = start
+        .checked_add(4)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "comment offset overflow".to_owned(),
+        })?;
+    let after_open = bytes.get(pos..).unwrap_or(&[]);
+    if after_open.starts_with(b">") {
+        return pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "comment offset overflow".to_owned(),
+        });
+    }
+    if after_open.starts_with(b"->") {
+        return pos.checked_add(2).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "comment offset overflow".to_owned(),
+        });
+    }
+    while pos < bytes.len() {
+        let tail = bytes.get(pos..).unwrap_or(&[]);
+        if tail.starts_with(b"-->") {
+            return pos.checked_add(3).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "comment end overflow".to_owned(),
+            });
+        }
+        if tail.starts_with(b"--!>") {
+            return pos.checked_add(4).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "comment end overflow".to_owned(),
+            });
+        }
+        pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "comment scan overflow".to_owned(),
+        })?;
+    }
+    Err(HtmlCarrierError::UnclosedElement {
+        tag: "comment".to_owned(),
+    })
+}
+
+/// Scans a `<!DOCTYPE ...>` declaration or `<?...>` processing instruction.
+fn scan_declaration_or_pi(
+    bytes: &[u8],
+    start: usize,
+    max_tag_bytes: usize,
+) -> Result<usize, HtmlCarrierError> {
+    let limit_end = start.saturating_add(max_tag_bytes);
+    let mut pos = start
+        .checked_add(2)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "declaration offset overflow".to_owned(),
+        })?;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'>' {
+            return pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "declaration end overflow".to_owned(),
+            });
+        }
+        pos = checked_advance_tag(pos, start, limit_end, max_tag_bytes)?;
+    }
+    Err(HtmlCarrierError::MalformedHtml {
+        detail: "unterminated markup declaration before end of document".to_owned(),
+    })
+}
+
+/// Scans an end tag `</name ...>` and updates open container nesting depths.
+fn scan_end_tag(
+    bytes: &[u8],
+    start: usize,
+    max_tag_bytes: usize,
+    depths: &mut ContextDepths,
+) -> Result<usize, HtmlCarrierError> {
+    let limit_end = start.saturating_add(max_tag_bytes);
+    let mut pos = start
+        .checked_add(2)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "end tag offset overflow".to_owned(),
+        })?;
+    let name_start = pos;
+    while let Some(&b) = bytes.get(pos) {
+        if is_whatwg_ascii_whitespace(b) || b == b'>' || b == b'/' {
+            break;
+        }
+        pos = checked_advance_tag(pos, start, limit_end, max_tag_bytes)?;
+    }
+    let name_slice = bytes
+        .get(name_start..pos)
+        .ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "invalid end tag name span".to_owned(),
+        })?;
+    let tag = std::str::from_utf8(name_slice)
+        .map_err(|_| HtmlCarrierError::InvalidUtf8)?
+        .to_ascii_lowercase();
+
+    match tag.as_str() {
+        "template" => depths.template = depths.template.saturating_sub(1),
+        "noscript" => depths.noscript = depths.noscript.saturating_sub(1),
+        "svg" | "math" => depths.foreign = depths.foreign.saturating_sub(1),
+        _ => {}
+    }
+
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'>' {
+            return pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "end tag close overflow".to_owned(),
+            });
+        }
+        pos = checked_advance_tag(pos, start, limit_end, max_tag_bytes)?;
+    }
+    Err(HtmlCarrierError::MalformedHtml {
+        detail: format!("unterminated </{tag}> end tag"),
+    })
+}
+
+/// Scans a `<script>` body following WHATWG HTML5 script-data states.
+///
+/// Rejects HTML5 script-data double-escaped state (`<!--` followed by `<script`)
+/// to eliminate browser-vs-native closing-tag differentials. When `strict_close`
+/// is true (the inert carrier element), requires `</script>` with only optional
+/// ASCII whitespace before `>`.
+fn scan_script_body(
+    bytes: &[u8],
+    body_start: usize,
+    strict_close: bool,
+) -> Result<(usize, usize), HtmlCarrierError> {
+    let mut pos = body_start;
+    let mut escaped = false;
+
+    while pos < bytes.len() {
+        let tail = bytes.get(pos..).unwrap_or(&[]);
+        if !strict_close {
+            if !escaped && tail.starts_with(b"<!--") {
+                escaped = true;
+                pos = pos.checked_add(4).ok_or(HtmlCarrierError::MalformedHtml {
+                    detail: "script scan overflow".to_owned(),
+                })?;
+                continue;
+            }
+            if escaped && tail.starts_with(b"-->") {
+                escaped = false;
+                pos = pos.checked_add(3).ok_or(HtmlCarrierError::MalformedHtml {
+                    detail: "script scan overflow".to_owned(),
+                })?;
+                continue;
+            }
+            if escaped && starts_with_tag_boundary(tail, b"<script") {
+                return Err(HtmlCarrierError::AmbiguousHtml {
+                    detail: "script data double-escaped state (<!-- <script>) is forbidden"
+                        .to_owned(),
+                });
+            }
+        }
+
+        if starts_with_tag_boundary(tail, b"</script") {
+            let body_end = pos;
+            let after_name = pos.checked_add(8).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "script end tag overflow".to_owned(),
+            })?;
+            let after_close = parse_script_close_tail(bytes, after_name, strict_close)?;
+            return Ok((body_end, after_close));
+        }
+
+        pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "script scan overflow".to_owned(),
+        })?;
+    }
+
+    Err(HtmlCarrierError::UnclosedElement {
+        tag: "script".to_owned(),
+    })
+}
+
+/// Validates and advances past the tail of a `</script...>` closing tag.
+fn parse_script_close_tail(
+    bytes: &[u8],
+    mut pos: usize,
+    strict_close: bool,
+) -> Result<usize, HtmlCarrierError> {
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'>' {
+            return pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+                detail: "script close offset overflow".to_owned(),
+            });
+        }
+        if strict_close && !is_whatwg_ascii_whitespace(b) {
+            return Err(HtmlCarrierError::MalformedHtml {
+                detail: "unexpected trailing tokens in inert payload </script> end tag".to_owned(),
+            });
+        }
+        pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "script close scan overflow".to_owned(),
+        })?;
+    }
+    Err(HtmlCarrierError::UnclosedElement {
+        tag: "script".to_owned(),
+    })
+}
+
+/// Scans a raw-text or RCDATA element (`style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes`).
+fn scan_raw_text_element(
+    bytes: &[u8],
+    body_start: usize,
+    tag: &str,
+) -> Result<usize, HtmlCarrierError> {
+    let needle = format!("</{tag}");
+    let needle_bytes = needle.as_bytes();
+    let mut pos = body_start;
+
+    while pos < bytes.len() {
+        let tail = bytes.get(pos..).unwrap_or(&[]);
+        if starts_with_tag_boundary(tail, needle_bytes) {
+            let mut close_pos =
+                pos.checked_add(needle_bytes.len())
+                    .ok_or(HtmlCarrierError::MalformedHtml {
+                        detail: "raw text close overflow".to_owned(),
+                    })?;
+            while let Some(&b) = bytes.get(close_pos) {
+                if b == b'>' {
+                    return close_pos
+                        .checked_add(1)
+                        .ok_or(HtmlCarrierError::MalformedHtml {
+                            detail: "raw text end overflow".to_owned(),
+                        });
+                }
+                close_pos = close_pos
+                    .checked_add(1)
+                    .ok_or(HtmlCarrierError::MalformedHtml {
+                        detail: "raw text close scan overflow".to_owned(),
+                    })?;
+            }
+            return Err(HtmlCarrierError::UnclosedElement {
+                tag: tag.to_owned(),
+            });
+        }
+        pos = pos.checked_add(1).ok_or(HtmlCarrierError::MalformedHtml {
+            detail: "raw text scan overflow".to_owned(),
+        })?;
+    }
+    Err(HtmlCarrierError::UnclosedElement {
+        tag: tag.to_owned(),
+    })
+}
+
+/// Returns `true` for HTML5 raw-text and RCDATA element names (excluding `<script>`).
+fn is_raw_or_rcdata_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" | "textarea" | "title"
+    )
+}
+
+/// Checks if `haystack` starts with `prefix` (ASCII case-insensitive) followed by
+/// an HTML5 tag boundary byte (ASCII whitespace, `/`, or `>`).
+fn starts_with_tag_boundary(haystack: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with_ignore_ascii_case(haystack, prefix) {
+        return false;
+    }
+    matches!(
+        haystack.get(prefix.len()),
+        Some(&b) if is_whatwg_ascii_whitespace(b) || b == b'/' || b == b'>'
+    )
+}
+
+/// Checks if `haystack` starts with `prefix` ignoring ASCII case.
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Finds the next occurrence of `needle` at or after `start`.
+fn find_byte(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    let tail = bytes.get(start..)?;
+    let rel = tail.iter().position(|&b| b == needle)?;
+    start.checked_add(rel)
+}
+
+/// Decodes HTML numeric (`&#...;`, `&#x...;`) and common named character references
+/// in an attribute value so obfuscated payload markers cannot evade detection.
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos: usize = 0;
+
+    while pos < bytes.len() {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+        if b == b'&'
+            && let Some((decoded_char, next_pos)) = try_decode_entity_at(input, pos)
+        {
+            out.push(decoded_char);
+            pos = next_pos;
+            continue;
+        }
+        if let Some(ch) = input.get(pos..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            pos = pos.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Attempts to decode one HTML character reference starting at `&` (index `pos`).
+fn try_decode_entity_at(input: &str, pos: usize) -> Option<(char, usize)> {
+    let tail = input.get(pos..)?;
+    let semi_rel = tail.find(';')?;
+    if !(2..=16).contains(&semi_rel) {
+        return None;
+    }
+    let body = tail.get(1..semi_rel)?;
+    let next_pos = pos.checked_add(semi_rel)?.checked_add(1)?;
+
+    if let Some(hex_digits) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+        let code = u32::from_str_radix(hex_digits, 16).ok()?;
+        let ch = char::from_u32(code)?;
+        return Some((ch, next_pos));
+    }
+    if let Some(dec_digits) = body.strip_prefix('#') {
+        let code = dec_digits.parse::<u32>().ok()?;
+        let ch = char::from_u32(code)?;
+        return Some((ch, next_pos));
+    }
+    let named = match body {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "plus" => '+',
+        "sol" => '/',
+        "period" => '.',
+        "hyphen" | "dash" => '-',
+        "lowbar" => '_',
+        _ => return None,
+    };
+    Some((named, next_pos))
+}
