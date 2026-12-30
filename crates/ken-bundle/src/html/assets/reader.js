@@ -270,7 +270,10 @@
       const fields = rows[r] && rows[r].fields ? rows[r].fields : {};
       for (let c = 0; c < cols.length; c += 1) {
         const td = document.createElement("td");
-        td.textContent = formatExactWireValue(fields[cols[c]]);
+        const rawValue = Object.prototype.hasOwnProperty.call(fields, cols[c])
+          ? fields[cols[c]]
+          : null;
+        td.textContent = formatExactWireValue(rawValue);
         tr.appendChild(td);
       }
       const linTd = document.createElement("td");
@@ -663,15 +666,22 @@
             terminateWorkerHandle(worker, blobUrl);
             return;
           }
-          worker.postMessage(
-            {
-              runId: myRunId,
-              wasmModule: wasmModule,
-              requestUtf8Bytes: reqUtf8Copy,
-              cancelBeforeExec: Boolean(opts.cancelBeforeExec)
-            },
-            [reqUtf8Copy.buffer]
-          );
+          try {
+            worker.postMessage(
+              {
+                runId: myRunId,
+                wasmModule: wasmModule,
+                requestUtf8Bytes: reqUtf8Copy,
+                cancelBeforeExec: Boolean(opts.cancelBeforeExec)
+              },
+              [reqUtf8Copy.buffer]
+            );
+          } catch (postErr) {
+            enterUnavailable(
+              "failed to dispatch WASM module to worker: " +
+                (postErr && postErr.message ? postErr.message : String(postErr))
+            );
+          }
         },
         function onCompileError(compileErr) {
           if (myRunId !== activeRunId) {

@@ -96,27 +96,74 @@ class CdpSession {
       if (msg.id && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
         if (msg.error) {
           entry.reject(new Error(`CDP ${entry.method}: ${JSON.stringify(msg.error)}`));
         } else {
           entry.resolve(msg.result);
         }
       } else {
+        if (
+          msg.method === "Target.detachedFromTarget" &&
+          msg.params &&
+          msg.params.sessionId
+        ) {
+          this.rejectSessionPending(
+            msg.params.sessionId,
+            `CDP target session detached: ${msg.params.sessionId}`
+          );
+        }
         for (const fn of this.listeners) {
           fn(msg);
         }
       }
     };
+    this.ws.onclose = () => {
+      this.rejectAllPending("CDP WebSocket closed");
+    };
+    this.ws.onerror = () => {
+      this.rejectAllPending("CDP WebSocket error");
+    };
+  }
+
+  rejectSessionPending(sessionId, reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.sessionId === sessionId) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`${entry.method}: ${reason}`));
+      }
+    }
+  }
+
+  rejectAllPending(reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`${entry.method}: ${reason}`));
+    }
   }
 
   onEvent(fn) {
     this.listeners.push(fn);
   }
 
-  send(method, params = {}, sessionId = undefined) {
+  send(method, params = {}, sessionId = undefined, timeoutMs = 15000) {
     return new Promise((resolvePromise, rejectPromise) => {
       const id = this.nextId++;
-      this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, method });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          rejectPromise(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        method,
+        sessionId,
+        timer,
+      });
       const payload = { id, method, params };
       if (sessionId) {
         payload.sessionId = sessionId;
@@ -212,31 +259,96 @@ async function openColdOfflineBrowser({
     const networkRequests = [];
     const cdpCspLogs = [];
     const consoleErrors = [];
+    const workerMonitorErrors = [];
+    const detachedSessions = new Set();
+    const pendingWorkerSetups = new Set();
+    let onWorkerAttachHook = null;
+    let onDebuggerPausedHook = null;
+
+    const isDetachedSessionError = (sid, err) => {
+      if (detachedSessions.has(sid)) {
+        return true;
+      }
+      const text = String(err && err.message ? err.message : err);
+      return (
+        text.includes("Session with given id not found") ||
+        text.includes("Target closed") ||
+        text.includes("Inspected target navigated or closed")
+      );
+    };
 
     cdp.onEvent((msg) => {
-      if (msg.method === "Target.attachedToTarget") {
+      if (msg.method === "Target.detachedFromTarget") {
+        if (msg.params && msg.params.sessionId) {
+          detachedSessions.add(msg.params.sessionId);
+        }
+      } else if (msg.method === "Target.attachedToTarget") {
         const sid = msg.params.sessionId;
-        (async () => {
+        const targetInfo = (msg.params && msg.params.targetInfo) || {};
+        const targetId = targetInfo.targetId || "";
+        const targetType = targetInfo.type || "";
+        const setupPromise = (async () => {
           try {
             await cdp.send("Network.enable", {}, sid);
-            await cdp.send(
-              "Network.emulateNetworkConditions",
-              {
-                offline: true,
-                latency: 0,
-                downloadThroughput: 0,
-                uploadThroughput: 0,
-              },
-              sid
-            );
-          } catch {
-            // Best-effort worker network instrumentation; always resume debugger below.
+            // Dedicated Web Workers inherit offline network emulation from the parent
+            // page (plus `--host-resolver-rules=MAP * ~NOTFOUND` and CSP `connect-src 'none'`);
+            // Chrome rejects `Network.emulateNetworkConditions` on `worker` targets with
+            // `-32000 Not supported`. Apply it on non-worker attached targets and fail
+            // closed if worker/target network monitor setup fails.
+            if (targetType !== "worker") {
+              await cdp.send(
+                "Network.emulateNetworkConditions",
+                {
+                  offline: true,
+                  latency: 0,
+                  downloadThroughput: 0,
+                  uploadThroughput: 0,
+                },
+                sid
+              );
+            }
+            if (
+              targetType === "worker" &&
+              typeof onWorkerAttachHook === "function"
+            ) {
+              await onWorkerAttachHook({ sessionId: sid, targetId, targetInfo });
+            }
+          } catch (err) {
+            // Because `waitForDebuggerOnStart: true` holds the target paused until
+            // `Runtime.runIfWaitingForDebugger`, a target that was already terminated
+            // before setup completed never executed any code unmonitored. Any other
+            // failure leaves a target unmonitored and must fail the smoke run.
+            if (!isDetachedSessionError(sid, err)) {
+              workerMonitorErrors.push({
+                sessionId: sid,
+                targetId,
+                targetType,
+                error: String(err && err.message ? err.message : err),
+              });
+            }
           } finally {
             await cdp
               .send("Runtime.runIfWaitingForDebugger", {}, sid)
-              .catch(() => {});
+              .catch((err) => {
+                if (!isDetachedSessionError(sid, err)) {
+                  workerMonitorErrors.push({
+                    sessionId: sid,
+                    targetId,
+                    targetType,
+                    error: `Runtime.runIfWaitingForDebugger: ${String(err && err.message ? err.message : err)}`,
+                  });
+                }
+              });
           }
         })();
+        pendingWorkerSetups.add(setupPromise);
+        setupPromise.finally(() => {
+          pendingWorkerSetups.delete(setupPromise);
+        });
+      } else if (msg.method === "Debugger.paused") {
+        if (typeof onDebuggerPausedHook === "function") {
+          onDebuggerPausedHook(msg);
+        }
       } else if (msg.method === "Network.requestWillBeSent") {
         const req = msg.params.request || {};
         networkRequests.push({
@@ -305,7 +417,26 @@ async function openColdOfflineBrowser({
     const fileUrl = pathToFileURL(resolve(htmlPath)).href;
     await cdp.send("Page.navigate", { url: fileUrl });
 
-    return { cdp, fileUrl, networkRequests, cdpCspLogs, consoleErrors, cleanup };
+    return {
+      cdp,
+      fileUrl,
+      networkRequests,
+      cdpCspLogs,
+      consoleErrors,
+      workerMonitorErrors,
+      setWorkerAttachHook(fn) {
+        onWorkerAttachHook = fn;
+      },
+      setDebuggerPausedHook(fn) {
+        onDebuggerPausedHook = fn;
+      },
+      async waitForPendingWorkerSetups() {
+        while (pendingWorkerSetups.size > 0) {
+          await Promise.all(Array.from(pendingWorkerSetups));
+        }
+      },
+      cleanup,
+    };
   } catch (err) {
     cleanup();
     throw err;
@@ -384,9 +515,17 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
   });
 
   try {
-    const { cdp, fileUrl, networkRequests, cdpCspLogs, consoleErrors } = session;
+    const {
+      cdp,
+      fileUrl,
+      networkRequests,
+      cdpCspLogs,
+      consoleErrors,
+      workerMonitorErrors,
+    } = session;
     let beforeCancelStatus = null;
     let afterCancelStatus = null;
+    let workerDispatchedCount = 0;
 
     if (mode === "script-disabled") {
       await waitForCondition(
@@ -408,15 +547,58 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
         cdp,
         `window.__kenReader && (window.__kenReader.status === "verified" || window.__kenReader.status === "unavailable")`
       );
-      await cdp.evalJson(`(() => { window.__kenReader.replay(); window.__kenReader.simulateWorkerTermination(); return true; })()`);
-      await waitForCondition(
-        cdp,
-        `window.__kenReader && window.__kenReader.status === "unavailable"`
+      // Arm a one-shot hook on the next real Web Worker spawned by `replay()` so
+      // it throws an uncaught runtime error inside the worker thread on message
+      // receipt, exercising the reader's genuine `worker.onerror` -> `enterUnavailable()`
+      // recovery path (instead of bypassing it with `simulateWorkerTermination()`).
+      let workerCrashInjected = false;
+      session.setWorkerAttachHook(async ({ sessionId }) => {
+        session.setWorkerAttachHook(null);
+        const evalRes = await cdp.send(
+          "Runtime.evaluate",
+          {
+            expression:
+              'self.addEventListener("message", (ev) => { ev.stopImmediatePropagation(); throw new Error("injected real worker failure"); });',
+          },
+          sessionId
+        );
+        if (evalRes && evalRes.exceptionDetails) {
+          throw new Error(
+            `failed to arm real worker failure listener: ${JSON.stringify(evalRes.exceptionDetails)}`
+          );
+        }
+        workerCrashInjected = true;
+      });
+      try {
+        await cdp.evalJson(`(() => { window.__kenReader.replay(); return true; })()`);
+        await waitForCondition(
+          cdp,
+          `window.__kenReader && window.__kenReader.status === "unavailable"`
+        );
+      } finally {
+        session.setWorkerAttachHook(null);
+      }
+      if (!workerCrashInjected) {
+        throw new Error(
+          "worker-terminated probe did not attach and instrument a real Web Worker"
+        );
+      }
+      const lastError = await cdp.evalJson(
+        `window.__kenReader ? window.__kenReader.lastError : null`
       );
+      if (
+        typeof lastError !== "string" ||
+        !lastError.includes("injected real worker failure")
+      ) {
+        throw new Error(
+          `worker-terminated probe expected real worker.onerror recovery, got lastError=${JSON.stringify(lastError)}`
+        );
+      }
     } else if (mode === "cancel-replay") {
-      // Wait for initial verified green badge, observe it, then run rapid replay/cancel
-      // stress cycles during history resolution & sorting, verifying no late worker
-      // response ever restores a stale green badge.
+      // Wait for initial verified green badge, observe it, then run replay/cancel
+      // stress cycles where each cancel fires strictly AFTER the Web Worker has
+      // actually attached and received the `postMessage` replay request, verifying
+      // no in-flight or late worker completion ever restores a stale green badge.
       await waitForCondition(
         cdp,
         `window.__kenReader && window.__kenReader.status === "verified"`
@@ -424,12 +606,117 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
       beforeCancelStatus = await cdp.evalJson(
         `document.getElementById("ken-replay-badge")?.getAttribute("data-ken-status")`
       );
-      for (let i = 0; i < 4; i += 1) {
-        await cdp.evalJson(`(() => {
-          window.__kenReader.replay({ cancelBeforeExec: ${i % 2 === 0 ? "true" : "false"} });
-          window.__kenReader.cancel("stress-cancel-cycle-${i}");
-          return true;
-        })()`);
+      const cycles = 4;
+      for (let i = 0; i < cycles; i += 1) {
+        let armedSessionId = null;
+        let resolvePaused = null;
+        let rejectPaused = null;
+        const pausedPromise = new Promise((res, rej) => {
+          resolvePaused = res;
+          rejectPaused = rej;
+        });
+        const pauseTimer = setTimeout(() => {
+          rejectPaused(
+            new Error(
+              `timed out waiting for worker to receive replay request on cancel-replay cycle ${i}`
+            )
+          );
+        }, 15000);
+
+        session.setDebuggerPausedHook((msg) => {
+          if (!armedSessionId || msg.sessionId !== armedSessionId) {
+            return;
+          }
+          const topFrame =
+            msg.params &&
+            Array.isArray(msg.params.callFrames) &&
+            msg.params.callFrames[0];
+          session.setDebuggerPausedHook(null);
+          clearTimeout(pauseTimer);
+          resolvePaused({
+            sessionId: msg.sessionId,
+            callFrameId: topFrame ? topFrame.callFrameId : null,
+          });
+        });
+
+        session.setWorkerAttachHook(async ({ sessionId }) => {
+          session.setWorkerAttachHook(null);
+          armedSessionId = sessionId;
+          try {
+            await cdp.send("Debugger.enable", {}, sessionId);
+            const evalRes = await cdp.send(
+              "Runtime.evaluate",
+              {
+                expression:
+                  'self.__kenMessageDispatched = false; self.addEventListener("message", (ev) => { if (ev && ev.data && typeof ev.data.runId === "number") { self.__kenMessageDispatched = true; debugger; } });',
+              },
+              sessionId
+            );
+            if (evalRes && evalRes.exceptionDetails) {
+              throw new Error(
+                `failed to arm worker dispatch probe on cycle ${i}: ${JSON.stringify(evalRes.exceptionDetails)}`
+              );
+            }
+          } catch (err) {
+            clearTimeout(pauseTimer);
+            session.setDebuggerPausedHook(null);
+            rejectPaused(err);
+            throw err;
+          }
+        });
+
+        let paused;
+        try {
+          await cdp.evalJson(
+            `(() => { window.__kenReader.replay({ cancelBeforeExec: ${i % 2 === 0 ? "true" : "false"} }); return true; })()`
+          );
+          paused = await pausedPromise;
+        } finally {
+          clearTimeout(pauseTimer);
+          session.setDebuggerPausedHook(null);
+          session.setWorkerAttachHook(null);
+        }
+        if (!paused.callFrameId) {
+          throw new Error(
+            `worker paused without a call frame on cancel-replay cycle ${i}`
+          );
+        }
+        const dispatchedCheck = await cdp.send(
+          "Debugger.evaluateOnCallFrame",
+          {
+            callFrameId: paused.callFrameId,
+            expression: "Boolean(self.__kenMessageDispatched)",
+            returnByValue: true,
+          },
+          paused.sessionId
+        );
+        if (!dispatchedCheck || !dispatchedCheck.result || !dispatchedCheck.result.value) {
+          throw new Error(
+            `worker paused before receiving replay message on cancel-replay cycle ${i}`
+          );
+        }
+        workerDispatchedCount += 1;
+
+        if (i < 2) {
+          // Cancel while the worker is paused right inside `message` receipt,
+          // then release the debugger if the worker has not yet terminated.
+          await cdp.evalJson(
+            `(() => { window.__kenReader.cancel("stress-cancel-cycle-${i}"); return true; })()`
+          );
+          await cdp
+            .send("Debugger.resume", {}, paused.sessionId, 2000)
+            .catch(() => {});
+        } else {
+          // Release the worker to begin executing WASM and cancel immediately
+          // in flight, testing late/stale worker completion suppression.
+          const resumePromise = cdp
+            .send("Debugger.resume", {}, paused.sessionId, 2000)
+            .catch(() => {});
+          await cdp.evalJson(
+            `(() => { window.__kenReader.cancel("stress-cancel-cycle-${i}"); return true; })()`
+          );
+          await resumePromise;
+        }
         await new Promise((r) => setTimeout(r, 25));
       }
       // Allow time for any in-flight worker messages to arrive and verify they are discarded.
@@ -437,9 +724,21 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
       afterCancelStatus = await cdp.evalJson(
         `document.getElementById("ken-replay-badge")?.getAttribute("data-ken-status")`
       );
+      if (workerDispatchedCount !== cycles) {
+        throw new Error(
+          `cancel-replay expected ${cycles} worker dispatches, observed ${workerDispatchedCount}`
+        );
+      }
+      if (afterCancelStatus !== "cancelled") {
+        throw new Error(
+          `cancel-replay expected afterCancelStatus === "cancelled", got ${JSON.stringify(afterCancelStatus)}`
+        );
+      }
     } else {
       throw new Error(`unknown browser smoke mode: ${mode}`);
     }
+
+    await session.waitForPendingWorkerSetups();
 
     const snap = await snapshotDomState(cdp);
     if (screenshotPath) {
@@ -451,6 +750,18 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
       (r) => !isAllowedOfflineUrl(r.url, fileUrl)
     );
     const cspViolations = [...snap.readerCspViolations, ...cdpCspLogs];
+
+    if (mode === "cancel-replay" && (snap.status !== "cancelled" || snap.badgeIsGreen)) {
+      throw new Error(
+        `cancel-replay regressed after worker completion wait: status=${snap.status}, badgeIsGreen=${snap.badgeIsGreen}`
+      );
+    }
+
+    if (workerMonitorErrors.length > 0) {
+      throw new Error(
+        `worker monitor setup failed (${workerMonitorErrors.length}): ${JSON.stringify(workerMonitorErrors)}`
+      );
+    }
 
     return {
       mode,
@@ -474,6 +785,8 @@ async function runSingleMode(mode, htmlPath, screenshotPath, chromeBin) {
       wasmBuildSha256: snap.wasmBuildSha256,
       externalNetworkRequests,
       networkRequests,
+      workerMonitorErrors,
+      workerDispatchedCount,
       cspViolations,
       consoleErrors,
       stateHistory: snap.stateHistory,
@@ -518,6 +831,9 @@ async function main() {
       allVerified: runs.every((r) => r.status === "verified" && r.badgeIsGreen),
       allZeroExternalRequests: runs.every(
         (r) => r.externalNetworkRequests.length === 0
+      ),
+      allZeroWorkerMonitorErrors: runs.every(
+        (r) => r.workerMonitorErrors.length === 0
       ),
       allZeroCspViolations: runs.every((r) => r.cspViolations.length === 0),
       distinctResultDigests: Array.from(digests).sort(),

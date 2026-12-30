@@ -218,7 +218,12 @@ fn load_reader_carrier_context(
     let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
     cancel.check()?;
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
-    let baseline_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &baseline)?;
+    let baseline_match = compare_withheld_expected_commitments(
+        &bundle,
+        &files_by_path,
+        &baseline,
+        loaded.numeric_profile,
+    )?;
 
     let coverage_manifest = parse_coverage_manifest_view(&bundle, &files_by_path);
     let segments = coverage_manifest.segments;
