@@ -20,13 +20,15 @@ use std::sync::atomic::AtomicBool;
 use ken_bundle::{BundleKindV2, BundleRoleV2, PortableBundleV2, verify_bundle_v2};
 use ken_canon::{ExactInt, ExactRational, decode_strict_json, domain_digest_hex};
 use ken_compiler::containment::{
-    DEFAULT_MAX_ENDPOINTS_PER_AXIS, DEFAULT_MAX_PARTITION_CELLS, DEFAULT_MAX_PROOF_STEPS,
-    MultiSegmentDischarge, PartitionBudget, discharge_demand_over_segments,
+    ClaimVerificationInput, DEFAULT_MAX_ENDPOINTS_PER_AXIS, DEFAULT_MAX_PARTITION_CELLS,
+    DEFAULT_MAX_PROOF_STEPS, MultiSegmentDischarge, PartitionBudget,
+    discharge_demand_over_segments,
 };
-use ken_compiler::domain::{DomainBudget, solve_query_demand};
+use ken_compiler::domain::{DomainBudget, evaluate_population_domain, solve_query_demand};
 use ken_compiler::evidence::{
-    CanonicalValue, CompletenessKind, CoverageClaim, EstablishmentKind, EvidenceSubject,
-    ObservationKind, SegmentDescriptor,
+    CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, CoverageWitness,
+    DEFAULT_COVERAGE_CHECK_VERSION, EstablishmentKind, EvidenceSubject, ObservationKind,
+    SegmentDescriptor,
 };
 use ken_compiler::footprint::{FootprintLimits, FootprintRequest};
 use ken_compiler::operations::{
@@ -34,6 +36,7 @@ use ken_compiler::operations::{
     SourceRehearsalSpec, SourceRetractionTarget, SourceRoleCoverageState,
     derive_operation_footprint,
 };
+use ken_compiler::trust::{OfflineTrustVerifier, ReconstructionProof, WitnessProof};
 use ken_compiler::{
     AdmittedPlan, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, Layer, LiteralValue,
     QueryIr, QueryNode, RelationRef, SemanticType, parse_sql_to_ir_with_params,
@@ -49,11 +52,14 @@ use ken_exec::{
     decode_silver_rows, execute_with_budget, rehearse_counterfactual,
 };
 use ken_history::{
-    AssertionOverlay, AssertionOverlayTarget, AuthoritativeInventory, OverlayBinding,
-    PARLEY_PROVIDER_KIND, RETRACT_SOURCE_ASSERTION_LABEL, ResolvedCut, ScenarioResolutionOutcome,
-    ScenarioResolutionRequest, build_source_history_inventory_from_cut,
-    compute_assertion_overlay_digest, compute_inventory_scope_digest, parse_assertion_overlay_json,
+    AssertionOverlay, AssertionOverlayTarget, AuthoritativeInventory, DEFAULT_VERIFIER_PROFILE_ID,
+    OverlayBinding, PARLEY_ADAPTER_ISSUER_ID, PARLEY_PROVIDER_KIND, RETRACT_SOURCE_ASSERTION_LABEL,
+    ReconstructionAuthority, ReconstructionRequest, ResolvedCut, ScenarioResolutionOutcome,
+    ScenarioResolutionRequest, SegmentSpec, SubjectBinding,
+    build_source_history_inventory_from_cut, compute_assertion_overlay_digest,
+    compute_inventory_scope_digest, parse_assertion_overlay_json,
     resolve_parley_scenario_cancellable, verify_cut_against_inventory,
+    verify_reconstructed_witness,
 };
 use ken_numeric::ExactTracker;
 use serde::Deserialize;
@@ -61,9 +67,9 @@ use serde_json::json;
 
 use crate::adapter::CancelSignal;
 use crate::carrier_replay::{
-    CARRIER_SOURCE_HISTORY_PATH, CommitmentComparison, ExecutedInvestigation, IN_MEMORY_CUT_ROOT,
-    LoadedInvestigationInputs, compare_expected_lineage_bytes, compare_expected_result_bytes,
-    compare_withheld_expected_commitments, decode_base64_carrier_v2,
+    CARRIER_CLAIMS_PATH, CARRIER_SOURCE_HISTORY_PATH, CommitmentComparison, ExecutedInvestigation,
+    IN_MEMORY_CUT_ROOT, LoadedInvestigationInputs, compare_expected_lineage_bytes,
+    compare_expected_result_bytes, compare_withheld_expected_commitments, decode_base64_carrier_v2,
     execute_resolved_investigation, load_investigation_evaluator_inputs, parse_pinned_inventory,
     parse_singleton_role_json, resolve_investigation_cut_cancellable,
 };
@@ -71,7 +77,7 @@ use crate::protocol::{
     EvaluateReaderOperationRequest, EvaluateReaderOperationResult, OFFLINE_QUESTION_DOMAIN,
     ReaderActionRequest, ReaderCoverageStatus, ReaderGroupDelta, ReaderOperationCapability,
     ReaderRetractionTarget, ReaderVisibleTarget, ReplayMatchStatus, WasmAdapterError,
-    WasmErrorCode, WasmLimits,
+    WasmClaimVerificationInput, WasmErrorCode, WasmLimits,
 };
 use crate::value_codec::encode_rows_to_wire;
 
@@ -165,7 +171,8 @@ struct ReaderCarrierContext {
     baseline: ExecutedInvestigation,
     baseline_match: ReplayMatchStatus,
     segments: Vec<SegmentDescriptor>,
-    unestablished_segment_ids: BTreeSet<String>,
+    coverage_claims: Vec<CoverageClaim>,
+    claim_inputs: BTreeMap<String, ClaimVerificationInput>,
     coverage_manifest_valid: bool,
     coverage_manifest_scope_digest: Option<String>,
     inventory: Option<AuthoritativeInventory>,
@@ -292,7 +299,7 @@ fn load_reader_carrier_context(
     let relation = loaded.branch_schema.relation.clone();
     cancel.check()?;
 
-    let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
+    let resolved = resolve_investigation_cut_cancellable(&loaded, &relation, limits, cancel)?;
     cancel.check()?;
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
     let baseline_match = compare_withheld_expected_commitments(
@@ -303,13 +310,10 @@ fn load_reader_carrier_context(
     )?;
 
     let manifest_view = parse_coverage_manifest_view(&bundle, &files_by_path);
-    let (
-        segments,
-        unestablished_segment_ids,
-        coverage_manifest_valid,
-        coverage_manifest_scope_digest,
-    ) = validate_reader_coverage_manifest(&manifest_view, &loaded, &resolved.cut_id);
+    let (segments, coverage_claims, coverage_manifest_valid, coverage_manifest_scope_digest) =
+        validate_reader_coverage_manifest(&manifest_view, &loaded, &resolved.cut_id);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
+    let claim_inputs = parse_optional_claim_inputs(&pinned_entries);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
 
@@ -343,7 +347,8 @@ fn load_reader_carrier_context(
         baseline,
         baseline_match,
         segments,
-        unestablished_segment_ids,
+        coverage_claims,
+        claim_inputs,
         coverage_manifest_valid,
         coverage_manifest_scope_digest,
         inventory,
@@ -441,24 +446,24 @@ fn validate_reader_coverage_manifest(
     cut_id: &str,
 ) -> (
     Vec<SegmentDescriptor>,
-    BTreeSet<String>,
+    Vec<CoverageClaim>,
     bool,
     Option<String>,
 ) {
     let view = match parsed {
-        ParsedCoverageManifest::Absent => return (Vec::new(), BTreeSet::new(), true, None),
-        ParsedCoverageManifest::Corrupt => return (Vec::new(), BTreeSet::new(), false, None),
+        ParsedCoverageManifest::Absent => return (Vec::new(), Vec::new(), true, None),
+        ParsedCoverageManifest::Corrupt => return (Vec::new(), Vec::new(), false, None),
         ParsedCoverageManifest::Present(view) => view.as_ref(),
     };
     if let Some(ns) = &view.namespace
         && ns != &loaded.cut_manifest.namespace
     {
-        return (Vec::new(), BTreeSet::new(), false, None);
+        return (Vec::new(), Vec::new(), false, None);
     }
     if let Some(cd) = &view.cut_digest
         && cd != cut_id
     {
-        return (Vec::new(), BTreeSet::new(), false, None);
+        return (Vec::new(), Vec::new(), false, None);
     }
     let mut scope_override = None;
     if let Some(subj) = &view.subject {
@@ -491,30 +496,47 @@ fn validate_reader_coverage_manifest(
                 .as_deref()
                 .is_none_or(|v| v == loaded.resolver_version);
         if !matches {
-            return (Vec::new(), BTreeSet::new(), false, None);
+            return (Vec::new(), Vec::new(), false, None);
         }
         scope_override.clone_from(&subj.scope_digest);
     }
 
-    let mut unestablished = BTreeSet::new();
-    if !view.coverage_claims.is_empty() {
-        let mut established_segments = BTreeSet::new();
-        for claim in &view.coverage_claims {
-            if matches!(
-                claim.establishment_kind,
-                EstablishmentKind::Reconstructed | EstablishmentKind::Attested
-            ) {
-                established_segments.insert(claim.segment_id.clone());
-            }
-        }
-        for seg in &view.segments {
-            if !established_segments.contains(&seg.segment_id) {
-                unestablished.insert(seg.segment_id.clone());
-            }
-        }
-    }
+    (
+        view.segments.clone(),
+        view.coverage_claims.clone(),
+        true,
+        scope_override,
+    )
+}
 
-    (view.segments.clone(), unestablished, true, scope_override)
+fn parse_optional_claim_inputs(
+    pinned_entries: &BTreeMap<&str, &[u8]>,
+) -> BTreeMap<String, ClaimVerificationInput> {
+    let Some(bytes) = pinned_entries.get(CARRIER_CLAIMS_PATH).copied() else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return BTreeMap::new();
+    };
+    let Ok(val) = decode_strict_json(raw.as_bytes()) else {
+        return BTreeMap::new();
+    };
+    let Ok(wire_map) = serde_json::from_value::<BTreeMap<String, WasmClaimVerificationInput>>(val)
+    else {
+        return BTreeMap::new();
+    };
+    wire_map
+        .into_iter()
+        .map(|(claim_id, input)| {
+            (
+                claim_id,
+                ClaimVerificationInput {
+                    witness: input.witness,
+                    proof: input.proof.into(),
+                },
+            )
+        })
+        .collect()
 }
 
 fn parse_optional_source_history(
@@ -524,6 +546,15 @@ fn parse_optional_source_history(
     let raw = std::str::from_utf8(bytes).ok()?;
     let val = decode_strict_json(raw.as_bytes()).ok()?;
     serde_json::from_value(val).ok()
+}
+
+fn parse_verified_inventory(
+    loaded: &LoadedInvestigationInputs,
+    pinned_entries: &BTreeMap<&str, &[u8]>,
+) -> Option<AuthoritativeInventory> {
+    let inventory = parse_pinned_inventory(pinned_entries).ok()?;
+    verify_cut_against_inventory(&inventory, &loaded.cut_manifest).ok()?;
+    Some(inventory)
 }
 
 fn inspect_bronze_history_coverage(
@@ -536,6 +567,7 @@ fn inspect_bronze_history_coverage(
     Option<SourceHistoryInventory>,
     bool,
 ) {
+    let inventory = parse_verified_inventory(loaded, pinned_entries);
     let has_bronze_segment = segments.iter().any(|s| {
         s.layer == Layer::Bronze
             && s.relation == relation
@@ -556,20 +588,17 @@ fn inspect_bronze_history_coverage(
             .iter()
             .any(|e| e.state != SourceRoleCoverageState::Complete);
         if has_incomplete_role {
-            return (None, embedded_history, false);
+            return (inventory, embedded_history, false);
         }
     }
 
     if !has_bronze_segment {
-        return (None, embedded_history, false);
+        return (inventory, embedded_history, false);
     }
 
-    let Ok(inventory) = parse_pinned_inventory(pinned_entries) else {
+    let Some(inventory) = inventory else {
         return (None, embedded_history, false);
     };
-    if verify_cut_against_inventory(&inventory, &loaded.cut_manifest).is_err() {
-        return (None, embedded_history, false);
-    }
 
     let Ok(reconstructed) = build_source_history_inventory_from_cut(
         &loaded.fs,
@@ -1223,7 +1252,7 @@ fn evaluate_filter_action(
     .map_err(WasmAdapterError::from_exec)?;
 
     let delta_summary =
-        compute_exact_group_deltas(&ctx.baseline.rows, &outcome.rehearsed_rows, limits);
+        compute_exact_group_deltas(&ctx.baseline.rows, &outcome.rehearsed_rows, limits)?;
     let hypothetical_label =
         format!("Hypothetical · {RESULT_FILTER_OPERATION_LABEL} ({scenario_id})");
 
@@ -1461,7 +1490,7 @@ fn execute_retracted_branch(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let delta_summary = compute_exact_group_deltas(&ctx.baseline.rows, &branch_rows, limits);
+    let delta_summary = compute_exact_group_deltas(&ctx.baseline.rows, &branch_rows, limits)?;
     let hypothetical_label =
         format!("Hypothetical · {RETRACT_SOURCE_ASSERTION_LABEL} ({scenario_id})");
 
@@ -1799,6 +1828,198 @@ fn exec_value_to_canonical(val: &Value) -> Result<CanonicalValue, WasmAdapterErr
     }
 }
 
+fn canonical_cut_prefix_digests(ctx: &ReaderCarrierContext) -> Vec<String> {
+    ctx.loaded
+        .cut_manifest
+        .entries
+        .iter()
+        .map(|e| e.sha256.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn build_silver_reconstruction_request(
+    ctx: &ReaderCarrierContext,
+    seg: &SegmentDescriptor,
+    witness_id: &str,
+    trust_snapshot_digest: Option<String>,
+) -> ReconstructionRequest {
+    ReconstructionRequest {
+        segment_spec: SegmentSpec {
+            segment_id: seg.segment_id.clone(),
+            witness_id: witness_id.to_owned(),
+            layer: seg.layer,
+            relation: seg.relation.clone(),
+            grain: seg.grain.clone(),
+            fields: seg.fields.clone(),
+            domain: seg.domain.clone(),
+            temporal_axis: seg.temporal_axis.clone(),
+        },
+        subject_binding: SubjectBinding {
+            resolver_version: ctx.loaded.resolver_version.clone(),
+            catalog_digest: ctx.loaded.base_catalog_digest.clone(),
+            evidence_catalog_digest: Some(ctx.loaded.evidence_catalog_digest.clone()),
+            numeric_profile_id: ctx.loaded.numeric_profile.id().to_owned(),
+            numeric_profile_digest: ctx.loaded.numeric_profile_digest.clone(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            authorization_scope: OFFLINE_SCOPE_LABEL.to_owned(),
+        },
+        authority: ReconstructionAuthority {
+            issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
+            verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
+            trust_snapshot_digest,
+            valid_from: None,
+            valid_until: None,
+            check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+        },
+    }
+}
+
+fn verify_local_reconstruction_proof(
+    ctx: &ReaderCarrierContext,
+    inventory: &AuthoritativeInventory,
+    witness: &CoverageWitness,
+    trust_snapshot_digest: &str,
+    segment_content_digest: &str,
+    recon_proof: &ReconstructionProof,
+) -> bool {
+    let prefix_digests = canonical_cut_prefix_digests(ctx);
+    let resolved_digests = vec![segment_content_digest.to_owned()];
+    OfflineTrustVerifier::build_reconstruction_proof(
+        witness,
+        trust_snapshot_digest,
+        OFFLINE_SCOPE_LABEL,
+        &inventory.digest,
+        &prefix_digests,
+        &resolved_digests,
+    )
+    .is_ok_and(|expected| expected == *recon_proof)
+}
+
+fn verify_single_silver_claim(
+    ctx: &ReaderCarrierContext,
+    seg: &SegmentDescriptor,
+    inventory: &AuthoritativeInventory,
+    claim: &CoverageClaim,
+) -> bool {
+    if claim.segment_id != seg.segment_id
+        || claim.establishment_kind != EstablishmentKind::Reconstructed
+    {
+        return false;
+    }
+    let Some(claim_witness_digest) = claim.witness_digest.as_deref() else {
+        return false;
+    };
+    let Some(claim_input) = ctx.claim_inputs.get(&claim.claim_id) else {
+        return false;
+    };
+
+    let (expected_ts_digest, recon_proof_opt) = match &claim_input.proof {
+        WitnessProof::None => {
+            if claim_input
+                .witness
+                .authority_ref
+                .trust_snapshot_digest
+                .is_some()
+            {
+                return false;
+            }
+            (None, None)
+        }
+        WitnessProof::LocalReconstruction(proof) => {
+            let Some(ts_digest) = claim_input
+                .witness
+                .authority_ref
+                .trust_snapshot_digest
+                .clone()
+            else {
+                return false;
+            };
+            (Some(ts_digest), Some(proof))
+        }
+        WitnessProof::Attestation(_) | WitnessProof::HistoryUnavailable { .. } => return false,
+    };
+
+    let recon_req = build_silver_reconstruction_request(
+        ctx,
+        seg,
+        &claim_input.witness.witness_id,
+        expected_ts_digest.clone(),
+    );
+    let Ok(reconstructed) = verify_reconstructed_witness(
+        &ctx.loaded.fs,
+        IN_MEMORY_CUT_ROOT,
+        inventory,
+        &ctx.loaded.cut_manifest,
+        &recon_req,
+        &claim_input.witness,
+    ) else {
+        return false;
+    };
+
+    if claim_witness_digest != reconstructed.witness_digest
+        || reconstructed.witness.subject != ctx.subject
+        || seg.completeness_kind != reconstructed.segment.completeness_kind
+        || seg.temporal_axis != reconstructed.segment.temporal_axis
+        || seg.content_ref != reconstructed.segment.content_ref
+    {
+        return false;
+    }
+
+    if let (Some(ts_digest), Some(recon_proof)) = (expected_ts_digest.as_deref(), recon_proof_opt) {
+        return verify_local_reconstruction_proof(
+            ctx,
+            inventory,
+            &claim_input.witness,
+            ts_digest,
+            &reconstructed.segment_content_digest,
+            recon_proof,
+        );
+    }
+
+    true
+}
+
+fn silver_claim_verified(ctx: &ReaderCarrierContext, seg: &SegmentDescriptor) -> bool {
+    let Some(inventory) = ctx.inventory.as_ref() else {
+        return false;
+    };
+    if ctx.coverage_claims.is_empty() {
+        return false;
+    }
+    ctx.coverage_claims
+        .iter()
+        .any(|claim| verify_single_silver_claim(ctx, seg, inventory, claim))
+}
+
+fn has_contradictory_empty_segment(
+    ctx: &ReaderCarrierContext,
+    resolved_canonical_rows: &[BTreeMap<String, CanonicalValue>],
+) -> bool {
+    ctx.segments.iter().any(|seg| {
+        seg.layer == Layer::Silver
+            && seg.relation == ctx.relation
+            && matches!(seg.content_ref, ContentRef::Local { .. })
+            && seg.completeness_kind == CompletenessKind::EmptyCompleteRange
+            && resolved_canonical_rows
+                .iter()
+                .any(|row| evaluate_population_domain(row, &seg.domain))
+    })
+}
+
+fn collect_unestablished_silver_segments(ctx: &ReaderCarrierContext) -> BTreeSet<String> {
+    ctx.segments
+        .iter()
+        .filter(|seg| {
+            seg.layer == Layer::Silver
+                && seg.relation == ctx.relation
+                && !silver_claim_verified(ctx, seg)
+        })
+        .map(|seg| seg.segment_id.clone())
+        .collect()
+}
+
 fn silver_rows_to_canonical(
     rows: &[Row],
 ) -> Result<Vec<BTreeMap<String, CanonicalValue>>, WasmAdapterError> {
@@ -1941,7 +2162,7 @@ fn admit_question_ir(
         footprint_digest,
     } = parse_and_footprint_question(ctx, input)?;
 
-    let fp_req = FootprintRequest::query(
+    let mut fp_req = FootprintRequest::query(
         &ctx.subject,
         &ctx.loaded.relation_catalog,
         vec![
@@ -1951,6 +2172,7 @@ fn admit_question_ir(
             ObservationKind::Lineage,
         ],
     );
+    fp_req.field_types.clone_from(&ctx.field_types);
     let Ok(demand_norm) = solve_query_demand(&new_ir, &fp_req, &DomainBudget::DEFAULT) else {
         return Err(refuse_question(
             ctx,
@@ -1962,6 +2184,18 @@ fn admit_question_ir(
         ));
     };
 
+    if has_contradictory_empty_segment(ctx, resolved_canonical_rows) {
+        return Err(refuse_question(
+            ctx,
+            input,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_QUESTION_COVERAGE_CONFLICT,
+            Some(new_ir_digest),
+            Some(footprint_digest),
+        ));
+    }
+
+    let unestablished_segment_ids = collect_unestablished_silver_segments(ctx);
     let partition_budget = PartitionBudget {
         max_endpoints_per_axis: DEFAULT_MAX_ENDPOINTS_PER_AXIS,
         max_partition_cells: DEFAULT_MAX_PARTITION_CELLS,
@@ -1970,7 +2204,7 @@ fn admit_question_ir(
     let discharge = discharge_demand_over_segments(
         &demand_norm.scan_demand,
         &ctx.segments,
-        &ctx.unestablished_segment_ids,
+        &unestablished_segment_ids,
         resolved_canonical_rows,
         &ctx.loaded.relation_catalog,
         partition_budget,
@@ -2208,7 +2442,7 @@ fn compute_exact_group_deltas(
     baseline_rows: &[Row],
     current_rows: &[Row],
     limits: &WasmLimits,
-) -> Vec<ReaderGroupDelta> {
+) -> Result<Vec<ReaderGroupDelta>, WasmAdapterError> {
     let mut tracker = ExactTracker::new(limits.exact_budget);
     let mut base_map: BTreeMap<String, &Value> = BTreeMap::new();
     for row in baseline_rows {
@@ -2242,10 +2476,18 @@ fn compute_exact_group_deltas(
         match (base_val, curr_val) {
             (Some(b), Some(c)) => {
                 let delta = match (b, c) {
-                    (Value::ExactInt(bi), Value::ExactInt(ci)) => ci
-                        .sub(bi, &mut tracker)
-                        .ok()
-                        .map(|d| d.to_canonical_string()),
+                    (Value::ExactInt(bi), Value::ExactInt(ci)) => {
+                        let diff = ci
+                            .sub(bi, &mut tracker)
+                            .map_err(|e| WasmAdapterError::from_exact(&e))?;
+                        Some(diff.to_canonical_string())
+                    }
+                    (Value::ExactRational(br), Value::ExactRational(cr)) => {
+                        let diff = cr
+                            .sub(br, &mut tracker)
+                            .map_err(|e| WasmAdapterError::from_exact(&e))?;
+                        Some(format!("{}/{}", diff.num_string(), diff.den_string()))
+                    }
                     _ => None,
                 };
                 let b_str = format_exact_value(b);
@@ -2284,12 +2526,86 @@ fn compute_exact_group_deltas(
             (None, None) => {}
         }
     }
-    deltas
+    Ok(deltas)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget};
+
+    fn make_row(group: &str, total: Value) -> Row {
+        let mut fields = BTreeMap::new();
+        fields.insert("group".to_owned(), Value::String(group.to_owned()));
+        fields.insert("total".to_owned(), total);
+        Row {
+            fields,
+            evidence_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compute_exact_group_deltas_propagates_int_budget_overflow() {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        let base = vec![make_row(
+            "g1",
+            Value::ExactInt(ExactBigInt::from_i128(-8, &tracker).expect("-8")),
+        )];
+        let curr = vec![make_row(
+            "g1",
+            Value::ExactInt(ExactBigInt::from_i128(8, &tracker).expect("8")),
+        )];
+        let mut limits = WasmLimits::default();
+        limits.exact_budget.max_int_bits = 4;
+
+        let err = compute_exact_group_deltas(&base, &curr, &limits)
+            .expect_err("5-bit delta 16 must fail under 4-bit int budget");
+        assert_eq!(err.code, WasmErrorCode::BudgetExhausted);
+    }
+
+    #[test]
+    fn compute_exact_group_deltas_computes_exact_rational_delta_and_enforces_budget() {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        let fifteen = ExactBigInt::from_i128(15, &tracker).expect("15");
+        let ten = ExactBigInt::from_i128(10, &tracker).expect("10");
+        let two = ExactBigInt::from_i128(2, &tracker).expect("2");
+        let one = ExactBigInt::from_i128(1, &tracker).expect("1");
+
+        let r_base = ExactBigRational::from_ints(&fifteen, &two, &tracker).expect("15/2");
+        let r_curr = ExactBigRational::from_ints(&ten, &one, &tracker).expect("10/1");
+        let base = vec![make_row("g1", Value::ExactRational(r_base))];
+        let curr = vec![make_row("g1", Value::ExactRational(r_curr))];
+
+        let deltas = compute_exact_group_deltas(&base, &curr, &WasmLimits::default())
+            .expect("rational delta succeeds under default budget");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].baseline.as_deref(), Some("15/2"));
+        assert_eq!(deltas[0].current.as_deref(), Some("10/1"));
+        assert_eq!(deltas[0].delta.as_deref(), Some("5/2"));
+        assert_eq!(deltas[0].status, "changed");
+
+        let mut tight = WasmLimits::default();
+        tight.exact_budget.max_ops = 0;
+        let err = compute_exact_group_deltas(&base, &curr, &tight)
+            .expect_err("0-op budget must reject rational delta subtraction");
+        assert_eq!(err.code, WasmErrorCode::BudgetExhausted);
+
+        let neg_eight = ExactBigInt::from_i128(-8, &tracker).expect("-8");
+        let pos_eight = ExactBigInt::from_i128(8, &tracker).expect("8");
+        let r_neg = ExactBigRational::from_ints(&neg_eight, &one, &tracker).expect("-8/1");
+        let r_pos = ExactBigRational::from_ints(&pos_eight, &one, &tracker).expect("8/1");
+        let mut bit_tight = WasmLimits::default();
+        bit_tight.exact_budget.max_rational_bits = 4;
+        let bit_err = compute_exact_group_deltas(
+            &[make_row("g1", Value::ExactRational(r_neg))],
+            &[make_row("g1", Value::ExactRational(r_pos))],
+            &bit_tight,
+        )
+        .expect_err("5-bit rational delta 16/1 must fail under 4-bit rational budget");
+        assert_eq!(bit_err.code, WasmErrorCode::BudgetExhausted);
+    }
+
     use ken_bundle::{BundleEntryV2, BundleManifestV2, EntryAvailabilityV2, RoleMapV2};
     use ken_compiler::evidence::TypedFieldRef;
     use ken_compiler::{TemporalRole, parse_sql_to_ir, query_ir_digest_hex};
@@ -2300,7 +2616,7 @@ mod tests {
     use ken_history::{
         CaptureInput, CutFileSource, capture_manifest, resolve_verified_cut, serialize_manifest_jcs,
     };
-    use ken_numeric::{EXACT_PROFILE_ID, ExactBudget, NumericProfile, profile_digest_hex};
+    use ken_numeric::{EXACT_PROFILE_ID, NumericProfile, profile_digest_hex};
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
 

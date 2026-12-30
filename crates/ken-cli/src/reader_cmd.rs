@@ -1,12 +1,13 @@
 //! `ken reader --carrier <PATH> --policy <POLICY_JSON> [--provider-config <CONFIG_JSON>] [--format auto|ken|html] [--export-fresh <OUT_KEN_PATH>] [--require-historical-trust]`
 //! subcommand (`RFC 13` §5, `PR08`, `T13`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ken_canon::canonicalize_value_jcs;
 use ken_cli::reader::{
     CONNECTED_READ_REPORT_VERSION, ConnectedReadLimits, LOCAL_PROVIDER_CONFIG_VERSION,
-    load_local_provider_config_path, read_and_compare_carrier_path,
+    ReadComparePathOptions, load_local_provider_config_path,
+    read_and_compare_carrier_path_with_options,
 };
 use ken_cli::verify::{CarrierFormat, VERIFY_POLICY_VERSION, load_verify_policy_path};
 use serde_json::json;
@@ -56,14 +57,24 @@ pub fn run_reader(args: &[String]) -> Result<ReaderCliOutcome, (&'static str, St
         None => None,
     };
 
-    let report = read_and_compare_carrier_path(
+    let mut protected_input_paths = vec![PathBuf::from(&opts.policy_path)];
+    if let Some(path) = opts.provider_config_path.as_deref() {
+        protected_input_paths.push(PathBuf::from(path));
+    }
+
+    let options = ReadComparePathOptions {
+        format: opts.format,
+        require_historical_trust: opts.require_historical_trust,
+        export_fresh_path: opts.export_fresh_path.as_deref().map(Path::new),
+        protected_input_paths,
+        limits,
+    };
+
+    let report = read_and_compare_carrier_path_with_options(
         Path::new(&opts.carrier_path),
-        opts.format,
         &policy,
         provider_config.as_ref(),
-        opts.require_historical_trust,
-        opts.export_fresh_path.as_deref().map(Path::new),
-        limits,
+        &options,
     )
     .map_err(|e| ("READER_ERROR", e.to_string()))?;
 

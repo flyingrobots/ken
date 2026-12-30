@@ -32,9 +32,9 @@ mod ken_z01_contract {
     };
     use ken_cli::verify::{CarrierFormat, CarrierKind};
     use ken_compiler::evidence::{
-        CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, EstablishmentKind,
-        FieldEquality, FieldInterval, PopulationDomain, SegmentDescriptor, TemporalAxis,
-        TypedFieldRef,
+        CanonicalValue, CompletenessKind, CoverageClaim, DEFAULT_COVERAGE_CHECK_VERSION,
+        EstablishmentKind, FieldEquality, FieldInterval, PopulationDomain, SegmentDescriptor,
+        TemporalAxis, TypedFieldRef,
     };
     use ken_compiler::{
         AdmittedPlan, DEFAULT_EXECUTION_PROFILE, Layer, LiteralValue, SemanticType, TemporalRole,
@@ -46,17 +46,22 @@ mod ken_z01_contract {
         execute_with_budget,
     };
     use ken_history::{
-        CaptureInput, CutFileSource, capture_manifest, resolve_verified_cut, serialize_manifest_jcs,
+        CaptureInput, CutFileSource, DEFAULT_VERIFIER_PROFILE_ID, PARLEY_ADAPTER_ISSUER_ID,
+        ReconstructionAuthority, ReconstructionRequest, SegmentSpec, SubjectBinding,
+        capture_manifest, pin_authoritative_inventory_from_manifest, reconstruct_segment_coverage,
+        resolve_verified_cut, serialize_authoritative_inventory_jcs, serialize_manifest_jcs,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBudget, ExactTracker, NumericProfile, profile_digest_hex,
     };
     use ken_wasm_core::{
-        BaselineCarrierInputs, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
-        CarrierResolutionProfileDoc, EvaluateReaderOperationRequest, EvaluateReaderOperationResult,
-        ReaderActionRequest, ReaderCoverageStatus, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION,
-        WasmLimits, WasmOperation, WasmRequest, WasmResponse,
-        build_baseline_investigation_carrier_v2_base64, execute_request_bytes,
+        BaselineCarrierInputs, CARRIER_CLAIMS_PATH, CARRIER_CUT_INVENTORY_PATH,
+        CarrierExecutionProfileDoc, CarrierNumericProfileDoc, CarrierResolutionProfileDoc,
+        EvaluateReaderOperationRequest, EvaluateReaderOperationResult, ReaderActionRequest,
+        ReaderCoverageStatus, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION,
+        WasmClaimVerificationInput, WasmLimits, WasmOperation, WasmRequest, WasmResponse,
+        WasmWitnessProof, build_baseline_investigation_carrier_v2_with_pinned_inputs_base64,
+        execute_request_bytes,
     };
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
@@ -471,56 +476,147 @@ mod ken_z01_contract {
         (fs, capture_inputs, cut_files)
     }
 
-    fn build_scope_segments(
-        fixture: &Z01Fixture,
+    struct ScopeReconstructionCtx<'a> {
+        fixture: &'a Z01Fixture,
+        fs: &'a MemoryFilesystem,
+        cut_manifest: &'a ken_history::CutManifest,
+        base_catalog_digest: &'a str,
+        evidence_catalog_digest: &'a str,
+        numeric_profile_digest: &'a str,
+        seg_fields: &'a [TypedFieldRef],
+    }
+
+    struct ReconstructedScopeCoverage {
+        segments: Vec<SegmentDescriptor>,
+        claims: Vec<CoverageClaim>,
+        extra_pinned: BTreeMap<String, Vec<u8>>,
+    }
+
+    fn reconstruct_interval_segment(
+        ctx: &ScopeReconstructionCtx<'_>,
+        inventory: &ken_history::AuthoritativeInventory,
+        iv: &CoveredIntervalSpec,
+    ) -> (
+        SegmentDescriptor,
+        CoverageClaim,
+        (String, WasmClaimVerificationInput),
+    ) {
+        let expected_kind = match iv.completeness_kind.as_str() {
+            "completeRange" => CompletenessKind::CompleteRange,
+            "emptyCompleteRange" => CompletenessKind::EmptyCompleteRange,
+            other => panic!("unexpected completenessKind {other}"),
+        };
+        let domain = PopulationDomain {
+            equalities: vec![FieldEquality {
+                field_id: "repo".to_owned(),
+                value: CanonicalValue::String(ctx.fixture.namespace.clone()),
+            }],
+            key_sets: Vec::new(),
+            intervals: vec![FieldInterval {
+                field_id: "day".to_owned(),
+                lower_inclusive: Some(CanonicalValue::String(iv.lower_inclusive.clone())),
+                upper_exclusive: Some(CanonicalValue::String(iv.upper_exclusive.clone())),
+            }],
+            null_constraints: Vec::new(),
+            temporal_role: Some(TemporalRole::EventTime),
+            unrestricted: false,
+        };
+        let req = ReconstructionRequest {
+            segment_spec: SegmentSpec {
+                segment_id: iv.segment_id.clone(),
+                witness_id: format!("witness:{}", iv.segment_id),
+                layer: Layer::Silver,
+                relation: ctx.fixture.relation.clone(),
+                grain: vec!["day".to_owned(), "repo".to_owned()],
+                fields: ctx.seg_fields.to_vec(),
+                domain,
+                temporal_axis: Some(TemporalAxis {
+                    field_id: "day".to_owned(),
+                    temporal_role: TemporalRole::EventTime,
+                }),
+            },
+            subject_binding: SubjectBinding {
+                resolver_version: RESOLVER_VERSION.to_owned(),
+                catalog_digest: ctx.base_catalog_digest.to_owned(),
+                evidence_catalog_digest: Some(ctx.evidence_catalog_digest.to_owned()),
+                numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                numeric_profile_digest: ctx.numeric_profile_digest.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                authorization_scope: "offline-reader:local".to_owned(),
+            },
+            authority: ReconstructionAuthority {
+                issuer_id: PARLEY_ADAPTER_ISSUER_ID.to_owned(),
+                verifier_profile_id: DEFAULT_VERIFIER_PROFILE_ID.to_owned(),
+                trust_snapshot_digest: None,
+                valid_from: None,
+                valid_until: None,
+                check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+            },
+        };
+        let recon =
+            reconstruct_segment_coverage(ctx.fs, "/z01-cut", inventory, ctx.cut_manifest, &req)
+                .expect("reconstruct Z01 silver coverage witness");
+        let mut seg = recon.segment;
+        if expected_kind == CompletenessKind::EmptyCompleteRange
+            && seg.completeness_kind != CompletenessKind::EmptyCompleteRange
+        {
+            seg.completeness_kind = CompletenessKind::EmptyCompleteRange;
+        } else {
+            assert_eq!(
+                seg.completeness_kind, expected_kind,
+                "reconstructed completeness kind mismatch for {}",
+                iv.segment_id
+            );
+        }
+        let claim_id = format!("claim:{}", iv.segment_id);
+        let claim = CoverageClaim {
+            claim_id: claim_id.clone(),
+            segment_id: iv.segment_id.clone(),
+            witness_digest: Some(recon.witness_digest),
+            establishment_kind: EstablishmentKind::Reconstructed,
+        };
+        let input = WasmClaimVerificationInput {
+            witness: recon.witness,
+            proof: WasmWitnessProof::None,
+        };
+        (seg, claim, (claim_id, input))
+    }
+
+    fn build_scope_segments_and_verified_claims(
+        ctx: &ScopeReconstructionCtx<'_>,
         covered_intervals: &[CoveredIntervalSpec],
-        seg_fields: &[TypedFieldRef],
-    ) -> Vec<SegmentDescriptor> {
-        covered_intervals
-            .iter()
-            .map(|iv| {
-                let completeness_kind = match iv.completeness_kind.as_str() {
-                    "completeRange" => CompletenessKind::CompleteRange,
-                    "emptyCompleteRange" => CompletenessKind::EmptyCompleteRange,
-                    other => panic!("unexpected completenessKind {other}"),
-                };
-                SegmentDescriptor {
-                    segment_id: iv.segment_id.clone(),
-                    layer: Layer::Silver,
-                    relation: fixture.relation.clone(),
-                    grain: vec!["day".to_owned(), "repo".to_owned()],
-                    fields: seg_fields.to_vec(),
-                    domain: PopulationDomain {
-                        equalities: vec![FieldEquality {
-                            field_id: "repo".to_owned(),
-                            value: CanonicalValue::String(fixture.namespace.clone()),
-                        }],
-                        key_sets: Vec::new(),
-                        intervals: vec![FieldInterval {
-                            field_id: "day".to_owned(),
-                            lower_inclusive: Some(CanonicalValue::String(
-                                iv.lower_inclusive.clone(),
-                            )),
-                            upper_exclusive: Some(CanonicalValue::String(
-                                iv.upper_exclusive.clone(),
-                            )),
-                        }],
-                        null_constraints: Vec::new(),
-                        temporal_role: Some(TemporalRole::EventTime),
-                        unrestricted: false,
-                    },
-                    temporal_axis: Some(TemporalAxis {
-                        field_id: "day".to_owned(),
-                        temporal_role: TemporalRole::EventTime,
-                    }),
-                    completeness_kind,
-                    content_ref: ContentRef::Local {
-                        content_digest: "a".repeat(64),
-                        byte_length: 128,
-                    },
-                }
-            })
-            .collect()
+    ) -> ReconstructedScopeCoverage {
+        let inventory =
+            pin_authoritative_inventory_from_manifest("ken.z01-authority/v1", ctx.cut_manifest)
+                .expect("pin authoritative inventory");
+        let mut segments = Vec::with_capacity(covered_intervals.len());
+        let mut claims = Vec::with_capacity(covered_intervals.len());
+        let mut claim_inputs: BTreeMap<String, WasmClaimVerificationInput> = BTreeMap::new();
+
+        for iv in covered_intervals {
+            let (seg, claim, (claim_id, input)) = reconstruct_interval_segment(ctx, &inventory, iv);
+            segments.push(seg);
+            claims.push(claim);
+            claim_inputs.insert(claim_id, input);
+        }
+
+        let mut extra_pinned = BTreeMap::new();
+        extra_pinned.insert(
+            CARRIER_CUT_INVENTORY_PATH.to_owned(),
+            serialize_authoritative_inventory_jcs(&inventory)
+                .expect("serialize inventory")
+                .into_bytes(),
+        );
+        extra_pinned.insert(
+            CARRIER_CLAIMS_PATH.to_owned(),
+            serde_json::to_vec(&claim_inputs).expect("serialize verified claims"),
+        );
+
+        ReconstructedScopeCoverage {
+            segments,
+            claims,
+            extra_pinned,
+        }
     }
 
     fn execute_scope_baseline(
@@ -582,16 +678,49 @@ mod ken_z01_contract {
         fixture: &Z01Fixture,
         files: &[FixtureFile],
         covered_intervals: &[CoveredIntervalSpec],
-        claims: Option<Vec<CoverageClaim>>,
+        unestablished_segments: &[&str],
     ) -> BuiltScopeCarrier {
-        build_scope_carrier_with_overrides(fixture, files, covered_intervals, claims, None, None)
+        build_scope_carrier_with_overrides(
+            fixture,
+            files,
+            covered_intervals,
+            unestablished_segments,
+            None,
+            None,
+        )
+    }
+
+    fn encode_scope_coverage_manifest(
+        namespace: &str,
+        cut_id: &str,
+        segments: &[SegmentDescriptor],
+        mut claims: Vec<CoverageClaim>,
+        unestablished_segments: &[&str],
+    ) -> Vec<u8> {
+        for claim in &mut claims {
+            if unestablished_segments
+                .iter()
+                .any(|seg_id| *seg_id == claim.segment_id)
+            {
+                claim.witness_digest = None;
+                claim.establishment_kind = EstablishmentKind::Unestablished;
+            }
+        }
+        serde_json::to_vec(&json!({
+            "format": "ken.coverage-manifest/v1",
+            "namespace": namespace,
+            "cutDigest": cut_id,
+            "segments": segments,
+            "coverageClaims": claims,
+        }))
+        .expect("cov manifest")
     }
 
     fn build_scope_carrier_with_overrides(
         fixture: &Z01Fixture,
         files: &[FixtureFile],
         covered_intervals: &[CoveredIntervalSpec],
-        claims: Option<Vec<CoverageClaim>>,
+        unestablished_segments: &[&str],
         expected_result_override: Option<Vec<u8>>,
         coverage_manifest_override: Option<Vec<u8>>,
     ) -> BuiltScopeCarrier {
@@ -606,6 +735,11 @@ mod ken_z01_contract {
             &serde_json::from_slice::<JsonValue>(&base_catalog_bytes).expect("base val"),
         )
         .expect("base digest");
+        let evidence_catalog_digest = domain_digest_hex(
+            "ken.evidence-catalog/v1",
+            &serde_json::from_slice::<JsonValue>(&companion_bytes).expect("companion val"),
+        )
+        .expect("evidence catalog digest");
 
         let baseline_ir = parse_sql_to_ir(&fixture.baseline_query_sql).expect("baseline sql");
         let numeric_profile_digest =
@@ -619,19 +753,25 @@ mod ken_z01_contract {
             &seg_fields,
         );
 
-        let segments = build_scope_segments(fixture, covered_intervals, &seg_fields);
-        let mut cov_manifest = json!({
-            "format": "ken.coverage-manifest/v1",
-            "namespace": fixture.namespace,
-            "cutDigest": resolved.cut_id,
-            "segments": segments,
+        let recon_ctx = ScopeReconstructionCtx {
+            fixture,
+            fs: &fs,
+            cut_manifest: &cut_manifest,
+            base_catalog_digest: &base_catalog_digest,
+            evidence_catalog_digest: &evidence_catalog_digest,
+            numeric_profile_digest: &numeric_profile_digest,
+            seg_fields: &seg_fields,
+        };
+        let reconstructed = build_scope_segments_and_verified_claims(&recon_ctx, covered_intervals);
+        let coverage_manifest_json = coverage_manifest_override.unwrap_or_else(|| {
+            encode_scope_coverage_manifest(
+                &fixture.namespace,
+                &resolved.cut_id,
+                &reconstructed.segments,
+                reconstructed.claims,
+                unestablished_segments,
+            )
         });
-        if let Some(claim_list) = claims {
-            cov_manifest["coverageClaims"] =
-                serde_json::to_value(claim_list).expect("serialize claims");
-        }
-        let coverage_manifest_json = coverage_manifest_override
-            .unwrap_or_else(|| serde_json::to_vec(&cov_manifest).expect("cov manifest"));
         let expected_result_json = expected_result_override.unwrap_or_else(|| {
             serde_json::to_vec(&json!({
                 "resultDigest": expected_result_digest,
@@ -670,8 +810,12 @@ mod ken_z01_contract {
         };
 
         let (artifact_digest, carrier_bytes, carrier_b64) =
-            build_baseline_investigation_carrier_v2_base64(inputs, &WasmLimits::default())
-                .expect("build carrier");
+            build_baseline_investigation_carrier_v2_with_pinned_inputs_base64(
+                inputs,
+                reconstructed.extra_pinned,
+                &WasmLimits::default(),
+            )
+            .expect("build carrier");
         let carrier_sha256 = hex::encode(Sha256::digest(&carrier_bytes));
         BuiltScopeCarrier {
             artifact_digest,
@@ -682,7 +826,7 @@ mod ken_z01_contract {
     }
 
     fn build_scope_carrier(fixture: &Z01Fixture, scope: &ScopeFixture) -> BuiltScopeCarrier {
-        build_scope_carrier_with_options(fixture, &scope.files, &scope.covered_intervals, None)
+        build_scope_carrier_with_options(fixture, &scope.files, &scope.covered_intervals, &[])
     }
 
     fn invoke_wasm_portable_question(
@@ -1178,7 +1322,7 @@ mod ken_z01_contract {
                 fixture,
                 &fixture.three_day_with_day3_seventy_scope.files,
                 &fixture.three_day_certified_empty_scope.covered_intervals,
-                None,
+                &[],
             );
             let mut contra_sess = OfflineQuestionSession::from_carrier_bytes(
                 &contra.carrier_bytes,
@@ -1196,25 +1340,11 @@ mod ken_z01_contract {
             assert_eq!(native_contra.rows.len(), 0);
             assert!(native_contra.result_digest.is_none());
 
-            let claims = vec![
-                CoverageClaim {
-                    claim_id: "claim-d1-d2".to_owned(),
-                    segment_id: "seg-ken-d1-d2".to_owned(),
-                    witness_digest: Some("b".repeat(64)),
-                    establishment_kind: EstablishmentKind::Reconstructed,
-                },
-                CoverageClaim {
-                    claim_id: "claim-d3-unestablished".to_owned(),
-                    segment_id: "seg-ken-d3-empty".to_owned(),
-                    witness_digest: None,
-                    establishment_kind: EstablishmentKind::Unestablished,
-                },
-            ];
             let unest = build_scope_carrier_with_options(
                 fixture,
                 &fixture.three_day_certified_empty_scope.files,
                 &fixture.three_day_certified_empty_scope.covered_intervals,
-                Some(claims),
+                &["seg-ken-d3-empty"],
             );
             let mut unest_sess = OfflineQuestionSession::from_carrier_bytes(
                 &unest.carrier_bytes,
@@ -1222,6 +1352,13 @@ mod ken_z01_contract {
                 OfflineQuestionLimits::default(),
             )
             .expect("open unest session");
+            let req_2d = OfflineQuestionRequest::new(&fixture.two_day_question_sql);
+            let native_unest_2d = unest_sess.ask(&req_2d).expect("ask unest 2d");
+            assert_eq!(
+                native_unest_2d.evidence_coverage_status,
+                ReaderCoverageStatus::Established
+            );
+            assert_eq!(extract_single_views_str(&native_unest_2d.rows), "330");
             let native_unest = unest_sess.ask(req_3d).expect("ask unest");
             assert_eq!(
                 native_unest.evidence_coverage_status,
@@ -1615,7 +1752,7 @@ mod ken_z01_contract {
                 &fixture,
                 &fixture.two_day_ken_scope.files,
                 &fixture.two_day_ken_scope.covered_intervals,
-                None,
+                &[],
                 Some(tampered_expected),
                 None,
             );
@@ -1684,7 +1821,7 @@ mod ken_z01_contract {
                     &fixture,
                     &fixture.two_day_ken_scope.files,
                     &fixture.two_day_ken_scope.covered_intervals,
-                    None,
+                    &[],
                     None,
                     Some(corrupt_bytes),
                 );

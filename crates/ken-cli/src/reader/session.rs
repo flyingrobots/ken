@@ -7,11 +7,12 @@
 //! maintains an append-only, redacted source status transcript.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ken_bundle::{
     BundleEntryInputV2, BundleKindV2, BundleRoleV2, EntryResolutionV2, PortableBundleV2,
@@ -68,6 +69,8 @@ use crate::verify::evaluator::{
     relation_schema_from_catalog, rows_to_segment_rows,
 };
 use crate::verify::io::read_regular_file_bounded;
+#[cfg(unix)]
+use crate::verify::io::{UNIX_O_NOFOLLOW, UNIX_O_NONBLOCK};
 use crate::verify::wire::{
     COVERAGE_CLAIM_PROOFS_FORMAT, CoverageClaimProofEntry, CoverageClaimProofsEntry,
     PINNED_PARLEY_CUT_FORMAT, PinnedParleyCutEntry, WireWitnessProof,
@@ -83,71 +86,6 @@ const VIRTUAL_FRESH_ROOT: &str = "/fresh";
 
 /// Authority identifier recorded on locally reconstructed fresh-cut inventories.
 const FRESH_LOCAL_INVENTORY_AUTHORITY: &str = "parley-vous.local-reader/v1";
-
-/// Platform `O_NOFOLLOW` open flag for symlink-safe export writes on Unix without `libc`.
-#[cfg(unix)]
-const UNIX_O_NOFOLLOW: i32 = {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100_000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400_000
-    }
-    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    {
-        0x2_0000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "solaris",
-        target_os = "illumos"
-    )))]
-    {
-        0
-    }
-};
 
 /// Semantic input blobs preserved from the verified pinned bundle to assemble a clean,
 /// credential-free separate fresh-cut `.ken` v2 bundle on source advances.
@@ -1155,48 +1093,228 @@ fn build_fresh_reconstructed_coverage(
     ))
 }
 
-/// Returns `true` if `dest_path` refers to the same path or existing filesystem inode
-/// as `original_carrier_path`.
+/// Input file paths that fresh-cut export must never overwrite or truncate (`PR08`, `T13`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtectedExportInputs {
+    /// Original imported carrier path, protected with
+    /// [`ReaderError::ExportWouldMutateOriginalCarrier`].
+    pub original_carrier_path: Option<PathBuf>,
+    /// Additional configured input file paths (policy file, provider config file,
+    /// configured Parley-vous source/history files), protected with
+    /// [`ReaderError::ExportWouldMutateProtectedInput`].
+    pub protected_input_paths: Vec<PathBuf>,
+}
+
+impl ProtectedExportInputs {
+    /// Builds a protection set covering only an optional original carrier path.
+    #[must_use]
+    pub fn for_original_carrier(original_carrier_path: Option<&Path>) -> Self {
+        Self {
+            original_carrier_path: original_carrier_path.map(Path::to_path_buf),
+            protected_input_paths: Vec::new(),
+        }
+    }
+
+    /// Adds a configured input file path to the protected set.
+    pub fn add_protected_path(&mut self, path: impl Into<PathBuf>) {
+        self.protected_input_paths.push(path.into());
+    }
+
+    /// Adds all explicitly configured Parley-vous source/history file paths from `config`.
+    pub fn add_provider_source_files(&mut self, config: &LocalProviderConfig) {
+        self.protected_input_paths
+            .extend(config.configured_file_paths());
+    }
+}
+
+fn canonicalize_parent_and_name(path: &Path) -> Option<(PathBuf, OsString)> {
+    let file_name = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    Some((canon_parent, file_name))
+}
+
+#[cfg(unix)]
+fn collect_unix_identities(path: &Path) -> Vec<(u64, u64)> {
+    let mut ids = Vec::new();
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ids.push((meta.dev(), meta.ino()));
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let pair = (meta.dev(), meta.ino());
+        if !ids.contains(&pair) {
+            ids.push(pair);
+        }
+    }
+    ids
+}
+
+/// Returns `true` if `dest_path` refers to the same path, canonical path, or existing
+/// filesystem inode as `protected_path`.
 #[must_use]
-pub(crate) fn paths_alias_original_carrier(original_carrier_path: &Path, dest_path: &Path) -> bool {
-    if original_carrier_path == dest_path {
+pub(crate) fn paths_alias(protected_path: &Path, dest_path: &Path) -> bool {
+    if protected_path == dest_path {
         return true;
     }
-    if let (Ok(orig_canon), Ok(dest_canon)) = (
-        fs::canonicalize(original_carrier_path),
+    if let (Ok(prot_canon), Ok(dest_canon)) = (
+        fs::canonicalize(protected_path),
         fs::canonicalize(dest_path),
-    ) && orig_canon == dest_canon
+    ) && prot_canon == dest_canon
+    {
+        return true;
+    }
+    if let (Some(prot_norm), Some(dest_norm)) = (
+        canonicalize_parent_and_name(protected_path),
+        canonicalize_parent_and_name(dest_path),
+    ) && prot_norm == dest_norm
     {
         return true;
     }
     #[cfg(unix)]
-    if let (Ok(orig_meta), Ok(dest_meta)) = (
-        fs::symlink_metadata(original_carrier_path),
-        fs::symlink_metadata(dest_path),
-    ) && orig_meta.dev() == dest_meta.dev()
-        && orig_meta.ino() == dest_meta.ino()
     {
-        return true;
+        let prot_ids = collect_unix_identities(protected_path);
+        if !prot_ids.is_empty() {
+            let dest_ids = collect_unix_identities(dest_path);
+            if dest_ids.iter().any(|id| prot_ids.contains(id)) {
+                return true;
+            }
+        }
     }
     false
 }
 
-/// Writes exported fresh `.ken` carrier bytes to `dest_path`, refusing BEFORE writing
-/// if `dest_path` aliases `original_carrier_path` or targets a symlink (`PR08`).
-///
-/// # Errors
-///
-/// Returns [`ReaderError::ExportWouldMutateOriginalCarrier`] or [`ReaderError::ExportFailed`].
-pub fn export_fresh_carrier_to_path(
-    original_carrier_path: Option<&Path>,
+/// Checks pre-open path/inode aliasing against every protected input file.
+pub(crate) fn check_export_destination_not_protected(
+    protected: &ProtectedExportInputs,
     dest_path: &Path,
-    fresh_carrier_bytes: &[u8],
 ) -> Result<(), ReaderError> {
-    if let Some(orig) = original_carrier_path
-        && paths_alias_original_carrier(orig, dest_path)
+    if let Some(orig) = protected.original_carrier_path.as_deref()
+        && paths_alias(orig, dest_path)
     {
         return Err(ReaderError::ExportWouldMutateOriginalCarrier);
     }
+    for input_path in &protected.protected_input_paths {
+        if paths_alias(input_path, dest_path) {
+            return Err(ReaderError::ExportWouldMutateProtectedInput);
+        }
+    }
+    Ok(())
+}
+
+fn opened_file_aliases_protected(
+    protected_path: &Path,
+    dest_path: &Path,
+    opened_meta: &fs::Metadata,
+    #[cfg(unix)] pre_open_ids: &[(u64, u64)],
+) -> bool {
+    if paths_alias(protected_path, dest_path) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let opened_id = (opened_meta.dev(), opened_meta.ino());
+        if pre_open_ids.contains(&opened_id) {
+            return true;
+        }
+        if collect_unix_identities(protected_path).contains(&opened_id) {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = opened_meta;
+    false
+}
+
+/// Opens `dest_path` for writing with `O_NOFOLLOW | O_NONBLOCK` on Unix and validates
+/// the opened file descriptor against every protected input file BEFORE truncating.
+fn open_regular_export_file(
+    protected: &ProtectedExportInputs,
+    dest_path: &Path,
+) -> Result<File, ReaderError> {
+    #[cfg(unix)]
+    let orig_ids = protected
+        .original_carrier_path
+        .as_deref()
+        .map(collect_unix_identities)
+        .unwrap_or_default();
+    #[cfg(unix)]
+    let protected_ids: Vec<Vec<(u64, u64)>> = protected
+        .protected_input_paths
+        .iter()
+        .map(|p| collect_unix_identities(p))
+        .collect();
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+
+    let file = opts
+        .open(dest_path)
+        .map_err(|e| ReaderError::ExportFailed {
+            detail: e.to_string(),
+        })?;
+    let opened_meta = file.metadata().map_err(|e| ReaderError::ExportFailed {
+        detail: e.to_string(),
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(ReaderError::ExportFailed {
+            detail: "opened export destination must be a regular file".to_owned(),
+        });
+    }
+
+    if let Some(orig) = protected.original_carrier_path.as_deref()
+        && opened_file_aliases_protected(
+            orig,
+            dest_path,
+            &opened_meta,
+            #[cfg(unix)]
+            &orig_ids,
+        )
+    {
+        return Err(ReaderError::ExportWouldMutateOriginalCarrier);
+    }
+
+    for (idx, input_path) in protected.protected_input_paths.iter().enumerate() {
+        #[cfg(unix)]
+        let pre_ids: &[(u64, u64)] = protected_ids.get(idx).map_or(&[], Vec::as_slice);
+        #[cfg(not(unix))]
+        let _ = idx;
+        if opened_file_aliases_protected(
+            input_path,
+            dest_path,
+            &opened_meta,
+            #[cfg(unix)]
+            pre_ids,
+        ) {
+            return Err(ReaderError::ExportWouldMutateProtectedInput);
+        }
+    }
+
+    file.set_len(0).map_err(|e| ReaderError::ExportFailed {
+        detail: e.to_string(),
+    })?;
+    Ok(file)
+}
+
+/// Writes exported fresh `.ken` carrier bytes to `dest_path`, refusing BEFORE opening
+/// or truncating if `dest_path` aliases any file in `protected`, targets a symlink, or
+/// resolves to a non-regular file (`O_NOFOLLOW | O_NONBLOCK` + post-open `is_file()` and
+/// protected-input inode/path guard, `PR08`).
+///
+/// # Errors
+///
+/// Returns [`ReaderError::ExportWouldMutateOriginalCarrier`],
+/// [`ReaderError::ExportWouldMutateProtectedInput`], or [`ReaderError::ExportFailed`].
+pub fn export_fresh_carrier_to_path_protected(
+    protected: &ProtectedExportInputs,
+    dest_path: &Path,
+    fresh_carrier_bytes: &[u8],
+) -> Result<(), ReaderError> {
+    check_export_destination_not_protected(protected, dest_path)?;
 
     if let Ok(meta) = fs::symlink_metadata(dest_path) {
         if meta.file_type().is_symlink() {
@@ -1219,16 +1337,7 @@ pub fn export_fresh_carrier_to_path(
         })?;
     }
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.custom_flags(UNIX_O_NOFOLLOW);
-
-    let mut file = opts
-        .open(dest_path)
-        .map_err(|e| ReaderError::ExportFailed {
-            detail: e.to_string(),
-        })?;
+    let mut file = open_regular_export_file(protected, dest_path)?;
     file.write_all(fresh_carrier_bytes)
         .map_err(|e| ReaderError::ExportFailed {
             detail: e.to_string(),
@@ -1237,4 +1346,274 @@ pub fn export_fresh_carrier_to_path(
         detail: e.to_string(),
     })?;
     Ok(())
+}
+
+/// Writes exported fresh `.ken` carrier bytes to `dest_path`, refusing BEFORE writing
+/// if `dest_path` aliases `original_carrier_path`, targets a symlink, or resolves to a
+/// non-regular file (`O_NOFOLLOW | O_NONBLOCK` + post-open `is_file()` guard, `PR08`).
+///
+/// Callers with additional configured input files (policy, provider config, source files)
+/// should prefer [`export_fresh_carrier_to_path_protected`].
+///
+/// # Errors
+///
+/// Returns [`ReaderError::ExportWouldMutateOriginalCarrier`] or [`ReaderError::ExportFailed`].
+pub fn export_fresh_carrier_to_path(
+    original_carrier_path: Option<&Path>,
+    dest_path: &Path,
+    fresh_carrier_bytes: &[u8],
+) -> Result<(), ReaderError> {
+    let protected = ProtectedExportInputs::for_original_carrier(original_carrier_path);
+    export_fresh_carrier_to_path_protected(&protected, dest_path, fresh_carrier_bytes)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static EXPORT_SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let seq = EXPORT_SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ken-reader-session-{}-{label}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn export_fresh_carrier_writes_new_and_truncates_existing_regular_file() {
+        let dir = scratch_dir("regular-file");
+        let orig = dir.join("orig.ken");
+        let dest = dir.join("nested").join("fresh.ken");
+        fs::write(&orig, b"original-bytes").expect("write orig");
+
+        export_fresh_carrier_to_path(Some(&orig), &dest, b"longer-initial-fresh-carrier-bytes")
+            .expect("export to new regular file");
+        assert_eq!(
+            fs::read(&dest).expect("read dest"),
+            b"longer-initial-fresh-carrier-bytes"
+        );
+
+        export_fresh_carrier_to_path(Some(&orig), &dest, b"short")
+            .expect("overwrite existing regular file with shorter payload");
+        assert_eq!(fs::read(&dest).expect("read truncated dest"), b"short");
+        assert_eq!(fs::read(&orig).expect("orig untouched"), b"original-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_fresh_carrier_rejects_fifo_symlink_and_hardlink_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = scratch_dir("unix-specials");
+        let orig = dir.join("orig.ken");
+        let decoy = dir.join("decoy.ken");
+        let link = dir.join("dest-link.ken");
+        let hardlink = dir.join("dest-hardlink.ken");
+        let fifo = dir.join("dest.fifo");
+
+        fs::write(&orig, b"original-carrier").expect("write orig");
+        fs::write(&decoy, b"decoy-target").expect("write decoy");
+        symlink(&decoy, &link).expect("create symlink");
+        fs::hard_link(&orig, &hardlink).expect("create hardlink");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let fifo_err = export_fresh_carrier_to_path(Some(&orig), &fifo, b"fresh-bytes");
+        assert!(
+            matches!(fifo_err, Err(ReaderError::ExportFailed { .. })),
+            "FIFO export destination must fail closed without blocking, got {fifo_err:?}"
+        );
+
+        let link_err = export_fresh_carrier_to_path(Some(&orig), &link, b"fresh-bytes");
+        assert!(
+            matches!(link_err, Err(ReaderError::ExportFailed { .. })),
+            "symlink export destination must fail closed, got {link_err:?}"
+        );
+        assert_eq!(fs::read(&decoy).expect("decoy untouched"), b"decoy-target");
+
+        let hardlink_err = export_fresh_carrier_to_path(Some(&orig), &hardlink, b"mutated");
+        assert!(
+            matches!(
+                hardlink_err,
+                Err(ReaderError::ExportWouldMutateOriginalCarrier)
+            ),
+            "hardlink aliasing original carrier must fail closed, got {hardlink_err:?}"
+        );
+        assert_eq!(
+            fs::read(&orig).expect("orig untouched"),
+            b"original-carrier"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_export_file_enforces_nonblock_and_post_open_is_file_guard() {
+        use std::process::Command;
+
+        let dir = scratch_dir("unix-post-open");
+        let fifo_no_reader = dir.join("no-reader.fifo");
+        let fifo_with_reader = dir.join("with-reader.fifo");
+
+        for p in [&fifo_no_reader, &fifo_with_reader] {
+            let status = Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo must succeed");
+        }
+
+        // 1. FIFO with no reader: O_NONBLOCK ensures open(2) fails immediately (ENXIO)
+        //    rather than blocking indefinitely.
+        let no_protected = ProtectedExportInputs::default();
+        let no_reader_err = open_regular_export_file(&no_protected, &fifo_no_reader);
+        assert!(
+            matches!(no_reader_err, Err(ReaderError::ExportFailed { .. })),
+            "FIFO without reader must fail immediately under O_NONBLOCK, got {no_reader_err:?}"
+        );
+
+        // 2. FIFO with an open reader (simulating a TOCTOU swap after symlink_metadata):
+        //    open(2) succeeds without blocking, and post-open file.metadata()?.is_file()
+        //    MUST reject the non-regular descriptor before truncating or writing.
+        let _reader_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(UNIX_O_NONBLOCK)
+            .open(&fifo_with_reader)
+            .expect("open nonblocking FIFO reader");
+        let with_reader_err = open_regular_export_file(&no_protected, &fifo_with_reader);
+        assert!(
+            matches!(
+                with_reader_err,
+                Err(ReaderError::ExportFailed { ref detail })
+                    if detail.contains("regular file")
+            ),
+            "FIFO with reader must be rejected by post-open is_file() check, got {with_reader_err:?}"
+        );
+
+        // 3. Character device (/dev/null): open(2) succeeds, post-open is_file() MUST reject.
+        let dev_null_err = open_regular_export_file(&no_protected, Path::new("/dev/null"));
+        assert!(
+            matches!(
+                dev_null_err,
+                Err(ReaderError::ExportFailed { ref detail })
+                    if detail.contains("regular file")
+            ),
+            "/dev/null must be rejected by post-open is_file() check, got {dev_null_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_fresh_carrier_protected_guards_all_inputs_before_truncating() {
+        let dir = scratch_dir("protected-inputs");
+        let orig = dir.join("orig.ken");
+        let policy = dir.join("policy.json");
+        let provider_cfg = dir.join("provider.json");
+        let history = dir.join("store").join("history").join("01_base.jsonl");
+        let earlier_export = dir.join("earlier-export.ken");
+
+        fs::create_dir_all(history.parent().expect("history parent")).expect("mkdir history");
+        fs::write(&orig, b"original-carrier-bytes").expect("write orig");
+        fs::write(&policy, b"policy-json-bytes").expect("write policy");
+        fs::write(&provider_cfg, b"provider-cfg-bytes").expect("write cfg");
+        fs::write(&history, b"{\"seq\":1}\n").expect("write history");
+        fs::write(&earlier_export, b"old-export-bytes").expect("write earlier export");
+
+        let mut protected = ProtectedExportInputs::for_original_carrier(Some(&orig));
+        protected.add_protected_path(&policy);
+        protected.add_protected_path(&provider_cfg);
+        protected.add_protected_path(&history);
+
+        // Pre-open + post-open checks must both reject every protected input without truncating.
+        for (label, target) in [
+            ("policy", &policy),
+            ("provider-config", &provider_cfg),
+            ("history", &history),
+        ] {
+            let err = export_fresh_carrier_to_path_protected(&protected, target, b"OVERWRITE");
+            assert!(
+                matches!(err, Err(ReaderError::ExportWouldMutateProtectedInput)),
+                "{label}: expected ExportWouldMutateProtectedInput, got {err:?}"
+            );
+            // Direct post-open FD guard check (bypasses pre-open check, must refuse BEFORE set_len(0)).
+            let post_open_err = open_regular_export_file(&protected, target);
+            assert!(
+                matches!(
+                    post_open_err,
+                    Err(ReaderError::ExportWouldMutateProtectedInput)
+                ),
+                "{label}: post-open guard must refuse before set_len(0), got {post_open_err:?}"
+            );
+        }
+
+        // On Unix, hardlinks to any protected input must also be refused BEFORE set_len(0).
+        #[cfg(unix)]
+        {
+            let history_hl = dir.join("history-hl.jsonl");
+            let policy_hl = dir.join("policy-hl.json");
+            fs::hard_link(&history, &history_hl).expect("hardlink history");
+            fs::hard_link(&policy, &policy_hl).expect("hardlink policy");
+
+            for (label, hl) in [("history-hl", &history_hl), ("policy-hl", &policy_hl)] {
+                let err = export_fresh_carrier_to_path_protected(&protected, hl, b"OVERWRITE");
+                assert!(
+                    matches!(err, Err(ReaderError::ExportWouldMutateProtectedInput)),
+                    "{label}: expected ExportWouldMutateProtectedInput, got {err:?}"
+                );
+                let post_open_err = open_regular_export_file(&protected, hl);
+                assert!(
+                    matches!(
+                        post_open_err,
+                        Err(ReaderError::ExportWouldMutateProtectedInput)
+                    ),
+                    "{label}: post-open guard must refuse hardlink before set_len(0), got {post_open_err:?}"
+                );
+            }
+        }
+
+        // Verify all protected inputs remained 100% byte-identical.
+        assert_eq!(
+            fs::read(&orig).expect("read orig"),
+            b"original-carrier-bytes"
+        );
+        assert_eq!(
+            fs::read(&policy).expect("read policy"),
+            b"policy-json-bytes"
+        );
+        assert_eq!(
+            fs::read(&provider_cfg).expect("read cfg"),
+            b"provider-cfg-bytes"
+        );
+        assert_eq!(fs::read(&history).expect("read history"), b"{\"seq\":1}\n");
+
+        // Unrelated earlier export file MUST still be overwritable.
+        export_fresh_carrier_to_path_protected(&protected, &earlier_export, b"new-export")
+            .expect("overwrite unrelated earlier export");
+        assert_eq!(
+            fs::read(&earlier_export).expect("read updated export"),
+            b"new-export"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

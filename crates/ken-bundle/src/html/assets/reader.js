@@ -140,6 +140,10 @@
     setText(factProfileEl, "Pending");
     setText(factResultDigestEl, "Pending");
     setText(factLineageEl, "Pending");
+    if (covQuestionEl) {
+      covQuestionEl.setAttribute("data-ken-cov-status", "pending");
+      covQuestionEl.textContent = "New SQL question · Fresh admission required per question";
+    }
   }
 
   function setStatus(status, badgeText, detailText, keepResults) {
@@ -684,13 +688,15 @@
     }
     const reqUtf8 = new TextEncoder().encode(JSON.stringify(reqObj));
 
+    let createdBlobUrl = null;
     try {
       const workerSource = workerSrcEl.textContent;
       const blob = new Blob([workerSource], { type: "text/javascript" });
       const blobUrl = URL.createObjectURL(blob);
+      createdBlobUrl = blobUrl;
+      liveBlobUrls.add(blobUrl);
       const worker = new Worker(blobUrl);
       liveWorkers.add(worker);
-      liveBlobUrls.add(blobUrl);
       activeWorker = worker;
       activeBlobUrl = blobUrl;
 
@@ -774,6 +780,11 @@
               [reqUtf8Copy.buffer]
             );
           } catch (postErr) {
+            if (myRunId !== activeRunId) {
+              staleResponsesDropped += 1;
+              terminateWorkerHandle(worker, blobUrl);
+              return;
+            }
             enterUnavailable(
               "failed to dispatch WASM module to worker: " +
                 (postErr && postErr.message ? postErr.message : String(postErr))
@@ -792,6 +803,9 @@
         }
       );
     } catch (spawnErr) {
+      if (createdBlobUrl && activeBlobUrl !== createdBlobUrl) {
+        terminateWorkerHandle(null, createdBlobUrl);
+      }
       enterUnavailable("failed to start bounded worker: " + String(spawnErr));
     }
   }

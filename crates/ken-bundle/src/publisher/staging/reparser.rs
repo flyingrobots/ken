@@ -28,8 +28,9 @@ use super::inventory::{
     StagingLimits, SurfaceCategory,
 };
 use super::surfaces::{
-    HtmlSurfaceScope, MarkerMatcher, StagingBudget, find_close_tag_ci,
-    inspect_html_document_surfaces, inspect_json_entry_bytes, inspect_text_surface,
+    HtmlSurfaceContext, HtmlSurfaceScope, MarkerMatcher, RawByteScanOutcome, StagingBudget,
+    find_close_tag_ci, inspect_html_document_surfaces, inspect_json_entry_bytes,
+    inspect_possible_base64_nested_carrier, inspect_text_surface,
 };
 
 /// WebAssembly binary v1 magic header (`\0asm\x01\0\0\0`).
@@ -121,19 +122,27 @@ pub(crate) fn reparse_top_level_html(
         return None;
     };
 
+    let mut regions = Vec::new();
+    let surface_ctx = HtmlSurfaceContext {
+        carrier_nesting_depth: 0,
+        inventory_depth: 0,
+        renderer,
+        matcher,
+        limits,
+    };
     check_html_trailing_bytes(html, budget);
     inspect_html_document_surfaces(
         html,
         renderer.carrier_kind,
         HtmlSurfaceScope::TopLevel,
-        matcher,
+        &surface_ctx,
         budget,
+        &mut regions,
     );
     verify_html_shell_version_meta(html, renderer, budget);
 
-    let mut regions = Vec::new();
     let wasm_build_sha256 = if renderer.carrier_kind == StagedCarrierKind::HtmlOfflineReaderV1 {
-        verify_offline_reader_assets(html, renderer, limits, budget, &mut regions)
+        verify_offline_reader_assets(html, renderer, matcher, limits, budget, &mut regions)
     } else {
         None
     };
@@ -304,12 +313,13 @@ fn verify_html_shell_version_meta(
 fn verify_offline_reader_assets(
     html: &str,
     renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
     limits: &StagingLimits,
     budget: &mut StagingBudget,
     decoded_regions: &mut Vec<StagedByteRegion>,
 ) -> Option<String> {
     verify_offline_reader_style_and_scripts(html, renderer, budget);
-    verify_offline_reader_wasm_asset(html, renderer, limits, budget, decoded_regions)
+    verify_offline_reader_wasm_asset(html, renderer, matcher, limits, budget, decoded_regions)
 }
 
 fn verify_offline_reader_style_and_scripts(
@@ -384,6 +394,7 @@ fn verify_offline_reader_style_and_scripts(
 fn verify_offline_reader_wasm_asset(
     html: &str,
     renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
     limits: &StagingLimits,
     budget: &mut StagingBudget,
     decoded_regions: &mut Vec<StagedByteRegion>,
@@ -405,6 +416,18 @@ fn verify_offline_reader_wasm_asset(
         limits.offline_reader.max_wasm_bytes,
     ) {
         Ok(b) => b,
+        Err(HtmlCarrierError::LimitExceeded {
+            kind,
+            limit,
+            actual,
+        }) => {
+            budget.push_review(StagingBlockReason::DecodedSizeLimitExceeded {
+                limit_kind: kind,
+                limit,
+                actual,
+            });
+            return None;
+        }
         Err(err) => {
             budget.push_deny(StagingBlockReason::ChangedOrUnapprovedReader {
                 detail: format!("embedded WASM base64 decode failed: {err}"),
@@ -436,6 +459,16 @@ fn verify_offline_reader_wasm_asset(
         budget.push_deny(StagingBlockReason::ChangedOrUnapprovedReader {
             detail: "HTML WASM SHA-256 metadata disagreed with decoded WASM binary".to_owned(),
         });
+    }
+
+    if matcher.scan_raw_bytes(
+        &decoded_wasm,
+        SurfaceCategory::Wasm,
+        "html#ken-wasm-engine/decoded.wasm",
+        budget,
+    ) != RawByteScanOutcome::Clean
+    {
+        return None;
     }
 
     decoded_regions.push(StagedByteRegion {
@@ -1321,10 +1354,20 @@ fn inspect_embedded_entry_payload(
         );
         return;
     }
-    if looks_like_html_carrier(data_slice) {
-        inspect_nested_html_entry(
-            entry,
+
+    let trimmed_start = data_slice
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    let json_extension = std::path::Path::new(&entry.path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl"));
+    if matches!(trimmed_start, Some(b'{' | b'[' | b'"'))
+        || (trimmed_start.is_some() && json_extension && !looks_like_html_carrier(data_slice))
+    {
+        inspect_json_entry_bytes(
             data_slice,
+            entry.role,
             region_loc,
             carrier_nesting_depth,
             inventory_depth,
@@ -1334,17 +1377,10 @@ fn inspect_embedded_entry_payload(
             budget,
             regions,
         );
-        return;
-    }
-
-    let trimmed_start = data_slice
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace());
-    if matches!(trimmed_start, Some(b'{' | b'[')) {
-        inspect_json_entry_bytes(
+    } else if looks_like_html_carrier(data_slice) {
+        inspect_nested_html_entry(
+            entry,
             data_slice,
-            entry.role,
             region_loc,
             carrier_nesting_depth,
             inventory_depth,
@@ -1362,6 +1398,17 @@ fn inspect_embedded_entry_payload(
             SurfaceCategory::BundlePayload
         };
         inspect_text_surface(&text, surface, region_loc, matcher, budget);
+        inspect_possible_base64_nested_carrier(
+            &text,
+            region_loc,
+            carrier_nesting_depth,
+            inventory_depth,
+            renderer,
+            matcher,
+            limits,
+            budget,
+            regions,
+        );
     }
 }
 
@@ -1422,9 +1469,36 @@ fn inspect_nested_html_entry(
     budget: &mut StagingBudget,
     regions: &mut Vec<StagedByteRegion>,
 ) {
+    inspect_nested_html_bytes(
+        data_slice,
+        &entry.path,
+        region_loc,
+        carrier_nesting_depth,
+        inventory_depth,
+        renderer,
+        matcher,
+        limits,
+        budget,
+        regions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_nested_html_bytes(
+    data_slice: &[u8],
+    disallow_path: &str,
+    region_loc: &str,
+    carrier_nesting_depth: usize,
+    inventory_depth: usize,
+    renderer: &RendererApproval,
+    matcher: &MarkerMatcher,
+    limits: &StagingLimits,
+    budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
+) {
     if !renderer.allow_nested_carriers {
         budget.push_deny(StagingBlockReason::DisallowedNestedCarrier {
-            path: entry.path.clone(),
+            path: disallow_path.to_owned(),
         });
         return;
     }
@@ -1496,12 +1570,20 @@ fn inspect_nested_html_entry(
     } else {
         HtmlSurfaceScope::NestedUnverified
     };
+    let surface_ctx = HtmlSurfaceContext {
+        carrier_nesting_depth: next_carrier_depth,
+        inventory_depth: inventory_depth.saturating_add(1),
+        renderer,
+        matcher,
+        limits,
+    };
     inspect_html_document_surfaces(
         nested_html,
         StagedCarrierKind::HtmlInertV1,
         nested_scope,
-        matcher,
+        &surface_ctx,
         budget,
+        regions,
     );
 
     if let Some(decoded_nested) = decoded_nested {
@@ -1519,7 +1601,7 @@ fn inspect_nested_html_entry(
     }
 }
 
-fn looks_like_html_carrier(bytes: &[u8]) -> bool {
+pub(crate) fn looks_like_html_carrier(bytes: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -1672,5 +1754,111 @@ mod tests {
             "expected DecodedSizeLimitExceeded in review_reasons, got {:?}",
             budget.review_reasons
         );
+    }
+
+    #[test]
+    fn verify_offline_reader_wasm_asset_denies_marker_before_recording_public_region_and_charges_budget()
+     {
+        use crate::publisher::staging::inventory::SurfaceViolationKind;
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+        let mut wasm = WASM_MAGIC_V1.to_vec();
+        wasm.extend_from_slice(b"SYNTH_WASM_UNIT_MARKER");
+        let wasm_sha = sha256_hex(&wasm);
+        // Standard base64 encoder for the small synthetic test payload.
+        let mut wasm_b64 = String::new();
+        for chunk in wasm.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            wasm_b64.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+            wasm_b64.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+            wasm_b64.push(if chunk.len() > 1 {
+                char::from(TABLE[((n >> 6) & 0x3f) as usize])
+            } else {
+                '='
+            });
+            wasm_b64.push(if chunk.len() > 2 {
+                char::from(TABLE[(n & 0x3f) as usize])
+            } else {
+                '='
+            });
+        }
+
+        let html = format!(
+            concat!(
+                "<meta name=\"ken-wasm-sha256\" content=\"{sha}\">",
+                "<dd id=\"ken-fact-wasm-sha256\">{sha}</dd>",
+                "<script id=\"ken-wasm-engine\" {attr}=\"{sha}\">{b64}</script>"
+            ),
+            sha = wasm_sha,
+            attr = HTML_WASM_SHA256_ATTR,
+            b64 = wasm_b64,
+        );
+        let renderer = RendererApproval::for_current_offline_reader(
+            "template.offline/v1",
+            "html.offline/v1",
+            wasm_sha,
+            RendererApproval::standard_baseline_roles(),
+        );
+        let limits = StagingLimits::default();
+        let matcher =
+            MarkerMatcher::build(&BTreeSet::from(["SYNTH_WASM_UNIT_MARKER".to_owned()]), None);
+
+        // 1. Marker match produces Deny BEFORE recording DecodedWasmBinary as a Public region,
+        // and charges work steps to the staging budget.
+        let mut budget = StagingBudget::new(&limits, limits.max_total_decoded_bytes, 100_000);
+        let mut decoded_regions = Vec::new();
+        let out = verify_offline_reader_wasm_asset(
+            &html,
+            &renderer,
+            &matcher,
+            &limits,
+            &mut budget,
+            &mut decoded_regions,
+        );
+        assert!(out.is_none());
+        assert!(
+            decoded_regions.is_empty(),
+            "matched WASM must NOT be recorded as a public region: {decoded_regions:?}"
+        );
+        assert!(
+            budget.work_steps() > 0,
+            "WASM marker scan must charge budget"
+        );
+        assert!(budget.deny_reasons.iter().any(|r| matches!(
+            r,
+            StagingBlockReason::ProtectedMarkerDetected {
+                surface: SurfaceCategory::Wasm,
+                violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                ..
+            }
+        )));
+
+        // 2. Exhausted work budget yields Review(WorkBudgetExhausted) without recording public region.
+        let mut zero_budget = StagingBudget::new(&limits, limits.max_total_decoded_bytes, 0);
+        let mut zero_regions = Vec::new();
+        let out_zero = verify_offline_reader_wasm_asset(
+            &html,
+            &renderer,
+            &matcher,
+            &limits,
+            &mut zero_budget,
+            &mut zero_regions,
+        );
+        assert!(out_zero.is_none());
+        assert!(
+            zero_regions.is_empty(),
+            "exhausted budget must not record public regions: {zero_regions:?}"
+        );
+        assert!(zero_budget.review_reasons.iter().any(|r| matches!(
+            r,
+            StagingBlockReason::WorkBudgetExhausted {
+                limit_kind: "work_steps",
+                ..
+            }
+        )));
     }
 }

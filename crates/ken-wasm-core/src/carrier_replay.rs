@@ -59,8 +59,8 @@ use ken_exec::{
     orchestrate_parley_scenario_branch, verify_derivation_receipt,
 };
 use ken_history::{
-    AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND,
-    PARLEY_RESOLVER_VERSION, ScanError, ScenarioRefusalReason,
+    Assertion, AssertionKind, AssertionOverlay, AuthoritativeInventory, CutManifest,
+    PARLEY_PROVIDER_KIND, PARLEY_RESOLVER_VERSION, ScanError, ScenarioRefusalReason,
     build_source_history_inventory_from_cut, compute_assertion_overlay_digest, parse_assertion,
     parse_assertion_overlay_json, parse_authoritative_inventory_json, parse_manifest_json,
     resolve_assertions, resolve_verified_cut, scan_verified_cut,
@@ -2208,8 +2208,49 @@ pub(crate) fn load_investigation_evaluator_inputs(
     })
 }
 
+fn extract_strict_fact_relations(
+    assertions: &[Assertion],
+) -> Result<BTreeMap<String, String>, WasmAdapterError> {
+    let mut relations: BTreeMap<String, String> = BTreeMap::new();
+    for assertion in assertions {
+        let AssertionKind::Assert { payload } = &assertion.kind else {
+            continue;
+        };
+        let Some(rel_val) = payload.as_object().and_then(|obj| obj.get("relation")) else {
+            continue;
+        };
+        let Some(rel_name) = rel_val
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.as_bytes().contains(&0))
+        else {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!(
+                    "fact `{}` has invalid `relation` discriminator",
+                    assertion.fact_id
+                ),
+            ));
+        };
+        if let Some(prev) = relations.get(&assertion.fact_id) {
+            if prev != rel_name {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!(
+                        "fact `{}` declares conflicting relations `{prev}` and `{rel_name}`",
+                        assertion.fact_id
+                    ),
+                ));
+            }
+        } else {
+            relations.insert(assertion.fact_id.clone(), rel_name.to_owned());
+        }
+    }
+    Ok(relations)
+}
+
 pub(crate) fn resolve_investigation_cut_cancellable(
     loaded: &LoadedInvestigationInputs,
+    relation: &str,
     limits: &WasmLimits,
     cancel: &CancelSignal<'_>,
 ) -> Result<ken_history::ResolvedCut, WasmAdapterError> {
@@ -2259,12 +2300,27 @@ pub(crate) fn resolve_investigation_cut_cancellable(
         assertions.push(assertion);
     }
     cancel.check()?;
-    let resolved = resolve_assertions(&scanned.cut_id, &assertions).map_err(|e| {
+    let mut resolved = resolve_assertions(&scanned.cut_id, &assertions).map_err(|e| {
         WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
             format!("in-memory history resolution failed: {e}"),
         )
     })?;
+    // Scope resolved baseline rows and evidence using the exact same relation
+    // discriminator rule as `ken_history::scenario::collect_scoped_facts` so the
+    // offline baseline, ad-hoc questions, retractable targets, and counterfactual
+    // retraction branch always operate on the identical fact population (`CR-8`).
+    let fact_relations = extract_strict_fact_relations(&assertions)?;
+    resolved.rows.retain(|row| {
+        fact_relations
+            .get(&row.fact_id)
+            .is_none_or(|rel| rel == relation)
+    });
+    resolved.evidence.retain(|ev| {
+        fact_relations
+            .get(&ev.fact_id)
+            .is_none_or(|rel| rel == relation)
+    });
     if resolved.rows.len() > limits.max_rows {
         return Err(WasmAdapterError::new(
             WasmErrorCode::BudgetExhausted,
@@ -2447,7 +2503,7 @@ pub(crate) fn replay_investigation_from_carrier_with_signal(
     let relation = loaded.branch_schema.relation.clone();
     cancel.check()?;
 
-    let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
+    let resolved = resolve_investigation_cut_cancellable(&loaded, &relation, limits, cancel)?;
     cancel.check()?;
 
     let executed = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
