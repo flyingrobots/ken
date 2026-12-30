@@ -694,7 +694,7 @@ fn eval_measure_v2(
                 tracer,
                 true,
             )?;
-            eval_median_v2(&values, mode, exact_tracker)
+            eval_median_v2(&values, mode, request, exact_tracker, accounting, tracer)
         }
         other => {
             require_supported_statistic(other.into()).map_err(ExecError::from)?;
@@ -867,15 +867,52 @@ fn eval_extremum_v2(
     Ok(best.clone())
 }
 
+fn validate_median_values(
+    values: &[Value],
+    mode: NumericMode,
+    request: &ForwardJoinDispatchRequest<'_>,
+    exact_tracker: &mut ExactTracker,
+    tracer: Option<&ForwardJoinTracer>,
+) -> Result<Vec<Value>, ForwardJoinError> {
+    let mut validated = Vec::with_capacity(values.len());
+    for value in values {
+        check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
+        exact_tracker.charge_op().map_err(ExecError::from)?;
+        match (mode, value) {
+            (NumericMode::Exact, Value::ExactInt(_) | Value::ExactRational(_)) => {
+                validated.push(value.clone());
+            }
+            (NumericMode::Binary64Finite, Value::Binary64Finite(f)) => {
+                let normalized =
+                    binary64::from_f64_normalized(*f, "median_operand").map_err(ExecError::from)?;
+                validated.push(Value::Binary64Finite(normalized.to_f64()));
+            }
+            _ => {
+                return Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
+                    detail: format!("cannot compute MEDIAN for {value:?} under {mode:?}"),
+                }));
+            }
+        }
+    }
+    Ok(validated)
+}
+
 fn eval_median_v2(
     values: &[Value],
     mode: NumericMode,
-    tracker: &mut ExactTracker,
+    request: &ForwardJoinDispatchRequest<'_>,
+    exact_tracker: &mut ExactTracker,
+    accounting: &mut BudgetTracker,
+    tracer: Option<&ForwardJoinTracer>,
 ) -> Result<Value, ForwardJoinError> {
     if values.is_empty() {
         return Ok(Value::Null);
     }
-    let sorted = try_merge_sort(values.to_vec(), &mut |a, b| {
+    let validated = validate_median_values(values, mode, request, exact_tracker, tracer)?;
+    let sorted = try_merge_sort(validated, &mut |a, b| {
+        check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
+        exact_tracker.charge_op().map_err(ExecError::from)?;
+        accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
         cmp_non_null(a, b).map_err(ForwardJoinError::from)
     })?;
     let n = sorted.len();
@@ -895,20 +932,20 @@ fn eval_median_v2(
     };
     match (mode, low, high) {
         (NumericMode::Exact, Value::ExactInt(lo), Value::ExactInt(hi)) => Ok(Value::ExactRational(
-            even_median_ints(lo, hi, tracker).map_err(ExecError::from)?,
+            even_median_ints(lo, hi, exact_tracker).map_err(ExecError::from)?,
         )),
         (NumericMode::Exact, Value::ExactRational(lo), Value::ExactRational(hi)) => {
-            let sum = lo.add(hi, tracker).map_err(ExecError::from)?;
-            let two_i = ExactBigInt::from_i128(2, tracker).map_err(ExecError::from)?;
-            let one_i = ExactBigInt::from_i128(1, tracker).map_err(ExecError::from)?;
-            let two =
-                ExactBigRational::from_ints(&two_i, &one_i, tracker).map_err(ExecError::from)?;
+            let sum = lo.add(hi, exact_tracker).map_err(ExecError::from)?;
+            let two_i = ExactBigInt::from_i128(2, exact_tracker).map_err(ExecError::from)?;
+            let one_i = ExactBigInt::from_i128(1, exact_tracker).map_err(ExecError::from)?;
+            let two = ExactBigRational::from_ints(&two_i, &one_i, exact_tracker)
+                .map_err(ExecError::from)?;
             Ok(Value::ExactRational(
-                sum.div(&two, tracker).map_err(ExecError::from)?,
+                sum.div(&two, exact_tracker).map_err(ExecError::from)?,
             ))
         }
         (NumericMode::Binary64Finite, Value::Binary64Finite(lo), Value::Binary64Finite(hi)) => {
-            tracker.charge_op().map_err(ExecError::from)?;
+            exact_tracker.charge_op().map_err(ExecError::from)?;
             let a = binary64::from_f64_normalized(*lo, "median_lo").map_err(ExecError::from)?;
             let b = binary64::from_f64_normalized(*hi, "median_hi").map_err(ExecError::from)?;
             let sum = binary64::add(a, b).map_err(ExecError::from)?;
@@ -1950,6 +1987,130 @@ mod tests {
                 })
             ),
             "expected PostJoinEval Cancelled error, got {cancelled_res:?}"
+        );
+        Ok(())
+    }
+
+    fn eval_median_direct(
+        fixture: &UnitEvalFixture,
+        values: &[Value],
+        mode: NumericMode,
+        budget: ForwardJoinBudget,
+    ) -> Result<Value, ForwardJoinError> {
+        let contracts = CheckedJoinDispatchContracts {
+            left_subject: &fixture.left_subject,
+            right_subject: &fixture.right_subject,
+            catalog_pair: &fixture.pinned,
+            join_authorization: &fixture.join_auth,
+            checked_authorization: &fixture.checked_auth,
+            trust_snapshot_digest: &fixture.snapshot_digest,
+            admission_policy_digest: ADMISSION_POLICY_DIGEST,
+            dispatch_time: fixture.dispatch_time,
+            cancelled: &fixture.exec_ctx.cancelled,
+        };
+        let req = ForwardJoinDispatchRequest {
+            checked: &fixture.checked,
+            ir: &fixture.ir,
+            contracts: &contracts,
+            exec_ctx: &fixture.exec_ctx,
+            budget,
+        };
+        let mut exact_tracker = ExactTracker::new(budget.exact_budget);
+        let mut accounting = BudgetTracker::new(budget);
+        eval_median_v2(
+            values,
+            mode,
+            &req,
+            &mut exact_tracker,
+            &mut accounting,
+            None,
+        )
+    }
+
+    #[test]
+    fn gb4_eval_median_v2_enforces_comparison_and_op_budgets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = UnitEvalFixture::build()?;
+        let three_ints = vec![exact_int_val(30)?, exact_int_val(10)?, exact_int_val(20)?];
+
+        let cmp_res = eval_median_direct(
+            &fixture,
+            &three_ints,
+            NumericMode::Exact,
+            ForwardJoinBudget {
+                max_comparisons: 0,
+                ..ForwardJoinBudget::DEFAULT
+            },
+        );
+        assert!(
+            matches!(
+                cmp_res,
+                Err(ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::PostJoinEval,
+                    ..
+                })
+            ),
+            "expected PostJoinEval maxComparisons error, got {cmp_res:?}"
+        );
+
+        // 3 validation ops succeed; the first sort comparator op (4th) must exhaust max_ops=3.
+        let ops_res = eval_median_direct(
+            &fixture,
+            &three_ints,
+            NumericMode::Exact,
+            ForwardJoinBudget {
+                exact_budget: ExactBudget {
+                    max_ops: 3,
+                    ..ExactBudget::default()
+                },
+                ..ForwardJoinBudget::DEFAULT
+            },
+        );
+        assert!(
+            matches!(ops_res, Err(ForwardJoinError::Exec(ExecError::Exact(_)))),
+            "expected ExecError::Exact on comparator op budget exhaustion, got {ops_res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gb4_eval_median_v2_rejects_odd_type_mismatch_and_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = UnitEvalFixture::build()?;
+        for (mode, bad_values) in [
+            (NumericMode::Exact, vec![Value::String("x".to_owned())]),
+            (NumericMode::Exact, vec![Value::Bool(true)]),
+            (NumericMode::Exact, vec![Value::Binary64Finite(1.0)]),
+            (NumericMode::Binary64Finite, vec![exact_int_val(1)?]),
+        ] {
+            let ty_res =
+                eval_median_direct(&fixture, &bad_values, mode, ForwardJoinBudget::DEFAULT);
+            assert!(
+                matches!(
+                    ty_res,
+                    Err(ForwardJoinError::Exec(ExecError::TypeMismatch { .. }))
+                ),
+                "expected TypeMismatch for {bad_values:?} under {mode:?}, got {ty_res:?}"
+            );
+        }
+
+        let three_ints = vec![exact_int_val(30)?, exact_int_val(10)?, exact_int_val(20)?];
+        fixture.exec_ctx.cancel();
+        let cancel_res = eval_median_direct(
+            &fixture,
+            &three_ints,
+            NumericMode::Exact,
+            ForwardJoinBudget::DEFAULT,
+        );
+        assert!(
+            matches!(
+                cancel_res,
+                Err(ForwardJoinError::Cancelled {
+                    phase: ForwardJoinPhase::PostJoinEval,
+                })
+            ),
+            "expected PostJoinEval Cancelled error, got {cancel_res:?}"
         );
         Ok(())
     }

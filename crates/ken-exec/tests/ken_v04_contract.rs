@@ -2803,5 +2803,447 @@ mod ken_v04_contract {
                 "expected PostJoinEval maxWorkingMemoryBytes error, got {err:?}"
             );
         }
+
+        fn group_median_ir(
+            companion_digest: &str,
+            numeric_profile: &str,
+            field_id: &str,
+            field_ty: SemanticType,
+            measure_ty: SemanticType,
+        ) -> QueryIrV2 {
+            let mut ir = wrap_ir(
+                companion_digest,
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "median_val".to_owned(),
+                        op: AggregateOp::Median,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: field_id.to_owned(),
+                            semantic_type: field_ty,
+                        }),
+                        semantic_type: measure_ty,
+                    }],
+                },
+            );
+            numeric_profile.clone_into(&mut ir.numeric_profile);
+            ir
+        }
+
+        fn five_median_orders() -> (Vec<Row>, Vec<SegmentRow>) {
+            let cents = [500_i64, 100, 400, 200, 300];
+            let rows = cents
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    order_row(
+                        &format!("o{}", i + 1),
+                        Some("A"),
+                        i128::from(c),
+                        &format!("ev:o:{}", i + 1),
+                    )
+                })
+                .collect();
+            let segs = cents
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| order_seg(&format!("o{}", i + 1), Some("A"), c))
+                .collect();
+            (rows, segs)
+        }
+
+        #[test]
+        fn j05_post_join_median_enforces_comparison_and_op_budgets() {
+            // Oracle: GB-4 (post-join MEDIAN must charge maxComparisons and exact_budget.max_ops).
+            let harness = V04Harness::new();
+            let (customers, customers_seg) = canonical_customers();
+            let (orders, orders_seg) = five_median_orders();
+            let provider = make_provider(orders, customers);
+
+            let count_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "row_count".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            let median_ir = group_median_ir(
+                harness.pair.companion_digest(),
+                EXACT_PROFILE_ID,
+                "cents",
+                SemanticType::ExactInt,
+                SemanticType::ExactRational,
+            );
+            let checked_count = harness.admit_forward(
+                &count_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let checked_median = harness.admit_forward(
+                &median_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            let count_res = harness
+                .execute_forward(
+                    &checked_count,
+                    &count_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("baseline COUNT(*) succeeds");
+            let median_res = harness
+                .execute_forward(
+                    &checked_median,
+                    &median_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("MEDIAN succeeds under default budget");
+            assert_eq!(median_res.rows.len(), 1);
+            assert_eq!(median_res.rows[0].fields["median_val"], exact_int(300));
+            assert!(
+                median_res.usage.comparisons > count_res.usage.comparisons,
+                "post-join MEDIAN must charge comparisons: median={} vs count={}",
+                median_res.usage.comparisons,
+                count_res.usage.comparisons
+            );
+
+            let err_cmp = harness
+                .execute_forward(
+                    &checked_median,
+                    &median_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_comparisons: count_res.usage.comparisons,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("post-join MEDIAN must fail when maxComparisons is exceeded");
+            assert!(
+                matches!(
+                    err_cmp,
+                    ForwardJoinError::BudgetExceeded {
+                        limit: "maxComparisons",
+                        phase: ForwardJoinPhase::PostJoinEval,
+                        ..
+                    }
+                ),
+                "expected PostJoinEval maxComparisons error, got {err_cmp:?}"
+            );
+
+            let err_ops = harness
+                .execute_forward(
+                    &checked_median,
+                    &median_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        exact_budget: ExactBudget {
+                            max_ops: 1,
+                            ..ExactBudget::default()
+                        },
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("post-join MEDIAN must fail when exact_budget.max_ops is exceeded");
+            assert!(
+                matches!(err_ops, ForwardJoinError::Exec(ExecError::Exact(_))),
+                "expected ExecError::Exact on op budget exhaustion, got {err_ops:?}"
+            );
+        }
+
+        #[test]
+        fn j05_post_join_median_rejects_non_numeric_values_on_odd_exact_groups() {
+            // Oracle: GB-4 (post-join Exact MEDIAN must validate element numeric compatibility
+            // for both odd and even group sizes).
+            let harness = V04Harness::with_order_tag_and_score();
+            let (customers, customers_seg) = canonical_customers();
+            let exact_median_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "median_cents".to_owned(),
+                        op: AggregateOp::Median,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactRational,
+                    }],
+                },
+            );
+
+            let exact_bad_cases: Vec<(&str, Vec<Value>)> = vec![
+                ("odd-1 String", vec![Value::String("alpha".to_owned())]),
+                (
+                    "odd-3 String",
+                    vec![
+                        Value::String("c".to_owned()),
+                        Value::String("a".to_owned()),
+                        Value::String("b".to_owned()),
+                    ],
+                ),
+                (
+                    "even-2 String",
+                    vec![Value::String("a".to_owned()), Value::String("b".to_owned())],
+                ),
+                ("odd-1 Bool", vec![Value::Bool(true)]),
+                (
+                    "odd-3 Bool",
+                    vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
+                ),
+                (
+                    "odd-1 Binary64Finite under Exact",
+                    vec![Value::Binary64Finite(1.5)],
+                ),
+                (
+                    "odd-3 Binary64Finite under Exact",
+                    vec![
+                        Value::Binary64Finite(3.0),
+                        Value::Binary64Finite(1.0),
+                        Value::Binary64Finite(2.0),
+                    ],
+                ),
+            ];
+
+            for (label, bad_values) in exact_bad_cases {
+                let mut rows = Vec::with_capacity(bad_values.len());
+                let mut segs = Vec::with_capacity(bad_values.len());
+                for (idx, bad_val) in bad_values.into_iter().enumerate() {
+                    let id = format!("o{idx}");
+                    let mut row = tagged_order_row(&id, "A", 100, "t", 1.0, &format!("ev:o:{idx}"));
+                    row.fields.insert("cents".to_owned(), bad_val);
+                    rows.push(row);
+                    segs.push(tagged_order_seg(&id, "A", 100, "t"));
+                }
+                let checked = harness.admit_forward(
+                    &exact_median_ir,
+                    segs,
+                    customers_seg.clone(),
+                    JoinMatchCoverageMode::FullRightRelation,
+                );
+                let err = harness
+                    .execute_forward(
+                        &checked,
+                        &exact_median_ir,
+                        &make_provider(rows, customers.clone()),
+                        ForwardJoinBudget::DEFAULT,
+                    )
+                    .expect_err(&format!(
+                        "MEDIAN must fail closed for {label}, never return raw non-numeric value"
+                    ));
+                assert!(
+                    matches!(err, ForwardJoinError::Exec(ExecError::TypeMismatch { .. })),
+                    "expected ExecError::TypeMismatch for {label}, got {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn j05_post_join_median_rejects_non_numeric_and_non_finite_values_on_odd_binary64_groups() {
+            // Oracle: GB-4 (post-join Binary64Finite MEDIAN must reject non-Binary64Finite and
+            // non-finite values on odd group sizes, and normalize -0.0 to +0.0).
+            let harness = V04Harness::with_order_tag_and_score();
+            let (customers, customers_seg) = canonical_customers();
+            let b64_median_ir = group_median_ir(
+                harness.pair.companion_digest(),
+                KEN_BINARY64_PROFILE_ID,
+                "score",
+                SemanticType::Binary64Finite,
+                SemanticType::Binary64Finite,
+            );
+
+            let make_b64_case = |score_values: Vec<Value>| {
+                let mut rows = Vec::with_capacity(score_values.len());
+                let mut segs = Vec::with_capacity(score_values.len());
+                for (idx, score_val) in score_values.into_iter().enumerate() {
+                    let id = format!("b{idx}");
+                    let mut row = tagged_order_row(&id, "A", 100, "t", 1.0, &format!("ev:b:{idx}"));
+                    row.fields.insert("score".to_owned(), score_val);
+                    rows.push(row);
+                    segs.push(tagged_order_seg(&id, "A", 100, "t"));
+                }
+                (rows, segs)
+            };
+
+            let b64_bad_cases: Vec<(&str, Vec<Value>)> = vec![
+                (
+                    "odd-1 String under Binary64",
+                    vec![Value::String("s".to_owned())],
+                ),
+                ("odd-1 Bool under Binary64", vec![Value::Bool(false)]),
+                ("odd-1 ExactInt under Binary64", vec![exact_int(42)]),
+                (
+                    "odd-3 ExactInt under Binary64",
+                    vec![exact_int(3), exact_int(1), exact_int(2)],
+                ),
+            ];
+            for (label, bad_values) in b64_bad_cases {
+                let (orders, orders_seg) = make_b64_case(bad_values);
+                let checked = harness.admit_forward(
+                    &b64_median_ir,
+                    orders_seg,
+                    customers_seg.clone(),
+                    JoinMatchCoverageMode::FullRightRelation,
+                );
+                let err = harness
+                    .execute_forward(
+                        &checked,
+                        &b64_median_ir,
+                        &make_provider(orders, customers.clone()),
+                        ForwardJoinBudget::DEFAULT,
+                    )
+                    .expect_err(&format!("Binary64 MEDIAN must fail closed for {label}"));
+                assert!(
+                    matches!(err, ForwardJoinError::Exec(ExecError::TypeMismatch { .. })),
+                    "expected ExecError::TypeMismatch for {label}, got {err:?}"
+                );
+            }
+
+            let (nan_orders, nan_seg) = make_b64_case(vec![Value::Binary64Finite(f64::NAN)]);
+            let checked_nan = harness.admit_forward(
+                &b64_median_ir,
+                nan_seg,
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let err_nan = harness
+                .execute_forward(
+                    &checked_nan,
+                    &b64_median_ir,
+                    &make_provider(nan_orders, customers.clone()),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("Binary64 MEDIAN must reject NaN on odd group");
+            assert!(
+                matches!(err_nan, ForwardJoinError::Exec(ExecError::Binary64(_))),
+                "expected ExecError::Binary64 for NaN MEDIAN, got {err_nan:?}"
+            );
+
+            let (neg_zero_orders, neg_zero_seg) = make_b64_case(vec![Value::Binary64Finite(-0.0)]);
+            let checked_zero = harness.admit_forward(
+                &b64_median_ir,
+                neg_zero_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_zero = harness
+                .execute_forward(
+                    &checked_zero,
+                    &b64_median_ir,
+                    &make_provider(neg_zero_orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("Binary64 MEDIAN over finite -0.0 succeeds");
+            match res_zero.rows[0].fields["median_val"] {
+                Value::Binary64Finite(f) => {
+                    assert_eq!(f, 0.0);
+                    assert!(
+                        !f.is_sign_negative(),
+                        "canonical zero MEDIAN output must be +0.0"
+                    );
+                }
+                ref other => panic!("expected Binary64Finite(0.0), got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn j05_post_join_median_respects_cooperative_cancellation() {
+            // Oracle: GB-4 (post-join MEDIAN must respect cooperative cancellation and emit no complete result).
+            let harness = V04Harness::new();
+            let (customers, customers_seg) = canonical_customers();
+            let orders = vec![
+                order_row("o1", Some("A"), 500, "ev:o:1"),
+                order_row("o2", Some("A"), 100, "ev:o:2"),
+                order_row("o3", Some("A"), 300, "ev:o:3"),
+            ];
+            let orders_seg = vec![
+                order_seg("o1", Some("A"), 500),
+                order_seg("o2", Some("A"), 100),
+                order_seg("o3", Some("A"), 300),
+            ];
+            let provider = make_provider(orders, customers);
+
+            let median_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "median_cents".to_owned(),
+                        op: AggregateOp::Median,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactRational,
+                    }],
+                },
+            );
+            let checked = harness.admit_forward(
+                &median_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            let left_subject = subject_binding("Order", CUT_A);
+            let right_subject = subject_binding("Customer", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Inner, JoinDirection::Forward);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_subject,
+                right_subject: &right_subject,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let req = ForwardJoinDispatchRequest {
+                checked: &checked,
+                ir: &median_ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget: ForwardJoinBudget::DEFAULT,
+            };
+
+            let tracer = ForwardJoinTracer::with_fault(ForwardJoinTraceFault::CancelBeforePostJoin);
+            let err = execute_forward_join_traced(&req, &provider, &tracer)
+                .expect_err("cancelled post-join MEDIAN must emit no complete result");
+            assert_eq!(
+                err,
+                ForwardJoinError::Cancelled {
+                    phase: ForwardJoinPhase::PostJoinEval,
+                }
+            );
+            assert!(exec_ctx.is_cancelled());
+            let trace = tracer.events();
+            assert!(
+                trace
+                    .iter()
+                    .any(|e| e.phase == ForwardJoinPhase::PostJoinEval && e.cancelled)
+            );
+            assert!(!trace.iter().any(|e| e.phase == ForwardJoinPhase::Completed));
+        }
     }
 }
