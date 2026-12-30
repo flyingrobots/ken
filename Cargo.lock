@@ -225,6 +225,7 @@ name = "ken-delta"
 version = "0.1.0"
 dependencies = [
  "ken-canon",
+ "ken-compiler",
  "ken-exec",
  "ken-numeric",
  "serde_json",
