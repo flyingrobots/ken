@@ -5,15 +5,19 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ken_compiler::join_coverage::{CheckedJoinExecutionContext, JoinKeyScalar, JoinKeyTuple};
+use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, decode_exact_rational};
+use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
+use ken_compiler::evidence::CanonicalValue;
+use ken_compiler::join_coverage::{JoinKeyScalar, JoinKeyTuple, JoinMatchCoverageMode};
 use ken_compiler::{BooleanOp, CompareOp, Expr, JoinKind, JoinSide, LiteralValue, SemanticType};
 use ken_numeric::{ExactBigInt, ExactBigRational, ExactTracker};
+use serde_json::{Map, Value as JsonValue};
 
 use crate::exec::{ExecError, Row, Value, cmp_non_null, value_debug_key};
 use crate::forward_join::{
     ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError, ForwardJoinOutputRow,
     ForwardJoinPhase, ForwardJoinTracer, GrainKey, GrainScalar, JoinMatchState, JoinRowLineage,
-    JoinUnmatchedReason, check_cancelled,
+    JoinUnmatchedReason, VerifiedWitnessCommitments, check_cancelled,
 };
 
 /// Mutable resource accounting tracker enforced across filtering, indexing, probing,
@@ -44,6 +48,12 @@ impl BudgetTracker {
         self.comparisons
     }
 
+    pub(crate) const fn remaining_memory_bytes(&self) -> usize {
+        self.budget
+            .max_working_memory_bytes
+            .saturating_sub(self.current_memory_bytes)
+    }
+
     pub(crate) fn charge_memory(
         &mut self,
         bytes: usize,
@@ -63,6 +73,10 @@ impl BudgetTracker {
             self.peak_memory_bytes = next;
         }
         Ok(())
+    }
+
+    pub(crate) const fn release_memory(&mut self, bytes: usize) {
+        self.current_memory_bytes = self.current_memory_bytes.saturating_sub(bytes);
     }
 
     pub(crate) fn charge_comparison(
@@ -135,7 +149,8 @@ pub(crate) struct PreparedLeftRow {
     pub(crate) left_evidence_refs: Vec<String>,
 }
 
-/// Complete filtered left batch validated against the admitted [`CheckedJoinExecutionContext`].
+/// Complete filtered left batch validated against the admitted
+/// [`ken_compiler::join_coverage::CheckedJoinExecutionContext`].
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedLeftBatch {
     pub(crate) rows: Vec<PreparedLeftRow>,
@@ -147,6 +162,7 @@ pub(crate) struct IndexedRightRow {
     pub(crate) fields: BTreeMap<String, Value>,
     pub(crate) right_grain: GrainKey,
     pub(crate) right_evidence_refs: Vec<String>,
+    pub(crate) bag_digest: String,
 }
 
 /// Budgeted right-side equijoin index keyed by exact [`JoinKeyTuple`].
@@ -154,7 +170,6 @@ pub(crate) struct IndexedRightRow {
 pub(crate) struct RightIndex {
     entries: BTreeMap<JoinKeyTuple, IndexedRightRow>,
     pub(crate) filtered_row_count: usize,
-    pub(crate) observed_right_columns: BTreeSet<String>,
 }
 
 impl RightIndex {
@@ -162,7 +177,6 @@ impl RightIndex {
         Self {
             entries: BTreeMap::new(),
             filtered_row_count: 0,
-            observed_right_columns: BTreeSet::new(),
         }
     }
 
@@ -172,10 +186,6 @@ impl RightIndex {
 
     pub(crate) fn get(&self, key: &JoinKeyTuple) -> Option<&IndexedRightRow> {
         self.entries.get(key)
-    }
-
-    pub(crate) fn contains_key(&self, key: &JoinKeyTuple) -> bool {
-        self.entries.contains_key(key)
     }
 }
 
@@ -240,38 +250,67 @@ impl PipelineRow {
     }
 }
 
-/// Applies local left filters, extracts hidden left grains and join keys, and verifies
-/// runtime left consistency against `request.checked`.
-pub(crate) fn prepare_filtered_left(
-    request: &ForwardJoinDispatchRequest<'_>,
-    left_raw_rows: Vec<Row>,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
-    tracer: Option<&ForwardJoinTracer>,
-) -> Result<PreparedLeftBatch, ForwardJoinError> {
-    let plan = request.checked.typed_plan();
-    let left_filters = request.ir.join_node().left.local_filters();
-    let key_specs: Vec<(String, SemanticType)> = plan
-        .resolved_key_pairs()
-        .iter()
-        .map(|p| (p.left_field.clone(), p.semantic_type))
-        .collect();
+/// Streaming/incremental left operand filter, grain/key extractor, and raw content verifier.
+pub(crate) struct LeftScanAccumulator<'a> {
+    left_filters: Vec<&'a Expr>,
+    key_specs: Vec<(String, SemanticType)>,
+    raw_seg_rows: Vec<SegmentRow>,
+    prepared: Vec<PreparedLeftRow>,
+    observed_keys: BTreeSet<JoinKeyTuple>,
+    discarded_bytes: usize,
+    row_idx: usize,
+}
 
-    let mut prepared = Vec::new();
-    let mut observed_keys: BTreeSet<JoinKeyTuple> = BTreeSet::new();
+impl<'a> LeftScanAccumulator<'a> {
+    pub(crate) fn new(request: &'a ForwardJoinDispatchRequest<'_>) -> Self {
+        let plan = request.checked.typed_plan();
+        let left_filters = request.ir.join_node().left.local_filters();
+        let key_specs: Vec<(String, SemanticType)> = plan
+            .resolved_key_pairs()
+            .iter()
+            .map(|p| (p.left_field.clone(), p.semantic_type))
+            .collect();
+        Self {
+            left_filters,
+            key_specs,
+            raw_seg_rows: Vec::new(),
+            prepared: Vec::new(),
+            observed_keys: BTreeSet::new(),
+            discarded_bytes: 0,
+            row_idx: 0,
+        }
+    }
 
-    for (row_idx, row) in left_raw_rows.into_iter().enumerate() {
+    /// Processes one scanned left row whose raw `row_bytes` have already been charged
+    /// against `accounting` in [`ForwardJoinPhase::LeftScan`].
+    pub(crate) fn push_row(
+        &mut self,
+        row: Row,
+        row_bytes: usize,
+        request: &ForwardJoinDispatchRequest<'_>,
+        exact_tracker: &mut ExactTracker,
+        accounting: &mut BudgetTracker,
+        tracer: Option<&ForwardJoinTracer>,
+    ) -> Result<(), ForwardJoinError> {
         check_cancelled(request, ForwardJoinPhase::LeftLocalFilter, tracer)?;
+        let current_idx = self.row_idx;
+        self.row_idx = self.row_idx.saturating_add(1);
+
         if !eval_local_filters(
             &row,
-            &left_filters,
+            &self.left_filters,
             JoinSide::Left,
             exact_tracker,
             accounting,
             ForwardJoinPhase::LeftLocalFilter,
         )? {
-            continue;
+            let seg_row = row_to_segment_row(&row)?;
+            self.raw_seg_rows.push(seg_row);
+            self.discarded_bytes = self.discarded_bytes.saturating_add(row_bytes);
+            return Ok(());
         }
+
+        let plan = request.checked.typed_plan();
         let left_grain = extract_grain_key(
             &row,
             plan.left_grain(),
@@ -280,105 +319,171 @@ pub(crate) fn prepare_filtered_left(
         )?;
         let key = extract_join_key(
             &row,
-            &key_specs,
+            &self.key_specs,
             JoinSide::Left,
             plan.left_relation(),
-            row_idx,
+            current_idx,
         )?;
         if let KeyExtraction::NonNull(ref tuple) = key {
             if request.checked.key_multiplicity(tuple).is_none() {
                 return Err(ForwardJoinError::UncoveredDemandedKey { key: tuple.clone() });
             }
-            observed_keys.insert(tuple.clone());
+            self.observed_keys.insert(tuple.clone());
         }
+        let seg_row = row_to_segment_row(&row)?;
+        self.raw_seg_rows.push(seg_row);
+
         let left_evidence_refs = canonical_evidence_refs(&row.evidence_refs);
         accounting.charge_memory(
-            estimate_row_bytes(&row).saturating_add(estimate_grain_bytes(&left_grain)),
+            estimate_grain_bytes(&left_grain),
             ForwardJoinPhase::LeftLocalFilter,
         )?;
-        prepared.push(PreparedLeftRow {
+        self.prepared.push(PreparedLeftRow {
             row,
             left_grain,
             key,
             left_evidence_refs,
         });
+        Ok(())
     }
 
-    let observed_count = u64::try_from(prepared.len()).unwrap_or(u64::MAX);
-    if observed_count != request.checked.left_filtered_row_count() {
-        return Err(ForwardJoinError::RuntimeDivergence {
-            detail: format!(
-                "filtered left row count {observed_count} disagreed with admitted count {}",
-                request.checked.left_filtered_row_count()
-            ),
-        });
-    }
+    /// Verifies filtered row count, demanded key set, and raw left content digest against
+    /// the admitted witness commitments before releasing discarded row memory.
+    pub(crate) fn finish(
+        self,
+        request: &ForwardJoinDispatchRequest<'_>,
+        commitments: &VerifiedWitnessCommitments,
+        accounting: &mut BudgetTracker,
+        tracer: Option<&ForwardJoinTracer>,
+    ) -> Result<PreparedLeftBatch, ForwardJoinError> {
+        let observed_count = u64::try_from(self.prepared.len()).unwrap_or(u64::MAX);
+        if observed_count != request.checked.left_filtered_row_count() {
+            return Err(ForwardJoinError::RuntimeDivergence {
+                detail: format!(
+                    "filtered left row count {observed_count} disagreed with admitted count {}",
+                    request.checked.left_filtered_row_count()
+                ),
+            });
+        }
 
-    let observed_keys_vec: Vec<JoinKeyTuple> = observed_keys.into_iter().collect();
-    if observed_keys_vec != request.checked.demanded_keys() {
-        return Err(ForwardJoinError::RuntimeDivergence {
-            detail: "runtime filtered left demanded key set disagreed with admitted demanded keys"
-                .to_owned(),
-        });
-    }
+        let observed_keys_vec: Vec<JoinKeyTuple> = self.observed_keys.into_iter().collect();
+        if observed_keys_vec != request.checked.demanded_keys() {
+            return Err(ForwardJoinError::RuntimeDivergence {
+                detail:
+                    "runtime filtered left demanded key set disagreed with admitted demanded keys"
+                        .to_owned(),
+            });
+        }
 
-    if let Some(t) = tracer {
-        t.record(
-            ForwardJoinPhase::LeftLocalFilter,
-            format!("retained {} filtered left rows", prepared.len()),
-            false,
-        );
-    }
+        let (observed_left_digest, _) = canonical_segment_rows_digest_hex(&self.raw_seg_rows)
+            .map_err(|err| {
+                ForwardJoinError::Exec(ExecError::TypeMismatch {
+                    detail: err.to_string(),
+                })
+            })?;
+        if observed_left_digest != commitments.left_input_content_digest {
+            return Err(ForwardJoinError::RuntimeDivergence {
+                detail: format!(
+                    "runtime left input content digest {observed_left_digest} disagreed with admitted digest {}",
+                    commitments.left_input_content_digest
+                ),
+            });
+        }
 
-    Ok(PreparedLeftBatch { rows: prepared })
+        drop(self.raw_seg_rows);
+        accounting.release_memory(self.discarded_bytes);
+
+        if let Some(t) = tracer {
+            t.record(
+                ForwardJoinPhase::LeftLocalFilter,
+                format!("retained {} filtered left rows", self.prepared.len()),
+                false,
+            );
+        }
+
+        Ok(PreparedLeftBatch {
+            rows: self.prepared,
+        })
+    }
 }
 
-/// Applies local right filters and builds the budgeted right-side equijoin index,
-/// refusing duplicate right target keys before probing or aggregation (`RFC-11` §J05).
-pub(crate) fn build_right_index(
-    request: &ForwardJoinDispatchRequest<'_>,
-    right_raw_rows: Vec<Row>,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
-    tracer: Option<&ForwardJoinTracer>,
-) -> Result<RightIndex, ForwardJoinError> {
-    let plan = request.checked.typed_plan();
-    let right_filters = request.ir.join_node().right.local_filters();
-    let key_specs: Vec<(String, SemanticType)> = plan
-        .resolved_key_pairs()
-        .iter()
-        .map(|p| (p.right_field.clone(), p.semantic_type))
-        .collect();
+/// Streaming/incremental right operand filter, budgeted equijoin index builder, and
+/// runtime right content commitment verifier (`RFC-11` §J04–§J05).
+pub(crate) struct RightIndexBuilder<'a> {
+    right_filters: Vec<&'a Expr>,
+    key_specs: Vec<(String, SemanticType)>,
+    is_full_right: bool,
+    release_discarded_immediately: bool,
+    all_right_seg_rows: Vec<SegmentRow>,
+    entries: BTreeMap<JoinKeyTuple, IndexedRightRow>,
+    filtered_row_count: usize,
+    discarded_bytes: usize,
+}
 
-    let mut observed_right_columns: BTreeSet<String> = BTreeSet::new();
-    let mut qualifying = Vec::new();
-    for row in right_raw_rows {
+impl<'a> RightIndexBuilder<'a> {
+    pub(crate) fn new(
+        request: &'a ForwardJoinDispatchRequest<'_>,
+        release_discarded_immediately: bool,
+    ) -> Self {
+        let plan = request.checked.typed_plan();
+        let right_filters = request.ir.join_node().right.local_filters();
+        let key_specs: Vec<(String, SemanticType)> = plan
+            .resolved_key_pairs()
+            .iter()
+            .map(|p| (p.right_field.clone(), p.semantic_type))
+            .collect();
+        let is_full_right =
+            request.checked.coverage_mode() == JoinMatchCoverageMode::FullRightRelation;
+        Self {
+            right_filters,
+            key_specs,
+            is_full_right,
+            release_discarded_immediately,
+            all_right_seg_rows: Vec::new(),
+            entries: BTreeMap::new(),
+            filtered_row_count: 0,
+            discarded_bytes: 0,
+        }
+    }
+
+    /// Processes one scanned right row whose raw `row_bytes` have already been charged
+    /// against `accounting` in [`ForwardJoinPhase::RightScan`].
+    pub(crate) fn push_row(
+        &mut self,
+        row: Row,
+        row_bytes: usize,
+        request: &ForwardJoinDispatchRequest<'_>,
+        exact_tracker: &mut ExactTracker,
+        accounting: &mut BudgetTracker,
+        tracer: Option<&ForwardJoinTracer>,
+    ) -> Result<(), ForwardJoinError> {
         check_cancelled(request, ForwardJoinPhase::RightLocalFilter, tracer)?;
-        observed_right_columns.extend(row.fields.keys().cloned());
-        if eval_local_filters(
+        if !eval_local_filters(
             &row,
-            &right_filters,
+            &self.right_filters,
             JoinSide::Right,
             exact_tracker,
             accounting,
             ForwardJoinPhase::RightLocalFilter,
         )? {
-            qualifying.push(row);
+            if self.is_full_right {
+                let seg_row = row_to_segment_row(&row)?;
+                self.all_right_seg_rows.push(seg_row);
+                self.discarded_bytes = self.discarded_bytes.saturating_add(row_bytes);
+            } else if self.release_discarded_immediately {
+                accounting.release_memory(row_bytes);
+            } else {
+                self.discarded_bytes = self.discarded_bytes.saturating_add(row_bytes);
+            }
+            return Ok(());
         }
-    }
-    let filtered_row_count = qualifying.len();
-    if let Some(t) = tracer {
-        t.record(
-            ForwardJoinPhase::RightLocalFilter,
-            format!("retained {filtered_row_count} qualifying right rows"),
-            false,
-        );
-    }
 
-    let mut entries: BTreeMap<JoinKeyTuple, IndexedRightRow> = BTreeMap::new();
-    for (row_idx, row) in qualifying.into_iter().enumerate() {
+        let row_idx = self.filtered_row_count;
+        self.filtered_row_count = self.filtered_row_count.saturating_add(1);
+
         check_cancelled(request, ForwardJoinPhase::RightIndexBuild, tracer)?;
 
+        let plan = request.checked.typed_plan();
         let right_grain = extract_grain_key(
             &row,
             plan.right_grain(),
@@ -387,7 +492,7 @@ pub(crate) fn build_right_index(
         )?;
         let key_tuple = match extract_join_key(
             &row,
-            &key_specs,
+            &self.key_specs,
             JoinSide::Right,
             plan.right_relation(),
             row_idx,
@@ -404,73 +509,171 @@ pub(crate) fn build_right_index(
         };
 
         accounting.charge_comparison(ForwardJoinPhase::RightIndexBuild)?;
-        if entries.contains_key(&key_tuple) {
+        if self.entries.contains_key(&key_tuple) {
             return Err(ForwardJoinError::DuplicateRightKey {
                 key: key_tuple,
                 observed_count: 2,
             });
         }
 
-        let next_keys = entries.len().saturating_add(1);
+        let next_keys = self.entries.len().saturating_add(1);
         accounting.check_distinct_keys(next_keys, ForwardJoinPhase::RightIndexBuild)?;
-        let entry_bytes = estimate_key_bytes(&key_tuple)
-            .saturating_add(estimate_row_bytes(&row))
-            .saturating_add(estimate_grain_bytes(&right_grain));
-        accounting.charge_memory(entry_bytes, ForwardJoinPhase::RightIndexBuild)?;
+
+        let seg_row = row_to_segment_row(&row)?;
+        let (bag_digest, _) = canonical_segment_rows_digest_hex(std::slice::from_ref(&seg_row))
+            .map_err(|err| {
+                ForwardJoinError::Exec(ExecError::TypeMismatch {
+                    detail: err.to_string(),
+                })
+            })?;
+        if self.is_full_right {
+            self.all_right_seg_rows.push(seg_row);
+        }
+
+        let index_overhead =
+            estimate_key_bytes(&key_tuple).saturating_add(estimate_grain_bytes(&right_grain));
+        accounting.charge_memory(index_overhead, ForwardJoinPhase::RightIndexBuild)?;
 
         let right_evidence_refs = canonical_evidence_refs(&row.evidence_refs);
-        entries.insert(
+        self.entries.insert(
             key_tuple,
             IndexedRightRow {
                 fields: row.fields,
                 right_grain,
                 right_evidence_refs,
+                bag_digest,
             },
         );
 
         if let Some(t) = tracer {
             t.maybe_inject_cancel(
                 ForwardJoinPhase::RightIndexBuild,
-                entries.len(),
+                self.entries.len(),
                 request.exec_ctx,
             );
+            check_cancelled(request, ForwardJoinPhase::RightIndexBuild, tracer)?;
         }
+        Ok(())
     }
 
-    check_cancelled(request, ForwardJoinPhase::RightIndexBuild, tracer)?;
-    if let Some(t) = tracer {
-        t.record(
-            ForwardJoinPhase::RightIndexBuild,
-            format!("built right index with {} distinct keys", entries.len()),
-            false,
-        );
-    }
+    /// Finalizes the right index, verifies per-key multiplicities, per-key right bag digests,
+    /// and full right relation content digest (when `FullRightRelation`) against `commitments`,
+    /// and releases discarded raw right row memory.
+    pub(crate) fn finish(
+        self,
+        request: &ForwardJoinDispatchRequest<'_>,
+        commitments: &VerifiedWitnessCommitments,
+        accounting: &mut BudgetTracker,
+        tracer: Option<&ForwardJoinTracer>,
+    ) -> Result<RightIndex, ForwardJoinError> {
+        check_cancelled(request, ForwardJoinPhase::RightIndexBuild, tracer)?;
 
-    Ok(RightIndex {
-        entries,
-        filtered_row_count,
-        observed_right_columns,
-    })
+        if let Some(t) = tracer {
+            t.record(
+                ForwardJoinPhase::RightLocalFilter,
+                format!("retained {} qualifying right rows", self.filtered_row_count),
+                false,
+            );
+            t.record(
+                ForwardJoinPhase::RightIndexBuild,
+                format!(
+                    "built right index with {} distinct keys",
+                    self.entries.len()
+                ),
+                false,
+            );
+        }
+
+        let index = RightIndex {
+            entries: self.entries,
+            filtered_row_count: self.filtered_row_count,
+        };
+        verify_right_index_against_admitted(
+            request,
+            commitments,
+            &index,
+            self.is_full_right
+                .then_some(self.all_right_seg_rows.as_slice()),
+        )?;
+
+        drop(self.all_right_seg_rows);
+        accounting.release_memory(self.discarded_bytes);
+
+        Ok(index)
+    }
 }
 
 /// Verifies that the runtime right index agrees with the admitted witness multiplicities
-/// for every demanded key `k in K`.
+/// and content commitments for every demanded key `k in K` (and the full right relation
+/// digest when `FullRightRelation`).
 pub(crate) fn verify_right_index_against_admitted(
-    checked: &CheckedJoinExecutionContext,
+    request: &ForwardJoinDispatchRequest<'_>,
+    commitments: &VerifiedWitnessCommitments,
     index: &RightIndex,
+    all_right_seg_rows: Option<&[SegmentRow]>,
 ) -> Result<(), ForwardJoinError> {
-    for (demanded_key, &admitted_mult) in checked.key_multiplicities() {
-        if admitted_mult > 1 {
+    for (demanded_key, (admitted_mult, expected_bag_digest)) in &commitments.key_bag_digests {
+        if *admitted_mult > 1 {
             return Err(ForwardJoinError::DuplicateRightKey {
                 key: demanded_key.clone(),
-                observed_count: admitted_mult,
+                observed_count: *admitted_mult,
             });
         }
-        let observed_mult = u64::from(index.contains_key(demanded_key));
-        if observed_mult != admitted_mult {
+        match (index.get(demanded_key), *admitted_mult) {
+            (Some(indexed), 1) => {
+                if indexed.bag_digest != *expected_bag_digest {
+                    return Err(ForwardJoinError::RuntimeDivergence {
+                        detail: format!(
+                            "right bag content digest for key {demanded_key:?} was {}, admitted {expected_bag_digest}",
+                            indexed.bag_digest
+                        ),
+                    });
+                }
+            }
+            (None, 0) => {
+                if commitments.empty_bag_digest != *expected_bag_digest {
+                    return Err(ForwardJoinError::RuntimeDivergence {
+                        detail: format!(
+                            "empty right bag digest for absent key {demanded_key:?} disagreed with admitted digest {expected_bag_digest}"
+                        ),
+                    });
+                }
+            }
+            (observed, expected) => {
+                let observed_mult = u64::from(observed.is_some());
+                return Err(ForwardJoinError::RuntimeDivergence {
+                    detail: format!(
+                        "right index multiplicity for key {demanded_key:?} was {observed_mult}, admitted {expected}"
+                    ),
+                });
+            }
+        }
+    }
+
+    if request.checked.coverage_mode() == JoinMatchCoverageMode::FullRightRelation
+        && let Some(raw_rows) = all_right_seg_rows
+    {
+        let expected_digest = commitments
+            .right_full_content_digest
+            .as_deref()
+            .ok_or_else(|| ForwardJoinError::RuntimeDivergence {
+                detail: "FullRightRelation witness missing rightFullContentDigest".to_owned(),
+            })?;
+        let expected_total = commitments.right_total_row_count.ok_or_else(|| {
+            ForwardJoinError::RuntimeDivergence {
+                detail: "FullRightRelation witness missing rightTotalRowCount".to_owned(),
+            }
+        })?;
+        let observed_total = u64::try_from(raw_rows.len()).unwrap_or(u64::MAX);
+        let (observed_digest, _) = canonical_segment_rows_digest_hex(raw_rows).map_err(|err| {
+            ForwardJoinError::Exec(ExecError::TypeMismatch {
+                detail: err.to_string(),
+            })
+        })?;
+        if observed_total != expected_total || observed_digest != expected_digest {
             return Err(ForwardJoinError::RuntimeDivergence {
                 detail: format!(
-                    "right index multiplicity for key {demanded_key:?} was {observed_mult}, admitted {admitted_mult}"
+                    "runtime full right relation (rows={observed_total}, digest={observed_digest}) disagreed with admitted witness (rows={expected_total}, digest={expected_digest})"
                 ),
             });
         }
@@ -484,6 +687,7 @@ pub(crate) fn execute_forward_probe(
     request: &ForwardJoinDispatchRequest<'_>,
     prepared_left: PreparedLeftBatch,
     right_index: &RightIndex,
+    right_columns: &BTreeSet<String>,
     accounting: &mut BudgetTracker,
     tracer: Option<&ForwardJoinTracer>,
 ) -> Result<Vec<PipelineRow>, ForwardJoinError> {
@@ -506,7 +710,7 @@ pub(crate) fn execute_forward_probe(
                         left_item.left_grain,
                         left_item.left_evidence_refs,
                         match_state,
-                        &right_index.observed_right_columns,
+                        right_columns,
                     ))
                 }
                 JoinKind::Anti => {
@@ -543,7 +747,7 @@ pub(crate) fn execute_forward_probe(
                                 left_item.left_grain,
                                 left_item.left_evidence_refs,
                                 match_state,
-                                &right_index.observed_right_columns,
+                                right_columns,
                             ))
                         }
                         JoinKind::Anti => {
@@ -627,9 +831,9 @@ fn build_unmatched_row(
     left_grain: GrainKey,
     left_evidence_refs: Vec<String>,
     match_state: JoinMatchState,
-    observed_right_columns: &BTreeSet<String>,
+    right_columns: &BTreeSet<String>,
 ) -> PipelineRow {
-    let right_fields: BTreeMap<String, Value> = observed_right_columns
+    let right_fields: BTreeMap<String, Value> = right_columns
         .iter()
         .map(|col| (col.clone(), Value::Null))
         .collect();
@@ -1025,12 +1229,12 @@ pub(crate) fn sql_like_exact(text: &str, pattern: &str) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut match_ti) = (None, 0usize);
     while ti < tb.len() {
-        if pi < pb.len() && (pb.get(pi) == Some(&'_') || pb.get(pi) == tb.get(ti)) {
-            ti = ti.saturating_add(1);
-            pi = pi.saturating_add(1);
-        } else if pb.get(pi) == Some(&'%') {
+        if pb.get(pi) == Some(&'%') {
             star_pi = Some(pi);
             match_ti = ti;
+            pi = pi.saturating_add(1);
+        } else if pi < pb.len() && (pb.get(pi) == Some(&'_') || pb.get(pi) == tb.get(ti)) {
+            ti = ti.saturating_add(1);
             pi = pi.saturating_add(1);
         } else if let Some(sp) = star_pi {
             pi = sp.saturating_add(1);
@@ -1044,6 +1248,54 @@ pub(crate) fn sql_like_exact(text: &str, pattern: &str) -> bool {
         pi = pi.saturating_add(1);
     }
     pi == pb.len()
+}
+
+fn row_to_segment_row(row: &Row) -> Result<SegmentRow, ForwardJoinError> {
+    let mut values = BTreeMap::new();
+    for (k, v) in &row.fields {
+        values.insert(k.clone(), exec_value_to_canonical(v)?);
+    }
+    Ok(SegmentRow { values })
+}
+
+fn exec_value_to_canonical(value: &Value) -> Result<CanonicalValue, ForwardJoinError> {
+    match value {
+        Value::Null => Ok(CanonicalValue::Null),
+        Value::Bool(b) => Ok(CanonicalValue::Bool(*b)),
+        Value::String(s) => {
+            if s.as_bytes().contains(&0) {
+                return Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
+                    detail: "string value must not contain NUL bytes".to_owned(),
+                }));
+            }
+            Ok(CanonicalValue::String(s.clone()))
+        }
+        Value::ExactInt(i) => {
+            let parsed = ExactInt::parse(&i.to_canonical_string()).map_err(ExecError::from)?;
+            Ok(CanonicalValue::ExactInt(parsed))
+        }
+        Value::ExactRational(r) => {
+            let mut map = Map::new();
+            map.insert(
+                "$type".to_owned(),
+                JsonValue::String(EXACT_RATIONAL_TAG.to_owned()),
+            );
+            map.insert("num".to_owned(), JsonValue::String(r.num_string()));
+            map.insert("den".to_owned(), JsonValue::String(r.den_string()));
+            let rat = decode_exact_rational(&JsonValue::Object(map)).map_err(ExecError::from)?;
+            Ok(CanonicalValue::ExactRational(rat))
+        }
+        Value::Binary64Finite(f) => {
+            if !f.is_finite() {
+                return Err(ForwardJoinError::Exec(ExecError::NonFinite));
+            }
+            Ok(CanonicalValue::Binary64Finite(if *f == 0.0 {
+                0.0
+            } else {
+                *f
+            }))
+        }
+    }
 }
 
 fn canonical_evidence_refs(refs: &[String]) -> Vec<String> {
@@ -1069,7 +1321,7 @@ fn estimate_fields_bytes(fields: &BTreeMap<String, Value>) -> usize {
     })
 }
 
-fn estimate_row_bytes(row: &Row) -> usize {
+pub(crate) fn estimate_row_bytes(row: &Row) -> usize {
     let ev_bytes = row.evidence_refs.iter().fold(0usize, |acc, r| {
         acc.saturating_add(r.len()).saturating_add(8)
     });
@@ -1115,4 +1367,23 @@ pub(crate) fn estimate_pipeline_row_bytes(row: &PipelineRow) -> usize {
         acc.saturating_add(r.len()).saturating_add(8)
     });
     base.saturating_add(grain_bytes).saturating_add(ev_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sql_like_exact;
+
+    #[test]
+    fn cr14_sql_like_exact_handles_percent_wildcard_before_literal_equality() {
+        assert!(sql_like_exact("%abc", "%"));
+        assert!(sql_like_exact("%", "%"));
+        assert!(sql_like_exact("%%", "%"));
+        assert!(sql_like_exact("%xa", "%a"));
+        assert!(sql_like_exact("%abc", "%b%"));
+        assert!(!sql_like_exact("%abc", "%d"));
+        assert!(sql_like_exact("abc", "%"));
+        assert!(sql_like_exact("", "%"));
+        assert!(sql_like_exact("_", "_"));
+        assert!(!sql_like_exact("%a", "_"));
+    }
 }

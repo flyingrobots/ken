@@ -31,9 +31,9 @@ mod ken_v04_contract {
         CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
         CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
         JoinCoverageBudget, JoinCoverageRejectionReason, JoinEvidenceProducerAuth, JoinKeyScalar,
-        JoinKeyTuple, JoinMatchCoverageMode, JoinProducerRequest, JoinProducerSigningMode,
-        JoinSubjectBinding, LeftInputEvidence, OfflineJoinWitnessVerifier, ProducedJoinEvidence,
-        RightMatchEvidence, admit_join_checked, produce_join_evidence,
+        JoinKeyTuple, JoinMatchCoverageMode, JoinMatchWitness, JoinProducerRequest,
+        JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence, OfflineJoinWitnessVerifier,
+        ProducedJoinEvidence, RightMatchEvidence, admit_join_checked, produce_join_evidence,
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
@@ -48,6 +48,7 @@ mod ken_v04_contract {
         JoinSide, Layer, LiteralValue, MeasureV2, NullsOrder, ProjectedFieldV2, QueryIr, QueryIrV2,
         QueryNode, QueryNodeV2, RelationRef, SemanticType, SortDirection, SortKeyV2,
     };
+    use ken_exec::forward_join::{BoundedCutProvider, execute_forward_join_bounded};
     use ken_exec::{
         ExecContext, ExecError, ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError,
         ForwardJoinPhase, ForwardJoinResult, ForwardJoinTraceFault, ForwardJoinTracer, GrainKey,
@@ -193,6 +194,17 @@ mod ken_v04_contract {
         (snapshot, digest, verifier)
     }
 
+    struct AdmittedForward {
+        checked: CheckedJoinExecutionContext,
+        match_witness: JoinMatchWitness,
+    }
+
+    impl AdmittedForward {
+        fn match_witness_digest(&self) -> &str {
+            self.checked.match_witness_digest()
+        }
+    }
+
     struct V04Harness {
         pair: CheckedCatalogPair,
         snapshot: TrustSnapshot,
@@ -300,7 +312,7 @@ mod ken_v04_contract {
             }
         }
 
-        fn produce_and_admit(
+        fn produce_and_admit_with_evidence(
             &self,
             ir: &QueryIrV2,
             left_rel: &str,
@@ -308,7 +320,7 @@ mod ken_v04_contract {
             orders_seg: Vec<SegmentRow>,
             customers_seg: Vec<SegmentRow>,
             desired_mode: JoinMatchCoverageMode,
-        ) -> CheckedJoinAdmissionOutcome {
+        ) -> (CheckedJoinAdmissionOutcome, ProducedJoinEvidence) {
             let mut seg_provider = CutBoundJoinProvider::new(
                 PROVIDER_KIND,
                 NAMESPACE,
@@ -350,7 +362,7 @@ mod ken_v04_contract {
             .expect("authorized evidence producer must succeed");
 
             let right_full = produced.right_full_witness.as_ref().map(|(w, p)| (w, p));
-            admit_join_checked(
+            let outcome = admit_join_checked(
                 &CheckedJoinAdmissionRequest {
                     ir,
                     catalog_pair: &self.pair,
@@ -376,7 +388,28 @@ mod ken_v04_contract {
                 },
                 &self.verifier,
                 &self.verifier,
+            );
+            (outcome, produced)
+        }
+
+        fn produce_and_admit(
+            &self,
+            ir: &QueryIrV2,
+            left_rel: &str,
+            right_rel: &str,
+            orders_seg: Vec<SegmentRow>,
+            customers_seg: Vec<SegmentRow>,
+            desired_mode: JoinMatchCoverageMode,
+        ) -> CheckedJoinAdmissionOutcome {
+            self.produce_and_admit_with_evidence(
+                ir,
+                left_rel,
+                right_rel,
+                orders_seg,
+                customers_seg,
+                desired_mode,
             )
+            .0
         }
 
         fn admit_forward(
@@ -385,8 +418,8 @@ mod ken_v04_contract {
             orders_seg: Vec<SegmentRow>,
             customers_seg: Vec<SegmentRow>,
             desired_mode: JoinMatchCoverageMode,
-        ) -> CheckedJoinExecutionContext {
-            let outcome = self.produce_and_admit(
+        ) -> AdmittedForward {
+            let (outcome, produced) = self.produce_and_admit_with_evidence(
                 ir,
                 "Order",
                 "Customer",
@@ -395,14 +428,17 @@ mod ken_v04_contract {
                 desired_mode,
             );
             match outcome {
-                CheckedJoinAdmissionOutcome::Admitted(ctx) => *ctx,
+                CheckedJoinAdmissionOutcome::Admitted(ctx) => AdmittedForward {
+                    checked: *ctx,
+                    match_witness: produced.match_witness,
+                },
                 other => panic!("expected Admitted, got {other:?}"),
             }
         }
 
         fn execute_forward(
             &self,
-            checked: &CheckedJoinExecutionContext,
+            admitted: &AdmittedForward,
             ir: &QueryIrV2,
             provider: &dyn ken_exec::CutProvider,
             budget: ForwardJoinBudget,
@@ -426,7 +462,9 @@ mod ken_v04_contract {
                 cancelled: &exec_ctx.cancelled,
             };
             let request = ForwardJoinDispatchRequest {
-                checked,
+                checked: &admitted.checked,
+                match_witness: &admitted.match_witness,
+                catalog_pair: &self.pair,
                 ir,
                 contracts: &contracts,
                 exec_ctx: &exec_ctx,
@@ -1823,7 +1861,7 @@ mod ken_v04_contract {
                     }],
                 }),
             );
-            let outcome = harness.produce_and_admit(
+            let (outcome, produced) = harness.produce_and_admit_with_evidence(
                 &reverse_anti_ir,
                 "Customer",
                 "Order",
@@ -1854,6 +1892,8 @@ mod ken_v04_contract {
             };
             let req = ForwardJoinDispatchRequest {
                 checked: &checked,
+                match_witness: &produced.match_witness,
+                catalog_pair: &harness.pair,
                 ir: &reverse_anti_ir,
                 contracts: &contracts,
                 exec_ctx: &exec_ctx,
@@ -1911,7 +1951,9 @@ mod ken_v04_contract {
                 };
                 let err = execute_forward_join(
                     &ForwardJoinDispatchRequest {
-                        checked: &checked,
+                        checked: &checked.checked,
+                        match_witness: &checked.match_witness,
+                        catalog_pair: &harness.pair,
                         ir: &ir,
                         contracts: &contracts,
                         exec_ctx: &exec_ctx,
@@ -2078,7 +2120,9 @@ mod ken_v04_contract {
                 cancelled: &exec_ctx.cancelled,
             };
             let req = ForwardJoinDispatchRequest {
-                checked: &checked,
+                checked: &checked.checked,
+                match_witness: &checked.match_witness,
+                catalog_pair: &harness.pair,
                 ir: &ir,
                 contracts: &contracts,
                 exec_ctx: &exec_ctx,
@@ -2326,36 +2370,62 @@ mod ken_v04_contract {
             Row::with_evidence(fields, vec![ev.to_owned()])
         }
 
-        fn tagged_order_seg(id: &str, buyer: &str, cents: i64, tag: &str) -> SegmentRow {
+        fn tagged_order_seg(
+            id: &str,
+            buyer: &str,
+            cents: i64,
+            tag: &str,
+            score: f64,
+        ) -> SegmentRow {
             let mut values = BTreeMap::new();
             values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
             values.insert("buyer".to_owned(), CanonicalValue::String(buyer.to_owned()));
             values.insert("cents".to_owned(), seg_int(cents));
             values.insert("tag".to_owned(), CanonicalValue::String(tag.to_owned()));
-            values.insert("score".to_owned(), CanonicalValue::Null);
+            values.insert(
+                "score".to_owned(),
+                CanonicalValue::Binary64Finite(if score == 0.0 { 0.0 } else { score }),
+            );
             SegmentRow { values }
+        }
+
+        fn value_to_canonical_for_test(v: &Value) -> CanonicalValue {
+            match v {
+                Value::Null => CanonicalValue::Null,
+                Value::Bool(b) => CanonicalValue::Bool(*b),
+                Value::String(s) => CanonicalValue::String(s.clone()),
+                Value::ExactInt(i) => {
+                    CanonicalValue::ExactInt(ExactInt::parse(&i.to_canonical_string()).unwrap())
+                }
+                Value::Binary64Finite(f) => {
+                    CanonicalValue::Binary64Finite(if *f == 0.0 { 0.0 } else { *f })
+                }
+                Value::ExactRational(_) => panic!("unexpected rational in test helper"),
+            }
         }
 
         #[test]
         fn j05_group_bucket_keys_do_not_collide_on_nul_delimiter_strings() {
-            // Oracle: G-10 (structured group key tuple must never collide on embedded NUL bytes).
+            // Oracle: G-10 (structured group key tuple never collides on delimiter-like strings;
+            // RFC-10/J04 content verification rejects embedded NUL bytes fail-closed at runtime,
+            // while unit tests in forward_join::eval cover embedded NUL directly on eval_post_join_node).
             let harness = V04Harness::with_order_tag_and_score();
 
             let orders = vec![
-                tagged_order_row("o1", "C1", 100, "x\0b=str:y", 0.0, "ev:o:1"),
+                tagged_order_row("o1", "C1", 100, "x|b=str:y", 0.0, "ev:o:1"),
                 tagged_order_row("o2", "C2", 200, "x", 0.0, "ev:o:2"),
             ];
             let orders_seg = vec![
-                tagged_order_seg("o1", "C1", 100, "placeholder-1"),
-                tagged_order_seg("o2", "C2", 200, "placeholder-2"),
+                tagged_order_seg("o1", "C1", 100, "x|b=str:y", 0.0),
+                tagged_order_seg("o2", "C2", 200, "x", 0.0),
             ];
             let customers = vec![
                 customer_row("C1", Some("z"), "ev:c:1"),
-                customer_row("C2", Some("y\0b=str:z"), "ev:c:2"),
+                customer_row("C2", Some("y|b=str:z"), "ev:c:2"),
             ];
             let customers_seg = vec![
-                customer_seg("C1", Some("placeholder-a")),
-                customer_seg("C2", Some("placeholder-b")),
+                customer_seg("C1", Some("z")),
+                customer_seg("C2", Some("y|b=str:z")),
             ];
 
             let ir = wrap_ir(
@@ -2403,37 +2473,47 @@ mod ken_v04_contract {
                 .execute_forward(
                     &checked,
                     &ir,
-                    &make_provider(orders, customers),
+                    &make_provider(orders, customers.clone()),
                     ForwardJoinBudget::DEFAULT,
                 )
-                .expect("group with embedded NUL string keys must execute");
+                .expect("group with delimiter-like string keys must execute");
 
-            assert_eq!(
-                res.rows.len(),
-                2,
-                "distinct (a, b) tuples with embedded NUL must not collide into one group bucket"
-            );
+            assert_eq!(res.rows.len(), 2);
             let totals: BTreeMap<(String, String), Value> = res
                 .rows
                 .iter()
-                .map(|r| {
-                    let Value::String(a) = &r.fields["a"] else {
-                        panic!("expected string a");
-                    };
-                    let Value::String(b) = &r.fields["b"] else {
-                        panic!("expected string b");
-                    };
-                    ((a.clone(), b.clone()), r.fields["total_cents"].clone())
+                .map(|r| match (&r.fields["a"], &r.fields["b"]) {
+                    (Value::String(a), Value::String(b)) => {
+                        ((a.clone(), b.clone()), r.fields["total_cents"].clone())
+                    }
+                    other => panic!("expected (String, String), got {other:?}"),
                 })
                 .collect();
             assert_eq!(
-                totals.get(&("x\0b=str:y".to_owned(), "z".to_owned())),
+                totals.get(&("x|b=str:y".to_owned(), "z".to_owned())),
                 Some(&exact_int(100))
             );
             assert_eq!(
-                totals.get(&("x".to_owned(), "y\0b=str:z".to_owned())),
+                totals.get(&("x".to_owned(), "y|b=str:z".to_owned())),
                 Some(&exact_int(200))
             );
+
+            let nul_orders = vec![
+                tagged_order_row("o1", "C1", 100, "x\0b=str:y", 0.0, "ev:o:1"),
+                tagged_order_row("o2", "C2", 200, "x", 0.0, "ev:o:2"),
+            ];
+            let err_nul = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(nul_orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("runtime string with embedded NUL byte must fail closed");
+            assert!(matches!(
+                err_nul,
+                ForwardJoinError::Exec(ExecError::TypeMismatch { .. })
+            ));
         }
 
         #[test]
@@ -2454,9 +2534,9 @@ mod ken_v04_contract {
                 let mut values = BTreeMap::new();
                 values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
                 values.insert("buyer".to_owned(), CanonicalValue::String(buyer.to_owned()));
-                values.insert("cents".to_owned(), seg_int(10));
+                values.insert("cents".to_owned(), CanonicalValue::Binary64Finite(10.0));
                 values.insert("tag".to_owned(), CanonicalValue::String("t".to_owned()));
-                values.insert("score".to_owned(), CanonicalValue::Null);
+                values.insert("score".to_owned(), CanonicalValue::Binary64Finite(0.0));
                 SegmentRow { values }
             };
 
@@ -2564,11 +2644,11 @@ mod ken_v04_contract {
             );
             let checked_sort = harness.admit_forward(
                 &sort_ir,
-                orders_seg,
-                customers_seg,
+                orders_seg.clone(),
+                customers_seg.clone(),
                 JoinMatchCoverageMode::FullRightRelation,
             );
-            let provider = make_provider(orders, customers.clone());
+            let provider = make_provider(orders.clone(), customers.clone());
             let raw_res = harness
                 .execute_forward(&checked_raw, &raw_ir, &provider, ForwardJoinBudget::DEFAULT)
                 .expect("raw join succeeds");
@@ -2580,14 +2660,8 @@ mod ken_v04_contract {
                     ForwardJoinBudget::DEFAULT,
                 )
                 .expect("sorted join succeeds");
-            assert!(
-                sort_res.usage.comparisons > raw_res.usage.comparisons,
-                "post-join Sort must charge comparisons: sort={} vs raw={}",
-                sort_res.usage.comparisons,
-                raw_res.usage.comparisons
-            );
+            assert!(sort_res.usage.comparisons > raw_res.usage.comparisons);
 
-            // Tighten max_comparisons to exactly what raw join used so Sort must fail closed.
             let err_budget = harness
                 .execute_forward(
                     &checked_sort,
@@ -2599,43 +2673,42 @@ mod ken_v04_contract {
                     },
                 )
                 .expect_err("Sort must fail when maxComparisons is exhausted");
-            assert!(
-                matches!(
-                    err_budget,
-                    ForwardJoinError::BudgetExceeded {
-                        limit: "maxComparisons",
-                        phase: ForwardJoinPhase::PostJoinEval,
-                        ..
-                    }
-                ),
-                "expected PostJoinEval maxComparisons error, got {err_budget:?}"
-            );
+            assert!(matches!(
+                err_budget,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::PostJoinEval,
+                    ..
+                }
+            ));
 
-            // Runtime type mismatch on non-key sort field must propagate instead of being swallowed.
-            let mut mismatched_row = order_row("2", Some("A"), 200, "ev:order:2");
-            mismatched_row
+            let mut mismatched_orders = orders;
+            mismatched_orders[1]
                 .fields
                 .insert("cents".to_owned(), Value::String("not-an-int".to_owned()));
-            let mismatched_orders = vec![
-                order_row("1", Some("A"), 100, "ev:order:1"),
-                mismatched_row,
-                order_row("3", None, 300, "ev:order:3"),
-            ];
+            let mut mismatched_orders_seg = orders_seg;
+            mismatched_orders_seg[1].values.insert(
+                "cents".to_owned(),
+                CanonicalValue::String("not-an-int".to_owned()),
+            );
+            let checked_mismatched = harness.admit_forward(
+                &sort_ir,
+                mismatched_orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
             let err_ty = harness
                 .execute_forward(
-                    &checked_sort,
+                    &checked_mismatched,
                     &sort_ir,
                     &make_provider(mismatched_orders, customers),
                     ForwardJoinBudget::DEFAULT,
                 )
                 .expect_err("Sort must propagate TypeMismatch on heterogeneous key values");
-            assert!(
-                matches!(
-                    err_ty,
-                    ForwardJoinError::Exec(ExecError::TypeMismatch { .. })
-                ),
-                "expected ExecError::TypeMismatch, got {err_ty:?}"
-            );
+            assert!(matches!(
+                err_ty,
+                ForwardJoinError::Exec(ExecError::TypeMismatch { .. })
+            ));
         }
 
         #[test]
@@ -2718,8 +2791,8 @@ mod ken_v04_contract {
                 seg_vals.insert("id".to_owned(), CanonicalValue::String(id));
                 seg_vals.insert("buyer".to_owned(), CanonicalValue::String("A".to_owned()));
                 seg_vals.insert("cents".to_owned(), seg_int(10));
-                seg_vals.insert("tag".to_owned(), CanonicalValue::String("t".to_owned()));
-                seg_vals.insert("score".to_owned(), CanonicalValue::Null);
+                seg_vals.insert("tag".to_owned(), CanonicalValue::String(big_tag.clone()));
+                seg_vals.insert("score".to_owned(), CanonicalValue::Binary64Finite(0.0));
                 orders_seg.push(SegmentRow { values: seg_vals });
             }
             let provider = make_provider(orders, customers);
@@ -3025,10 +3098,13 @@ mod ken_v04_contract {
                 let mut segs = Vec::with_capacity(bad_values.len());
                 for (idx, bad_val) in bad_values.into_iter().enumerate() {
                     let id = format!("o{idx}");
+                    let mut seg = tagged_order_seg(&id, "A", 100, "t", 1.0);
+                    seg.values
+                        .insert("cents".to_owned(), value_to_canonical_for_test(&bad_val));
                     let mut row = tagged_order_row(&id, "A", 100, "t", 1.0, &format!("ev:o:{idx}"));
                     row.fields.insert("cents".to_owned(), bad_val);
                     rows.push(row);
-                    segs.push(tagged_order_seg(&id, "A", 100, "t"));
+                    segs.push(seg);
                 }
                 let checked = harness.admit_forward(
                     &exact_median_ir,
@@ -3072,23 +3148,28 @@ mod ken_v04_contract {
                 let mut segs = Vec::with_capacity(score_values.len());
                 for (idx, score_val) in score_values.into_iter().enumerate() {
                     let id = format!("b{idx}");
+                    let mut seg = tagged_order_seg(&id, "A", 100, "t", 1.0);
+                    let seg_score = match &score_val {
+                        Value::Binary64Finite(f) if !f.is_finite() => {
+                            CanonicalValue::Binary64Finite(0.0)
+                        }
+                        other => value_to_canonical_for_test(other),
+                    };
+                    seg.values.insert("score".to_owned(), seg_score);
                     let mut row = tagged_order_row(&id, "A", 100, "t", 1.0, &format!("ev:b:{idx}"));
                     row.fields.insert("score".to_owned(), score_val);
                     rows.push(row);
-                    segs.push(tagged_order_seg(&id, "A", 100, "t"));
+                    segs.push(seg);
                 }
                 (rows, segs)
             };
 
             let b64_bad_cases: Vec<(&str, Vec<Value>)> = vec![
+                ("odd-1 String", vec![Value::String("s".to_owned())]),
+                ("odd-1 Bool", vec![Value::Bool(false)]),
+                ("odd-1 ExactInt", vec![exact_int(42)]),
                 (
-                    "odd-1 String under Binary64",
-                    vec![Value::String("s".to_owned())],
-                ),
-                ("odd-1 Bool under Binary64", vec![Value::Bool(false)]),
-                ("odd-1 ExactInt under Binary64", vec![exact_int(42)]),
-                (
-                    "odd-3 ExactInt under Binary64",
+                    "odd-3 ExactInt",
                     vec![exact_int(3), exact_int(1), exact_int(2)],
                 ),
             ];
@@ -3108,10 +3189,10 @@ mod ken_v04_contract {
                         ForwardJoinBudget::DEFAULT,
                     )
                     .expect_err(&format!("Binary64 MEDIAN must fail closed for {label}"));
-                assert!(
-                    matches!(err, ForwardJoinError::Exec(ExecError::TypeMismatch { .. })),
-                    "expected ExecError::TypeMismatch for {label}, got {err:?}"
-                );
+                assert!(matches!(
+                    err,
+                    ForwardJoinError::Exec(ExecError::TypeMismatch { .. })
+                ));
             }
 
             let (nan_orders, nan_seg) = make_b64_case(vec![Value::Binary64Finite(f64::NAN)]);
@@ -3129,10 +3210,10 @@ mod ken_v04_contract {
                     ForwardJoinBudget::DEFAULT,
                 )
                 .expect_err("Binary64 MEDIAN must reject NaN on odd group");
-            assert!(
-                matches!(err_nan, ForwardJoinError::Exec(ExecError::Binary64(_))),
-                "expected ExecError::Binary64 for NaN MEDIAN, got {err_nan:?}"
-            );
+            assert!(matches!(
+                err_nan,
+                ForwardJoinError::Exec(ExecError::NonFinite)
+            ));
 
             let (neg_zero_orders, neg_zero_seg) = make_b64_case(vec![Value::Binary64Finite(-0.0)]);
             let checked_zero = harness.admit_forward(
@@ -3152,10 +3233,7 @@ mod ken_v04_contract {
             match res_zero.rows[0].fields["median_val"] {
                 Value::Binary64Finite(f) => {
                     assert_eq!(f, 0.0);
-                    assert!(
-                        !f.is_sign_negative(),
-                        "canonical zero MEDIAN output must be +0.0"
-                    );
+                    assert!(!f.is_sign_negative());
                 }
                 ref other => panic!("expected Binary64Finite(0.0), got {other:?}"),
             }
@@ -3220,7 +3298,9 @@ mod ken_v04_contract {
                 cancelled: &exec_ctx.cancelled,
             };
             let req = ForwardJoinDispatchRequest {
-                checked: &checked,
+                checked: &checked.checked,
+                match_witness: &checked.match_witness,
+                catalog_pair: &harness.pair,
                 ir: &median_ir,
                 contracts: &contracts,
                 exec_ctx: &exec_ctx,
@@ -3244,6 +3324,729 @@ mod ken_v04_contract {
                     .any(|e| e.phase == ForwardJoinPhase::PostJoinEval && e.cancelled)
             );
             assert!(!trace.iter().any(|e| e.phase == ForwardJoinPhase::Completed));
+        }
+
+        #[test]
+        fn cr12_runtime_left_and_right_payload_substitution_fails_closed() {
+            // Oracle: RFC-11 §J04 (runtime input rows must match admitted content commitments).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let agg_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                group_sum_cents(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+            );
+            let checked = harness.admit_forward(
+                &agg_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            // 1. Left payload substitution: order 2 cents changed from 200 to 900.
+            let tampered_orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                order_row("2", Some("A"), 900, "ev:order:2"),
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let err_left = harness
+                .execute_forward(
+                    &checked,
+                    &agg_ir,
+                    &make_provider(tampered_orders, customers.clone()),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("left payload substitution must fail closed");
+            assert_eq!(err_left.error_code(), "RUNTIME_DIVERGENCE");
+
+            // 2. Right payload substitution under FullRightRelation: Customer A region changed.
+            let tampered_customers = vec![
+                customer_row("A", Some("eu-west"), "ev:customer:A"),
+                customer_row("B", Some("us-west"), "ev:customer:B"),
+                customer_row("C", Some("eu-west"), "ev:customer:C"),
+            ];
+            let err_right_full = harness
+                .execute_forward(
+                    &checked,
+                    &agg_ir,
+                    &make_provider(orders.clone(), tampered_customers.clone()),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("right payload substitution under FullRightRelation must fail closed");
+            assert_eq!(err_right_full.error_code(), "RUNTIME_DIVERGENCE");
+
+            // 3. Right payload substitution under KeyScopedMultiplicities.
+            let checked_scoped = harness.admit_forward(
+                &agg_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+            let err_right_scoped = harness
+                .execute_forward(
+                    &checked_scoped,
+                    &agg_ir,
+                    &make_provider(orders, tampered_customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err(
+                    "right payload substitution under KeyScopedMultiplicities must fail closed",
+                );
+            assert_eq!(err_right_scoped.error_code(), "RUNTIME_DIVERGENCE");
+        }
+
+        #[test]
+        fn cr13_raw_left_join_against_empty_right_null_extends_checked_right_schema() {
+            // Oracle: RFC-11 §J05 (unmatched LEFT rows must null-extend all right schema columns
+            // consistently even when the complete right relation is empty).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let raw_left_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Left)),
+            );
+
+            let checked_empty = harness.admit_forward(
+                &raw_left_ir,
+                orders_seg.clone(),
+                Vec::new(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_empty = harness
+                .execute_forward(
+                    &checked_empty,
+                    &raw_left_ir,
+                    &make_provider(orders.clone(), Vec::new()),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("raw LEFT join against empty right relation must succeed");
+
+            let unrelated_customers = vec![customer_row("Z", Some("eu-west"), "ev:customer:Z")];
+            let unrelated_customers_seg = vec![customer_seg("Z", Some("eu-west"))];
+            let checked_unrelated = harness.admit_forward(
+                &raw_left_ir,
+                orders_seg,
+                unrelated_customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_unrelated = harness
+                .execute_forward(
+                    &checked_unrelated,
+                    &raw_left_ir,
+                    &make_provider(orders, unrelated_customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("raw LEFT join against unrelated right row must succeed");
+
+            assert_eq!(res_empty.rows.len(), 3);
+            assert_eq!(res_unrelated.rows.len(), 3);
+            for (empty_row, unrelated_row) in res_empty.rows.iter().zip(res_unrelated.rows.iter()) {
+                assert_eq!(empty_row.fields.get("right.id"), Some(&Value::Null));
+                assert_eq!(empty_row.fields.get("right.region"), Some(&Value::Null));
+                assert_eq!(empty_row.fields, unrelated_row.fields);
+                assert_eq!(
+                    empty_row.to_v1_row().fields,
+                    unrelated_row.to_v1_row().fields
+                );
+            }
+        }
+
+        #[test]
+        fn cr14_sql_like_wildcard_percent_matches_leading_percent_in_local_and_post_filters() {
+            // Oracle: SQL LIKE exact wildcard semantics & parity with ken-compiler demand matcher.
+            let harness = V04Harness::with_order_tag_and_score();
+            let (customers, customers_seg) = canonical_customers();
+
+            let make_row = |id: &str, tag: &str| {
+                tagged_order_row(id, "A", 100, tag, 0.0, &format!("ev:order:{id}"))
+            };
+            let make_seg = |id: &str, tag: &str| {
+                let mut values = BTreeMap::new();
+                values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
+                values.insert("buyer".to_owned(), CanonicalValue::String("A".to_owned()));
+                values.insert("cents".to_owned(), seg_int(100));
+                values.insert("tag".to_owned(), CanonicalValue::String(tag.to_owned()));
+                values.insert("score".to_owned(), CanonicalValue::Binary64Finite(0.0));
+                SegmentRow { values }
+            };
+
+            let orders = vec![
+                make_row("o1", "%abc"),
+                make_row("o2", "%xa"),
+                make_row("o3", "abc"),
+            ];
+            let orders_seg = vec![
+                make_seg("o1", "%abc"),
+                make_seg("o2", "%xa"),
+                make_seg("o3", "abc"),
+            ];
+            let provider = make_provider(orders, customers);
+
+            // 1. Local left filter: tag LIKE '%' must match "%abc", "%xa", and "abc"
+            //    (matching admission's demand matcher).
+            let mut local_like_join = base_forward_join_node(JoinKind::Inner);
+            local_like_join.left = JoinOperand::Filter {
+                input: Box::new(local_like_join.left),
+                predicate: Expr::Like {
+                    input: Box::new(Expr::Field {
+                        field_id: "tag".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    pattern: "%".to_owned(),
+                    case_insensitive: false,
+                    negated: false,
+                },
+            };
+            let local_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(local_like_join),
+            );
+            let checked_local = harness.admit_forward(
+                &local_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_local = harness
+                .execute_forward(
+                    &checked_local,
+                    &local_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("local LIKE '%' must match strings beginning with '%'");
+            assert_eq!(res_local.rows.len(), 3);
+
+            // 2. Post-join filter: left.tag LIKE '%a' must match "%xa".
+            let post_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Filter {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    predicate: ExprV2::Like {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "tag".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        pattern: "%a".to_owned(),
+                        case_insensitive: false,
+                        negated: false,
+                    },
+                },
+            );
+            let checked_post = harness.admit_forward(
+                &post_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_post = harness
+                .execute_forward(
+                    &checked_post,
+                    &post_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("post-join LIKE '%a' must succeed");
+            assert_eq!(res_post.rows.len(), 1);
+            assert_eq!(
+                res_post.rows[0].fields.get("left.id"),
+                Some(&Value::String("o2".to_owned()))
+            );
+        }
+
+        #[test]
+        fn cr15_raw_left_scan_buffer_accounted_against_memory_budget_when_filtered_out() {
+            // Oracle: RFC-11 §J08 (raw left scan buffers must be accounted while live,
+            // including rows discarded by local filters).
+            let harness = V04Harness::with_order_tag_and_score();
+            let big_payload = "x".repeat(1024);
+            let big_order = tagged_order_row("o1", "A", 100, &big_payload, 0.0, "ev:o:1");
+            let big_order_seg = tagged_order_seg("o1", "A", 100, &big_payload, 0.0);
+            let (customers, customers_seg) = canonical_customers();
+
+            let mut false_left_join = base_forward_join_node(JoinKind::Left);
+            false_left_join.left = JoinOperand::Filter {
+                input: Box::new(false_left_join.left),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Lt,
+                    left: Box::new(Expr::Field {
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::ExactInt("0".to_owned()),
+                    }),
+                },
+            };
+            let false_left_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(false_left_join),
+            );
+            let checked_false_left = harness.admit_forward(
+                &false_left_ir,
+                vec![big_order_seg],
+                customers_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let left_provider = make_provider(vec![big_order], customers);
+
+            let err_left_mem = harness
+                .execute_forward(
+                    &checked_false_left,
+                    &false_left_ir,
+                    &left_provider,
+                    ForwardJoinBudget {
+                        max_working_memory_bytes: 32,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("1 KiB discarded left scan row must exceed 32-byte budget");
+            assert!(matches!(
+                err_left_mem,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxWorkingMemoryBytes",
+                    phase: ForwardJoinPhase::LeftScan,
+                    ..
+                }
+            ));
+
+            let ok_left_res = harness
+                .execute_forward(
+                    &checked_false_left,
+                    &false_left_ir,
+                    &left_provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("default budget succeeds on filtered-out 1 KiB left row");
+            assert_eq!(ok_left_res.rows.len(), 0);
+            assert!(
+                ok_left_res.usage.working_memory_bytes >= 1024,
+                "working_memory_bytes must include live raw left scan buffer, got {}",
+                ok_left_res.usage.working_memory_bytes
+            );
+        }
+
+        #[test]
+        fn cr15_raw_right_scan_buffer_accounted_against_memory_budget_when_filtered_out() {
+            // Oracle: RFC-11 §J08 (raw right scan buffers must be accounted while live,
+            // including rows discarded by local filters).
+            let harness = V04Harness::with_order_tag_and_score();
+            let big_payload = "x".repeat(1024);
+            let small_order = tagged_order_row("o1", "A", 100, "t", 0.0, "ev:o:1");
+            let small_order_seg = tagged_order_seg("o1", "A", 100, "t", 0.0);
+            let big_customer = customer_row("A", Some(&big_payload), "ev:c:A");
+            let big_customer_seg = customer_seg("A", Some(&big_payload));
+
+            let mut false_right_join = base_forward_join_node(JoinKind::Left);
+            false_right_join.right = JoinOperand::Filter {
+                input: Box::new(false_right_join.right),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Eq,
+                    left: Box::new(Expr::Field {
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::String("never-matches".to_owned()),
+                    }),
+                },
+            };
+            let false_right_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(false_right_join),
+            );
+            let checked_false_right = harness.admit_forward(
+                &false_right_ir,
+                vec![small_order_seg],
+                vec![big_customer_seg],
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let right_provider = make_provider(vec![small_order], vec![big_customer]);
+
+            let err_right_mem = harness
+                .execute_forward(
+                    &checked_false_right,
+                    &false_right_ir,
+                    &right_provider,
+                    ForwardJoinBudget {
+                        max_working_memory_bytes: 512,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("1 KiB discarded right scan row must exceed 512-byte budget");
+            assert!(matches!(
+                err_right_mem,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxWorkingMemoryBytes",
+                    phase: ForwardJoinPhase::RightScan,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn cr12_tampered_match_witness_and_filtered_left_substitution_fail_closed() {
+            // Oracle: RFC-11 §J04 (tampered witness fails pre-scan with zero scans;
+            // substituting even a filtered-out left row fails closed).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Left)),
+            );
+            let admitted = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            // 1. Tampered match_witness presented at dispatch performs zero scans.
+            let mut tampered_witness = admitted.match_witness.clone();
+            tampered_witness.left_input_content_digest = "0".repeat(64);
+            let spy = ScanSpyProvider::new(make_provider(orders, customers.clone()));
+            let left_sub = subject_binding("Order", CUT_A);
+            let right_sub = subject_binding("Customer", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_sub,
+                right_subject: &right_sub,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let err_tampered = execute_forward_join(
+                &ForwardJoinDispatchRequest {
+                    checked: &admitted.checked,
+                    match_witness: &tampered_witness,
+                    catalog_pair: &harness.pair,
+                    ir: &ir,
+                    contracts: &contracts,
+                    exec_ctx: &exec_ctx,
+                    budget: ForwardJoinBudget::DEFAULT,
+                },
+                &spy,
+            )
+            .expect_err("tampered match witness must fail closed before scanning");
+            assert_eq!(err_tampered.error_code(), "RUNTIME_DIVERGENCE");
+            assert_eq!(spy.scan_count(), 0);
+
+            // 2. Substituting a filtered-out left row under an always-false left local filter
+            //    must still fail closed against left_input_content_digest.
+            let mut false_left_join = base_forward_join_node(JoinKind::Left);
+            false_left_join.left = JoinOperand::Filter {
+                input: Box::new(false_left_join.left),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Lt,
+                    left: Box::new(Expr::Field {
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::ExactInt("0".to_owned()),
+                    }),
+                },
+            };
+            let false_left_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(false_left_join),
+            );
+            let admitted_empty = harness.admit_forward(
+                &false_left_ir,
+                vec![order_seg("1", Some("A"), 100)],
+                customers_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let tampered_filtered_out = vec![order_row("1", Some("A"), 999, "ev:order:1")];
+            let err_filtered = harness
+                .execute_forward(
+                    &admitted_empty,
+                    &false_left_ir,
+                    &make_provider(tampered_filtered_out, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("tampering a filtered-out left row must still fail closed");
+            assert_eq!(err_filtered.error_code(), "RUNTIME_DIVERGENCE");
+        }
+
+        #[test]
+        fn cr13_mismatched_catalog_pair_refused_before_any_scan() {
+            // Oracle: RFC-11 §J04/§J05 (catalog pair supplying right schema must match admitted digests).
+            let harness = V04Harness::new();
+            let other_harness = V04Harness::with_nullable_customer_region();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Left)),
+            );
+            let admitted = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            let spy = ScanSpyProvider::new(make_provider(orders, customers));
+            let left_sub = subject_binding("Order", CUT_A);
+            let right_sub = subject_binding("Customer", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_sub,
+                right_subject: &right_sub,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let err = execute_forward_join(
+                &ForwardJoinDispatchRequest {
+                    checked: &admitted.checked,
+                    match_witness: &admitted.match_witness,
+                    catalog_pair: &other_harness.pair,
+                    ir: &ir,
+                    contracts: &contracts,
+                    exec_ctx: &exec_ctx,
+                    budget: ForwardJoinBudget::DEFAULT,
+                },
+                &spy,
+            )
+            .expect_err("mismatched catalog pair must fail closed before scanning");
+            assert_eq!(err.error_code(), "DISPATCH_REFUSED");
+            assert_eq!(spy.scan_count(), 0);
+        }
+
+        struct StreamingOversizedProvider {
+            total_rows: usize,
+            payload_size: usize,
+            yielded: std::sync::atomic::AtomicUsize,
+        }
+
+        impl BoundedCutProvider for StreamingOversizedProvider {
+            fn scan_bounded(
+                &self,
+                _relation: &RelationRef,
+                _cut_digest: &str,
+                ctx: &ExecContext,
+                _max_rows: usize,
+                _max_bytes: usize,
+                on_row: &mut dyn FnMut(Row) -> Result<(), ForwardJoinError>,
+            ) -> Result<(), ForwardJoinError> {
+                let payload = "x".repeat(self.payload_size);
+                for idx in 0..self.total_rows {
+                    if ctx.is_cancelled() {
+                        return Err(ForwardJoinError::Cancelled {
+                            phase: ForwardJoinPhase::LeftScan,
+                        });
+                    }
+                    self.yielded
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let row = tagged_order_row(
+                        &format!("o{idx}"),
+                        "A",
+                        100,
+                        &payload,
+                        0.0,
+                        &format!("ev:o:{idx}"),
+                    );
+                    on_row(row)?;
+                }
+                Ok(())
+            }
+        }
+
+        struct VecBoundedProvider {
+            orders: Vec<Row>,
+            customers: Vec<Row>,
+        }
+
+        impl BoundedCutProvider for VecBoundedProvider {
+            fn scan_bounded(
+                &self,
+                relation: &RelationRef,
+                _cut_digest: &str,
+                ctx: &ExecContext,
+                _max_rows: usize,
+                _max_bytes: usize,
+                on_row: &mut dyn FnMut(Row) -> Result<(), ForwardJoinError>,
+            ) -> Result<(), ForwardJoinError> {
+                let rows = match relation.name.as_str() {
+                    "Order" => &self.orders,
+                    "Customer" => &self.customers,
+                    other => {
+                        return Err(ForwardJoinError::Exec(ExecError::ScopeDenied {
+                            relation: other.to_owned(),
+                        }));
+                    }
+                };
+                for row in rows {
+                    ctx.check_cancelled()?;
+                    on_row(row.clone())?;
+                }
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn cr15_bounded_streaming_scan_halts_before_excessive_allocation() {
+            // Oracle: RFC-11 §J08 (byte-bounded streaming scan halts mid-stream before
+            // materializing oversized batches).
+            use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+            let harness = V04Harness::with_order_tag_and_score();
+            let (_, customers_seg) = canonical_customers();
+
+            let mut false_left_join = base_forward_join_node(JoinKind::Left);
+            false_left_join.left = JoinOperand::Filter {
+                input: Box::new(false_left_join.left),
+                predicate: Expr::Compare {
+                    cmp: CompareOp::Lt,
+                    left: Box::new(Expr::Field {
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    right: Box::new(Expr::Literal {
+                        value: LiteralValue::ExactInt("0".to_owned()),
+                    }),
+                },
+            };
+            let false_left_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(false_left_join),
+            );
+            let admitted = harness.admit_forward(
+                &false_left_ir,
+                vec![tagged_order_seg("o0", "A", 100, "t", 0.0)],
+                customers_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+
+            let left_sub = subject_binding("Order", CUT_A);
+            let right_sub = subject_binding("Customer", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_sub,
+                right_subject: &right_sub,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+
+            let provider = StreamingOversizedProvider {
+                total_rows: 10_000,
+                payload_size: 1024,
+                yielded: AtomicUsize::new(0),
+            };
+            let err = execute_forward_join_bounded(
+                &ForwardJoinDispatchRequest {
+                    checked: &admitted.checked,
+                    match_witness: &admitted.match_witness,
+                    catalog_pair: &harness.pair,
+                    ir: &false_left_ir,
+                    contracts: &contracts,
+                    exec_ctx: &exec_ctx,
+                    budget: ForwardJoinBudget {
+                        max_working_memory_bytes: 1500,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                },
+                &provider,
+            )
+            .expect_err("streaming scan must halt once cumulative raw bytes exceed budget");
+            assert!(matches!(
+                err,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxWorkingMemoryBytes",
+                    phase: ForwardJoinPhase::LeftScan,
+                    ..
+                }
+            ));
+            let yielded = provider.yielded.load(AtomicOrdering::SeqCst);
+            assert!(
+                yielded <= 2,
+                "bounded streaming scan must halt immediately (yielded {yielded} of 10000 rows)"
+            );
+        }
+
+        #[test]
+        fn cr15_bounded_streaming_scan_matches_materialized_forward_join() {
+            // Oracle: RFC-11 §J05/§J08 (streaming bounded provider produces identical rows & usage).
+            let canonical_harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+            let canonical_ir = wrap_ir(
+                canonical_harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Left)),
+            );
+            let canonical_admitted = canonical_harness.admit_forward(
+                &canonical_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let mat_res = canonical_harness
+                .execute_forward(
+                    &canonical_admitted,
+                    &canonical_ir,
+                    &make_provider(orders.clone(), customers.clone()),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("materialized forward join must succeed");
+
+            let left_sub = subject_binding("Order", CUT_A);
+            let right_sub = subject_binding("Customer", CUT_A);
+            let canonical_pinned = canonical_harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Left, JoinDirection::Forward);
+            let canonical_exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let canonical_contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_sub,
+                right_subject: &right_sub,
+                catalog_pair: &canonical_pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &canonical_harness.auth,
+                trust_snapshot_digest: &canonical_harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &canonical_exec_ctx.cancelled,
+            };
+            let bounded_res = execute_forward_join_bounded(
+                &ForwardJoinDispatchRequest {
+                    checked: &canonical_admitted.checked,
+                    match_witness: &canonical_admitted.match_witness,
+                    catalog_pair: &canonical_harness.pair,
+                    ir: &canonical_ir,
+                    contracts: &canonical_contracts,
+                    exec_ctx: &canonical_exec_ctx,
+                    budget: ForwardJoinBudget::DEFAULT,
+                },
+                &VecBoundedProvider { orders, customers },
+            )
+            .expect("bounded streaming forward join must succeed");
+            assert_eq!(bounded_res.rows, mat_res.rows);
+            assert_eq!(bounded_res.usage, mat_res.usage);
         }
     }
 }

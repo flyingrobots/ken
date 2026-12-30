@@ -27,13 +27,16 @@
 mod eval;
 mod index;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ken_catalog::CheckedCatalogPair;
+use ken_compiler::containment::canonical_segment_rows_digest_hex;
 use ken_compiler::join_coverage::{
-    CheckedJoinDispatchContracts, CheckedJoinExecutionContext, JoinDispatchError, JoinKeyTuple,
-    JoinMatchCoverageMode, revalidate_join_dispatch,
+    CheckedJoinDispatchContracts, CheckedJoinExecutionContext, JoinCoverageBudget,
+    JoinCoverageError, JoinDispatchError, JoinKeyTuple, JoinMatchCoverageMode, JoinMatchWitness,
+    join_match_witness_digest_hex, revalidate_join_dispatch, validate_join_match_witness,
 };
 use ken_compiler::{
     ConsumerDiagnostic, DiagnosticDisclosurePolicy, JoinDirection, JoinKind, JoinSide, Layer,
@@ -46,8 +49,8 @@ use thiserror::Error;
 use crate::exec::{CutProvider, ExecContext, ExecError, Row, Value};
 use crate::forward_join::eval::eval_post_join_node;
 use crate::forward_join::index::{
-    BudgetTracker, build_right_index, execute_forward_probe, prepare_filtered_left,
-    verify_right_index_against_admitted,
+    BudgetTracker, LeftScanAccumulator, RightIndexBuilder, estimate_row_bytes,
+    execute_forward_probe,
 };
 
 /// Default maximum left Silver rows scanned by the forward join executor.
@@ -116,6 +119,12 @@ impl Default for ForwardJoinBudget {
 pub struct ForwardJoinDispatchRequest<'a> {
     /// Unforgeable `V03` admission token proving left completeness and aligned right match coverage.
     pub checked: &'a CheckedJoinExecutionContext,
+    /// Verified `ken.join-match-witness/v1` whose canonical digest must match
+    /// `checked.match_witness_digest()`, carrying raw left and right content commitments.
+    pub match_witness: &'a JoinMatchWitness,
+    /// Validated `(wesley-data-catalog/v2, ken.evidence-catalog/v1)` catalog pair whose
+    /// digests must match `checked.catalog_pair()`, supplying the checked right-column inventory.
+    pub catalog_pair: &'a CheckedCatalogPair,
     /// `data-query-ir/v2` plan to execute (revalidated against `checked.query_ir_digest()`).
     pub ir: &'a QueryIrV2,
     /// Live dispatch contracts, ordered subjects, policies, clock, and cancellation flag.
@@ -124,6 +133,35 @@ pub struct ForwardJoinDispatchRequest<'a> {
     pub exec_ctx: &'a ExecContext,
     /// Enforced scan, key, memory, comparison, output, and numeric resource bounds.
     pub budget: ForwardJoinBudget,
+}
+
+/// Byte- and row-bounded streaming scan interface for bounded forward join execution
+/// (`RFC-11` §J08).
+///
+/// Unlike [`CutProvider::scan`], which materializes a complete `Vec<Row>` before the
+/// executor inspects its size, [`Self::scan_bounded`] streams rows one at a time through
+/// `on_row` so row-count, working-memory, and cancellation checks halt scanning before
+/// excessive allocation occurs.
+pub trait BoundedCutProvider {
+    /// Streams witnessed rows for `relation` at `cut_digest`, passing each row to `on_row`
+    /// and halting immediately if `on_row` returns an error.
+    ///
+    /// `max_rows` and `max_bytes` communicate the remaining row and byte caps so the
+    /// provider can enforce early cutoffs alongside the executor's accounting checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForwardJoinError`] on cancellation, unauthorized scope, unavailable
+    /// history, budget exhaustion, or any error returned by `on_row`.
+    fn scan_bounded(
+        &self,
+        relation: &RelationRef,
+        cut_digest: &str,
+        ctx: &ExecContext,
+        max_rows: usize,
+        max_bytes: usize,
+        on_row: &mut dyn FnMut(Row) -> Result<(), ForwardJoinError>,
+    ) -> Result<(), ForwardJoinError>;
 }
 
 /// Canonical non-null scalar component of a relation grain key (`RFC-11` §J05).
@@ -650,13 +688,25 @@ impl ForwardJoinError {
     }
 }
 
+/// Pre-scan verified content commitments and right-relation column inventory extracted
+/// from `request.match_witness` and `request.catalog_pair`.
+pub(crate) struct VerifiedWitnessCommitments {
+    pub(crate) empty_bag_digest: String,
+    pub(crate) left_input_content_digest: String,
+    pub(crate) right_full_content_digest: Option<String>,
+    pub(crate) right_total_row_count: Option<u64>,
+    pub(crate) key_bag_digests: BTreeMap<JoinKeyTuple, (u64, String)>,
+    pub(crate) right_columns: BTreeSet<String>,
+}
+
 /// Executes an admitted bounded forward `Inner` or `Left` Silver equijoin plan (`V04`).
 ///
 /// Revalidates every identity bound in `request.checked` before invoking any
-/// [`CutProvider::scan`], enforces all budgets and cooperative cancellation, rejects
-/// duplicate right keys before probing or aggregation, preserves surviving hidden left
-/// grains and match state independently from payload `NULL`s, and returns canonically
-/// ordered output rows with complete lineage.
+/// [`CutProvider::scan`], enforces all budgets (including live raw scan buffers) and
+/// cooperative cancellation, verifies runtime row content against the admitted witness
+/// commitments, rejects duplicate right keys before probing or aggregation, preserves
+/// surviving hidden left grains and match state independently from payload `NULL`s, and
+/// returns canonically ordered output rows with complete lineage.
 ///
 /// # Errors
 ///
@@ -667,7 +717,7 @@ pub fn execute_forward_join(
     request: &ForwardJoinDispatchRequest<'_>,
     provider: &dyn CutProvider,
 ) -> Result<ForwardJoinResult, ForwardJoinError> {
-    execute_forward_join_internal(request, provider, None)
+    execute_forward_join_internal(request, ForwardJoinScanSource::Materialized(provider), None)
 }
 
 /// Executes an admitted bounded forward `Inner` or `Left` join while recording every
@@ -682,20 +732,56 @@ pub fn execute_forward_join_traced(
     provider: &dyn CutProvider,
     tracer: &ForwardJoinTracer,
 ) -> Result<ForwardJoinResult, ForwardJoinError> {
-    execute_forward_join_internal(request, provider, Some(tracer))
+    execute_forward_join_internal(
+        request,
+        ForwardJoinScanSource::Materialized(provider),
+        Some(tracer),
+    )
+}
+
+/// Executes an admitted bounded forward `Inner` or `Left` join against a byte- and
+/// row-bounded streaming [`BoundedCutProvider`], halting scans mid-stream before
+/// excessive allocation can occur (`RFC-11` §J08).
+///
+/// # Errors
+///
+/// Returns [`ForwardJoinError`] under the same fail-closed conditions as [`execute_forward_join`].
+pub fn execute_forward_join_bounded(
+    request: &ForwardJoinDispatchRequest<'_>,
+    provider: &dyn BoundedCutProvider,
+) -> Result<ForwardJoinResult, ForwardJoinError> {
+    execute_forward_join_internal(request, ForwardJoinScanSource::Bounded(provider), None)
+}
+
+/// Executes an admitted bounded forward `Inner` or `Left` join against a streaming
+/// [`BoundedCutProvider`] while recording trace events and honoring fault injection on `tracer`.
+///
+/// # Errors
+///
+/// Returns [`ForwardJoinError`] under the same fail-closed conditions as [`execute_forward_join`].
+pub fn execute_forward_join_bounded_traced(
+    request: &ForwardJoinDispatchRequest<'_>,
+    provider: &dyn BoundedCutProvider,
+    tracer: &ForwardJoinTracer,
+) -> Result<ForwardJoinResult, ForwardJoinError> {
+    execute_forward_join_internal(
+        request,
+        ForwardJoinScanSource::Bounded(provider),
+        Some(tracer),
+    )
 }
 
 fn execute_forward_join_internal(
     request: &ForwardJoinDispatchRequest<'_>,
-    provider: &dyn CutProvider,
+    source: ForwardJoinScanSource<'_>,
     tracer: Option<&ForwardJoinTracer>,
 ) -> Result<ForwardJoinResult, ForwardJoinError> {
-    revalidate_forward_dispatch(request, tracer)?;
+    let commitments = revalidate_forward_dispatch(request, tracer)?;
 
     let plan = request.checked.typed_plan();
     let cut_digest = &request.checked.left_subject().native_cut_digest;
     let guarded = ForwardJoinBoundaryProvider {
-        inner: provider,
+        source,
         expected_cut_digest: cut_digest,
         expected_left_relation: plan.left_relation(),
         expected_right_relation: plan.right_relation(),
@@ -711,6 +797,7 @@ fn execute_forward_join_internal(
         request,
         &guarded,
         cut_digest,
+        &commitments,
         &mut exact_tracker,
         &mut accounting,
         tracer,
@@ -722,6 +809,7 @@ fn execute_forward_join_internal(
             request,
             &guarded,
             cut_digest,
+            &commitments,
             prepared_left.rows.is_empty(),
             &mut exact_tracker,
             &mut accounting,
@@ -733,6 +821,7 @@ fn execute_forward_join_internal(
         request,
         prepared_left,
         &right_index,
+        &commitments.right_columns,
         &mut accounting,
         tracer,
     )?;
@@ -782,6 +871,7 @@ fn scan_and_prepare_left(
     request: &ForwardJoinDispatchRequest<'_>,
     guarded: &ForwardJoinBoundaryProvider<'_>,
     cut_digest: &str,
+    commitments: &VerifiedWitnessCommitments,
     exact_tracker: &mut ExactTracker,
     accounting: &mut BudgetTracker,
     tracer: Option<&ForwardJoinTracer>,
@@ -791,40 +881,96 @@ fn scan_and_prepare_left(
     }
     check_cancelled(request, ForwardJoinPhase::LeftScan, tracer)?;
     let left_rel_ref = request.ir.join_node().left.scan_relation();
-    let left_raw_rows = scan_checked_side(
-        guarded,
-        JoinSide::Left,
-        left_rel_ref,
-        cut_digest,
-        request.exec_ctx,
-        ForwardJoinPhase::LeftScan,
-        tracer,
-    )?;
-    if left_raw_rows.len() > request.budget.max_left_scan_rows {
-        return Err(ForwardJoinError::BudgetExceeded {
-            limit: "maxLeftScanRows",
-            phase: ForwardJoinPhase::LeftScan,
-            observed: left_raw_rows.len(),
-            max: request.budget.max_left_scan_rows,
-        });
-    }
-    let left_rows_scanned = left_raw_rows.len();
-    if let Some(t) = tracer {
-        t.record(
-            ForwardJoinPhase::LeftScan,
-            format!("scanned {left_rows_scanned} left rows"),
-            false,
-        );
-    }
-    let prepared =
-        prepare_filtered_left(request, left_raw_rows, exact_tracker, accounting, tracer)?;
+    let mut acc = LeftScanAccumulator::new(request);
+    let left_rows_scanned = match guarded.source {
+        ForwardJoinScanSource::Materialized(_) => {
+            let left_raw_rows = scan_checked_side(
+                guarded,
+                JoinSide::Left,
+                left_rel_ref,
+                cut_digest,
+                request.exec_ctx,
+                ForwardJoinPhase::LeftScan,
+                tracer,
+            )?;
+            if left_raw_rows.len() > request.budget.max_left_scan_rows {
+                return Err(ForwardJoinError::BudgetExceeded {
+                    limit: "maxLeftScanRows",
+                    phase: ForwardJoinPhase::LeftScan,
+                    observed: left_raw_rows.len(),
+                    max: request.budget.max_left_scan_rows,
+                });
+            }
+            let scanned = left_raw_rows.len();
+            let mut row_sizes = Vec::with_capacity(scanned);
+            for row in &left_raw_rows {
+                check_cancelled(request, ForwardJoinPhase::LeftScan, tracer)?;
+                let row_bytes = estimate_row_bytes(row);
+                accounting.charge_memory(row_bytes, ForwardJoinPhase::LeftScan)?;
+                row_sizes.push(row_bytes);
+            }
+            if let Some(t) = tracer {
+                t.record(
+                    ForwardJoinPhase::LeftScan,
+                    format!("scanned {scanned} left rows"),
+                    false,
+                );
+            }
+            for (row, row_bytes) in left_raw_rows.into_iter().zip(row_sizes) {
+                acc.push_row(row, row_bytes, request, exact_tracker, accounting, tracer)?;
+            }
+            scanned
+        }
+        ForwardJoinScanSource::Bounded(_) => {
+            let mut scanned = 0usize;
+            let max_rows = request.budget.max_left_scan_rows;
+            let max_bytes = accounting.remaining_memory_bytes();
+            guarded.scan_bounded_side(
+                JoinSide::Left,
+                left_rel_ref,
+                cut_digest,
+                request.exec_ctx,
+                ForwardJoinPhase::LeftScan,
+                max_rows,
+                max_bytes,
+                tracer,
+                &mut |row| {
+                    check_cancelled(request, ForwardJoinPhase::LeftScan, tracer)?;
+                    let next_scanned = scanned.saturating_add(1);
+                    if next_scanned > max_rows {
+                        return Err(ForwardJoinError::BudgetExceeded {
+                            limit: "maxLeftScanRows",
+                            phase: ForwardJoinPhase::LeftScan,
+                            observed: next_scanned,
+                            max: max_rows,
+                        });
+                    }
+                    scanned = next_scanned;
+                    let row_bytes = estimate_row_bytes(&row);
+                    accounting.charge_memory(row_bytes, ForwardJoinPhase::LeftScan)?;
+                    acc.push_row(row, row_bytes, request, exact_tracker, accounting, tracer)
+                },
+            )?;
+            if let Some(t) = tracer {
+                t.record(
+                    ForwardJoinPhase::LeftScan,
+                    format!("scanned {scanned} left rows"),
+                    false,
+                );
+            }
+            scanned
+        }
+    };
+    let prepared = acc.finish(request, commitments, accounting, tracer)?;
     Ok((left_rows_scanned, prepared))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_and_build_right_index(
     request: &ForwardJoinDispatchRequest<'_>,
     guarded: &ForwardJoinBoundaryProvider<'_>,
     cut_digest: &str,
+    commitments: &VerifiedWitnessCommitments,
     left_is_empty: bool,
     exact_tracker: &mut ExactTracker,
     accounting: &mut BudgetTracker,
@@ -845,33 +991,88 @@ fn scan_and_build_right_index(
     }
     check_cancelled(request, ForwardJoinPhase::RightScan, tracer)?;
     let right_rel_ref = request.ir.join_node().right.scan_relation();
-    let right_raw_rows = scan_checked_side(
-        guarded,
-        JoinSide::Right,
-        right_rel_ref,
-        cut_digest,
-        request.exec_ctx,
-        ForwardJoinPhase::RightScan,
-        tracer,
-    )?;
-    if right_raw_rows.len() > request.budget.max_right_scan_rows {
-        return Err(ForwardJoinError::BudgetExceeded {
-            limit: "maxRightScanRows",
-            phase: ForwardJoinPhase::RightScan,
-            observed: right_raw_rows.len(),
-            max: request.budget.max_right_scan_rows,
-        });
-    }
-    let scanned = right_raw_rows.len();
-    if let Some(t) = tracer {
-        t.record(
-            ForwardJoinPhase::RightScan,
-            format!("scanned {scanned} right rows"),
-            false,
-        );
-    }
-    let built = build_right_index(request, right_raw_rows, exact_tracker, accounting, tracer)?;
-    verify_right_index_against_admitted(request.checked, &built)?;
+    let (scanned, builder) = match guarded.source {
+        ForwardJoinScanSource::Materialized(_) => {
+            let right_raw_rows = scan_checked_side(
+                guarded,
+                JoinSide::Right,
+                right_rel_ref,
+                cut_digest,
+                request.exec_ctx,
+                ForwardJoinPhase::RightScan,
+                tracer,
+            )?;
+            if right_raw_rows.len() > request.budget.max_right_scan_rows {
+                return Err(ForwardJoinError::BudgetExceeded {
+                    limit: "maxRightScanRows",
+                    phase: ForwardJoinPhase::RightScan,
+                    observed: right_raw_rows.len(),
+                    max: request.budget.max_right_scan_rows,
+                });
+            }
+            let scanned = right_raw_rows.len();
+            let mut row_sizes = Vec::with_capacity(scanned);
+            for row in &right_raw_rows {
+                check_cancelled(request, ForwardJoinPhase::RightScan, tracer)?;
+                let row_bytes = estimate_row_bytes(row);
+                accounting.charge_memory(row_bytes, ForwardJoinPhase::RightScan)?;
+                row_sizes.push(row_bytes);
+            }
+            if let Some(t) = tracer {
+                t.record(
+                    ForwardJoinPhase::RightScan,
+                    format!("scanned {scanned} right rows"),
+                    false,
+                );
+            }
+            let mut builder = RightIndexBuilder::new(request, false);
+            for (row, row_bytes) in right_raw_rows.into_iter().zip(row_sizes) {
+                builder.push_row(row, row_bytes, request, exact_tracker, accounting, tracer)?;
+            }
+            (scanned, builder)
+        }
+        ForwardJoinScanSource::Bounded(_) => {
+            let mut scanned = 0usize;
+            let max_rows = request.budget.max_right_scan_rows;
+            let max_bytes = accounting.remaining_memory_bytes();
+            let mut builder = RightIndexBuilder::new(request, true);
+            guarded.scan_bounded_side(
+                JoinSide::Right,
+                right_rel_ref,
+                cut_digest,
+                request.exec_ctx,
+                ForwardJoinPhase::RightScan,
+                max_rows,
+                max_bytes,
+                tracer,
+                &mut |row| {
+                    check_cancelled(request, ForwardJoinPhase::RightScan, tracer)?;
+                    let next_scanned = scanned.saturating_add(1);
+                    if next_scanned > max_rows {
+                        return Err(ForwardJoinError::BudgetExceeded {
+                            limit: "maxRightScanRows",
+                            phase: ForwardJoinPhase::RightScan,
+                            observed: next_scanned,
+                            max: max_rows,
+                        });
+                    }
+                    scanned = next_scanned;
+                    let row_bytes = estimate_row_bytes(&row);
+                    accounting.charge_memory(row_bytes, ForwardJoinPhase::RightScan)?;
+                    builder.push_row(row, row_bytes, request, exact_tracker, accounting, tracer)
+                },
+            )?;
+            if let Some(t) = tracer {
+                t.record(
+                    ForwardJoinPhase::RightScan,
+                    format!("scanned {scanned} right rows"),
+                    false,
+                );
+            }
+            (scanned, builder)
+        }
+    };
+    let built = builder.finish(request, commitments, accounting, tracer)?;
     let filtered = built.filtered_row_count;
     Ok((scanned, filtered, built))
 }
@@ -941,7 +1142,7 @@ fn finalize_forward_result(
 fn revalidate_forward_dispatch(
     request: &ForwardJoinDispatchRequest<'_>,
     tracer: Option<&ForwardJoinTracer>,
-) -> Result<(), ForwardJoinError> {
+) -> Result<VerifiedWitnessCommitments, ForwardJoinError> {
     let join = request.ir.join_node();
     if join.direction != JoinDirection::Forward
         || !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
@@ -1003,14 +1204,171 @@ fn revalidate_forward_dispatch(
         ));
     }
 
+    let right_columns = verify_catalog_pair_and_right_schema(request)?;
+    let commitments = verify_bound_match_witness(request, right_columns)?;
+
     if let Some(t) = tracer {
         t.record(
             ForwardJoinPhase::PreScanRevalidation,
-            "revalidated checked join context and dispatch contracts",
+            "revalidated checked join context, catalog schema, and match witness commitments",
             false,
         );
     }
-    Ok(())
+    Ok(commitments)
+}
+
+fn verify_catalog_pair_and_right_schema(
+    request: &ForwardJoinDispatchRequest<'_>,
+) -> Result<BTreeSet<String>, ForwardJoinError> {
+    let expected_pair = request.checked.catalog_pair();
+    if request.catalog_pair.base_digest() != expected_pair.base_catalog_digest() {
+        return Err(ForwardJoinError::Dispatch(
+            JoinDispatchError::ContractMismatch {
+                field: "baseCatalogDigest",
+                expected: expected_pair.base_catalog_digest().to_owned(),
+                observed: request.catalog_pair.base_digest().to_owned(),
+            },
+        ));
+    }
+    if request.catalog_pair.companion_digest() != expected_pair.evidence_catalog_digest() {
+        return Err(ForwardJoinError::Dispatch(
+            JoinDispatchError::ContractMismatch {
+                field: "evidenceCatalogDigest",
+                expected: expected_pair.evidence_catalog_digest().to_owned(),
+                observed: request.catalog_pair.companion_digest().to_owned(),
+            },
+        ));
+    }
+    let right_relation = request.checked.typed_plan().right_relation();
+    let Some(rel_evidence) = request.catalog_pair.relation_evidence(right_relation) else {
+        return Err(ForwardJoinError::RuntimeDivergence {
+            detail: format!(
+                "checked catalog pair missing right relation schema for {right_relation:?}"
+            ),
+        });
+    };
+    Ok(rel_evidence.fields.keys().cloned().collect())
+}
+
+fn verify_bound_match_witness(
+    request: &ForwardJoinDispatchRequest<'_>,
+    right_columns: BTreeSet<String>,
+) -> Result<VerifiedWitnessCommitments, ForwardJoinError> {
+    let cov_budget = JoinCoverageBudget {
+        max_distinct_keys: request.budget.max_distinct_keys,
+        max_witness_bytes: JoinCoverageBudget::DEFAULT.max_witness_bytes,
+        max_left_rows: request.budget.max_left_scan_rows,
+        max_right_rows: request.budget.max_right_scan_rows,
+        evidence_limits: JoinCoverageBudget::DEFAULT.evidence_limits,
+    };
+    let normalized =
+        validate_join_match_witness(request.match_witness, &cov_budget).map_err(map_cov_err)?;
+    let observed_digest =
+        join_match_witness_digest_hex(&normalized, &cov_budget).map_err(map_cov_err)?;
+
+    if observed_digest != request.checked.match_witness_digest() {
+        return Err(ForwardJoinError::RuntimeDivergence {
+            detail: format!(
+                "match witness digest mismatch: admitted {}, observed {observed_digest}",
+                request.checked.match_witness_digest()
+            ),
+        });
+    }
+
+    if normalized.coverage_mode != request.checked.coverage_mode()
+        || normalized.demanded_keys_digest != request.checked.demanded_keys_digest()
+        || normalized.left_filtered_row_count != request.checked.left_filtered_row_count()
+        || normalized.left_predicates_digest != request.checked.left_predicates_digest()
+        || normalized.right_predicates_digest != request.checked.right_predicates_digest()
+    {
+        return Err(ForwardJoinError::RuntimeDivergence {
+            detail: "match witness metadata disagreed with admitted context".to_owned(),
+        });
+    }
+
+    let (empty_bag_digest, _) = canonical_segment_rows_digest_hex(&[]).map_err(|err| {
+        ForwardJoinError::RuntimeDivergence {
+            detail: format!("failed to compute canonical empty bag digest: {err}"),
+        }
+    })?;
+
+    let mut key_bag_digests = BTreeMap::new();
+    for entry in &normalized.key_multiplicities {
+        if entry.right_match_count == 0 && entry.right_bag_digest != empty_bag_digest {
+            return Err(ForwardJoinError::RuntimeDivergence {
+                detail: format!(
+                    "zero-match key {:?} carried non-empty right bag digest {}",
+                    entry.key, entry.right_bag_digest
+                ),
+            });
+        }
+        if entry.right_match_count > 1 {
+            return Err(ForwardJoinError::DuplicateRightKey {
+                key: entry.key.clone(),
+                observed_count: entry.right_match_count,
+            });
+        }
+        key_bag_digests.insert(
+            entry.key.clone(),
+            (entry.right_match_count, entry.right_bag_digest.clone()),
+        );
+    }
+
+    if key_bag_digests.len() != request.checked.key_multiplicities().len() {
+        return Err(ForwardJoinError::RuntimeDivergence {
+            detail: "match witness key multiplicity cardinality disagreed with admitted context"
+                .to_owned(),
+        });
+    }
+    for (key, &admitted_count) in request.checked.key_multiplicities() {
+        match key_bag_digests.get(key) {
+            Some((count, _)) if *count == admitted_count => {}
+            _ => {
+                return Err(ForwardJoinError::RuntimeDivergence {
+                    detail: format!(
+                        "match witness key multiplicity disagreed with admitted context for {key:?}"
+                    ),
+                });
+            }
+        }
+    }
+
+    if normalized.coverage_mode == JoinMatchCoverageMode::FullRightRelation
+        && (normalized.right_full_content_digest.is_none()
+            || normalized.right_total_row_count.is_none())
+    {
+        return Err(ForwardJoinError::RuntimeDivergence {
+            detail: "FullRightRelation witness missing full right content commitment".to_owned(),
+        });
+    }
+
+    Ok(VerifiedWitnessCommitments {
+        empty_bag_digest,
+        left_input_content_digest: normalized.left_input_content_digest,
+        right_full_content_digest: normalized.right_full_content_digest,
+        right_total_row_count: normalized.right_total_row_count,
+        key_bag_digests,
+        right_columns,
+    })
+}
+
+fn map_cov_err(err: JoinCoverageError) -> ForwardJoinError {
+    match err {
+        JoinCoverageError::LimitExceeded {
+            limit,
+            observed,
+            max,
+            ..
+        } => ForwardJoinError::BudgetExceeded {
+            limit,
+            phase: ForwardJoinPhase::PreScanRevalidation,
+            observed,
+            max,
+        },
+        other => ForwardJoinError::RuntimeDivergence {
+            detail: format!("match witness validation failed: {other}"),
+        },
+    }
 }
 
 pub(crate) fn check_cancelled(
@@ -1048,8 +1406,13 @@ fn scan_checked_side(
     }
 }
 
+enum ForwardJoinScanSource<'a> {
+    Materialized(&'a dyn CutProvider),
+    Bounded(&'a dyn BoundedCutProvider),
+}
+
 struct ForwardJoinBoundaryProvider<'a> {
-    inner: &'a dyn CutProvider,
+    source: ForwardJoinScanSource<'a>,
     expected_cut_digest: &'a str,
     expected_left_relation: &'a str,
     expected_right_relation: &'a str,
@@ -1059,13 +1422,13 @@ struct ForwardJoinBoundaryProvider<'a> {
 }
 
 impl ForwardJoinBoundaryProvider<'_> {
-    fn scan_side(
+    fn validate_and_claim_scan(
         &self,
         side: JoinSide,
         relation: &RelationRef,
         cut_digest: &str,
         ctx: &ExecContext,
-    ) -> Result<Vec<Row>, ExecError> {
+    ) -> Result<(), ExecError> {
         ctx.check_cancelled()?;
         ctx.require_scope(&relation.name)?;
         if relation.layer != Layer::Silver {
@@ -1115,7 +1478,68 @@ impl ForwardJoinBoundaryProvider<'_> {
                 }
             }
         }
-        self.inner.scan(relation, cut_digest, ctx)
+        Ok(())
+    }
+
+    fn scan_side(
+        &self,
+        side: JoinSide,
+        relation: &RelationRef,
+        cut_digest: &str,
+        ctx: &ExecContext,
+    ) -> Result<Vec<Row>, ExecError> {
+        self.validate_and_claim_scan(side, relation, cut_digest, ctx)?;
+        match self.source {
+            ForwardJoinScanSource::Materialized(inner) => inner.scan(relation, cut_digest, ctx),
+            ForwardJoinScanSource::Bounded(_) => Err(ExecError::TypeMismatch {
+                detail: "materialized scan invoked on bounded streaming source".to_owned(),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_bounded_side(
+        &self,
+        side: JoinSide,
+        relation: &RelationRef,
+        cut_digest: &str,
+        ctx: &ExecContext,
+        phase: ForwardJoinPhase,
+        max_rows: usize,
+        max_bytes: usize,
+        tracer: Option<&ForwardJoinTracer>,
+        on_row: &mut dyn FnMut(Row) -> Result<(), ForwardJoinError>,
+    ) -> Result<(), ForwardJoinError> {
+        if let Err(err) = self.validate_and_claim_scan(side, relation, cut_digest, ctx) {
+            return match err {
+                ExecError::Cancelled => {
+                    if let Some(t) = tracer {
+                        t.record(phase, "provider scan cancelled", true);
+                    }
+                    Err(ForwardJoinError::Cancelled { phase })
+                }
+                other => Err(ForwardJoinError::Exec(other)),
+            };
+        }
+        match self.source {
+            ForwardJoinScanSource::Bounded(inner) => {
+                match inner.scan_bounded(relation, cut_digest, ctx, max_rows, max_bytes, on_row) {
+                    Ok(()) => Ok(()),
+                    Err(ForwardJoinError::Exec(ExecError::Cancelled)) => {
+                        if let Some(t) = tracer {
+                            t.record(phase, "provider scan cancelled", true);
+                        }
+                        Err(ForwardJoinError::Cancelled { phase })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            ForwardJoinScanSource::Materialized(_) => {
+                Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
+                    detail: "bounded scan invoked on materialized source".to_owned(),
+                }))
+            }
+        }
     }
 }
 
@@ -1147,7 +1571,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let inner = make_employee_provider();
         let guarded = ForwardJoinBoundaryProvider {
-            inner: &inner,
+            source: ForwardJoinScanSource::Materialized(&inner),
             expected_cut_digest: "cut-self",
             expected_left_relation: "Employee",
             expected_right_relation: "Employee",
@@ -1220,7 +1644,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let inner = make_employee_provider();
         let guarded = ForwardJoinBoundaryProvider {
-            inner: &inner,
+            source: ForwardJoinScanSource::Materialized(&inner),
             expected_cut_digest: "cut-self",
             expected_left_relation: "Employee",
             expected_right_relation: "Employee",

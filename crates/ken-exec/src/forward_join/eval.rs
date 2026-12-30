@@ -1258,7 +1258,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::AtomicBool;
 
-    use ken_catalog::load_checked_catalog_pair_json;
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::containment::SegmentRow;
     use ken_compiler::evidence::{
         AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
@@ -1266,9 +1266,9 @@ mod tests {
     use ken_compiler::join_coverage::{
         CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
         CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
-        JoinCoverageBudget, JoinEvidenceProducerAuth, JoinMatchCoverageMode, JoinProducerRequest,
-        JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence, OfflineJoinWitnessVerifier,
-        RightMatchEvidence, admit_join_checked, produce_join_evidence,
+        JoinCoverageBudget, JoinEvidenceProducerAuth, JoinMatchCoverageMode, JoinMatchWitness,
+        JoinProducerRequest, JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence,
+        OfflineJoinWitnessVerifier, RightMatchEvidence, admit_join_checked, produce_join_evidence,
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
@@ -1297,6 +1297,8 @@ mod tests {
 
     struct UnitEvalFixture {
         checked: CheckedJoinExecutionContext,
+        match_witness: JoinMatchWitness,
+        catalog_pair: CheckedCatalogPair,
         ir: QueryIrV2,
         left_subject: JoinSubjectBinding,
         right_subject: JoinSubjectBinding,
@@ -1511,6 +1513,8 @@ mod tests {
             };
             Ok(Self {
                 checked,
+                match_witness: produced.match_witness,
+                catalog_pair: pair,
                 ir,
                 left_subject,
                 right_subject,
@@ -1542,6 +1546,8 @@ mod tests {
             };
             let request = ForwardJoinDispatchRequest {
                 checked: &self.checked,
+                match_witness: &self.match_witness,
+                catalog_pair: &self.catalog_pair,
                 ir: &self.ir,
                 contracts: &contracts,
                 exec_ctx: &self.exec_ctx,
@@ -2010,6 +2016,8 @@ mod tests {
         };
         let req = ForwardJoinDispatchRequest {
             checked: &fixture.checked,
+            match_witness: &fixture.match_witness,
+            catalog_pair: &fixture.catalog_pair,
             ir: &fixture.ir,
             contracts: &contracts,
             exec_ctx: &fixture.exec_ctx,
@@ -2095,6 +2103,17 @@ mod tests {
             );
         }
 
+        let nan_res = eval_median_direct(
+            &fixture,
+            &[Value::Binary64Finite(f64::NAN)],
+            NumericMode::Binary64Finite,
+            ForwardJoinBudget::DEFAULT,
+        );
+        assert!(
+            matches!(nan_res, Err(ForwardJoinError::Exec(ExecError::Binary64(_)))),
+            "expected ExecError::Binary64 for odd NaN MEDIAN, got {nan_res:?}"
+        );
+
         let three_ints = vec![exact_int_val(30)?, exact_int_val(10)?, exact_int_val(20)?];
         fixture.exec_ctx.cancel();
         let cancel_res = eval_median_direct(
@@ -2111,6 +2130,62 @@ mod tests {
                 })
             ),
             "expected PostJoinEval Cancelled error, got {cancel_res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g10_group_bucket_keys_do_not_collide_on_nul_delimiter_strings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = UnitEvalFixture::build()?;
+        let mut r1 = make_joined_row("o1", exact_int_val(100)?, exact_int_val(1)?);
+        r1.left_fields
+            .insert("tag".to_owned(), Value::String("x\0b=str:y".to_owned()));
+        r1.right_fields
+            .insert("region".to_owned(), Value::String("z".to_owned()));
+        let mut r2 = make_joined_row("o2", exact_int_val(200)?, exact_int_val(1)?);
+        r2.left_fields
+            .insert("tag".to_owned(), Value::String("x".to_owned()));
+        r2.right_fields
+            .insert("region".to_owned(), Value::String("y\0b=str:z".to_owned()));
+
+        let node = QueryNodeV2::Group {
+            input: Box::new(QueryNodeV2::Join(dummy_join_node())),
+            keys: vec![
+                GroupKeyV2 {
+                    alias: "a".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "tag".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKeyV2 {
+                    alias: "b".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Right,
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ],
+            measures: vec![MeasureV2 {
+                alias: "total_cents".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(ExprV2::JoinField {
+                    side: JoinSide::Left,
+                    field_id: "cents".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+
+        let out = fixture.eval(&node, vec![r1, r2], ForwardJoinBudget::DEFAULT)?;
+        assert_eq!(
+            out.len(),
+            2,
+            "distinct (a, b) tuples with embedded NUL must not collide into one group bucket"
         );
         Ok(())
     }
