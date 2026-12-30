@@ -200,14 +200,15 @@ impl AtomicFileDeliverySink {
     pub fn delivered_sha256(&self) -> Option<&str> {
         self.delivered_sha256.as_deref()
     }
-}
 
-impl DeliverySink for AtomicFileDeliverySink {
-    fn destination_id(&self) -> &str {
-        &self.destination_id
-    }
-
-    fn write_committed_bytes(&mut self, request: &SinkDeliveryRequest<'_>) -> SinkWriteOutcome {
+    fn write_committed_bytes_with_dir_sync<F>(
+        &mut self,
+        request: &SinkDeliveryRequest<'_>,
+        dir_sync: F,
+    ) -> SinkWriteOutcome
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
         self.write_invocations = self.write_invocations.saturating_add(1);
 
         let actual_sha = sha256_hex(request.bytes);
@@ -232,21 +233,45 @@ impl DeliverySink for AtomicFileDeliverySink {
         let seq = ATOMIC_SINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".ken-pub-{}-{seq}.tmp", std::process::id()));
 
-        if let Err(detail) =
-            write_and_publish_atomic(&tmp_path, &self.output_path, parent, request.bytes)
-        {
-            return SinkWriteOutcome::PartialTransferInterrupted {
-                bytes_written: 0,
-                detail,
-            };
-        }
-
         let written = u64::try_from(request.bytes.len()).unwrap_or(u64::MAX);
-        self.bytes_written_total = self.bytes_written_total.saturating_add(written);
-        self.delivered_sha256 = Some(actual_sha);
-        SinkWriteOutcome::Accepted {
-            bytes_written: written,
+        match write_and_publish_atomic_with_dir_sync(
+            &tmp_path,
+            &self.output_path,
+            parent,
+            request.bytes,
+            dir_sync,
+        ) {
+            Ok(()) => {
+                self.bytes_written_total = self.bytes_written_total.saturating_add(written);
+                self.delivered_sha256 = Some(actual_sha);
+                SinkWriteOutcome::Accepted {
+                    bytes_written: written,
+                }
+            }
+            Err(AtomicPublishError::PreLink(detail)) => {
+                SinkWriteOutcome::PartialTransferInterrupted {
+                    bytes_written: 0,
+                    detail,
+                }
+            }
+            Err(AtomicPublishError::PostLinkSync(detail)) => {
+                self.bytes_written_total = self.bytes_written_total.saturating_add(written);
+                SinkWriteOutcome::TransportFailureUnknownReceipt {
+                    bytes_written: written,
+                    detail,
+                }
+            }
         }
+    }
+}
+
+impl DeliverySink for AtomicFileDeliverySink {
+    fn destination_id(&self) -> &str {
+        &self.destination_id
+    }
+
+    fn write_committed_bytes(&mut self, request: &SinkDeliveryRequest<'_>) -> SinkWriteOutcome {
+        self.write_committed_bytes_with_dir_sync(request, sync_output_parent_dir)
     }
 }
 
@@ -301,33 +326,53 @@ impl Drop for OwnedTempFileGuard<'_> {
     }
 }
 
-fn write_and_publish_atomic(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AtomicPublishError {
+    PreLink(String),
+    PostLinkSync(String),
+}
+
+fn sync_output_parent_dir(parent: &Path) -> Result<(), String> {
+    sync_directory(parent)
+        .map_err(|_| "failed syncing output parent directory after atomic publish".to_owned())
+}
+
+fn write_and_publish_atomic_with_dir_sync<F>(
     tmp_path: &Path,
     output_path: &Path,
     parent: &Path,
     bytes: &[u8],
-) -> Result<(), String> {
-    let file = create_exclusive_temp_file(tmp_path)?;
+    dir_sync: F,
+) -> Result<(), AtomicPublishError>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let file = create_exclusive_temp_file(tmp_path).map_err(AtomicPublishError::PreLink)?;
     let mut temp_guard = OwnedTempFileGuard::new(tmp_path);
     {
         let mut file = file;
-        file.write_all(bytes)
-            .map_err(|_| "failed writing staged delivery temp file".to_owned())?;
-        file.sync_all()
-            .map_err(|_| "failed syncing staged delivery temp file".to_owned())?;
+        file.write_all(bytes).map_err(|_| {
+            AtomicPublishError::PreLink("failed writing staged delivery temp file".to_owned())
+        })?;
+        file.sync_all().map_err(|_| {
+            AtomicPublishError::PreLink("failed syncing staged delivery temp file".to_owned())
+        })?;
     }
 
     // `hard_link` atomically creates `output_path` ONLY if it does not exist, closing
     // TOCTOU overwrite races against symlinks or concurrent pre-existing files.
     fs::hard_link(tmp_path, output_path).map_err(|_| {
-        "refusing to overwrite existing output path during atomic publish".to_owned()
+        AtomicPublishError::PreLink(
+            "refusing to overwrite existing output path during atomic publish".to_owned(),
+        )
     })?;
-    // Once `hard_link` succeeds, 100% of committed bytes are durably published at `output_path`;
-    // temp-file cleanup and parent directory sync are best-effort so a completed publish is
-    // never misreported as a zero-byte partial failure.
+    // Once `hard_link` succeeds, 100% of committed bytes are linked at `output_path`.
+    // Temp-file cleanup is best-effort, while parent directory sync failure is surfaced
+    // as `PostLinkSync` so callers never mistake an unsynced publish for durable acceptance
+    // or a zero-byte pre-link failure.
     let _ = fs::remove_file(tmp_path);
     temp_guard.disarm();
-    let _ = sync_directory(parent);
+    dir_sync(parent).map_err(AtomicPublishError::PostLinkSync)?;
     Ok(())
 }
 
@@ -555,9 +600,27 @@ mod tests {
         let tmp_path = dir.path().join(".ken-pub-owned.tmp");
         fs::write(&output_path, b"pre-existing-output").expect("seed existing output");
 
-        let err = write_and_publish_atomic(&tmp_path, &output_path, dir.path(), b"new-payload")
-            .expect_err("hard_link must fail when output_path already exists");
-        assert!(err.contains("refusing to overwrite existing output path"));
+        let mut dir_sync_called = false;
+        let err = write_and_publish_atomic_with_dir_sync(
+            &tmp_path,
+            &output_path,
+            dir.path(),
+            b"new-payload",
+            |_| {
+                dir_sync_called = true;
+                Ok(())
+            },
+        )
+        .expect_err("hard_link must fail when output_path already exists");
+        assert!(matches!(
+            err,
+            AtomicPublishError::PreLink(ref detail)
+            if detail.contains("refusing to overwrite existing output path")
+        ));
+        assert!(
+            !dir_sync_called,
+            "parent dir sync must not run when hard_link fails"
+        );
         assert!(
             !tmp_path.exists(),
             "exclusively created temp file must be cleaned up when hard_link fails"
@@ -565,6 +628,94 @@ mod tests {
         assert_eq!(
             fs::read(&output_path).expect("read untouched output"),
             b"pre-existing-output"
+        );
+    }
+
+    #[test]
+    fn atomic_file_delivery_sink_maps_pre_link_failure_to_zero_byte_partial_interruption() {
+        let dir = TempDirGuard::new("pre-link-fail");
+        let output_path = dir.path().join("recipient-report.ken");
+        let payload = b"committed-payload-blocked-before-link";
+        let digest = sha256_hex(payload);
+
+        // Pre-seed the next temp-file sequence range so `create_new` fails pre-link inside
+        // `write_and_publish_atomic_with_dir_sync` while target path validation still passes.
+        let start_seq = ATOMIC_SINK_TMP_SEQ.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        for seq in start_seq..start_seq + 64 {
+            let path = dir.path().join(format!(".ken-pub-{pid}-{seq}.tmp"));
+            fs::write(&path, b"preexisting-tmp").expect("seed preexisting temp file");
+        }
+
+        let mut dir_sync_called = false;
+        let mut sink = AtomicFileDeliverySink::new("dest.unit.file", &output_path);
+        let outcome = sink.write_committed_bytes_with_dir_sync(
+            &SinkDeliveryRequest {
+                intent_id: "intent.unit.prelink",
+                request_id: "req.unit.prelink",
+                destination: "dest.unit.file",
+                attempt_number: 1,
+                final_byte_digest: &digest,
+                bytes: payload,
+            },
+            |_| {
+                dir_sync_called = true;
+                Err("dir sync must not be reached on pre-link failure".to_owned())
+            },
+        );
+
+        assert!(matches!(
+            outcome,
+            SinkWriteOutcome::PartialTransferInterrupted {
+                bytes_written: 0,
+                ..
+            }
+        ));
+        assert!(!dir_sync_called);
+        assert_eq!(sink.write_invocations(), 1);
+        assert_eq!(sink.bytes_written_total(), 0);
+        assert_eq!(sink.delivered_sha256(), None);
+        assert!(!output_path.exists());
+    }
+
+    #[test]
+    fn atomic_file_delivery_sink_reports_unknown_receipt_when_post_link_dir_sync_fails() {
+        let dir = TempDirGuard::new("post-link-dir-sync-fail");
+        let output_path = dir.path().join("recipient-report.ken");
+        let payload = b"committed-payload-linked-before-dir-sync-failure";
+        let digest = sha256_hex(payload);
+        let expected_len = u64::try_from(payload.len()).expect("payload len fits u64");
+
+        let mut sink = AtomicFileDeliverySink::new("dest.unit.file", &output_path);
+        let outcome = sink.write_committed_bytes_with_dir_sync(
+            &SinkDeliveryRequest {
+                intent_id: "intent.unit.dirsync",
+                request_id: "req.unit.dirsync",
+                destination: "dest.unit.file",
+                attempt_number: 1,
+                final_byte_digest: &digest,
+                bytes: payload,
+            },
+            |_| Err("simulated parent directory sync failure".to_owned()),
+        );
+
+        assert_eq!(
+            outcome,
+            SinkWriteOutcome::TransportFailureUnknownReceipt {
+                bytes_written: expected_len,
+                detail: "simulated parent directory sync failure".to_owned(),
+            }
+        );
+        assert_eq!(sink.write_invocations(), 1);
+        assert_eq!(sink.bytes_written_total(), expected_len);
+        assert_eq!(sink.delivered_sha256(), None);
+        assert_eq!(
+            fs::read(&output_path).expect("linked file remains at output_path"),
+            payload
+        );
+        assert_eq!(
+            list_entries(dir.path()),
+            vec!["recipient-report.ken".to_owned()]
         );
     }
 }

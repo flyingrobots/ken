@@ -368,25 +368,18 @@ impl ManagedPublicationGate {
                 receipt_unknown,
                 detail,
                 ..
-            } => {
-                audit_log.record_entry(
-                    meta,
-                    false,
-                    PrivilegedAuditReason::InterruptedTransfer {
-                        intent_id: intent.intent_id().to_owned(),
-                        bytes_written: *bytes_written_this_attempt,
-                        committed_byte_len: *committed_byte_len,
-                        receipt_unknown: *receipt_unknown,
-                        detail: detail.clone(),
-                    },
-                );
-                ManagedGateOutcome {
-                    public_response: ManagedPublicResponse::blocked(),
-                    public_log: RedactedPublicLog::blocked(meta.interface),
-                    committed_intent_id: None,
-                    delivered_bytes_count: *bytes_written_this_attempt,
-                }
-            }
+            } => record_blocked_with_bytes(
+                audit_log,
+                meta,
+                PrivilegedAuditReason::InterruptedTransfer {
+                    intent_id: intent.intent_id().to_owned(),
+                    bytes_written: *bytes_written_this_attempt,
+                    committed_byte_len: *committed_byte_len,
+                    receipt_unknown: *receipt_unknown,
+                    detail: detail.clone(),
+                },
+                *bytes_written_this_attempt,
+            ),
         }
     }
 
@@ -407,10 +400,11 @@ impl ManagedPublicationGate {
         if let Err(detail) =
             verify_committed_intent_matches_store(&self.worker, expected_intent, intent)
         {
-            return record_blocked(
+            return record_blocked_with_bytes(
                 audit_log,
                 meta,
                 PrivilegedAuditReason::MissingCommittedIntentInvariantViolation { detail },
+                bytes_written_this_attempt,
             );
         }
         let reason = if already_delivered {
@@ -580,12 +574,21 @@ fn record_blocked(
     meta: AuditEntryMeta<'_>,
     reason: PrivilegedAuditReason,
 ) -> ManagedGateOutcome {
+    record_blocked_with_bytes(audit_log, meta, reason, 0)
+}
+
+fn record_blocked_with_bytes(
+    audit_log: &mut PrivilegedAuditLog,
+    meta: AuditEntryMeta<'_>,
+    reason: PrivilegedAuditReason,
+    delivered_bytes_count: u64,
+) -> ManagedGateOutcome {
     audit_log.record_entry(meta, false, reason);
     ManagedGateOutcome {
         public_response: ManagedPublicResponse::blocked(),
         public_log: RedactedPublicLog::blocked(meta.interface),
         committed_intent_id: None,
-        delivered_bytes_count: 0,
+        delivered_bytes_count,
     }
 }
 
@@ -1268,5 +1271,153 @@ mod tests {
         )
         .expect_err("disabled publication must fail already-delivered reauthorization");
         assert!(disabled_err.contains("publication is disabled"));
+    }
+
+    fn init_enabled_test_gate(
+        dir: &TempDirGuard,
+        store_id: &str,
+        allow_policy: &ReleasePolicy,
+        submitter_secret: &SubmitterSecret,
+        audit_secret: &SubmitterSecret,
+    ) -> ManagedPublicationGate {
+        let mut init_cfg = StoreInitConfig::new(
+            store_id,
+            BTreeSet::from([ISSUER_ID.to_owned()]),
+            vec![allow_policy.clone()],
+            build_overlap_index(),
+        );
+        init_cfg.initial_domains =
+            BTreeSet::from([DOMAIN_PUBLIC.to_owned(), DOMAIN_PARTNER.to_owned()]);
+        init_cfg.publication_enabled = true;
+        let store = PublisherStore::initialize(dir.path(), init_cfg).expect("init store");
+
+        let gate_cfg = ManagedGateConfig::opt_in()
+            .with_submitter(SUBMITTER_ID, submitter_secret.clone())
+            .with_audit_access_secret(audit_secret.clone());
+        ManagedPublicationGate::new(PublisherDeliveryWorker::new(store), gate_cfg)
+    }
+
+    fn commit_and_deliver_public_candidate(
+        gate: &ManagedPublicationGate,
+        pair: &CheckedCatalogPair,
+        allow_policy: &ReleasePolicy,
+        request_id: &str,
+    ) -> (Box<CommitOutcome>, Box<DeliveryHandoffOutcome>) {
+        let auth_allow = build_auth_request(pair, EVAL_EPOCH_SECS, HistoryAvailability::Available);
+        let query_spec = build_candidate_query();
+        let staged = stage_public_candidate(pair, allow_policy, &auth_allow, &query_spec);
+        let history_req = HistoryQueryRequest::from_policy(
+            allow_policy,
+            AUDIENCE_ID,
+            "ward-alpha.ken",
+            HistoryWatermarkCheck::LedgerOnly,
+        );
+        let candidate = CommitCandidateInput {
+            request_id: request_id.to_owned(),
+            package_id: None,
+            artifact_name: "ward-alpha.ken".to_owned(),
+            auth_request: &auth_allow,
+            catalog_pair: pair,
+            candidate_queries: std::slice::from_ref(&query_spec),
+            auxiliary_associations: &[],
+            trusted_association_labels: &BTreeMap::new(),
+            coverage: ReleaseCoverageBinding {
+                query_access: QueryAccessState::Established,
+                coverage_decision_digest: None,
+                footprint_digest: None,
+                operation_kind: None,
+            },
+            source_cut_digests: BTreeSet::from(["a".repeat(64)]),
+            parent_artifact_digest: None,
+            scenario_digest: None,
+            overlay_digest: None,
+            branch_receipt_digest: None,
+            staged_projection: None,
+            history_request: &history_req,
+            staged_candidate: StagedCandidateInput::Staged(&staged),
+            restricted_composition: None,
+            cross_policy_comparison: None,
+            non_restricted_witness: None,
+            recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+        };
+
+        let mut sink = InstrumentedSink::new(DESTINATION_ID);
+        let CommitAndDeliverOutcome::CommittedAndHandled { commit, handoff } = gate
+            .worker()
+            .commit_with_faults_and_deliver(&candidate, &FaultPlan::none(), &mut sink)
+            .expect("commit and deliver candidate")
+        else {
+            panic!("expected committed handoff");
+        };
+        (commit, handoff)
+    }
+
+    #[test]
+    fn post_delivery_store_verification_failure_blocks_while_preserving_delivered_bytes() {
+        let dir = TempDirGuard::new("post-delivery-verify-fail");
+        let pair = load_catalog_pair();
+        let allow_policy = build_policy(&pair, Some(GrantEffect::Allow));
+        let submitter_secret = SubmitterSecret::new("unit-submitter-secret");
+        let audit_secret = SubmitterSecret::new("unit-audit-secret");
+        let gate = init_enabled_test_gate(
+            &dir,
+            "store.unit.gate-engine.post-verify",
+            &allow_policy,
+            &submitter_secret,
+            &audit_secret,
+        );
+
+        let request_id = "req.unit.post-delivery-verify-fail.1";
+        let (commit, handoff) =
+            commit_and_deliver_public_candidate(&gate, &pair, &allow_policy, request_id);
+        let DeliveryHandoffOutcome::Delivered {
+            bytes_written_this_attempt: expected_bytes,
+            ..
+        } = *handoff
+        else {
+            panic!("expected Delivered handoff, got: {handoff:?}");
+        };
+        assert!(expected_bytes > 0, "delivered payload must be non-empty");
+
+        // Simulate a transient store snapshot I/O error occurring after the sink already
+        // accepted the committed bytes, before post-delivery verification completes.
+        fs::remove_dir_all(dir.path()).expect("remove store dir to trigger snapshot read error");
+
+        let meta = AuditEntryMeta {
+            recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            interface: AdapterInterface::Cli,
+            submitter_id: SUBMITTER_ID,
+            request_id,
+            destination: DESTINATION_ID,
+        };
+        let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+        let outcome = gate.finalize_committed_handoff(meta, &commit, &handoff, &mut audit_log);
+
+        assert_eq!(
+            outcome.public_response,
+            ManagedPublicResponse::Blocked {
+                code: RELEASE_BLOCKED_CODE.to_owned(),
+            }
+        );
+        assert_eq!(
+            outcome.public_log,
+            RedactedPublicLog::blocked(AdapterInterface::Cli)
+        );
+        assert!(outcome.committed_intent_id.is_none());
+        assert_eq!(
+            outcome.delivered_bytes_count, expected_bytes,
+            "post-delivery verification failure must preserve bytes already delivered to the sink"
+        );
+
+        let records = audit_log
+            .read_authorized(&audit_secret)
+            .expect("read privileged audit records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].public_status, "blocked");
+        assert!(matches!(
+            &records[0].reason,
+            PrivilegedAuditReason::MissingCommittedIntentInvariantViolation { detail }
+            if detail.contains("failed verifying committed intent in store")
+        ));
     }
 }
