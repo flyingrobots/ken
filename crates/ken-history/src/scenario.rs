@@ -94,8 +94,9 @@ pub struct ScenarioResolutionRequest<'a> {
     pub source_history: Option<&'a SourceHistoryInventory>,
     /// Optional F08 operation admission token (`EF07`).
     ///
-    /// Must authorize `OperationKind::SourceRehearsal` for this exact overlay and subject;
-    /// value-only `Query` tokens are rejected before inspecting history.
+    /// Must authorize `OperationKind::SourceRehearsal` for this exact overlay, subject, and
+    /// bound `source_history_digest`; value-only `Query` tokens or requests omitting
+    /// `source_history` are rejected before inspecting history.
     pub admission_token: Option<&'a OperationAdmissionToken>,
     /// Disclosure policy controlling whether private refusal details may leave the boundary.
     pub disclosure_policy: DiagnosticDisclosurePolicy,
@@ -473,9 +474,10 @@ pub fn resolve_parley_scenario(
         Err(outcome) => return *outcome,
     };
 
-    if let Err(outcome) = check_cut_and_source_history(request, &scanned.cut_id) {
-        return *outcome;
-    }
+    let canonical_source_history = match check_cut_and_source_history(request, &scanned.cut_id) {
+        Ok(inv) => inv,
+        Err(outcome) => return *outcome,
+    };
 
     let assertions = match parse_all_assertions(&scanned.records, policy) {
         Ok(a) => a,
@@ -510,13 +512,26 @@ pub fn resolve_parley_scenario(
         Err(outcome) => return *outcome,
     };
 
+    let scoped_facts = collect_scoped_facts(&native_history, &fact_relations, request.relation);
+
+    if let Some(canonical_inv) = canonical_source_history.as_ref()
+        && let Err(outcome) = cross_check_source_history_against_native(
+            request,
+            canonical_inv,
+            &scanned.cut_id,
+            &native_history,
+            &scoped_facts,
+        )
+    {
+        return *outcome;
+    }
+
     let hypothetical_retracted =
         match validate_overlay_targets(request, &native_history, &fact_relations) {
             Ok(set) => set,
             Err(outcome) => return *outcome,
         };
 
-    let scoped_facts = collect_scoped_facts(&native_history, &fact_relations, request.relation);
     build_resolved_scenario(
         request,
         overlay_digest,
@@ -627,14 +642,15 @@ pub fn build_source_history_inventory_from_cut(
 ///
 /// # Errors
 ///
-/// Returns [`ResolveError`] if native `(run, seq)` or retraction validation fails.
+/// Returns [`ResolveError`] if native `(run, seq)`, retraction, or relation discriminator
+/// validation fails.
 pub fn build_source_history_inventory_from_assertions(
     relation: &str,
     cut_id: &str,
     assertions: &[Assertion],
 ) -> Result<SourceHistoryInventory, ResolveError> {
     let history = validate_native_history(assertions)?;
-    let included = filter_facts_for_relation(&history, relation);
+    let included = filter_facts_for_relation(&history, relation)?;
     Ok(build_source_history_inventory_from_validated(
         relation,
         cut_id,
@@ -823,6 +839,25 @@ fn verify_admission_token(
             policy,
         )));
     }
+    if token.source_history_digest().is_none() {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::OperationTokenRejected {
+                detail: "source rehearsal admission token is missing source_history_digest binding"
+                    .to_owned(),
+            },
+            policy,
+        )));
+    }
+    if request.source_history.is_none() {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::OperationTokenRejected {
+                detail:
+                    "source rehearsal admission token requires a bound source_history inventory"
+                        .to_owned(),
+            },
+            policy,
+        )));
+    }
     Ok(())
 }
 
@@ -871,7 +906,7 @@ fn verify_and_scan_complete_prefix(
 fn check_cut_and_source_history(
     request: &ScenarioResolutionRequest<'_>,
     verified_cut_id: &str,
-) -> Result<(), Box<ScenarioResolutionOutcome>> {
+) -> Result<Option<SourceHistoryInventory>, Box<ScenarioResolutionOutcome>> {
     let policy = request.disclosure_policy;
 
     if request.overlay.base_cut_digest() != verified_cut_id {
@@ -885,71 +920,29 @@ fn check_cut_and_source_history(
     }
 
     if let Some(history_inv) = request.source_history {
-        verify_supplied_source_history(request, history_inv, verified_cut_id)?;
+        return verify_supplied_source_history(request, history_inv, verified_cut_id).map(Some);
     }
 
-    Ok(())
-}
-
-fn verify_supplied_source_history(
-    request: &ScenarioResolutionRequest<'_>,
-    inventory: &SourceHistoryInventory,
-    verified_cut_id: &str,
-) -> Result<(), Box<ScenarioResolutionOutcome>> {
-    let policy = request.disclosure_policy;
-    let canonical = inventory.canonicalize().map_err(|err| {
-        Box::new(rejected(
-            ScenarioRefusalReason::InvalidSourceHistoryInventory {
-                detail: err.to_string(),
-            },
-            policy,
-        ))
-    })?;
-
-    if canonical.relation != request.relation || canonical.cut_digest != verified_cut_id {
+    if request.admission_token.is_some() {
         return Err(Box::new(rejected(
-            ScenarioRefusalReason::InvalidSourceHistoryInventory {
-                detail: format!(
-                    "source history inventory ({}, {}) disagreed with verified cut ({}, {})",
-                    canonical.relation, canonical.cut_digest, request.relation, verified_cut_id
-                ),
+            ScenarioRefusalReason::OperationTokenRejected {
+                detail:
+                    "source rehearsal admission token requires a bound source_history inventory"
+                        .to_owned(),
             },
             policy,
         )));
     }
 
-    if let Some(token) = request.admission_token
-        && let Some(expected_hist_digest) = token.source_history_digest()
-    {
-        let actual_hist_digest = canonical.canonical_digest_hex().map_err(|err| {
-            Box::new(rejected(
-                ScenarioRefusalReason::InvalidSourceHistoryInventory {
-                    detail: err.to_string(),
-                },
-                policy,
-            ))
-        })?;
-        if actual_hist_digest != expected_hist_digest {
-            return Err(Box::new(rejected(
-                ScenarioRefusalReason::OperationTokenRejected {
-                    detail: "source history inventory digest disagreed with admission token"
-                        .to_owned(),
-                },
-                policy,
-            )));
-        }
-    }
+    Ok(None)
+}
 
-    let mut required_facts: BTreeSet<&str> = canonical
-        .entries
-        .iter()
-        .map(|e| e.fact_id.as_str())
-        .collect();
-    for target in request.overlay.targets() {
-        required_facts.insert(target.fact_id());
-    }
-
-    for fact_id in required_facts {
+fn check_role_completeness<'a>(
+    canonical: &SourceHistoryInventory,
+    fact_ids: impl IntoIterator<Item = &'a str>,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<(), Box<ScenarioResolutionOutcome>> {
+    for fact_id in fact_ids {
         for role in SourceHistoryRole::ALL {
             match canonical.role_entry(fact_id, role) {
                 None
@@ -990,6 +983,145 @@ fn verify_supplied_source_history(
             }
         }
     }
+    Ok(())
+}
+
+fn verify_supplied_source_history(
+    request: &ScenarioResolutionRequest<'_>,
+    inventory: &SourceHistoryInventory,
+    verified_cut_id: &str,
+) -> Result<SourceHistoryInventory, Box<ScenarioResolutionOutcome>> {
+    let policy = request.disclosure_policy;
+    let canonical = inventory.canonicalize().map_err(|err| {
+        Box::new(rejected(
+            ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                detail: err.to_string(),
+            },
+            policy,
+        ))
+    })?;
+
+    if canonical.relation != request.relation || canonical.cut_digest != verified_cut_id {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                detail: format!(
+                    "source history inventory ({}, {}) disagreed with verified cut ({}, {})",
+                    canonical.relation, canonical.cut_digest, request.relation, verified_cut_id
+                ),
+            },
+            policy,
+        )));
+    }
+
+    if let Some(token) = request.admission_token {
+        let Some(expected_hist_digest) = token.source_history_digest() else {
+            return Err(Box::new(rejected(
+                ScenarioRefusalReason::OperationTokenRejected {
+                    detail:
+                        "source rehearsal admission token is missing source_history_digest binding"
+                            .to_owned(),
+                },
+                policy,
+            )));
+        };
+        let actual_hist_digest = canonical.canonical_digest_hex().map_err(|err| {
+            Box::new(rejected(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                    detail: err.to_string(),
+                },
+                policy,
+            ))
+        })?;
+        if actual_hist_digest != expected_hist_digest {
+            return Err(Box::new(rejected(
+                ScenarioRefusalReason::OperationTokenRejected {
+                    detail: "source history inventory digest disagreed with admission token"
+                        .to_owned(),
+                },
+                policy,
+            )));
+        }
+    }
+
+    let present_facts: BTreeSet<&str> = canonical
+        .entries
+        .iter()
+        .map(|e| e.fact_id.as_str())
+        .collect();
+    check_role_completeness(&canonical, present_facts, policy)?;
+
+    Ok(canonical)
+}
+
+fn cross_check_source_history_against_native(
+    request: &ScenarioResolutionRequest<'_>,
+    canonical_supplied: &SourceHistoryInventory,
+    verified_cut_id: &str,
+    native_history: &ValidatedNativeHistory<'_>,
+    scoped_facts: &BTreeSet<String>,
+) -> Result<(), Box<ScenarioResolutionOutcome>> {
+    let policy = request.disclosure_policy;
+    let expected = build_source_history_inventory_from_validated(
+        request.relation,
+        verified_cut_id,
+        native_history,
+        Some(scoped_facts),
+    );
+    let expected_canonical = expected.canonicalize().map_err(|err| {
+        Box::new(rejected(
+            ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                detail: err.to_string(),
+            },
+            policy,
+        ))
+    })?;
+
+    check_role_completeness(
+        canonical_supplied,
+        scoped_facts.iter().map(String::as_str),
+        policy,
+    )?;
+
+    if let Some(token) = request.admission_token {
+        let Some(expected_token_digest) = token.source_history_digest() else {
+            return Err(Box::new(rejected(
+                ScenarioRefusalReason::OperationTokenRejected {
+                    detail:
+                        "source rehearsal admission token is missing source_history_digest binding"
+                            .to_owned(),
+                },
+                policy,
+            )));
+        };
+        let derived_digest = expected_canonical.canonical_digest_hex().map_err(|err| {
+            Box::new(rejected(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                    detail: err.to_string(),
+                },
+                policy,
+            ))
+        })?;
+        if derived_digest != expected_token_digest {
+            return Err(Box::new(rejected(
+                ScenarioRefusalReason::OperationTokenRejected {
+                    detail:
+                        "admission token source_history_digest disagreed with verified Bronze history"
+                            .to_owned(),
+                },
+                policy,
+            )));
+        }
+    }
+
+    if canonical_supplied != &expected_canonical {
+        return Err(Box::new(rejected(
+            ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                detail: "supplied source history inventory disagreed with verified Bronze history"
+                    .to_owned(),
+            },
+            policy,
+        )));
+    }
 
     Ok(())
 }
@@ -1013,43 +1145,37 @@ fn parse_all_assertions(
     Ok(assertions)
 }
 
-fn extract_fact_relations(
+fn extract_strict_fact_relations(
     history: &ValidatedNativeHistory<'_>,
-    policy: DiagnosticDisclosurePolicy,
-) -> Result<BTreeMap<String, String>, Box<ScenarioResolutionOutcome>> {
+) -> Result<BTreeMap<String, String>, ResolveError> {
     let mut relations: BTreeMap<String, String> = BTreeMap::new();
     for (fact_id, group) in &history.by_fact {
         for assertion in group {
             let AssertionKind::Assert { payload } = &assertion.kind else {
                 continue;
             };
-            let Some(obj) = payload.as_object() else {
+            let Some(rel_val) = payload.as_object().and_then(|obj| obj.get("relation")) else {
                 continue;
             };
-            let Some(rel_val) = obj.get("relation") else {
-                continue;
-            };
-            let Some(rel_name) = rel_val.as_str().filter(|s| !s.trim().is_empty()) else {
-                return Err(Box::new(rejected(
-                    ScenarioRefusalReason::InvalidNativeHistory {
-                        detail: format!(
-                            "assertion ({}, {}) for fact `{fact_id}` has invalid `relation` discriminator",
-                            assertion.id.run, assertion.id.seq
-                        ),
-                    },
-                    policy,
-                )));
+            let Some(rel_name) = rel_val
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.as_bytes().contains(&0))
+            else {
+                return Err(ResolveError::InvalidAssertion {
+                    run: assertion.id.run.clone(),
+                    seq: assertion.id.seq,
+                    reason: format!("fact `{fact_id}` has invalid `relation` discriminator"),
+                });
             };
             if let Some(prev) = relations.get(fact_id) {
                 if prev != rel_name {
-                    return Err(Box::new(rejected(
-                        ScenarioRefusalReason::InvalidNativeHistory {
-                            detail: format!(
-                                "fact `{fact_id}` declares conflicting relations `{prev}` and `{rel_name}`"
-                            ),
-                        },
-                        policy,
-                    )));
+                    return Err(ResolveError::InvalidAssertion {
+                        run: assertion.id.run.clone(),
+                        seq: assertion.id.seq,
+                        reason: format!(
+                            "fact `{fact_id}` declares conflicting relations `{prev}` and `{rel_name}`"
+                        ),
+                    });
                 }
             } else {
                 relations.insert(fact_id.clone(), rel_name.to_owned());
@@ -1059,30 +1185,26 @@ fn extract_fact_relations(
     Ok(relations)
 }
 
+fn extract_fact_relations(
+    history: &ValidatedNativeHistory<'_>,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<BTreeMap<String, String>, Box<ScenarioResolutionOutcome>> {
+    extract_strict_fact_relations(history).map_err(|err| {
+        Box::new(rejected(
+            ScenarioRefusalReason::InvalidNativeHistory {
+                detail: err.to_string(),
+            },
+            policy,
+        ))
+    })
+}
+
 fn filter_facts_for_relation(
     history: &ValidatedNativeHistory<'_>,
     relation: &str,
-) -> BTreeSet<String> {
-    let mut included = BTreeSet::new();
-    for (fact_id, group) in &history.by_fact {
-        let mut matches_rel = true;
-        for assertion in group {
-            if let AssertionKind::Assert { payload } = &assertion.kind
-                && let Some(rel) = payload
-                    .as_object()
-                    .and_then(|o| o.get("relation"))
-                    .and_then(serde_json::Value::as_str)
-                && rel != relation
-            {
-                matches_rel = false;
-                break;
-            }
-        }
-        if matches_rel {
-            included.insert(fact_id.clone());
-        }
-    }
-    included
+) -> Result<BTreeSet<String>, ResolveError> {
+    let fact_relations = extract_strict_fact_relations(history)?;
+    Ok(collect_scoped_facts(history, &fact_relations, relation))
 }
 
 fn validate_overlay_targets(
