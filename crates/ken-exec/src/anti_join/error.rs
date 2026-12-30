@@ -62,6 +62,18 @@ pub enum AntiJoinError {
         /// Reason the grain component failed validation.
         reason: &'static str,
     },
+    /// A declared right Silver target key/grain column was SQL `NULL` in a forward `MANY_TO_ONE` anti-join.
+    #[error("invalid right grain column {relation}.{field_id} at row {row_index}: {reason}")]
+    InvalidRightGrain {
+        /// Right Silver relation name.
+        relation: String,
+        /// Grain/key field identifier(s).
+        field_id: String,
+        /// Zero-based row index.
+        row_index: usize,
+        /// Reason the grain component failed validation.
+        reason: &'static str,
+    },
     /// Two left Silver rows shared the exact same grain tuple.
     #[error("duplicate left grain {grain_key:?} in Silver relation {relation:?}")]
     DuplicateLeftGrain {
@@ -164,6 +176,7 @@ impl AntiJoinError {
             Self::MissingKeyAbsenceWitness { .. } => "MISSING_KEY_ABSENCE_WITNESS",
             Self::WithheldKeyField { .. } => "WITHHELD_KEY_FIELD",
             Self::InvalidLeftGrain { .. } => "INVALID_LEFT_GRAIN",
+            Self::InvalidRightGrain { .. } => "INVALID_RIGHT_GRAIN",
             Self::DuplicateLeftGrain { .. } => "DUPLICATE_LEFT_GRAIN",
             Self::ForwardMultiplicityViolation { .. } => "FORWARD_MULTIPLICITY_VIOLATION",
             Self::RuntimeContentMismatch { .. } => "RUNTIME_CONTENT_MISMATCH",

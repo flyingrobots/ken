@@ -3092,5 +3092,232 @@ mod ken_v05_contract {
             let outcome = res_ok.expect("sort with sufficient comparison budget must succeed");
             assert_eq!(outcome.stats.comparisons_used, 6);
         }
+
+        // Regression GB-7 (Oracle: RFC-11 §J03, §J06): Forward MANY_TO_ONE target key equals
+        // the right relation's declared non-null grain; SQL NULL right key must fail closed
+        // with AntiJoinError::InvalidRightGrain and emit zero output (both single & composite keys).
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "verifies forward MANY_TO_ONE NULL right target grain rejection across single, composite, and coverage modes"
+        )]
+        fn forward_many_to_one_anti_join_rejects_null_right_target_grain() {
+            let h = TestHarness::default_customer_order();
+            let ir = forward_anti_ir(&h.pair);
+            let orders = rfc11_orders();
+
+            let mut customers_with_null_id = rfc11_customers();
+            customers_with_null_id.push(Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::Null),
+                    ("region".to_owned(), Value::String("ap-south".to_owned())),
+                ]),
+                vec!["ev:customer:null".to_owned()],
+            ));
+
+            for mode in [
+                JoinMatchCoverageMode::FullRightRelation,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            ] {
+                let (produced, checked) =
+                    h.produce_and_admit(&ir, &customers_with_null_id, &orders, mode);
+                let (res, _) = h.run_anti_join(
+                    &ir,
+                    &checked,
+                    &produced.match_witness,
+                    customers_with_null_id.clone(),
+                    orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                );
+                let err = res.expect_err(
+                    "forward MANY_TO_ONE anti-join must reject SQL NULL right target grain",
+                );
+                assert!(
+                    matches!(
+                        &err,
+                        AntiJoinError::InvalidRightGrain {
+                            relation,
+                            field_id,
+                            row_index: 3,
+                            ..
+                        } if relation == "Customer" && field_id == "id"
+                    ),
+                    "mode={mode:?}: expected InvalidRightGrain for Customer.id at row 3, got {err:?}"
+                );
+                assert_eq!(err.error_code(), "INVALID_RIGHT_GRAIN");
+                let redacted = err.consumer_diagnostic(DiagnosticDisclosurePolicy::RedactedGeneric);
+                assert!(
+                    !redacted.message.contains("Customer") && !redacted.message.contains("id"),
+                    "redacted diagnostic must not leak relation/field names: {redacted:?}"
+                );
+            }
+
+            // Composite forward MANY_TO_ONE right target grain: partial and full NULL components.
+            let comp_pair = composite_key_catalog_pair();
+            let comp_h = TestHarness::from_pair(comp_pair.clone(), &["Customer", "Order"]);
+            let comp_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: comp_pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Anti,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Forward,
+                    left: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Order".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    right: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Customer".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    equality_pairs: vec![
+                        JoinEqualityPair {
+                            left_field: "tenant".to_owned(),
+                            right_field: "tenant".to_owned(),
+                        },
+                        JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        },
+                    ],
+                }),
+            };
+            let comp_orders = vec![Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("O1".to_owned())),
+                    ("tenant".to_owned(), Value::String("t1".to_owned())),
+                    ("buyer".to_owned(), Value::String("A".to_owned())),
+                    ("cents".to_owned(), int_val(100)),
+                ]),
+                vec!["ev:o:1".to_owned()],
+            )];
+            let valid_comp_customer = Row::with_evidence(
+                BTreeMap::from([
+                    ("tenant".to_owned(), Value::String("t1".to_owned())),
+                    ("id".to_owned(), Value::String("A".to_owned())),
+                ]),
+                vec!["ev:c:t1:A".to_owned()],
+            );
+
+            for (bad_customer, expected_field_id) in [
+                (
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("tenant".to_owned(), Value::String("t1".to_owned())),
+                            ("id".to_owned(), Value::Null),
+                        ]),
+                        vec!["ev:c:t1:null".to_owned()],
+                    ),
+                    "id",
+                ),
+                (
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("tenant".to_owned(), Value::Null),
+                            ("id".to_owned(), Value::Null),
+                        ]),
+                        vec!["ev:c:null:null".to_owned()],
+                    ),
+                    "tenant,id",
+                ),
+            ] {
+                let comp_customers = vec![valid_comp_customer.clone(), bad_customer];
+                let (produced, checked) = comp_h.produce_and_admit(
+                    &comp_ir,
+                    &comp_customers,
+                    &comp_orders,
+                    JoinMatchCoverageMode::KeyScopedMultiplicities,
+                );
+                let (res, _) = comp_h.run_anti_join(
+                    &comp_ir,
+                    &checked,
+                    &produced.match_witness,
+                    comp_customers,
+                    comp_orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                );
+                assert!(
+                    matches!(
+                        res,
+                        Err(AntiJoinError::InvalidRightGrain {
+                            ref relation,
+                            ref field_id,
+                            row_index: 1,
+                            ..
+                        }) if relation == "Customer" && field_id == expected_field_id
+                    ),
+                    "expected composite InvalidRightGrain for field_id={expected_field_id:?}, got {res:?}"
+                );
+            }
+        }
+
+        // Regression GB-7 (Oracle: RFC-11 §J06): Reverse anti-join preserves skipping of valid
+        // nullable FK right rows (Order.buyer = NULL) without rejecting or matching any customer.
+        #[test]
+        fn reverse_anti_join_skips_null_right_fk_rows() {
+            let h = TestHarness::default_customer_order();
+            let ir = reverse_anti_ir(&h.pair);
+            let customers = rfc11_customers();
+            let mut orders = rfc11_orders();
+            orders.push(Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("4".to_owned())),
+                    ("buyer".to_owned(), Value::Null),
+                    ("cents".to_owned(), int_val(400)),
+                ]),
+                vec!["ev:order:4".to_owned()],
+            ));
+
+            let expected = nested_loop_anti_oracle(&customers, &orders, "id", &[("id", "buyer")]);
+            assert_eq!(
+                expected,
+                vec![("B".to_owned(), false), ("C".to_owned(), false)]
+            );
+
+            for mode in [
+                JoinMatchCoverageMode::FullRightRelation,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            ] {
+                let (produced, checked) = h.produce_and_admit(&ir, &customers, &orders, mode);
+                let (res, _) = h.run_anti_join(
+                    &ir,
+                    &checked,
+                    &produced.match_witness,
+                    customers.clone(),
+                    orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                );
+                let outcome = res.unwrap_or_else(|e| {
+                    panic!("mode={mode:?}: reverse anti-join must cleanly skip NULL right FK rows: {e:?}")
+                });
+                assert_eq!(outcome.stats.right_rows_scanned, orders.len());
+                let actual: Vec<(String, bool)> = outcome
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        let id = match r.fields.get("id") {
+                            Some(Value::String(s)) => s.clone(),
+                            other => panic!("expected Customer.id string, got {other:?}"),
+                        };
+                        let basis = r.absence_basis().expect("expected absence basis");
+                        assert!(
+                            basis.is_witnessed_zero_match(),
+                            "nonbuyer Customer {id} must carry WitnessedZeroMatch basis"
+                        );
+                        (id, false)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
