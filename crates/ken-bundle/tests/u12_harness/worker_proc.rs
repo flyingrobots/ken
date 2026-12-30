@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ken_bundle::publisher::{
     AmbiguousCommitResolution, CommitAndDeliverOutcome, CommitOutcome, CommitStatement,
@@ -27,6 +30,10 @@ use super::sink::{PrivateRecordingSink, PrivateSinkMode};
 
 pub const WORKER_JOB_ENV: &str = "KEN_U12_WORKER_JOB";
 const WORKER_TEST_FILTER: &str = "ken_u12_contract::harness::subprocess_worker_entry";
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+static WORKER_SPAWN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -199,21 +206,125 @@ pub struct SpawnResult {
     pub stderr: String,
 }
 
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    const fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        match child.try_wait()? {
+            Some(status) => {
+                self.child = None;
+                Ok(Some(status))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn create_unique_log_file(path: &Path) -> fs::File {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .unwrap_or_else(|err| panic!("create worker log file {}: {err}", path.display()))
+}
+
+fn read_log_lossy(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
 /// Spawns a fresh OS child process to execute `job` against on-disk storage and the
 /// private recording sink, returning exit status and any written [`WorkerReceipt`].
+///
+/// Child `stdout` and `stderr` are redirected to unique per-job log files inside
+/// `jobs_dir` so pipe buffers can never deadlock, and the child is polled under a
+/// bounded [`WORKER_TIMEOUT`] with RAII kill-and-reap cleanup on timeout or panic.
 pub fn run_worker_subprocess(jobs_dir: &Path, label: &str, job: &WorkerJob) -> SpawnResult {
+    let seq = WORKER_SPAWN_SEQ.fetch_add(1, Ordering::Relaxed);
     let job_path = jobs_dir.join(format!("{label}.job.json"));
+    let stdout_path = jobs_dir.join(format!("{label}.{seq}.stdout.log"));
+    let stderr_path = jobs_dir.join(format!("{label}.{seq}.stderr.log"));
+
     let job_json = serde_json::to_vec_pretty(job).expect("serialize worker job");
     fs::write(&job_path, job_json).expect("write worker job file");
 
+    let stdout_file = create_unique_log_file(&stdout_path);
+    let stderr_file = create_unique_log_file(&stderr_path);
+
     let exe = std::env::current_exe().expect("resolve current test executable");
-    let output = Command::new(exe)
+    let child = Command::new(exe)
         .arg("--exact")
         .arg(WORKER_TEST_FILTER)
         .arg("--nocapture")
         .env(WORKER_JOB_ENV, &job_path)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
         .expect("spawn separate OS worker process");
+
+    let mut guard = ChildGuard::new(child);
+    let started = Instant::now();
+    let deadline = started + WORKER_TIMEOUT;
+
+    let status = loop {
+        if let Some(status) = guard
+            .try_wait()
+            .expect("poll separate OS worker process status")
+        {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let pid = guard.id();
+            guard.kill_and_reap();
+            let elapsed = started.elapsed();
+            let stdout = read_log_lossy(&stdout_path);
+            let stderr = read_log_lossy(&stderr_path);
+            panic!(
+                "worker subprocess {label:?} (pid={pid}) timed out after {elapsed:?} \
+                 (limit {WORKER_TIMEOUT:?}); killed and reaped.\n\
+                 --- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            );
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(WORKER_POLL_INTERVAL.min(remaining));
+    };
+
+    let stdout = read_log_lossy(&stdout_path);
+    let stderr = read_log_lossy(&stderr_path);
 
     let receipt = if job.receipt_path.exists() {
         let raw = fs::read_to_string(&job.receipt_path).expect("read worker receipt");
@@ -223,10 +334,10 @@ pub fn run_worker_subprocess(jobs_dir: &Path, label: &str, job: &WorkerJob) -> S
     };
 
     SpawnResult {
-        exit_code: output.status.code(),
+        exit_code: status.code(),
         receipt,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stdout,
+        stderr,
     }
 }
 

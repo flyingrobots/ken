@@ -32,12 +32,12 @@ use super::codec::{
 };
 use super::error::{SnapshotConflictReason, StoreError};
 use super::fs_ops::{
-    StoreLockGuard, create_restricted_dir, list_sorted_filenames, read_bounded_file,
-    remove_stale_lock_file, sync_directory, verify_restricted_permissions,
+    IntentHandoffLockGuard, StoreLockGuard, create_restricted_dir, list_sorted_filenames,
+    read_bounded_file, remove_stale_lock_file, sync_directory, verify_restricted_permissions,
     write_atomic_file_synced, write_file_synced,
 };
 use super::integrity::{
-    highest_transfer_attempt_for_intent, state_filename, tx_filename,
+    highest_attempt_in_log, highest_transfer_attempt_for_intent, state_filename, tx_filename,
     validate_delivery_attempt_record, validate_delivery_intent_state, verify_store_integrity,
 };
 use super::records::{
@@ -259,22 +259,49 @@ impl PublisherStore {
         Ok((Self { root, limits }, report))
     }
 
-    /// Explicitly removes a stale regular `<root>/store.lock` file left behind by an
-    /// uncatchable process termination (`SIGKILL`) or host power loss.
+    /// Explicitly removes a stale regular `<root>/store.lock` file and any stale regular
+    /// per-intent handoff lock files under `<root>/locks/` left behind by an uncatchable
+    /// process termination (`SIGKILL`) or host power loss.
     ///
-    /// Operators must only call this after confirming no live writer process holds the lock.
-    /// Returns `Ok(true)` if a regular lock file was removed, `Ok(false)` if none existed,
-    /// and fails closed with [`StoreError::DisallowedFileType`] if `<root>/store.lock` is a
-    /// symbolic link or non-regular file.
+    /// Operators must only call this after confirming no live writer or delivery worker
+    /// process holds a lock. Returns `Ok(true)` if at least one regular lock file was
+    /// removed, `Ok(false)` if none existed, and fails closed with
+    /// [`StoreError::DisallowedFileType`] if any lock path is a symbolic link or
+    /// non-regular file.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if the store is uninitialized, permissions are insecure,
-    /// `store.lock` is a symlink/non-regular file, or removal fails.
+    /// any lock path is a symlink/non-regular file, or removal fails.
     pub fn break_stale_lock(root: impl AsRef<Path>) -> Result<bool, StoreError> {
         let root = root.as_ref();
         check_initialized_and_permissions(root)?;
         remove_stale_lock_file(root)
+    }
+
+    /// Resolves the committed `intent_id` bound to `request_id` after verifying full
+    /// store permissions and integrity, without acquiring `store.lock`.
+    pub(crate) fn lookup_intent_id_for_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        check_initialized_and_permissions(&self.root)?;
+        let (head, state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+        Ok(state
+            .request_bindings
+            .get(request_id)
+            .map(|binding| binding.delivery_intent_id.clone()))
+    }
+
+    /// Acquires the per-intent handoff lock serializing live delivery execution across
+    /// threads and OS processes without holding `<root>/store.lock` across sink I/O.
+    pub(crate) fn acquire_intent_handoff_lock(
+        &self,
+        intent_id: &str,
+    ) -> Result<IntentHandoffLockGuard, StoreError> {
+        check_initialized_and_permissions(&self.root)?;
+        IntentHandoffLockGuard::acquire(&self.root, intent_id, self.limits)
     }
 
     /// Root directory path of this protected store.
@@ -645,10 +672,16 @@ impl PublisherStore {
     /// Transitions a committed delivery intent's lifecycle state atomically without ever
     /// modifying or deleting committed exposure history (`U10`, `U12`).
     ///
+    /// Exiting [`DeliveryIntentState::AmbiguousCommit`] is disallowed here and requires
+    /// explicit audited reconciliation via [`Self::record_delivery_transition`]
+    /// ([`DeliveryAttemptKind::ReconciledAmbiguousCommit`]) or
+    /// `PublisherDeliveryWorker::reconcile_ambiguous_commit`.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::UnknownDeliveryIntent`] or [`StoreError::InvalidIntentTransition`]
-    /// if the transition or target state's numeric invariants are disallowed.
+    /// if the transition, [`DeliveryIntentState::AmbiguousCommit`] exit guard, or target
+    /// state's numeric invariants are disallowed.
     pub fn transition_delivery_intent(
         &self,
         intent_id: &str,
@@ -660,9 +693,7 @@ impl PublisherStore {
             let max_logged_attempt = state
                 .delivery_attempts
                 .get(&intent_id_owned)
-                .map_or(0, |recs| {
-                    recs.iter().map(|r| r.attempt_number).max().unwrap_or(0)
-                });
+                .map_or(0, |recs| highest_attempt_in_log(recs));
             let Some(intent) = state.delivery_intents.get_mut(&intent_id_owned) else {
                 return Err(StoreError::UnknownDeliveryIntent {
                     intent_id: intent_id_owned,
@@ -677,7 +708,10 @@ impl PublisherStore {
                 | DeliveryIntentState::BlockedOnReauthorization { .. }
                 | DeliveryIntentState::AmbiguousCommit { .. } => true,
             };
-            if !is_valid_intent_transition(intent, &next_state) || !state_attempt_floor_ok {
+            if matches!(intent.state, DeliveryIntentState::AmbiguousCommit { .. })
+                || !is_valid_intent_transition(intent, &next_state)
+                || !state_attempt_floor_ok
+            {
                 return Err(StoreError::InvalidIntentTransition {
                     intent_id: intent_id_owned,
                     from: intent.state.clone(),
@@ -1842,7 +1876,7 @@ fn check_initialized_and_permissions(root: &Path) -> Result<(), StoreError> {
 
     verify_restricted_permissions(root)?;
     verify_restricted_permissions(&head_path)?;
-    for sub in ["blobs", "tx", "state", "tmp"] {
+    for sub in ["blobs", "tx", "state", "tmp", "locks"] {
         let sub_path = root.join(sub);
         match fs::symlink_metadata(&sub_path) {
             Ok(meta) => {
@@ -2778,14 +2812,13 @@ fn is_attempt_kind_transition_consistent(
         }
         DeliveryAttemptKind::BlockedAmbiguousCommit => false,
         DeliveryAttemptKind::ReconciledAmbiguousCommit => match next_state {
-            DeliveryIntentState::Pending | DeliveryIntentState::BlockedOnReauthorization { .. } => {
-                true
-            }
+            DeliveryIntentState::Pending
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. } => true,
             DeliveryIntentState::Delivered { attempt_count, .. } => {
                 *attempt_count >= highest_prior.max(1)
             }
-            DeliveryIntentState::InProgress { .. }
-            | DeliveryIntentState::AmbiguousCommit { .. } => false,
+            DeliveryIntentState::InProgress { .. } => false,
         },
     }
 }
@@ -2885,12 +2918,14 @@ fn is_valid_intent_transition(intent: &DeliveryIntentRecord, to: &DeliveryIntent
             DeliveryIntentState::BlockedOnReauthorization { .. },
             DeliveryIntentState::Pending
             | DeliveryIntentState::InProgress { .. }
-            | DeliveryIntentState::BlockedOnReauthorization { .. },
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. },
         )
         | (
             DeliveryIntentState::AmbiguousCommit { .. },
             DeliveryIntentState::Pending
             | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. }
             | DeliveryIntentState::Delivered { .. },
         ) => true,
         _ => false,

@@ -1,44 +1,36 @@
 //! Restricted filesystem primitives, bounded reads, synced atomic writes,
 //! and cross-connection exclusive lock files (`RFC 12` §5, `U09`).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+
+use crate::v2::sha256_hex;
 
 use super::error::StoreError;
 use super::records::StoreLimits;
 
-/// Exclusive writer lock guard backed by atomic `O_CREAT | O_EXCL` on `<root>/store.lock`.
-///
-/// Works across independent `PublisherStore` handles in the same process and across
-/// separate OS processes in pure safe Rust 1.88 (`#![forbid(unsafe_code)]`). `Drop`
-/// performs best-effort lockfile cleanup on normal exit and unwinds.
-///
-/// **Stale-lock boundary (`SIGKILL` / power loss):** Because POSIX `O_CREAT | O_EXCL`
-/// lock files are not kernel-released upon uncatchable termination (`SIGKILL` or abrupt
-/// host power loss), a crashed writer can leave `<root>/store.lock` on disk. Live
-/// transactional operations and `PublisherStore::open_and_recover` intentionally never
-/// break a lock automatically so mutual exclusion with a live writer is never weakened;
-/// operators recovering after confirmed process death must invoke
-/// `PublisherStore::break_stale_lock` explicitly.
-pub(crate) struct StoreLockGuard {
+/// Exclusive file-lock guard backed by atomic `O_CREAT | O_EXCL` on a single regular file.
+struct ExclusiveLockFileGuard {
     lock_path: PathBuf,
 }
 
-impl StoreLockGuard {
-    /// Acquires `<root>/store.lock` exclusively with bounded retries.
-    ///
-    /// Fails closed immediately if `<root>/store.lock` is a symbolic link or non-regular file.
-    pub(crate) fn acquire(root: &Path, limits: StoreLimits) -> Result<Self, StoreError> {
-        let lock_path = root.join("store.lock");
+impl ExclusiveLockFileGuard {
+    fn acquire(
+        lock_path: PathBuf,
+        limits: StoreLimits,
+        file_label: &'static str,
+    ) -> Result<Self, StoreError> {
         let max_attempts = limits.max_lock_wait_attempts.max(1);
         for attempt in 0..max_attempts {
             match create_restricted_exclusive_file(&lock_path) {
                 Ok(mut file) => {
                     // Instantiate the RAII guard immediately so any subsequent write/sync
-                    // error cleans up `store.lock` on drop instead of leaking a stale lock.
+                    // error cleans up the lock file on drop instead of leaking a stale lock.
                     let guard = Self {
                         lock_path: lock_path.clone(),
                     };
@@ -62,8 +54,9 @@ impl StoreLockGuard {
                             if meta.file_type().is_symlink() || !meta.is_file() {
                                 return Err(StoreError::DisallowedFileType {
                                     path: lock_path,
-                                    detail: "store.lock must be a regular file, not a symlink or special file"
-                                        .to_owned(),
+                                    detail: format!(
+                                        "{file_label} must be a regular file, not a symlink or special file"
+                                    ),
                                 });
                             }
                         }
@@ -98,17 +91,157 @@ impl StoreLockGuard {
     }
 }
 
-impl Drop for StoreLockGuard {
+impl Drop for ExclusiveLockFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock_path);
     }
 }
 
-/// Removes a regular-file `<root>/store.lock` after an operator confirms no live writer
-/// process exists (e.g., following `SIGKILL` or power loss).
+/// Exclusive writer lock guard backed by atomic `O_CREAT | O_EXCL` on `<root>/store.lock`.
+///
+/// Works across independent `PublisherStore` handles in the same process and across
+/// separate OS processes in pure safe Rust 1.88 (`#![forbid(unsafe_code)]`). `Drop`
+/// performs best-effort lockfile cleanup on normal exit and unwinds.
+///
+/// **Stale-lock boundary (`SIGKILL` / power loss):** Because POSIX `O_CREAT | O_EXCL`
+/// lock files are not kernel-released upon uncatchable termination (`SIGKILL` or abrupt
+/// host power loss), a crashed writer can leave `<root>/store.lock` on disk. Live
+/// transactional operations and `PublisherStore::open_and_recover` intentionally never
+/// break a lock automatically so mutual exclusion with a live writer is never weakened;
+/// operators recovering after confirmed process death must invoke
+/// `PublisherStore::break_stale_lock` explicitly.
+pub(crate) struct StoreLockGuard {
+    _file_lock: ExclusiveLockFileGuard,
+}
+
+impl StoreLockGuard {
+    /// Acquires `<root>/store.lock` exclusively with bounded retries.
+    ///
+    /// Fails closed immediately if `<root>/store.lock` is a symbolic link or non-regular file.
+    pub(crate) fn acquire(root: &Path, limits: StoreLimits) -> Result<Self, StoreError> {
+        let file_lock =
+            ExclusiveLockFileGuard::acquire(root.join("store.lock"), limits, "store.lock")?;
+        Ok(Self {
+            _file_lock: file_lock,
+        })
+    }
+}
+
+type IntentLockKey = (PathBuf, String);
+
+struct IntentWaitSlot {
+    busy: Mutex<bool>,
+    ready: Condvar,
+}
+
+static IN_PROCESS_INTENT_LOCKS: OnceLock<Mutex<BTreeMap<IntentLockKey, Arc<IntentWaitSlot>>>> =
+    OnceLock::new();
+
+fn intent_lock_registry() -> &'static Mutex<BTreeMap<IntentLockKey, Arc<IntentWaitSlot>>> {
+    IN_PROCESS_INTENT_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+struct InProcessIntentReservation {
+    key: IntentLockKey,
+    slot: Arc<IntentWaitSlot>,
+}
+
+impl InProcessIntentReservation {
+    fn acquire(root: &Path, intent_id: &str) -> Self {
+        let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let key = (canonical_root, intent_id.to_owned());
+        let slot = {
+            let mut map = lock_unpoisoned(intent_lock_registry());
+            Arc::clone(map.entry(key.clone()).or_insert_with(|| {
+                Arc::new(IntentWaitSlot {
+                    busy: Mutex::new(false),
+                    ready: Condvar::new(),
+                })
+            }))
+        };
+        {
+            let mut busy = lock_unpoisoned(&slot.busy);
+            while *busy {
+                busy = match slot.ready.wait(busy) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            *busy = true;
+        }
+        Self { key, slot }
+    }
+}
+
+impl Drop for InProcessIntentReservation {
+    fn drop(&mut self) {
+        {
+            let mut busy = lock_unpoisoned(&self.slot.busy);
+            *busy = false;
+            self.slot.ready.notify_one();
+        }
+        let mut map = lock_unpoisoned(intent_lock_registry());
+        let should_prune = map
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.slot) && Arc::strong_count(entry) == 2);
+        if should_prune {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// Per-intent exclusive handoff lock serializing live delivery execution across threads
+/// in the same process AND across concurrent OS processes (`CR-1`, `U10`).
+///
+/// **Strict lock order (deadlock-free):**
+/// 1. In-process per-`(canonical_root, intent_id)` reservation (`Condvar`-backed; no
+///    `MutexGuard` is held across I/O or sink callbacks).
+/// 2. On-disk `<root>/locks/intent-<sha256(intent_id)>.lock` (`O_CREAT | O_EXCL`, `0o600`).
+/// 3. Short-lived `<root>/store.lock` acquired only during metadata transactions, never
+///    across sink I/O.
+///
+/// Field declaration order ensures the on-disk lock file is removed BEFORE waking the
+/// next in-process waiter on `Drop`.
+pub(crate) struct IntentHandoffLockGuard {
+    _file_lock: ExclusiveLockFileGuard,
+    _in_process: InProcessIntentReservation,
+}
+
+impl IntentHandoffLockGuard {
+    /// Acquires the per-intent handoff lock for `intent_id` under `root`.
+    pub(crate) fn acquire(
+        root: &Path,
+        intent_id: &str,
+        limits: StoreLimits,
+    ) -> Result<Self, StoreError> {
+        let in_process = InProcessIntentReservation::acquire(root, intent_id);
+        let locks_dir = root.join("locks");
+        create_restricted_dir(&locks_dir)?;
+        let digest = sha256_hex(intent_id.as_bytes());
+        let lock_path = locks_dir.join(format!("intent-{digest}.lock"));
+        let file_lock =
+            ExclusiveLockFileGuard::acquire(lock_path, limits, "per-intent handoff lock")?;
+        Ok(Self {
+            _file_lock: file_lock,
+            _in_process: in_process,
+        })
+    }
+}
+
+/// Removes a stale regular-file `<root>/store.lock` and any stale regular per-intent
+/// handoff lock files under `<root>/locks/` after an operator confirms no live writer
+/// or delivery worker process exists (e.g., following `SIGKILL` or power loss).
 ///
 /// Rejects symlinks or non-regular files rather than unlinking them silently.
 pub(crate) fn remove_stale_lock_file(root: &Path) -> Result<bool, StoreError> {
+    let mut removed_any = false;
     let lock_path = root.join("store.lock");
     match fs::symlink_metadata(&lock_path) {
         Ok(meta) => {
@@ -124,15 +257,75 @@ pub(crate) fn remove_stale_lock_file(root: &Path) -> Result<bool, StoreError> {
                 path: lock_path,
                 source,
             })?;
-            Ok(true)
+            removed_any = true;
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StoreError::Io {
-            operation: "stat_stale_lock_file",
-            path: lock_path,
-            source,
-        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(StoreError::Io {
+                operation: "stat_stale_lock_file",
+                path: lock_path,
+                source,
+            });
+        }
     }
+
+    let locks_dir = root.join("locks");
+    match fs::symlink_metadata(&locks_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::DisallowedFileType {
+                    path: locks_dir,
+                    detail: "locks directory must be a real non-symlink directory".to_owned(),
+                });
+            }
+            for name in list_sorted_filenames(&locks_dir)? {
+                let Some(hex) = name
+                    .strip_prefix("intent-")
+                    .and_then(|stem| stem.strip_suffix(".lock"))
+                else {
+                    continue;
+                };
+                if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    continue;
+                }
+                let intent_lock_path = locks_dir.join(&name);
+                match fs::symlink_metadata(&intent_lock_path) {
+                    Ok(lock_meta) => {
+                        if lock_meta.file_type().is_symlink() || !lock_meta.is_file() {
+                            return Err(StoreError::DisallowedFileType {
+                                path: intent_lock_path,
+                                detail: "per-intent handoff lock must be a regular file, not a symlink or special file"
+                                    .to_owned(),
+                            });
+                        }
+                        fs::remove_file(&intent_lock_path).map_err(|source| StoreError::Io {
+                            operation: "remove_stale_intent_lock_file",
+                            path: intent_lock_path,
+                            source,
+                        })?;
+                        removed_any = true;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(StoreError::Io {
+                            operation: "stat_stale_intent_lock_file",
+                            path: intent_lock_path,
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(StoreError::Io {
+                operation: "stat_locks_dir",
+                path: locks_dir,
+                source,
+            });
+        }
+    }
+    Ok(removed_any)
 }
 
 /// Creates a directory (and any missing parent directories) with `0o700` restricted
@@ -227,12 +420,15 @@ fn collect_missing_dir_chain(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
 }
 
 fn create_single_restricted_dir(path: &Path) -> Result<(), StoreError> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+        let mut dir_builder = fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        dir_builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     match builder.create(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {

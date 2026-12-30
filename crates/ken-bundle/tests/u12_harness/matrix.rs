@@ -63,6 +63,12 @@ pub enum ExamFinding {
         observed_sink_bytes: u64,
         observed_sink_calls: usize,
     },
+    UnexpectedInterruptSinkBytes {
+        scenario_id: String,
+        phase: &'static str,
+        expected_sink_bytes: u64,
+        observed_sink_bytes: u64,
+    },
     LostExposureRecord {
         scenario_id: String,
         phase: &'static str,
@@ -86,6 +92,15 @@ pub enum ExamFinding {
         phase: &'static str,
         expected_total_intents: usize,
         observed_total_intents: usize,
+    },
+    UndeliveredIntentsAfterRetry {
+        scenario_id: String,
+        expected_delivered_intents: usize,
+        observed_delivered_intents: usize,
+        pending_intents: usize,
+        in_progress_intents: usize,
+        blocked_reauth_intents: usize,
+        ambiguous_intents: usize,
     },
     IncompleteRetryDelivery {
         scenario_id: String,
@@ -114,23 +129,37 @@ pub fn audit_restart_row(row: &RestartMatrixRow) -> Vec<ExamFinding> {
         });
     }
 
-    if !row.expected_committed_before_recovery
-        && (row.before_recovery.sink_bytes_written > 0
-            || row.before_recovery.sink_calls > 0
-            || row.after_recovery.sink_bytes_written > 0
-            || row.after_recovery.sink_calls > 0)
+    let max_interrupt_bytes = row
+        .before_recovery
+        .sink_bytes_written
+        .max(row.after_recovery.sink_bytes_written);
+    let max_interrupt_calls = row
+        .before_recovery
+        .sink_calls
+        .max(row.after_recovery.sink_calls);
+
+    if max_interrupt_bytes > row.expected_sink_bytes_after_interrupt
+        || (!row.expected_committed_before_recovery && max_interrupt_calls > 0)
     {
         findings.push(ExamFinding::PrematureBytesDetected {
             scenario_id: row.scenario_id.clone(),
-            observed_sink_bytes: row
-                .before_recovery
-                .sink_bytes_written
-                .max(row.after_recovery.sink_bytes_written),
-            observed_sink_calls: row
-                .before_recovery
-                .sink_calls
-                .max(row.after_recovery.sink_calls),
+            observed_sink_bytes: max_interrupt_bytes,
+            observed_sink_calls: max_interrupt_calls,
         });
+    }
+
+    for (phase, observed) in [
+        ("before_recovery", row.before_recovery.sink_bytes_written),
+        ("after_recovery", row.after_recovery.sink_bytes_written),
+    ] {
+        if observed < row.expected_sink_bytes_after_interrupt {
+            findings.push(ExamFinding::UnexpectedInterruptSinkBytes {
+                scenario_id: row.scenario_id.clone(),
+                phase,
+                expected_sink_bytes: row.expected_sink_bytes_after_interrupt,
+                observed_sink_bytes: observed,
+            });
+        }
     }
 
     for (phase, expected, observed) in [
@@ -182,6 +211,24 @@ pub fn audit_restart_row(row: &RestartMatrixRow) -> Vec<ExamFinding> {
             phase: "after_retry",
             expected_total_intents: row.expected_total_intents_after_retry,
             observed_total_intents: row.after_retry.total_classified_intents(),
+        });
+    }
+
+    let non_delivered_after_retry = row.after_retry.pending_intents
+        + row.after_retry.in_progress_intents
+        + row.after_retry.blocked_reauth_intents
+        + row.after_retry.ambiguous_intents;
+    if row.after_retry.delivered_intents != row.expected_total_intents_after_retry
+        || non_delivered_after_retry != 0
+    {
+        findings.push(ExamFinding::UndeliveredIntentsAfterRetry {
+            scenario_id: row.scenario_id.clone(),
+            expected_delivered_intents: row.expected_total_intents_after_retry,
+            observed_delivered_intents: row.after_retry.delivered_intents,
+            pending_intents: row.after_retry.pending_intents,
+            in_progress_intents: row.after_retry.in_progress_intents,
+            blocked_reauth_intents: row.after_retry.blocked_reauth_intents,
+            ambiguous_intents: row.after_retry.ambiguous_intents,
         });
     }
 
