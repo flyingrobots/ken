@@ -43,8 +43,8 @@ use super::super::unit_resolution::{
 };
 use super::error::StoreError;
 use super::records::{
-    CommitCandidateInput, CommittedDecisionEntry, CommittedRequestBinding, DeliveryIntentRecord,
-    DeliveryIntentState, POLICY_REGISTRY_DOMAIN, PREFLIGHT_CANDIDATE_DOMAIN,
+    CommitCandidateInput, CommittedDecisionEntry, CommittedRequestBinding, DeliveryAttemptRecord,
+    DeliveryIntentRecord, DeliveryIntentState, POLICY_REGISTRY_DOMAIN, PREFLIGHT_CANDIDATE_DOMAIN,
     PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC,
 };
 
@@ -308,6 +308,8 @@ pub(crate) struct StatePayload {
     pub witnesses: BTreeMap<String, StoredWitness>,
     pub decisions: BTreeMap<String, StoredDecisionEntry>,
     pub delivery_intents: BTreeMap<String, StoredDeliveryIntent>,
+    #[serde(default)]
+    pub delivery_attempts: BTreeMap<String, Vec<DeliveryAttemptRecord>>,
     pub request_bindings: BTreeMap<String, CommittedRequestBinding>,
 }
 
@@ -325,6 +327,7 @@ pub(crate) struct DecodedStoreState {
     pub witness_store: ProtectedWitnessStore,
     pub decisions: BTreeMap<String, CommittedDecisionEntry>,
     pub delivery_intents: BTreeMap<String, DeliveryIntentRecord>,
+    pub delivery_attempts: BTreeMap<String, Vec<DeliveryAttemptRecord>>,
     pub request_bindings: BTreeMap<String, CommittedRequestBinding>,
 }
 
@@ -516,6 +519,7 @@ pub(crate) fn encode_state_payload(state: &DecodedStoreState) -> StatePayload {
         witnesses,
         decisions,
         delivery_intents,
+        delivery_attempts: state.delivery_attempts.clone(),
         request_bindings: state.request_bindings.clone(),
     }
 }
@@ -560,6 +564,7 @@ pub(crate) fn decode_state_payload(
         witness_store,
         decisions,
         delivery_intents,
+        delivery_attempts: payload.delivery_attempts,
         request_bindings: payload.request_bindings,
     })
 }

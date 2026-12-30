@@ -66,6 +66,7 @@
 pub mod authority;
 pub mod classifier;
 pub mod decision;
+pub mod delivery;
 pub mod history;
 pub mod inventory;
 mod linkage;
@@ -97,6 +98,14 @@ pub use decision::{
     ReleaseDecision, ReleaseEvaluationError, ReleaseEvaluationOutcome, ReleaseEvaluationRequest,
     RestrictedCompositionInput, SourceIdentitiesBinding, StagedCandidateInput,
     StagedSubjectBinding, evaluate_release,
+};
+pub use delivery::{
+    AmbiguousCommitResolution, CommitAndDeliverOutcome, DELIVERY_REQUEST_IDENTITY_DOMAIN,
+    DeliveryError, DeliveryHandoffOutcome, DeliveryRequestIdentity, DeliverySink,
+    DeliveryStateTrace, DeliveryTraceStep, ExpectedDeliverySubject, HandoffRequest,
+    InstrumentedSink, PublisherDeliveryWorker, ReauthorizationBlockReason,
+    ReconciledIntentClassification, ReconciledIntentEntry, ReconciliationReport, SinkAttemptRecord,
+    SinkDeliveryRequest, SinkFaultAction, SinkWriteOutcome, SubjectMismatchKind,
 };
 pub use history::{
     AudienceRecord, DOMAIN_HEAD_DOMAIN, DomainHeadBinding, DomainWatermark, EXPOSURE_RECORD_DOMAIN,
@@ -149,12 +158,12 @@ pub use staging::{
 };
 pub use store::{
     CommitCandidateInput, CommitConflictPolicy, CommitOutcome, CommitStatement,
-    CommittedDecisionEntry, CommittedRequestBinding, DELIVERY_INTENT_DOMAIN, DeliveryIntentRecord,
-    DeliveryIntentState, FaultPlan, FaultTiming, IntegrityViolation, POLICY_REGISTRY_DOMAIN,
-    PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC, PublisherStore, RecoveryReport,
-    STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SnapshotConflictReason,
-    SnapshotPreflight, StoreError, StoreInitConfig, StoreLimits, StoreSnapshot, TraceStep,
-    TransactionTrace,
+    CommittedDecisionEntry, CommittedRequestBinding, DELIVERY_INTENT_DOMAIN, DeliveryAttemptKind,
+    DeliveryAttemptRecord, DeliveryIntentRecord, DeliveryIntentState, FaultPlan, FaultTiming,
+    IntegrityViolation, POLICY_REGISTRY_DOMAIN, PUBLISHER_STORE_FORMAT_VERSION,
+    PUBLISHER_STORE_MAGIC, PublisherStore, RecoveryReport, STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN,
+    STORE_TX_DOMAIN, SnapshotConflictReason, SnapshotPreflight, StoreError, StoreInitConfig,
+    StoreLimits, StoreSnapshot, TraceStep, TransactionTrace, UncommittedTrailingCommit,
 };
 pub use unit_resolution::{
     CONTRIBUTION_MAP_DOMAIN, CellResolutionRequest, CheckedCellContributions, ContributionRecord,

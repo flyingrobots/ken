@@ -32,19 +32,104 @@ use super::codec::{
 };
 use super::error::{SnapshotConflictReason, StoreError};
 use super::fs_ops::{
-    StoreLockGuard, create_restricted_dir, list_sorted_filenames, read_bounded_file,
-    remove_stale_lock_file, sync_directory, verify_restricted_permissions,
+    IntentHandoffLockGuard, StoreLockGuard, create_restricted_dir, list_sorted_filenames,
+    read_bounded_file, remove_stale_lock_file, sync_directory, verify_restricted_permissions,
     write_atomic_file_synced, write_file_synced,
 };
 use super::integrity::{
-    is_valid_intent_state_payload, state_filename, tx_filename, verify_store_integrity,
+    highest_attempt_in_log, highest_transfer_attempt_for_intent, state_filename, tx_filename,
+    validate_delivery_attempt_record, validate_delivery_intent_state, verify_store_integrity,
 };
 use super::records::{
     CommitCandidateInput, CommitConflictPolicy, CommitOutcome, CommitStatement,
-    CommittedDecisionEntry, CommittedRequestBinding, DeliveryIntentRecord, DeliveryIntentState,
-    FaultPlan, FaultTiming, RecoveryReport, STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN,
-    SnapshotPreflight, StoreInitConfig, StoreLimits, StoreSnapshot, TraceStep, TransactionTrace,
+    CommittedDecisionEntry, CommittedRequestBinding, DeliveryAttemptKind, DeliveryAttemptRecord,
+    DeliveryIntentRecord, DeliveryIntentState, FaultPlan, FaultTiming, RecoveryReport,
+    STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, STORE_TX_DOMAIN, SnapshotPreflight, StoreInitConfig,
+    StoreLimits, StoreSnapshot, TraceStep, TransactionTrace, UncommittedTrailingCommit,
 };
+
+/// Consistent `(RecoveryReport, StoreSnapshot, Vec<UncommittedTrailingCommit>)` triple
+/// captured from one locked `HEAD`/state load.
+pub(crate) type ReconciliationSnapshotTriple = (
+    RecoveryReport,
+    StoreSnapshot,
+    Vec<UncommittedTrailingCommit>,
+);
+
+/// Outcome returned by a closure executed inside [`PublisherStore::with_locked_verified_state`].
+pub(crate) enum LockedMutationPlan<T> {
+    /// Return `T` immediately without publishing a new store generation.
+    ReadOnly(T),
+    /// Durably publish the mutated live state under `operation` before releasing `store.lock`.
+    Publish {
+        /// Logical store operation recorded in the sealed transaction record.
+        operation: &'static str,
+        /// Value returned to the caller after atomic `HEAD` publication succeeds.
+        value: T,
+    },
+}
+
+/// Live verified store state borrowed exclusively while `<root>/store.lock` is held.
+pub(crate) struct LockedVerifiedStore<'a> {
+    root: &'a Path,
+    limits: StoreLimits,
+    state: &'a mut DecodedStoreState,
+}
+
+impl LockedVerifiedStore<'_> {
+    pub(crate) const fn publication_enabled(&self) -> bool {
+        self.state.publication_enabled
+    }
+
+    pub(crate) fn authorizer(&self) -> ReleaseAuthorizer {
+        ReleaseAuthorizer::new(self.state.policy_registry.clone())
+    }
+
+    pub(crate) fn request_binding(&self, request_id: &str) -> Option<&CommittedRequestBinding> {
+        self.state.request_bindings.get(request_id)
+    }
+
+    pub(crate) fn delivery_intent(&self, intent_id: &str) -> Option<&DeliveryIntentRecord> {
+        self.state.delivery_intents.get(intent_id)
+    }
+
+    pub(crate) fn decision(&self, decision_id: &str) -> Option<&CommittedDecisionEntry> {
+        self.state.decisions.get(decision_id)
+    }
+
+    pub(crate) fn highest_transfer_attempt(&self, intent_id: &str) -> u64 {
+        let Some(intent) = self.state.delivery_intents.get(intent_id) else {
+            return 0;
+        };
+        let attempts = self
+            .state
+            .delivery_attempts
+            .get(intent_id)
+            .map_or(&[][..], Vec::as_slice);
+        highest_transfer_attempt_for_intent(intent, attempts)
+    }
+
+    pub(crate) fn read_committed_blob(&self, intent_id: &str) -> Result<Vec<u8>, StoreError> {
+        read_committed_blob_from_state(self.root, self.limits, self.state, intent_id)
+    }
+
+    pub(crate) fn record_delivery_transition(
+        &mut self,
+        intent_id: &str,
+        next_state: DeliveryIntentState,
+        attempt: DeliveryAttemptRecord,
+    ) -> Result<DeliveryIntentRecord, StoreError> {
+        apply_delivery_transition_in_state(self.state, intent_id, next_state, attempt)
+    }
+
+    pub(crate) fn record_delivery_audit_event(
+        &mut self,
+        intent_id: &str,
+        attempt: DeliveryAttemptRecord,
+    ) -> Result<DeliveryIntentRecord, StoreError> {
+        apply_delivery_audit_event_in_state(self.state, intent_id, attempt)
+    }
+}
 
 /// Protected, durable, serializable transactional store for publisher release decisions,
 /// composition domain heads, protected membership witnesses, immutable staged bytes,
@@ -174,22 +259,49 @@ impl PublisherStore {
         Ok((Self { root, limits }, report))
     }
 
-    /// Explicitly removes a stale regular `<root>/store.lock` file left behind by an
-    /// uncatchable process termination (`SIGKILL`) or host power loss.
+    /// Explicitly removes a stale regular `<root>/store.lock` file and any stale regular
+    /// per-intent handoff lock files under `<root>/locks/` left behind by an uncatchable
+    /// process termination (`SIGKILL`) or host power loss.
     ///
-    /// Operators must only call this after confirming no live writer process holds the lock.
-    /// Returns `Ok(true)` if a regular lock file was removed, `Ok(false)` if none existed,
-    /// and fails closed with [`StoreError::DisallowedFileType`] if `<root>/store.lock` is a
-    /// symbolic link or non-regular file.
+    /// Operators must only call this after confirming no live writer or delivery worker
+    /// process holds a lock. Returns `Ok(true)` if at least one regular lock file was
+    /// removed, `Ok(false)` if none existed, and fails closed with
+    /// [`StoreError::DisallowedFileType`] if any lock path is a symbolic link or
+    /// non-regular file.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if the store is uninitialized, permissions are insecure,
-    /// `store.lock` is a symlink/non-regular file, or removal fails.
+    /// any lock path is a symlink/non-regular file, or removal fails.
     pub fn break_stale_lock(root: impl AsRef<Path>) -> Result<bool, StoreError> {
         let root = root.as_ref();
         check_initialized_and_permissions(root)?;
         remove_stale_lock_file(root)
+    }
+
+    /// Resolves the committed `intent_id` bound to `request_id` after verifying full
+    /// store permissions and integrity, without acquiring `store.lock`.
+    pub(crate) fn lookup_intent_id_for_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        check_initialized_and_permissions(&self.root)?;
+        let (head, state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+        Ok(state
+            .request_bindings
+            .get(request_id)
+            .map(|binding| binding.delivery_intent_id.clone()))
+    }
+
+    /// Acquires the per-intent handoff lock serializing live delivery execution across
+    /// threads and OS processes without holding `<root>/store.lock` across sink I/O.
+    pub(crate) fn acquire_intent_handoff_lock(
+        &self,
+        intent_id: &str,
+    ) -> Result<IntentHandoffLockGuard, StoreError> {
+        check_initialized_and_permissions(&self.root)?;
+        IntentHandoffLockGuard::acquire(&self.root, intent_id, self.limits)
     }
 
     /// Root directory path of this protected store.
@@ -213,22 +325,109 @@ impl PublisherStore {
         check_initialized_and_permissions(&self.root)?;
         let (head, state) = load_head_and_state(&self.root, self.limits)?;
         verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
-        Ok(StoreSnapshot {
-            store_id: state.store_id,
-            generation: state.generation,
-            state_digest: head.state_digest,
-            tx_digest: head.tx_digest,
-            publication_enabled: state.publication_enabled,
-            policy_generation: state.policy_generation,
-            policy_registry_digest: state.policy_registry_digest,
-            policy_registry: state.policy_registry,
-            overlap_index: state.overlap_index,
-            ledger: state.ledger,
-            witness_store: state.witness_store,
-            decisions: state.decisions,
-            delivery_intents: state.delivery_intents,
-            request_bindings: state.request_bindings,
-        })
+        Ok(build_store_snapshot(head, state))
+    }
+
+    /// Captures a consistent `(RecoveryReport, StoreSnapshot, Vec<UncommittedTrailingCommit>)`
+    /// triple from one locked, integrity-verified `HEAD`/state load so reconciliation reports
+    /// never tear across concurrent generations (`DC07`, `U10`, `U12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on permission, lock, corruption, integrity, or I/O failure.
+    pub fn read_reconciliation_snapshot(
+        &self,
+    ) -> Result<
+        (
+            RecoveryReport,
+            StoreSnapshot,
+            Vec<UncommittedTrailingCommit>,
+        ),
+        StoreError,
+    > {
+        check_initialized_and_permissions(&self.root)?;
+        let _lock = StoreLockGuard::acquire(&self.root, self.limits)?;
+        let (head, state) = load_head_and_state(&self.root, self.limits)?;
+        let report = verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+        let trailing = scan_uncommitted_trailing_commits(&self.root, &head, self.limits)?;
+        let snapshot = build_store_snapshot(head, state);
+        Ok((report, snapshot, trailing))
+    }
+
+    /// Opens an existing store, cleans aborted ephemeral temp files, verifies integrity,
+    /// scans uncommitted trailing commits, and builds a [`StoreSnapshot`] from one locked
+    /// `HEAD`/state load (`DC07`, `U10`, `U12`).
+    pub(crate) fn open_and_recover_reconciliation_snapshot(
+        root: impl AsRef<Path>,
+    ) -> Result<(Self, ReconciliationSnapshotTriple), StoreError> {
+        let root = root.as_ref().to_path_buf();
+        let limits = StoreLimits::default();
+        check_initialized_and_permissions(&root)?;
+        let _lock = StoreLockGuard::acquire(&root, limits)?;
+        let cleaned = cleanup_all_temp_files(&root)?;
+        let (head, state) = load_head_and_state(&root, limits)?;
+        let report = verify_store_integrity(&root, &head, &state, limits, cleaned)?;
+        let trailing = scan_uncommitted_trailing_commits(&root, &head, limits)?;
+        let snapshot = build_store_snapshot(head, state);
+        Ok((Self { root, limits }, (report, snapshot, trailing)))
+    }
+
+    /// Executes `f` against live integrity-verified store state while holding `store.lock`,
+    /// atomically publishing the next generation before releasing the lock when `f` returns
+    /// [`LockedMutationPlan::Publish`].
+    pub(crate) fn with_locked_verified_state<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<StoreError>,
+        F: FnOnce(&mut LockedVerifiedStore<'_>) -> Result<LockedMutationPlan<T>, E>,
+    {
+        check_initialized_and_permissions(&self.root)?;
+        let _lock = StoreLockGuard::acquire(&self.root, self.limits)?;
+        let (head, mut state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+
+        let plan = {
+            let mut locked = LockedVerifiedStore {
+                root: &self.root,
+                limits: self.limits,
+                state: &mut state,
+            };
+            f(&mut locked)?
+        };
+
+        match plan {
+            LockedMutationPlan::ReadOnly(value) => Ok(value),
+            LockedMutationPlan::Publish { operation, value } => {
+                let next_gen =
+                    state
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| StoreError::CorruptedRecord {
+                            path: self.root.join("HEAD"),
+                            detail: "store generation overflowed u64".to_owned(),
+                        })?;
+                state.generation = next_gen;
+                let tx = TxPayload {
+                    store_id: state.store_id.clone(),
+                    generation: next_gen,
+                    prev_generation: Some(head.generation),
+                    prev_state_digest: Some(head.state_digest),
+                    prev_tx_digest: Some(head.tx_digest),
+                    operation: operation.to_owned(),
+                    request_id: None,
+                    decision_id: None,
+                    delivery_intent_id: None,
+                    advanced_domains: BTreeSet::new(),
+                };
+                publish_generation(
+                    &self.root,
+                    &tx,
+                    &state,
+                    &format!("admin-{next_gen}"),
+                    self.limits,
+                )?;
+                Ok(value)
+            }
+        }
     }
 
     /// Performs a complete integrity audit across `HEAD`, state snapshot, transaction chain,
@@ -473,10 +672,16 @@ impl PublisherStore {
     /// Transitions a committed delivery intent's lifecycle state atomically without ever
     /// modifying or deleting committed exposure history (`U10`, `U12`).
     ///
+    /// Exiting [`DeliveryIntentState::AmbiguousCommit`] is disallowed here and requires
+    /// explicit audited reconciliation via [`Self::record_delivery_transition`]
+    /// ([`DeliveryAttemptKind::ReconciledAmbiguousCommit`]) or
+    /// `PublisherDeliveryWorker::reconcile_ambiguous_commit`.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::UnknownDeliveryIntent`] or [`StoreError::InvalidIntentTransition`]
-    /// if the transition is disallowed.
+    /// if the transition, [`DeliveryIntentState::AmbiguousCommit`] exit guard, or target
+    /// state's numeric invariants are disallowed.
     pub fn transition_delivery_intent(
         &self,
         intent_id: &str,
@@ -485,12 +690,28 @@ impl PublisherStore {
         let intent_id_owned = intent_id.to_owned();
         let mut updated_record: Option<DeliveryIntentRecord> = None;
         self.run_admin_transaction("transition_delivery_intent", |state| {
+            let max_logged_attempt = state
+                .delivery_attempts
+                .get(&intent_id_owned)
+                .map_or(0, |recs| highest_attempt_in_log(recs));
             let Some(intent) = state.delivery_intents.get_mut(&intent_id_owned) else {
                 return Err(StoreError::UnknownDeliveryIntent {
                     intent_id: intent_id_owned,
                 });
             };
-            if !is_valid_intent_transition(&intent.state, &next_state, intent.final_byte_len) {
+            let state_attempt_floor_ok = match &next_state {
+                DeliveryIntentState::InProgress { attempt_count, .. }
+                | DeliveryIntentState::Delivered { attempt_count, .. } => {
+                    *attempt_count >= max_logged_attempt
+                }
+                DeliveryIntentState::Pending
+                | DeliveryIntentState::BlockedOnReauthorization { .. }
+                | DeliveryIntentState::AmbiguousCommit { .. } => true,
+            };
+            if matches!(intent.state, DeliveryIntentState::AmbiguousCommit { .. })
+                || !is_valid_intent_transition(intent, &next_state)
+                || !state_attempt_floor_ok
+            {
                 return Err(StoreError::InvalidIntentTransition {
                     intent_id: intent_id_owned,
                     from: intent.state.clone(),
@@ -506,36 +727,97 @@ impl PublisherStore {
         })
     }
 
+    /// Transitions a committed delivery intent's lifecycle state atomically AND appends
+    /// a durable [`DeliveryAttemptRecord`] in protected storage without ever modifying
+    /// or deleting committed exposure history (`RFC 12` §5, `DC07`, `U10`, `U12`).
+    ///
+    /// Enforces compare-and-swap (`attempt.state_before == live_intent.state`),
+    /// `AmbiguousCommit` exit exclusively through [`DeliveryAttemptKind::ReconciledAmbiguousCommit`],
+    /// strict monotonic `attempt_number` progression on [`DeliveryAttemptKind::Started`],
+    /// and all state/attempt numeric and identity invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnknownDeliveryIntent`], [`StoreError::InvalidIntentTransition`],
+    /// or [`StoreError::InvalidDeliveryAttempt`] if the intent is missing, CAS fails, or
+    /// any transition/record invariant is violated.
+    pub fn record_delivery_transition(
+        &self,
+        intent_id: &str,
+        next_state: DeliveryIntentState,
+        attempt: DeliveryAttemptRecord,
+    ) -> Result<DeliveryIntentRecord, StoreError> {
+        let intent_id_owned = intent_id.to_owned();
+        let mut updated_record: Option<DeliveryIntentRecord> = None;
+        self.run_admin_transaction("record_delivery_transition", |state| {
+            let record =
+                apply_delivery_transition_in_state(state, &intent_id_owned, next_state, attempt)?;
+            updated_record = Some(record);
+            Ok(())
+        })?;
+        updated_record.ok_or_else(|| StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        })
+    }
+
+    /// Appends a durable [`DeliveryAttemptRecord`] audit event for `intent_id` without
+    /// changing the intent's lifecycle state or committed exposures (`U10`, `U12`).
+    ///
+    /// Enforces `attempt.state_before == live_intent.state && attempt.state_after == live_intent.state`,
+    /// all identity/numeric invariants on `attempt`, `attempt.kind == DeliveryAttemptKind::BlockedAmbiguousCommit`,
+    /// and that `live_intent.state` is [`DeliveryIntentState::AmbiguousCommit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnknownDeliveryIntent`], [`StoreError::InvalidIntentTransition`],
+    /// or [`StoreError::InvalidDeliveryAttempt`] if `intent_id` does not exist or invariants fail.
+    pub fn record_delivery_audit_event(
+        &self,
+        intent_id: &str,
+        attempt: DeliveryAttemptRecord,
+    ) -> Result<DeliveryIntentRecord, StoreError> {
+        let intent_id_owned = intent_id.to_owned();
+        let mut current_record: Option<DeliveryIntentRecord> = None;
+        self.run_admin_transaction("record_delivery_audit_event", |state| {
+            let record = apply_delivery_audit_event_in_state(state, &intent_id_owned, attempt)?;
+            current_record = Some(record);
+            Ok(())
+        })?;
+        current_record.ok_or_else(|| StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        })
+    }
+
+    /// Inspects any uncommitted trailing transaction files (`tx/gen-M.tx` where
+    /// `M > HEAD.generation`) after verifying complete store integrity, without modifying
+    /// `HEAD` or discarding committed state (`DC07`, `U10`, `U12`).
+    ///
+    /// Only marks `valid_envelope: true` when the trailing envelope decodes cleanly AND its
+    /// inner `store_id` matches `HEAD.store_id` and its inner `generation` matches filename `M`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on permission, lock, corruption, integrity, or I/O failures.
+    pub fn inspect_uncommitted_trailing_commits(
+        &self,
+    ) -> Result<Vec<UncommittedTrailingCommit>, StoreError> {
+        check_initialized_and_permissions(&self.root)?;
+        let _lock = StoreLockGuard::acquire(&self.root, self.limits)?;
+        let (head, state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+        scan_uncommitted_trailing_commits(&self.root, &head, self.limits)
+    }
+
     /// Reads and SHA-256-verifies the committed immutable publication bytes for `intent_id`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if the intent is unknown or the blob is missing/corrupted.
     pub fn read_committed_blob(&self, intent_id: &str) -> Result<Vec<u8>, StoreError> {
-        let snap = self.read_snapshot()?;
-        let Some(intent) = snap.delivery_intents.get(intent_id) else {
-            return Err(StoreError::UnknownDeliveryIntent {
-                intent_id: intent_id.to_owned(),
-            });
-        };
-        let blob_path = self
-            .root
-            .join("blobs")
-            .join(format!("{}.blob", intent.final_byte_digest()));
-        let bytes = read_bounded_file(&blob_path, self.limits.max_blob_bytes)?;
-        let actual_sha = sha256_hex(&bytes);
-        if bytes.len() != intent.final_byte_len() || actual_sha != intent.final_byte_digest() {
-            return Err(StoreError::CorruptedRecord {
-                path: blob_path,
-                detail: format!(
-                    "committed blob mismatch: expected len={} sha={}, got len={} sha={actual_sha}",
-                    intent.final_byte_len(),
-                    intent.final_byte_digest(),
-                    bytes.len()
-                ),
-            });
-        }
-        Ok(bytes)
+        check_initialized_and_permissions(&self.root)?;
+        let (head, state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+        read_committed_blob_from_state(&self.root, self.limits, &state, intent_id)
     }
 
     fn run_admin_transaction<F>(
@@ -1516,6 +1798,7 @@ fn build_initial_state(config: StoreInitConfig) -> Result<DecodedStoreState, Sto
         witness_store: ProtectedWitnessStore::new(),
         decisions: BTreeMap::new(),
         delivery_intents: BTreeMap::new(),
+        delivery_attempts: BTreeMap::new(),
         request_bindings: BTreeMap::new(),
     })
 }
@@ -1593,7 +1876,7 @@ fn check_initialized_and_permissions(root: &Path) -> Result<(), StoreError> {
 
     verify_restricted_permissions(root)?;
     verify_restricted_permissions(&head_path)?;
-    for sub in ["blobs", "tx", "state", "tmp"] {
+    for sub in ["blobs", "tx", "state", "tmp", "locks"] {
         let sub_path = root.join(sub);
         match fs::symlink_metadata(&sub_path) {
             Ok(meta) => {
@@ -2262,15 +2545,339 @@ fn stage_immutable_blob(
     Ok(())
 }
 
-fn is_valid_intent_transition(
-    from: &DeliveryIntentState,
-    to: &DeliveryIntentState,
-    final_byte_len: usize,
+fn build_store_snapshot(head: HeadPayload, state: DecodedStoreState) -> StoreSnapshot {
+    StoreSnapshot {
+        store_id: state.store_id,
+        generation: state.generation,
+        state_digest: head.state_digest,
+        tx_digest: head.tx_digest,
+        publication_enabled: state.publication_enabled,
+        policy_generation: state.policy_generation,
+        policy_registry_digest: state.policy_registry_digest,
+        policy_registry: state.policy_registry,
+        overlap_index: state.overlap_index,
+        ledger: state.ledger,
+        witness_store: state.witness_store,
+        decisions: state.decisions,
+        delivery_intents: state.delivery_intents,
+        delivery_attempts: state.delivery_attempts,
+        request_bindings: state.request_bindings,
+    }
+}
+
+fn read_committed_blob_from_state(
+    root: &Path,
+    limits: StoreLimits,
+    state: &DecodedStoreState,
+    intent_id: &str,
+) -> Result<Vec<u8>, StoreError> {
+    let Some(intent) = state.delivery_intents.get(intent_id) else {
+        return Err(StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        });
+    };
+    let blob_path = root
+        .join("blobs")
+        .join(format!("{}.blob", intent.final_byte_digest()));
+    let bytes = read_bounded_file(&blob_path, limits.max_blob_bytes)?;
+    let actual_sha = sha256_hex(&bytes);
+    if bytes.len() != intent.final_byte_len() || actual_sha != intent.final_byte_digest() {
+        return Err(StoreError::CorruptedRecord {
+            path: blob_path,
+            detail: format!(
+                "committed blob mismatch: expected len={} sha={}, got len={} sha={actual_sha}",
+                intent.final_byte_len(),
+                intent.final_byte_digest(),
+                bytes.len()
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
+fn scan_uncommitted_trailing_commits(
+    root: &Path,
+    head: &HeadPayload,
+    limits: StoreLimits,
+) -> Result<Vec<UncommittedTrailingCommit>, StoreError> {
+    let tx_dir = root.join("tx");
+    let mut trailing = Vec::new();
+    for name in list_sorted_filenames(&tx_dir)? {
+        let Some(inner) = name
+            .strip_prefix("gen-")
+            .and_then(|s| s.strip_suffix(".tx"))
+        else {
+            continue;
+        };
+        let Ok(gen_num) = inner.parse::<u64>() else {
+            continue;
+        };
+        if gen_num <= head.generation {
+            continue;
+        }
+        let path = tx_dir.join(&name);
+        let filename = format!("tx/{name}");
+        match read_bounded_file(&path, limits.max_record_bytes)
+            .and_then(|bytes| decode_envelope::<TxPayload>(&path, &bytes, STORE_TX_DOMAIN))
+        {
+            Ok((tx, _digest)) if tx.store_id == head.store_id && tx.generation == gen_num => {
+                trailing.push(UncommittedTrailingCommit {
+                    generation: gen_num,
+                    filename,
+                    valid_envelope: true,
+                    operation: Some(tx.operation),
+                    request_id: tx.request_id,
+                    decision_id: tx.decision_id,
+                    delivery_intent_id: tx.delivery_intent_id,
+                });
+            }
+            Err(
+                err @ (StoreError::InsecurePermissions { .. }
+                | StoreError::DisallowedFileType { .. }),
+            ) => return Err(err),
+            Ok(_) | Err(_) => trailing.push(UncommittedTrailingCommit {
+                generation: gen_num,
+                filename,
+                valid_envelope: false,
+                operation: None,
+                request_id: None,
+                decision_id: None,
+                delivery_intent_id: None,
+            }),
+        }
+    }
+    Ok(trailing)
+}
+
+fn apply_delivery_transition_in_state(
+    state: &mut DecodedStoreState,
+    intent_id: &str,
+    next_state: DeliveryIntentState,
+    attempt: DeliveryAttemptRecord,
+) -> Result<DeliveryIntentRecord, StoreError> {
+    let existing_attempts = state
+        .delivery_attempts
+        .get(intent_id)
+        .map_or(&[][..], Vec::as_slice);
+    let Some(intent) = state.delivery_intents.get(intent_id) else {
+        return Err(StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        });
+    };
+
+    // 1. Compare-and-swap on live intent state + transition matrix + target numeric invariants.
+    if attempt.state_before != intent.state || !is_valid_intent_transition(intent, &next_state) {
+        return Err(StoreError::InvalidIntentTransition {
+            intent_id: intent_id.to_owned(),
+            from: intent.state.clone(),
+            to: next_state,
+        });
+    }
+
+    // 2. AmbiguousCommit may exit ONLY via ReconciledAmbiguousCommit.
+    let from_ambiguous = matches!(intent.state, DeliveryIntentState::AmbiguousCommit { .. });
+    if from_ambiguous && attempt.kind != DeliveryAttemptKind::ReconciledAmbiguousCommit {
+        return Err(StoreError::InvalidIntentTransition {
+            intent_id: intent_id.to_owned(),
+            from: intent.state.clone(),
+            to: next_state,
+        });
+    }
+    if !from_ambiguous && attempt.kind == DeliveryAttemptKind::ReconciledAmbiguousCommit {
+        return Err(StoreError::InvalidIntentTransition {
+            intent_id: intent_id.to_owned(),
+            from: intent.state.clone(),
+            to: next_state,
+        });
+    }
+
+    // 3. Validate attempt record identity, attempt_number, bytes_written, and state_after match.
+    if attempt.state_after != next_state {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail: "attempt.state_after disagreed with next_state".to_owned(),
+        });
+    }
+    if let Err(detail) = validate_delivery_attempt_record(intent, &attempt) {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail,
+        });
+    }
+
+    // 4. Enforce kind-specific transition and monotonic attempt_number invariants.
+    let highest_prior = highest_transfer_attempt_for_intent(intent, existing_attempts);
+    let transition_allowed =
+        is_attempt_kind_transition_consistent(&intent.state, &next_state, &attempt, highest_prior);
+    if !transition_allowed {
+        return Err(StoreError::InvalidIntentTransition {
+            intent_id: intent_id.to_owned(),
+            from: intent.state.clone(),
+            to: next_state,
+        });
+    }
+
+    let Some(intent_mut) = state.delivery_intents.get_mut(intent_id) else {
+        return Err(StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        });
+    };
+    intent_mut.state = next_state;
+    let updated = intent_mut.clone();
+    state
+        .delivery_attempts
+        .entry(intent_id.to_owned())
+        .or_default()
+        .push(attempt);
+    Ok(updated)
+}
+
+fn is_attempt_kind_transition_consistent(
+    current_state: &DeliveryIntentState,
+    next_state: &DeliveryIntentState,
+    attempt: &DeliveryAttemptRecord,
+    highest_prior: u64,
 ) -> bool {
-    if !is_valid_intent_state_payload(to, final_byte_len) {
+    match attempt.kind {
+        DeliveryAttemptKind::Started => {
+            let Some(expected_next) = highest_prior.checked_add(1) else {
+                return false;
+            };
+            let in_progress_resume_ok = match current_state {
+                DeliveryIntentState::InProgress { attempt_count, .. } => {
+                    attempt_count.checked_add(1) == Some(attempt.attempt_number)
+                }
+                DeliveryIntentState::Pending
+                | DeliveryIntentState::BlockedOnReauthorization { .. } => true,
+                DeliveryIntentState::AmbiguousCommit { .. }
+                | DeliveryIntentState::Delivered { .. } => false,
+            };
+            in_progress_resume_ok
+                && attempt.attempt_number == expected_next
+                && matches!(
+                    next_state,
+                    DeliveryIntentState::InProgress {
+                        attempt_count,
+                        bytes_written: 0,
+                    } if *attempt_count == expected_next
+                )
+        }
+        DeliveryAttemptKind::PartialTransfer | DeliveryAttemptKind::AmbiguousSinkOutcome => {
+            matches!(
+                (current_state, next_state),
+                (
+                    DeliveryIntentState::InProgress {
+                        attempt_count: prior_attempt,
+                        ..
+                    },
+                    DeliveryIntentState::InProgress {
+                        attempt_count: next_attempt,
+                        bytes_written,
+                    },
+                ) if *prior_attempt == attempt.attempt_number
+                    && *next_attempt == attempt.attempt_number
+                    && *bytes_written == attempt.bytes_written_this_attempt
+            )
+        }
+        DeliveryAttemptKind::Delivered => {
+            let prior_ok = match current_state {
+                DeliveryIntentState::InProgress { attempt_count, .. } => {
+                    *attempt_count == attempt.attempt_number
+                }
+                DeliveryIntentState::Pending => {
+                    highest_prior.checked_add(1) == Some(attempt.attempt_number)
+                }
+                DeliveryIntentState::BlockedOnReauthorization { .. }
+                | DeliveryIntentState::AmbiguousCommit { .. }
+                | DeliveryIntentState::Delivered { .. } => false,
+            };
+            prior_ok
+                && matches!(
+                    next_state,
+                    DeliveryIntentState::Delivered {
+                        attempt_count,
+                        bytes_delivered,
+                    } if *attempt_count == attempt.attempt_number
+                        && *bytes_delivered == attempt.bytes_written_this_attempt
+                )
+        }
+        DeliveryAttemptKind::BlockedOnReauthorization => {
+            matches!(
+                next_state,
+                DeliveryIntentState::BlockedOnReauthorization { .. }
+            )
+        }
+        DeliveryAttemptKind::FlaggedAmbiguousCommit => {
+            matches!(next_state, DeliveryIntentState::AmbiguousCommit { .. })
+        }
+        DeliveryAttemptKind::BlockedAmbiguousCommit => false,
+        DeliveryAttemptKind::ReconciledAmbiguousCommit => match next_state {
+            DeliveryIntentState::Pending
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. } => true,
+            DeliveryIntentState::Delivered { attempt_count, .. } => {
+                *attempt_count >= highest_prior.max(1)
+            }
+            DeliveryIntentState::InProgress { .. } => false,
+        },
+    }
+}
+
+fn apply_delivery_audit_event_in_state(
+    state: &mut DecodedStoreState,
+    intent_id: &str,
+    attempt: DeliveryAttemptRecord,
+) -> Result<DeliveryIntentRecord, StoreError> {
+    let Some(intent) = state.delivery_intents.get(intent_id) else {
+        return Err(StoreError::UnknownDeliveryIntent {
+            intent_id: intent_id.to_owned(),
+        });
+    };
+    if attempt.state_before != intent.state || attempt.state_after != intent.state {
+        return Err(StoreError::InvalidIntentTransition {
+            intent_id: intent_id.to_owned(),
+            from: intent.state.clone(),
+            to: attempt.state_after,
+        });
+    }
+    if let Err(detail) = validate_delivery_attempt_record(intent, &attempt) {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail,
+        });
+    }
+    if attempt.kind != DeliveryAttemptKind::BlockedAmbiguousCommit {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail: format!(
+                "record_delivery_audit_event only accepts BlockedAmbiguousCommit, observed {:?}",
+                attempt.kind
+            ),
+        });
+    }
+    if !matches!(intent.state, DeliveryIntentState::AmbiguousCommit { .. }) {
+        return Err(StoreError::InvalidDeliveryAttempt {
+            intent_id: intent_id.to_owned(),
+            detail: format!(
+                "BlockedAmbiguousCommit audit event requires AmbiguousCommit state, observed {:?}",
+                intent.state
+            ),
+        });
+    }
+    let current = intent.clone();
+    state
+        .delivery_attempts
+        .entry(intent_id.to_owned())
+        .or_default()
+        .push(attempt);
+    Ok(current)
+}
+
+fn is_valid_intent_transition(intent: &DeliveryIntentRecord, to: &DeliveryIntentState) -> bool {
+    if validate_delivery_intent_state(intent, to).is_err() {
         return false;
     }
-    match (from, to) {
+    match (&intent.state, to) {
         (
             DeliveryIntentState::InProgress {
                 attempt_count: prev_attempts,
@@ -2311,12 +2918,14 @@ fn is_valid_intent_transition(
             DeliveryIntentState::BlockedOnReauthorization { .. },
             DeliveryIntentState::Pending
             | DeliveryIntentState::InProgress { .. }
-            | DeliveryIntentState::BlockedOnReauthorization { .. },
+            | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. },
         )
         | (
             DeliveryIntentState::AmbiguousCommit { .. },
             DeliveryIntentState::Pending
             | DeliveryIntentState::BlockedOnReauthorization { .. }
+            | DeliveryIntentState::AmbiguousCommit { .. }
             | DeliveryIntentState::Delivered { .. },
         ) => true,
         _ => false,

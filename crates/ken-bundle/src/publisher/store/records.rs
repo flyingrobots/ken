@@ -154,6 +154,84 @@ pub enum DeliveryIntentState {
     },
 }
 
+/// Kind of durable delivery attempt or reconciliation event recorded in protected storage
+/// (`RFC 12` §5, `DC07`, `U10`, `U12`).
+///
+/// Ambiguous commits are tracked separately from failed transmission attempts so a
+/// transport failure is never conflated with an uncertain commit boundary or treated
+/// as proof of nondelivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryAttemptKind {
+    /// Worker persisted `InProgress` immediately before writing committed bytes to the sink.
+    Started,
+    /// Sink transfer interrupted partway through (or at zero bytes); exposure remains seen.
+    PartialTransfer,
+    /// Sink transfer failed with unknown receipt; exposure remains seen and retryable.
+    AmbiguousSinkOutcome,
+    /// Designated sink accepted the exact committed immutable bytes.
+    Delivered,
+    /// Live reauthorization refused handoff before any byte reached the sink.
+    BlockedOnReauthorization,
+    /// Handoff or retry was blocked because the intent is in `AmbiguousCommit`.
+    BlockedAmbiguousCommit,
+    /// Intent was flagged `AmbiguousCommit` awaiting explicit reconciliation.
+    FlaggedAmbiguousCommit,
+    /// Explicit reconciliation resolved an `AmbiguousCommit` without discarding exposures.
+    ReconciledAmbiguousCommit,
+}
+
+/// One durable, protected delivery attempt or reconciliation audit record (`RFC 12` §5, `U10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeliveryAttemptRecord {
+    /// Bound delivery intent identifier.
+    pub intent_id: String,
+    /// Bound publisher-issued request identifier.
+    pub request_id: String,
+    /// Monotonic transfer attempt number (`>= 1` for sink transfer attempts; `0` for pre-transfer blocks/reconciliations).
+    pub attempt_number: u64,
+    /// Explicitly injected operational timestamp (UTC epoch seconds).
+    pub recorded_at_epoch_secs: i64,
+    /// Designated destination identifier bound to this intent.
+    pub destination: String,
+    /// Kind of delivery attempt or reconciliation event.
+    pub kind: DeliveryAttemptKind,
+    /// Committed intent state immediately prior to this event.
+    pub state_before: DeliveryIntentState,
+    /// Committed intent state immediately after this event.
+    pub state_after: DeliveryIntentState,
+    /// Bytes written to the sink during this attempt (`0` for blocked/reconciled events).
+    pub bytes_written_this_attempt: u64,
+    /// Privileged audit diagnostic detail.
+    pub detail: String,
+}
+
+/// Summary of an uncommitted trailing transaction record (`tx/gen-M.tx` where `M > HEAD.generation`)
+/// left on disk after a crash before atomic `PublishHead` (`DC07`, `U10`, `U12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UncommittedTrailingCommit {
+    /// Trailing generation number strictly greater than committed `HEAD.generation`.
+    pub generation: u64,
+    /// Relative path inside the store (`tx/gen-....tx`).
+    pub filename: String,
+    /// Whether the trailing transaction envelope decoded and passed digest verification.
+    pub valid_envelope: bool,
+    /// Logical store operation recorded in the trailing transaction, if decodable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Publisher request identifier recorded in the trailing transaction, if decodable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Decision digest recorded in the trailing transaction, if decodable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
+    /// Delivery intent identifier recorded in the trailing transaction, if decodable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_intent_id: Option<String>,
+}
+
 /// Immutable, durably committed delivery intent created atomically with every `Allow`
 /// decision and its domain exposures (`RFC 12` §5, `DC06`, `U09`, `U10`).
 ///
@@ -715,6 +793,7 @@ pub struct StoreSnapshot {
     pub(crate) witness_store: ProtectedWitnessStore,
     pub(crate) decisions: BTreeMap<String, CommittedDecisionEntry>,
     pub(crate) delivery_intents: BTreeMap<String, DeliveryIntentRecord>,
+    pub(crate) delivery_attempts: BTreeMap<String, Vec<DeliveryAttemptRecord>>,
     pub(crate) request_bindings: BTreeMap<String, CommittedRequestBinding>,
 }
 
@@ -817,6 +896,12 @@ impl StoreSnapshot {
         &self.decisions
     }
 
+    /// Looks up one committed decision by its canonical `decision_digest`.
+    #[must_use]
+    pub fn decision(&self, decision_id: &str) -> Option<&CommittedDecisionEntry> {
+        self.decisions.get(decision_id)
+    }
+
     /// Returns all committed decisions matching `request_id` in canonical digest order.
     #[must_use]
     pub fn decisions_for_request(&self, request_id: &str) -> Vec<&CommittedDecisionEntry> {
@@ -830,6 +915,33 @@ impl StoreSnapshot {
     #[must_use]
     pub const fn delivery_intents(&self) -> &BTreeMap<String, DeliveryIntentRecord> {
         &self.delivery_intents
+    }
+
+    /// Looks up one committed delivery intent by `intent_id`.
+    #[must_use]
+    pub fn delivery_intent(&self, intent_id: &str) -> Option<&DeliveryIntentRecord> {
+        self.delivery_intents.get(intent_id)
+    }
+
+    /// Looks up the committed delivery intent bound to `request_id`, if any.
+    #[must_use]
+    pub fn delivery_intent_for_request(&self, request_id: &str) -> Option<&DeliveryIntentRecord> {
+        let binding = self.request_bindings.get(request_id)?;
+        self.delivery_intents.get(&binding.delivery_intent_id)
+    }
+
+    /// Durable delivery attempt and reconciliation audit history keyed by `intent_id`.
+    #[must_use]
+    pub const fn delivery_attempts(&self) -> &BTreeMap<String, Vec<DeliveryAttemptRecord>> {
+        &self.delivery_attempts
+    }
+
+    /// Returns all durable delivery attempt records for `intent_id` in chronological order.
+    #[must_use]
+    pub fn delivery_attempts_for(&self, intent_id: &str) -> &[DeliveryAttemptRecord] {
+        self.delivery_attempts
+            .get(intent_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns all delivery intents currently in [`DeliveryIntentState::Pending`].
