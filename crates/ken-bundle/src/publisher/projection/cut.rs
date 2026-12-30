@@ -8,6 +8,7 @@
 //! record identifier, or private lineage reference enters this representation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use ken_canon::{
     CanonError, EXACT_INT_TAG, EXACT_RATIONAL_TAG, ExactInt, domain_digest_hex, encode_exact_int,
@@ -15,7 +16,8 @@ use ken_canon::{
 use ken_compiler::SemanticType;
 use ken_exec::Value as ExecValue;
 use ken_numeric::{ExactBigInt, ExactBigRational, ExactBudget, ExactError, ExactTracker};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
 use thiserror::Error;
 
@@ -198,7 +200,11 @@ impl AuthorizedPublicParentRef {
 
 /// Canonical, totally ordered public scalar value stored in a [`ProjectedCell`] or
 /// [`super::ProjectedRow`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// Deserializes strictly: every variant rejects unknown keys (including rejecting any
+/// `"value"` or extra key on `{"kind":"null"}`, any extra outer key on tagged variants,
+/// and any extra inner key inside `exact_rational`'s value object).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ProjectedScalar {
     /// SQL `NULL`.
@@ -221,6 +227,110 @@ pub enum ProjectedScalar {
     /// so every JSON token remains strictly within RFC 8785 / IEEE-754 safe integer bounds.
     /// Prohibited on measures in `RestrictedAggregate` mode.
     Binary64Bits(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExactRationalValue {
+    num: String,
+    den: String,
+}
+
+impl<'de> Deserialize<'de> for ProjectedScalar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProjectedScalarVisitor;
+
+        impl<'de> Visitor<'de> for ProjectedScalarVisitor {
+            type Value = ProjectedScalar;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tagged ProjectedScalar object with only `kind` (and `value` for non-null variants)")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut kind: Option<String> = None;
+                let mut value: Option<JsonValue> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value::<String>()?);
+                        }
+                        "value" => {
+                            if value.is_some() {
+                                return Err(de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value::<JsonValue>()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(other, &["kind", "value"]));
+                        }
+                    }
+                }
+
+                let kind = kind.ok_or_else(|| de::Error::missing_field("kind"))?;
+                decode_projected_scalar_parts(&kind, value).map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_map(ProjectedScalarVisitor)
+    }
+}
+
+fn decode_projected_scalar_parts(
+    kind: &str,
+    value: Option<JsonValue>,
+) -> Result<ProjectedScalar, String> {
+    match kind {
+        "null" => {
+            if value.is_some() {
+                return Err(
+                    "unknown field `value` for `null` scalar; expected only `kind`".to_owned(),
+                );
+            }
+            Ok(ProjectedScalar::Null)
+        }
+        "bool" => match value {
+            Some(JsonValue::Bool(b)) => Ok(ProjectedScalar::Bool(b)),
+            Some(_) => Err("expected boolean for `bool` scalar `value`".to_owned()),
+            None => Err("missing field `value` for `bool` scalar".to_owned()),
+        },
+        "string" => match value {
+            Some(JsonValue::String(s)) => Ok(ProjectedScalar::String(s)),
+            Some(_) => Err("expected string for `string` scalar `value`".to_owned()),
+            None => Err("missing field `value` for `string` scalar".to_owned()),
+        },
+        "exact_int" => match value {
+            Some(JsonValue::String(s)) => Ok(ProjectedScalar::ExactInt(s)),
+            Some(_) => Err("expected string for `exact_int` scalar `value`".to_owned()),
+            None => Err("missing field `value` for `exact_int` scalar".to_owned()),
+        },
+        "exact_rational" => {
+            let Some(val) = value else {
+                return Err("missing field `value` for `exact_rational` scalar".to_owned());
+            };
+            let RawExactRationalValue { num, den } = serde_json::from_value(val)
+                .map_err(|err| format!("invalid `exact_rational` scalar `value`: {err}"))?;
+            Ok(ProjectedScalar::ExactRational { num, den })
+        }
+        "binary64_bits" => match value {
+            Some(JsonValue::String(s)) => Ok(ProjectedScalar::Binary64Bits(s)),
+            Some(_) => Err("expected string for `binary64_bits` scalar `value`".to_owned()),
+            None => Err("missing field `value` for `binary64_bits` scalar".to_owned()),
+        },
+        other => Err(format!(
+            "unknown projected scalar kind {other:?}; expected one of `null`, `bool`, `string`, `exact_int`, `exact_rational`, `binary64_bits`"
+        )),
+    }
 }
 
 impl ProjectedScalar {

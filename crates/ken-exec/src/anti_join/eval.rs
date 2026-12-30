@@ -43,7 +43,10 @@ use crate::anti_join::basis::{
     AntiJoinOutputRow, AntiJoinRowBasis, NullKeyAbsence, WitnessedAbsence,
 };
 use crate::anti_join::error::AntiJoinError;
-use crate::anti_join::post_ops::{eval_post_join_node, format_grain_tie_key};
+use crate::anti_join::post_ops::{
+    CanonicalGrainKey, PostJoinEvalContext, eval_post_join_node, format_grain_display,
+    grain_canonical_key, normalize_fields,
+};
 use crate::exec::{CutProvider, ExecContext, ExecError, Row, Value};
 
 /// Complete bounded anti-join execution dispatch request (`V05`).
@@ -111,7 +114,7 @@ enum LeftRowKeyState {
 
 /// Prepared surviving left row carrying preserved grain, key classification, and left lineage.
 struct PreparedLeftRow {
-    grain_tie_key: String,
+    grain_key: CanonicalGrainKey,
     left_grain: Vec<AntiJoinGrainField>,
     key_state: LeftRowKeyState,
     fields: BTreeMap<String, Value>,
@@ -163,21 +166,22 @@ pub fn execute_anti_join(
     };
 
     // Deterministic canonical left-grain ordering before emission and post-join stages.
-    surviving_left.sort_by(|a, b| a.grain_tie_key.cmp(&b.grain_tie_key));
+    surviving_left.sort_by(|a, b| a.grain_key.cmp(&b.grain_key));
     let left_rows_filtered = surviving_left.len();
 
     let (base_rows, witnessed_absence_rows, null_key_rows, matched_rows_dropped) =
         emit_anti_join_rows(request, &prep, surviving_left, &mut comparisons_used)?;
 
     let mut tracker = ExactTracker::new(request.budget.exact_budget);
-    let final_rows = eval_post_join_node(
-        &request.ir.root,
-        base_rows,
-        &request.ir.numeric_profile,
-        &mut tracker,
-        request.exec_ctx,
-        request.contracts.cancelled,
-    )?;
+    let mut post_ctx = PostJoinEvalContext {
+        numeric_profile: &request.ir.numeric_profile,
+        tracker: &mut tracker,
+        exec_ctx: request.exec_ctx,
+        dispatch_cancelled: request.contracts.cancelled,
+        budget: &request.budget,
+        comparisons_used: &mut comparisons_used,
+    };
+    let final_rows = eval_post_join_node(&request.ir.root, base_rows, &mut post_ctx)?;
 
     check_cancelled(request)?;
     let left_scan_count = guarded.left_scan_count();
@@ -427,7 +431,8 @@ fn scan_and_verify_left(
     let plan = request.checked.typed_plan();
     let left_ref = request.ir.join_node().left.scan_relation();
     let left_rows = provider
-        .scan(
+        .scan_side(
+            JoinSide::Left,
             left_ref,
             &request.checked.left_subject().native_cut_digest,
             request.exec_ctx,
@@ -452,17 +457,20 @@ fn scan_and_verify_left(
 
     let mut seg_rows = Vec::with_capacity(left_rows.len());
     let mut surviving = Vec::new();
-    let mut seen_grains = BTreeSet::new();
+    let mut seen_grains: BTreeSet<CanonicalGrainKey> = BTreeSet::new();
     let mut demanded_keys = BTreeSet::new();
 
-    for (row_index, row) in left_rows.into_iter().enumerate() {
+    for (row_index, mut row) in left_rows.into_iter().enumerate() {
         check_cancelled(request)?;
+        row.fields = normalize_fields(row.fields)?;
         let seg_row = row_to_segment_row(&row)?;
-        let passes = eval_local_operand_filters(&seg_row, &left_filters).map_err(|err| {
-            AntiJoinError::Exec(ExecError::TypeMismatch {
-                detail: err.to_string(),
-            })
-        })?;
+        let passes =
+            eval_local_operand_filters(&seg_row, &left_filters, plan.left_relation(), row_index)
+                .map_err(|err| {
+                    AntiJoinError::Exec(ExecError::TypeMismatch {
+                        detail: err.to_string(),
+                    })
+                })?;
         seg_rows.push(seg_row);
         if !passes {
             continue;
@@ -470,11 +478,11 @@ fn scan_and_verify_left(
 
         let left_grain =
             extract_left_grain(&row, plan.left_grain(), plan.left_relation(), row_index)?;
-        let grain_tie_key = format_grain_tie_key(&left_grain);
-        if !seen_grains.insert(grain_tie_key.clone()) {
+        let grain_key = grain_canonical_key(&left_grain)?;
+        if !seen_grains.insert(grain_key.clone()) {
             return Err(AntiJoinError::DuplicateLeftGrain {
                 relation: plan.left_relation().to_owned(),
-                grain_key: grain_tie_key,
+                grain_key: format_grain_display(&left_grain),
             });
         }
 
@@ -502,7 +510,7 @@ fn scan_and_verify_left(
         evidence_refs.sort();
         evidence_refs.dedup();
         surviving.push(PreparedLeftRow {
-            grain_tie_key,
+            grain_key,
             left_grain,
             key_state,
             fields: row.fields,
@@ -681,7 +689,8 @@ fn scan_and_verify_right(
     let plan = request.checked.typed_plan();
     let right_ref = request.ir.join_node().right.scan_relation();
     let right_rows = provider
-        .scan(
+        .scan_side(
+            JoinSide::Right,
             right_ref,
             &request.checked.right_subject().native_cut_digest,
             request.exec_ctx,
@@ -713,14 +722,17 @@ fn scan_and_verify_right(
         .collect();
     let mut forward_seen_counts: BTreeMap<JoinKeyTuple, u64> = BTreeMap::new();
 
-    for (row_index, row) in right_rows.into_iter().enumerate() {
+    for (row_index, mut row) in right_rows.into_iter().enumerate() {
         check_cancelled(request)?;
+        row.fields = normalize_fields(row.fields)?;
         let seg_row = row_to_segment_row(&row)?;
-        let passes = eval_local_operand_filters(&seg_row, &right_filters).map_err(|err| {
-            AntiJoinError::Exec(ExecError::TypeMismatch {
-                detail: err.to_string(),
-            })
-        })?;
+        let passes =
+            eval_local_operand_filters(&seg_row, &right_filters, plan.right_relation(), row_index)
+                .map_err(|err| {
+                    AntiJoinError::Exec(ExecError::TypeMismatch {
+                        detail: err.to_string(),
+                    })
+                })?;
         all_right_seg_rows.push(seg_row.clone());
         if !passes {
             continue;
@@ -964,11 +976,10 @@ impl AntiJoinBoundaryProvider<'_> {
     fn right_scan_count(&self) -> usize {
         self.right_scans.load(Ordering::SeqCst)
     }
-}
 
-impl CutProvider for AntiJoinBoundaryProvider<'_> {
-    fn scan(
+    fn scan_side(
         &self,
+        side: JoinSide,
         relation: &RelationRef,
         cut_digest: &str,
         ctx: &ExecContext,
@@ -989,30 +1000,39 @@ impl CutProvider for AntiJoinBoundaryProvider<'_> {
             });
         }
 
-        if relation.name == self.left_relation {
-            let prior = self.left_scans.fetch_add(1, Ordering::SeqCst);
-            if prior >= 1 {
-                return Err(ExecError::TypeMismatch {
-                    detail: "anti-join boundary refused duplicate left scan".to_owned(),
-                });
+        match side {
+            JoinSide::Left => {
+                if relation.name != self.left_relation {
+                    return Err(ExecError::ScopeDenied {
+                        relation: relation.name.clone(),
+                    });
+                }
+                let prior = self.left_scans.fetch_add(1, Ordering::SeqCst);
+                if prior >= 1 {
+                    return Err(ExecError::TypeMismatch {
+                        detail: "anti-join boundary refused duplicate left scan".to_owned(),
+                    });
+                }
             }
-        } else if relation.name == self.right_relation {
-            if !self.allow_right_scan {
-                return Err(ExecError::TypeMismatch {
-                    detail: "anti-join boundary refused right scan under zero-right-scan mode"
-                        .to_owned(),
-                });
+            JoinSide::Right => {
+                if relation.name != self.right_relation {
+                    return Err(ExecError::ScopeDenied {
+                        relation: relation.name.clone(),
+                    });
+                }
+                if !self.allow_right_scan {
+                    return Err(ExecError::TypeMismatch {
+                        detail: "anti-join boundary refused right scan under zero-right-scan mode"
+                            .to_owned(),
+                    });
+                }
+                let prior = self.right_scans.fetch_add(1, Ordering::SeqCst);
+                if prior >= 1 {
+                    return Err(ExecError::TypeMismatch {
+                        detail: "anti-join boundary refused duplicate right scan".to_owned(),
+                    });
+                }
             }
-            let prior = self.right_scans.fetch_add(1, Ordering::SeqCst);
-            if prior >= 1 {
-                return Err(ExecError::TypeMismatch {
-                    detail: "anti-join boundary refused duplicate right scan".to_owned(),
-                });
-            }
-        } else {
-            return Err(ExecError::ScopeDenied {
-                relation: relation.name.clone(),
-            });
         }
 
         self.inner.scan(relation, cut_digest, ctx)
@@ -1067,7 +1087,7 @@ fn exec_value_to_canonical(value: &Value) -> Result<CanonicalValue, AntiJoinErro
     }
 }
 
-fn charge_comparison(used: &mut usize, max: usize) -> Result<(), AntiJoinError> {
+pub(crate) fn charge_comparison(used: &mut usize, max: usize) -> Result<(), AntiJoinError> {
     let next = used.saturating_add(1);
     if next > max {
         return Err(AntiJoinError::BudgetExceeded {
@@ -1091,5 +1111,98 @@ fn map_provider_err(err: ExecError) -> AntiJoinError {
     match err {
         ExecError::Cancelled => AntiJoinError::Cancelled,
         other => AntiJoinError::Exec(other),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests fail loudly"
+)]
+mod tests {
+    use super::*;
+    use crate::exec::InMemoryCutProvider;
+
+    // Regression G-14: AntiJoinBoundaryProvider::scan_side tracks left and right scans
+    // independently even when left_relation == right_relation (self-anti-join).
+    #[test]
+    fn boundary_provider_scan_side_supports_self_anti_join_independently() {
+        const CUT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+        let mut inner = InMemoryCutProvider::new();
+        inner.insert(
+            CUT,
+            "Employee",
+            vec![Row::new(BTreeMap::from([(
+                "id".to_owned(),
+                Value::String("E1".to_owned()),
+            )]))],
+        );
+        let rel = RelationRef {
+            layer: Layer::Silver,
+            name: "Employee".to_owned(),
+            schema_digest: None,
+        };
+        let ctx = ExecContext::with_scopes(["Employee"]);
+        let cancelled = AtomicBool::new(false);
+
+        let provider = AntiJoinBoundaryProvider {
+            inner: &inner,
+            expected_cut_digest: CUT,
+            left_relation: "Employee",
+            right_relation: "Employee",
+            allow_right_scan: true,
+            left_scans: AtomicUsize::new(0),
+            right_scans: AtomicUsize::new(0),
+            dispatch_cancelled: &cancelled,
+        };
+
+        let left_rows = provider
+            .scan_side(JoinSide::Left, &rel, CUT, &ctx)
+            .expect("left self-scan must succeed");
+        assert_eq!(left_rows.len(), 1);
+        assert_eq!(provider.left_scan_count(), 1);
+        assert_eq!(provider.right_scan_count(), 0);
+
+        let right_rows = provider
+            .scan_side(JoinSide::Right, &rel, CUT, &ctx)
+            .expect("right self-scan must succeed independently of left scan");
+        assert_eq!(right_rows.len(), 1);
+        assert_eq!(provider.left_scan_count(), 1);
+        assert_eq!(provider.right_scan_count(), 1);
+
+        // Duplicate scans on either side must still be refused.
+        let dup_left = provider.scan_side(JoinSide::Left, &rel, CUT, &ctx);
+        assert!(
+            matches!(dup_left, Err(ExecError::TypeMismatch { ref detail }) if detail.contains("duplicate left scan")),
+            "duplicate left scan must be refused, got {dup_left:?}"
+        );
+        let dup_right = provider.scan_side(JoinSide::Right, &rel, CUT, &ctx);
+        assert!(
+            matches!(dup_right, Err(ExecError::TypeMismatch { ref detail }) if detail.contains("duplicate right scan")),
+            "duplicate right scan must be refused, got {dup_right:?}"
+        );
+
+        // Under zero-right-scan mode, right self-scan must still be refused while left succeeds.
+        let zero_right = AntiJoinBoundaryProvider {
+            inner: &inner,
+            expected_cut_digest: CUT,
+            left_relation: "Employee",
+            right_relation: "Employee",
+            allow_right_scan: false,
+            left_scans: AtomicUsize::new(0),
+            right_scans: AtomicUsize::new(0),
+            dispatch_cancelled: &cancelled,
+        };
+        assert!(
+            zero_right
+                .scan_side(JoinSide::Left, &rel, CUT, &ctx)
+                .is_ok()
+        );
+        let refused_right = zero_right.scan_side(JoinSide::Right, &rel, CUT, &ctx);
+        assert!(
+            matches!(refused_right, Err(ExecError::TypeMismatch { ref detail }) if detail.contains("zero-right-scan")),
+            "right self-scan under zero-right-scan mode must be refused, got {refused_right:?}"
+        );
     }
 }

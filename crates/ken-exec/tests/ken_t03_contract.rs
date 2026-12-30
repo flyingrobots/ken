@@ -624,11 +624,16 @@ mod ken_t03_contract {
                 ),
             ]),
         }];
+        let src_hist = source_history_override.unwrap_or(&mounted.source_history);
         let (silver_digest, silver_len) = store
             .register_segment_rows("seg-silver", sample_rows.clone())
             .expect("register silver");
-        let (bronze_digest, bronze_len) = store
-            .register_segment_rows("seg-bronze", sample_rows)
+        let bronze_digest = src_hist
+            .canonical_digest_hex()
+            .expect("source history digest");
+        let bronze_len = silver_len;
+        store
+            .register_verified_segment("seg-bronze", &bronze_digest, sample_rows)
             .expect("register bronze");
 
         let unrestricted_domain = PopulationDomain {
@@ -812,7 +817,6 @@ mod ken_t03_contract {
                 competing_fact_ids: competing,
             },
         };
-        let src_hist = source_history_override.unwrap_or(&mounted.source_history);
         let source_req = OperationAdmissionRequest {
             ir,
             variant: &rehearsal_variant,
@@ -1880,13 +1884,48 @@ mod ken_t03_contract {
             cross_out,
             BranchExecutionOutcome::Rejected {
                 reason: BranchRefusalReason::ScenarioResolution(
-                    ken_history::ScenarioRefusalReason::CrossFactTarget { .. }
+                    ken_history::ScenarioRefusalReason::OperationTokenRejected { .. }
                 ),
                 ..
             }
         ));
         assert_eq!(cross_out.counts().baseline_executions, 1);
         assert_eq!(cross_out.counts().branch_executions, 0);
+
+        // Also verify omitting `source_history` with a bound F08 admission token rejects
+        // fail-closed after baseline replay with zero branches (`baseline=1, branch=0`).
+        let missing_hist_out = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: None,
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(matches!(
+            missing_hist_out,
+            BranchExecutionOutcome::Rejected {
+                reason: BranchRefusalReason::ScenarioResolution(
+                    ken_history::ScenarioRefusalReason::OperationTokenRejected { .. }
+                ),
+                ..
+            }
+        ));
+        assert_eq!(missing_hist_out.counts().baseline_executions, 1);
+        assert_eq!(missing_hist_out.counts().branch_executions, 0);
     }
 
     #[allow(clippy::too_many_lines)]

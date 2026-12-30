@@ -1,0 +1,95 @@
+{
+  "format": "ken.test-fixture.f10-footprint-conformance/v1",
+  "probes": ["EF06", "EF09"],
+  "issue": "flyingrobots/ken#92",
+  "description": "Bounded differential footprint conformance fixture for RFC 10 EF06 (top-k preview missing competitor, unordered LIMIT, non-total-order lineage ties, runner-up becoming first after retraction) and EF09 (complete small-world reference oracle, runtime dependency trace containment, F08 operation matrix, F09 sufficient statistics alternate plan, deliberately incomplete negative controls, and minimized counterexamples).",
+  "seedManifest": {
+    "suiteVersion": "ken-fuzz-f10/v1",
+    "baseSeed": "20260101",
+    "defaultGeneratedCases": 64,
+    "deterministicReplay": true
+  },
+  "golden": {
+    "twoDayKen": {
+      "sql": "SELECT repo, SUM(views) AS views FROM daily_metrics WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+      "expectedViews": 330,
+      "threeDayGapAlternateViews": 400
+    },
+    "runnerUpAfterRetraction": {
+      "sql": "SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1",
+      "baselineAssertions": [
+        { "run": "r1", "seq": 1, "factId": "fact-alpha", "observedAt": 10, "repo": "alpha", "views": 10, "evidenceRef": "ev-alpha-10" },
+        { "run": "r1", "seq": 2, "factId": "fact-alpha", "observedAt": 20, "repo": "alpha", "views": 15, "evidenceRef": "ev-alpha-15" },
+        { "run": "r1", "seq": 3, "factId": "fact-beta", "observedAt": 15, "repo": "beta", "views": 12, "evidenceRef": "ev-beta-12" }
+      ],
+      "retraction": { "run": "r2", "seq": 1, "factId": "fact-alpha", "targetRun": "r1", "targetSeq": 2, "observedAt": 30 },
+      "expectedBaselineWinner": { "repo": "alpha", "views": 15, "evidenceRef": "ev-alpha-15" },
+      "expectedRetractedWinner": { "repo": "beta", "views": 12, "evidenceRef": "ev-beta-12" }
+    },
+    "sufficientStatisticsAlternatePlan": {
+      "cohorts": [
+        { "cohort": "c1", "partialSum": "1", "nonNullCount": "2", "rowCount": "2" },
+        { "cohort": "c2", "partialSum": "9", "nonNullCount": "10", "rowCount": "10" }
+      ],
+      "expectedExactAvg": "5/6",
+      "expectedSum": "10",
+      "expectedCount": "12"
+    }
+  },
+  "boundary": {
+    "previewMissingCompetitor": {
+      "sql": "SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1",
+      "visiblePreview": [{ "repo": "alpha", "views": 15, "evidenceRef": "ev-alpha" }],
+      "hiddenCompetitor": { "repo": "gamma", "views": 25, "evidenceRef": "ev-gamma" },
+      "expectedDecision": "RequiresEvidence"
+    },
+    "unorderedLimit": {
+      "sql": "SELECT repo, views FROM repo_rank LIMIT 1",
+      "expectedDecision": "Rejected"
+    },
+    "staticLineageTieDroppedGrain": {
+      "sql": "SELECT views FROM repo_rank ORDER BY views DESC LIMIT 1",
+      "tiedRows": [
+        { "repo": "alpha", "views": 100, "evidenceRef": "ev-alpha" },
+        { "repo": "beta", "views": 100, "evidenceRef": "ev-beta" }
+      ],
+      "expectedDecisionWithLineage": "Rejected",
+      "expectedDecisionValuesOnly": "Admitted"
+    },
+    "runtimeDuplicateBagLineageTie": {
+      "sql": "SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1",
+      "duplicateBagRows": [
+        { "repo": "alpha", "views": 100, "evidenceRef": "ev-dup-1" },
+        { "repo": "alpha", "views": 100, "evidenceRef": "ev-dup-2" }
+      ],
+      "expectedDispatchOutcome": "RuntimeDivergence"
+    }
+  },
+  "negativeControls": [
+    {
+      "controlId": "neg_ctrl_missing_middle_day",
+      "mustBeCaught": true,
+      "expectedMinimizedMaxRows": 2
+    },
+    {
+      "controlId": "neg_ctrl_missing_unprojected_filter_field",
+      "mustBeCaught": true,
+      "expectedMinimizedMaxRows": 2
+    },
+    {
+      "controlId": "neg_ctrl_preview_missing_competitor",
+      "mustBeCaught": true,
+      "expectedMinimizedMaxRows": 1
+    },
+    {
+      "controlId": "neg_ctrl_ambiguous_lineage_tie",
+      "mustBeCaught": true,
+      "expectedMinimizedMaxRows": 2
+    },
+    {
+      "controlId": "neg_ctrl_missing_cohort_c2",
+      "mustBeCaught": true,
+      "expectedMinimizedMaxRows": 2
+    }
+  ]
+}

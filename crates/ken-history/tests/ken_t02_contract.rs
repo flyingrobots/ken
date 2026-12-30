@@ -31,7 +31,7 @@ mod ken_t02_contract {
         DEFAULT_SOURCE_REHEARSAL_VERSION, OperationAdmissionOutcome, OperationAdmissionRequest,
         OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
         SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget,
-        SourceRoleCoverageState, admit_operation,
+        SourceRoleCoverageState, SourceRoleEntry, admit_operation,
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
@@ -44,13 +44,13 @@ mod ken_t02_contract {
     };
     use ken_history::{
         Assertion, AssertionId, AssertionKind, AssertionOverlay, AssertionOverlayTarget,
-        AuthoritativeInventory, BranchFactTrace, CaptureInput, CutFileSource, CutManifest,
-        OverlayBinding, PARLEY_PROVIDER_KIND, ResolutionDisposition, ScenarioRefusalReason,
-        ScenarioResolutionBudget, ScenarioResolutionRequest,
-        build_source_history_inventory_from_cut, capture_manifest,
-        compute_assertion_overlay_digest, compute_inventory_scope_digest, parse_assertion,
-        pin_authoritative_inventory, resolve_parley_scenario, resolve_verified_cut,
-        scan_verified_cut,
+        AuthoritativeInventory, BranchFactTrace, CaptureInput, CoverageError, CutFileSource,
+        CutManifest, OverlayBinding, PARLEY_PROVIDER_KIND, ResolutionDisposition, ResolveError,
+        ScenarioRefusalReason, ScenarioResolutionBudget, ScenarioResolutionRequest,
+        build_source_history_inventory_from_assertions, build_source_history_inventory_from_cut,
+        capture_manifest, compute_assertion_overlay_digest, compute_inventory_scope_digest,
+        parse_assertion, pin_authoritative_inventory, resolve_parley_scenario,
+        resolve_verified_cut, scan_verified_cut,
     };
     use parley_vous_core::digest::sha256_hex;
     use parley_vous_core::memory::MemoryFilesystem;
@@ -587,6 +587,7 @@ mod ken_t02_contract {
         subject: &EvidenceSubject,
         trust_digest: &str,
         audience: &str,
+        source_history: &SourceHistoryInventory,
     ) -> (
         CoverageManifest,
         BTreeMap<String, ClaimVerificationInput>,
@@ -602,8 +603,12 @@ mod ken_t02_contract {
         let (silver_digest, silver_len) = store
             .register_segment_rows("seg-silver", rows.clone())
             .expect("register silver");
-        let (bronze_digest, bronze_len) = store
-            .register_segment_rows("seg-bronze", rows)
+        let bronze_digest = source_history
+            .canonical_digest_hex()
+            .expect("source history digest");
+        let bronze_len = silver_len;
+        store
+            .register_verified_segment("seg-bronze", &bronze_digest, rows)
             .expect("register bronze");
 
         let (silver_wd, silver_claim) = make_attested_claim(
@@ -691,7 +696,10 @@ mod ken_t02_contract {
         (cov_manifest, claims, store)
     }
 
-    fn build_f08_trust_harness(mounted: &MountedFixture) -> F08TrustHarness {
+    fn build_f08_trust_harness(
+        mounted: &MountedFixture,
+        source_history: &SourceHistoryInventory,
+    ) -> F08TrustHarness {
         let base_cat = "3".repeat(64);
         let comp_cat = "4".repeat(64);
         let audience = "audience:t02-test".to_owned();
@@ -710,8 +718,13 @@ mod ken_t02_contract {
             execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
             scope_digest: scope_binding.scope_digest().to_owned(),
         };
-        let (cov_manifest, claim_inputs, store) =
-            build_f08_coverage_manifest(mounted, &subject, &trust_digest, &audience);
+        let (cov_manifest, claim_inputs, store) = build_f08_coverage_manifest(
+            mounted,
+            &subject,
+            &trust_digest,
+            &audience,
+            source_history,
+        );
 
         F08TrustHarness {
             snap,
@@ -836,7 +849,7 @@ mod ken_t02_contract {
         OperationAdmissionToken,
         OperationAdmissionToken,
     ) {
-        let harness = build_f08_trust_harness(mounted);
+        let harness = build_f08_trust_harness(mounted, source_history);
         let overlay = AssertionOverlay::new(
             scenario_id,
             OverlayBinding {
@@ -1736,5 +1749,512 @@ mod ken_t02_contract {
         assert_binding_rejections(&mounted);
         assert_token_and_budget_rejections(&mounted);
         run_shuffled_record_stress_oracle();
+    }
+
+    fn forged_complete_inventory_for_facts(
+        relation: &str,
+        cut_digest: &str,
+        fact_ids: &[&str],
+    ) -> SourceHistoryInventory {
+        let mut entries = Vec::with_capacity(fact_ids.len() * SourceHistoryRole::ALL.len());
+        for &fact_id in fact_ids {
+            for role in SourceHistoryRole::ALL {
+                entries.push(SourceRoleEntry {
+                    fact_id: fact_id.to_owned(),
+                    role,
+                    state: SourceRoleCoverageState::Complete,
+                    assertion_ids: Vec::new(),
+                });
+            }
+        }
+        SourceHistoryInventory {
+            relation: relation.to_owned(),
+            cut_digest: cut_digest.to_owned(),
+            entries,
+        }
+    }
+
+    fn mount_inline_cut(
+        root: &str,
+        namespace: &str,
+        lines: &[&str],
+    ) -> (
+        MemoryFilesystem,
+        AuthoritativeInventory,
+        CutManifest,
+        String,
+    ) {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        let dir = format!("{root}/h");
+        let path = format!("{dir}/events.jsonl");
+        fs.create_dir_all(&dir, Access::Default).expect("mkdir");
+        let mut body = Vec::new();
+        for line in lines {
+            body.extend_from_slice(line.as_bytes());
+            body.push(b'\n');
+        }
+        fs.create_new(&path, &body, Access::Default).expect("write");
+        let inputs = vec![CaptureInput {
+            logical_name: "h/events.jsonl".to_owned(),
+            path,
+            source: CutFileSource::History,
+        }];
+        let inventory =
+            pin_authoritative_inventory(&fs, namespace, "auth/v1", &inputs).expect("pin inv");
+        let manifest = capture_manifest(&fs, namespace, &inputs).expect("capture");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("scan");
+        (fs, inventory, manifest, scanned.cut_id)
+    }
+
+    /// Oracle: G-7 — F08 `SourceRehearsal` admission token must not bypass `source_history_digest`
+    /// when `request.source_history` is `None`.
+    #[test]
+    fn admission_token_rejected_when_source_history_omitted() {
+        let mounted = mount_pr02_fixture("/pr02-g7-omitted");
+        let source_history = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build authentic source history");
+        let (overlay, _value_tok, rehearsal_tok) = mint_f08_tokens(
+            &mounted,
+            &source_history,
+            "g7-omitted-source-history",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+        let mut req = default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        req.source_history = None;
+        req.admission_token = Some(&rehearsal_tok);
+
+        let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::OperationTokenRejected { .. })
+            ),
+            "expected OperationTokenRejected when source_history is omitted with F08 token, got {out:?}"
+        );
+    }
+
+    /// Oracle: G-7 — F08 `SourceRehearsal` admission token minted against a forged inventory
+    /// whose digest disagrees with the verified Bronze cut must be rejected even when the
+    /// forged inventory is supplied.
+    #[test]
+    fn admission_token_rejected_when_bound_inventory_disagrees_with_bronze_history() {
+        let mounted = mount_pr02_fixture("/pr02-g7-forged-token");
+        let mut forged = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build authentic source history");
+        // Tamper an unrelated fact's excluded/considered role so F08 still admits targeting r1,
+        // while the inventory no longer matches the scanned Bronze history.
+        for entry in &mut forged.entries {
+            if entry.fact_id == "f_tomb" && entry.role == SourceHistoryRole::Excluded {
+                entry.assertion_ids.clear();
+            }
+        }
+        let (overlay, _value_tok, forged_tok) = mint_f08_tokens(
+            &mounted,
+            &forged,
+            "g7-forged-bound-history",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+        let mut req = default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        req.source_history = Some(&forged);
+        req.admission_token = Some(&forged_tok);
+
+        let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::OperationTokenRejected { .. })
+            ),
+            "expected OperationTokenRejected when token source_history_digest disagrees with Bronze cut, got {out:?}"
+        );
+    }
+
+    /// Oracle: G-8(a) — Partial `SourceHistoryInventory` omitting scoped facts from Bronze
+    /// history must yield `RequiresEvidence(IncompleteSourceHistory)` instead of resolving.
+    #[test]
+    fn partial_source_history_omitting_scoped_facts_requires_evidence() {
+        let mounted = mount_pr02_fixture("/pr02-g8-partial");
+        let partial = forged_complete_inventory_for_facts(
+            &mounted.fixture.relation,
+            &mounted.cut_id,
+            &["r1"],
+        );
+        let overlay = build_overlay(
+            &mounted,
+            "g8-partial-inv",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+        let mut req = default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        req.source_history = Some(&partial);
+
+        let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        assert_eq!(out.status(), CoverageDecisionStatus::RequiresEvidence);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::IncompleteSourceHistory { fact_id, .. })
+                    if fact_id != "r1"
+            ),
+            "expected RequiresEvidence(IncompleteSourceHistory) for omitted scoped fact, got {out:?}"
+        );
+    }
+
+    /// Oracle: G-8(a) — Forged `SourceHistoryInventory` covering all scoped facts with empty
+    /// or tampered `assertion_ids` must be rejected with `InvalidSourceHistoryInventory`.
+    #[test]
+    fn forged_source_history_with_wrong_assertion_ids_is_rejected() {
+        let mounted = mount_pr02_fixture("/pr02-g8-forged");
+        let forged = forged_complete_inventory_for_facts(
+            &mounted.fixture.relation,
+            &mounted.cut_id,
+            &[
+                "f_only_retracted_pred",
+                "f_retracted_pred",
+                "f_tomb",
+                "r1",
+                "r2",
+            ],
+        );
+        let overlay = build_overlay(
+            &mounted,
+            "g8-forged-empty-ids",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+        let mut req = default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        req.source_history = Some(&forged);
+
+        let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::InvalidSourceHistoryInventory { .. })
+            ),
+            "expected Rejected(InvalidSourceHistoryInventory) for forged assertion_ids, got {out:?}"
+        );
+    }
+
+    /// Oracle: G-8(b) — Authentic `SourceHistoryInventory` paired with an overlay targeting
+    /// a nonexistent fact `"ghost"` must return `Rejected(NonexistentTarget)`, not
+    /// `RequiresEvidence(IncompleteSourceHistory)`.
+    #[test]
+    fn authentic_source_history_with_ghost_target_rejects_as_nonexistent_target() {
+        let mounted = mount_pr02_fixture("/pr02-g8-ghost");
+        let authentic = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build authentic source history");
+        let overlay = build_overlay(
+            &mounted,
+            "g8-ghost-target",
+            vec![AssertionOverlayTarget::new("ghost", "run-a", 999).expect("ghost target")],
+        );
+        let mut req = default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        req.source_history = Some(&authentic);
+
+        let out = resolve_parley_scenario(&mounted.fs, &mounted.root, &req);
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::NonexistentTarget {
+                    fact_id,
+                    assertion_id,
+                }) if fact_id == "ghost" && *assertion_id == AssertionId::new("run-a", 999)
+            ),
+            "expected Rejected(NonexistentTarget) for ghost target with authentic inventory, got {out:?}"
+        );
+    }
+
+    /// Oracle: G-9 — Malformed `"relation"` discriminator must be rejected identically by
+    /// `build_source_history_inventory_from_assertions`, `build_source_history_inventory_from_cut`,
+    /// and `resolve_parley_scenario`.
+    #[test]
+    fn malformed_relation_discriminator_rejected_consistently() {
+        let lines = [
+            r#"{"run":"run-a","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"relation":123,"value":10}}"#,
+            r#"{"run":"run-a","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"relation":"items","value":20}}"#,
+        ];
+        let (fs, inventory, manifest, cut_id) = mount_inline_cut("/g9-malformed", "g9", &lines);
+        let scanned = scan_verified_cut(&fs, "/g9-malformed", &manifest).expect("scan");
+        let assertions: Vec<Assertion> = scanned
+            .records
+            .iter()
+            .map(|r| parse_assertion(r).expect("parse"))
+            .collect();
+
+        let from_assertions =
+            build_source_history_inventory_from_assertions("items", &cut_id, &assertions);
+        assert!(
+            matches!(from_assertions, Err(ResolveError::InvalidAssertion { .. })),
+            "expected ResolveError::InvalidAssertion from assertions, got {from_assertions:?}"
+        );
+
+        let from_cut = build_source_history_inventory_from_cut(
+            &fs,
+            "/g9-malformed",
+            &inventory,
+            &manifest,
+            "items",
+        );
+        assert!(
+            matches!(
+                from_cut,
+                Err(CoverageError::Resolve(
+                    ResolveError::InvalidAssertion { .. }
+                ))
+            ),
+            "expected CoverageError::Resolve(InvalidAssertion) from cut, got {from_cut:?}"
+        );
+
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:g9").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "g9-malformed-rel",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "g9".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f2", "run-a", 2).expect("target")],
+        )
+        .expect("overlay");
+        let out = resolve_parley_scenario(
+            &fs,
+            "/g9-malformed",
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:g9",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            out.reason(),
+            Some(ScenarioRefusalReason::InvalidNativeHistory { .. })
+        ));
+    }
+
+    /// Oracle: G-9 — Conflicting `"relation"` discriminators on the same fact must be rejected
+    /// identically by `build_source_history_inventory_from_assertions`,
+    /// `build_source_history_inventory_from_cut`, and `resolve_parley_scenario`.
+    #[test]
+    fn conflicting_relation_discriminators_rejected_consistently() {
+        let lines = [
+            r#"{"run":"run-a","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"relation":"items","value":10}}"#,
+            r#"{"run":"run-a","seq":2,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"relation":"orders","value":20}}"#,
+        ];
+        let (fs, inventory, manifest, cut_id) = mount_inline_cut("/g9-conflict", "g9", &lines);
+        let scanned = scan_verified_cut(&fs, "/g9-conflict", &manifest).expect("scan");
+        let assertions: Vec<Assertion> = scanned
+            .records
+            .iter()
+            .map(|r| parse_assertion(r).expect("parse"))
+            .collect();
+
+        let from_assertions =
+            build_source_history_inventory_from_assertions("items", &cut_id, &assertions);
+        assert!(
+            matches!(from_assertions, Err(ResolveError::InvalidAssertion { .. })),
+            "expected ResolveError::InvalidAssertion from assertions, got {from_assertions:?}"
+        );
+
+        let from_cut = build_source_history_inventory_from_cut(
+            &fs,
+            "/g9-conflict",
+            &inventory,
+            &manifest,
+            "items",
+        );
+        assert!(
+            matches!(
+                from_cut,
+                Err(CoverageError::Resolve(
+                    ResolveError::InvalidAssertion { .. }
+                ))
+            ),
+            "expected CoverageError::Resolve(InvalidAssertion) from cut, got {from_cut:?}"
+        );
+
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:g9").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "g9-conflict-rel",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "g9".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f1", "run-a", 1).expect("target")],
+        )
+        .expect("overlay");
+        let out = resolve_parley_scenario(
+            &fs,
+            "/g9-conflict",
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:g9",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            out.reason(),
+            Some(ScenarioRefusalReason::InvalidNativeHistory { .. })
+        ));
+    }
+
+    /// Oracle: G-8 — Forged `SourceHistoryInventory` with an extra bogus fact outside
+    /// Bronze history is rejected with `InvalidSourceHistoryInventory`, while a permuted
+    /// authentic inventory still resolves cleanly.
+    #[test]
+    fn extra_fact_in_source_history_rejected_and_permuted_authentic_inventory_accepted() {
+        let mounted = mount_pr02_fixture("/pr02-g8-extra-and-permuted");
+        let authentic = build_source_history_inventory_from_cut(
+            &mounted.fs,
+            &mounted.root,
+            &mounted.inventory,
+            &mounted.manifest,
+            &mounted.fixture.relation,
+        )
+        .expect("build authentic source history");
+        let overlay = build_overlay(
+            &mounted,
+            "g8-extra-fact",
+            vec![AssertionOverlayTarget::new("r1", "run-a", 2).expect("target")],
+        );
+
+        let mut with_extra = authentic.clone();
+        for role in SourceHistoryRole::ALL {
+            with_extra.entries.push(SourceRoleEntry {
+                fact_id: "bogus_extra_fact".to_owned(),
+                role,
+                state: SourceRoleCoverageState::Complete,
+                assertion_ids: Vec::new(),
+            });
+        }
+        let mut extra_req =
+            default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        extra_req.source_history = Some(&with_extra);
+        let extra_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &extra_req);
+        assert_eq!(extra_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                extra_out.reason(),
+                Some(ScenarioRefusalReason::InvalidSourceHistoryInventory { .. })
+            ),
+            "expected InvalidSourceHistoryInventory for extra bogus fact, got {extra_out:?}"
+        );
+
+        let mut permuted = authentic;
+        permuted.entries.reverse();
+        for entry in &mut permuted.entries {
+            entry.assertion_ids.reverse();
+        }
+        let mut perm_req =
+            default_request(&mounted, &overlay, DiagnosticDisclosurePolicy::FullInternal);
+        perm_req.source_history = Some(&permuted);
+        let perm_out = resolve_parley_scenario(&mounted.fs, &mounted.root, &perm_req);
+        assert_eq!(
+            perm_out.status(),
+            CoverageDecisionStatus::Established,
+            "permuted authentic inventory must remain valid, got {perm_out:?}"
+        );
+    }
+
+    /// Oracle: G-8 + G-9 — Multi-relation cut with authentic `items` inventory targeting an
+    /// `orders` fact reaches `Rejected(TargetRelationMismatch)` instead of `IncompleteSourceHistory`.
+    #[test]
+    fn authentic_relation_inventory_with_other_relation_target_rejects_as_relation_mismatch() {
+        let lines = [
+            r#"{"run":"run-a","seq":1,"fact_id":"f_items","kind":"assert","effective_at":1,"observed_at":10,"payload":{"relation":"items","value":10}}"#,
+            r#"{"run":"run-a","seq":2,"fact_id":"f_orders","kind":"assert","effective_at":1,"observed_at":10,"payload":{"relation":"orders","value":20}}"#,
+        ];
+        let (fs, inventory, manifest, cut_id) = mount_inline_cut("/g8-multi-rel", "g8rel", &lines);
+        let items_inv = build_source_history_inventory_from_cut(
+            &fs,
+            "/g8-multi-rel",
+            &inventory,
+            &manifest,
+            "items",
+        )
+        .expect("build items source history");
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:g8rel").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "g8-cross-relation-target",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "g8rel".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f_orders", "run-a", 2).expect("target")],
+        )
+        .expect("overlay");
+        let out = resolve_parley_scenario(
+            &fs,
+            "/g8-multi-rel",
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:g8rel",
+                source_history: Some(&items_inv),
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::TargetRelationMismatch {
+                    target_relation,
+                    actual_relation,
+                    fact_id,
+                    ..
+                }) if target_relation == "items"
+                    && actual_relation == "orders"
+                    && fact_id == "f_orders"
+            ),
+            "expected TargetRelationMismatch, got {out:?}"
+        );
     }
 }

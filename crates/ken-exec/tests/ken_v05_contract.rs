@@ -20,7 +20,7 @@ mod ken_v05_contract {
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
     use ken_compiler::evidence::{
-        AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
+        AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind, witness_digest_hex,
     };
     use ken_compiler::join_coverage::{
         CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
@@ -32,9 +32,9 @@ mod ken_v05_contract {
         admit_join_checked, produce_join_evidence,
     };
     use ken_compiler::trust::{
-        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
-        TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
-        trust_snapshot_digest_hex,
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
+        PinnedCatalogPair, TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey,
+        UtcTimestamp, WitnessProof, trust_snapshot_digest_hex,
     };
     use ken_compiler::{
         AggregateOp, AudienceGrant, CheckedAuthorization, CompareOp, DATA_QUERY_IR_V2_VERSION,
@@ -178,7 +178,9 @@ mod ken_v05_contract {
         }
     }
 
-    fn build_trust_and_verifier() -> (TrustSnapshot, String, OfflineJoinWitnessVerifier) {
+    fn build_trust_and_verifier_for(
+        relations: &[&str],
+    ) -> (TrustSnapshot, String, OfflineJoinWitnessVerifier) {
         let mut verifier = OfflineJoinWitnessVerifier::new();
         let active_key_digest = verifier
             .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
@@ -190,7 +192,7 @@ mod ken_v05_contract {
             allowed_namespaces: vec![NAMESPACE.to_owned()],
             allowed_audiences: vec![AUDIENCE.to_owned()],
             allowed_layers: vec![Layer::Silver],
-            allowed_relations: vec!["Customer".to_owned(), "Order".to_owned()],
+            allowed_relations: relations.iter().map(|r| (*r).to_owned()).collect(),
             allowed_claim_kinds: vec![
                 CompletenessKind::CompleteRelation,
                 CompletenessKind::CompleteKeySet,
@@ -262,7 +264,7 @@ mod ken_v05_contract {
         }
 
         fn from_pair(pair: CheckedCatalogPair, relations: &[&str]) -> Self {
-            let (snapshot, snapshot_digest, verifier) = build_trust_and_verifier();
+            let (snapshot, snapshot_digest, verifier) = build_trust_and_verifier_for(relations);
             Self {
                 pair,
                 snapshot,
@@ -292,11 +294,10 @@ mod ken_v05_contract {
             }
         }
 
-        fn produce_and_admit(
+        fn produce_and_admit_tables(
             &self,
             ir: &QueryIrV2,
-            customers: &[Row],
-            orders: &[Row],
+            tables: &[(&str, &[Row])],
             mode: JoinMatchCoverageMode,
         ) -> (ProducedJoinEvidence, CheckedJoinExecutionContext) {
             let (left_rel, right_rel) = (
@@ -320,15 +321,11 @@ mod ken_v05_contract {
                 BRANCH_MAIN,
             )
             .expect("ev provider");
-            ev_provider
-                .insert_relation(
-                    "Customer",
-                    customers.iter().map(row_to_segment_row).collect(),
-                )
-                .unwrap();
-            ev_provider
-                .insert_relation("Order", orders.iter().map(row_to_segment_row).collect())
-                .unwrap();
+            for (name, rows) in tables {
+                ev_provider
+                    .insert_relation(*name, rows.iter().map(row_to_segment_row).collect())
+                    .unwrap();
+            }
             let spy = CountingJoinProvider::new(&ev_provider);
             let prod_auth = self.producer_auth();
             let cancelled = AtomicBool::new(false);
@@ -384,21 +381,32 @@ mod ken_v05_contract {
             (produced, *ctx)
         }
 
-        fn run_anti_join(
+        fn produce_and_admit(
+            &self,
+            ir: &QueryIrV2,
+            customers: &[Row],
+            orders: &[Row],
+            mode: JoinMatchCoverageMode,
+        ) -> (ProducedJoinEvidence, CheckedJoinExecutionContext) {
+            self.produce_and_admit_tables(ir, &[("Customer", customers), ("Order", orders)], mode)
+        }
+
+        fn run_anti_join_tables(
             &self,
             ir: &QueryIrV2,
             checked: &CheckedJoinExecutionContext,
             witness: &JoinMatchWitness,
-            customers: Vec<Row>,
-            orders: Vec<Row>,
+            tables: Vec<(&str, Vec<Row>)>,
+            scopes: &[&str],
             budget: AntiJoinBudget,
         ) -> (
             Result<AntiJoinOutcome, AntiJoinError>,
             ScanSpyProvider<InMemoryCutProvider>,
         ) {
             let mut inner = InMemoryCutProvider::new();
-            inner.insert(CUT_A, "Customer", customers);
-            inner.insert(CUT_A, "Order", orders);
+            for (name, rows) in tables {
+                inner.insert(CUT_A, name, rows);
+            }
             let spy = ScanSpyProvider::new(inner);
 
             let left_subject = subject_binding(checked.typed_plan().left_relation(), CUT_A);
@@ -421,7 +429,7 @@ mod ken_v05_contract {
                 dispatch_time: ts(DISPATCH_TIME),
                 cancelled: &cancelled,
             };
-            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let exec_ctx = ExecContext::with_scopes(scopes.iter().copied());
             let req = AntiJoinDispatchRequest {
                 checked,
                 match_witness: witness,
@@ -432,6 +440,28 @@ mod ken_v05_contract {
             };
             let res = execute_anti_join(&req, &spy);
             (res, spy)
+        }
+
+        fn run_anti_join(
+            &self,
+            ir: &QueryIrV2,
+            checked: &CheckedJoinExecutionContext,
+            witness: &JoinMatchWitness,
+            customers: Vec<Row>,
+            orders: Vec<Row>,
+            budget: AntiJoinBudget,
+        ) -> (
+            Result<AntiJoinOutcome, AntiJoinError>,
+            ScanSpyProvider<InMemoryCutProvider>,
+        ) {
+            self.run_anti_join_tables(
+                ir,
+                checked,
+                witness,
+                vec![("Customer", customers), ("Order", orders)],
+                &["Customer", "Order"],
+                budget,
+            )
         }
     }
 
@@ -1416,6 +1446,25 @@ mod ken_v05_contract {
                 JoinAuthorizationPolicy::allow("purchase", JoinKind::Anti, JoinDirection::Forward);
             let withheld_seg_rows: Vec<SegmentRow> =
                 orders_withheld.iter().map(row_to_segment_row).collect();
+            let (withheld_content_digest, _) =
+                canonical_segment_rows_digest_hex(&withheld_seg_rows)
+                    .expect("canonical withheld rows digest");
+            let mut withheld_left_witness = produced_valid.left_witness.clone();
+            withheld_left_witness.covered_content_digests = vec![withheld_content_digest];
+            withheld_left_witness.witness_digest = None;
+            let withheld_w_digest =
+                witness_digest_hex(&withheld_left_witness).expect("withheld left witness digest");
+            withheld_left_witness.witness_digest = Some(withheld_w_digest);
+            let withheld_left_att = OfflineTrustVerifier::sign_attestation(
+                &withheld_left_witness,
+                &h.snapshot_digest,
+                AUDIENCE,
+                KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                SECRET_HEX,
+            )
+            .expect("sign withheld left witness");
+            let withheld_left_proof = WitnessProof::Attestation(withheld_left_att);
             let admission_res = admit_join_checked(
                 &CheckedJoinAdmissionRequest {
                     ir: &ir,
@@ -1429,8 +1478,8 @@ mod ken_v05_contract {
                     evaluation_time: ts(EVAL_TIME),
                     live_revocation_verified: false,
                     left_evidence: Some(LeftInputEvidence {
-                        witness: &produced_valid.left_witness,
-                        proof: &produced_valid.left_proof,
+                        witness: &withheld_left_witness,
+                        proof: &withheld_left_proof,
                         rows: &withheld_seg_rows,
                     }),
                     right_evidence: RightMatchEvidence::Witnessed {
@@ -2629,6 +2678,419 @@ mod ken_v05_contract {
                     )
                 })
                 .collect()
+        }
+
+        #[expect(
+            clippy::too_many_lines,
+            reason = "inline declarative catalog JSON fixture for binary64 grain and group-key normalization"
+        )]
+        fn float_score_catalog_pair(score_in_order_grain: bool) -> CheckedCatalogPair {
+            let order_grain = if score_in_order_grain {
+                json!(["id", "score"])
+            } else {
+                json!(["id"])
+            };
+            let base_json = serde_json::to_string(&json!({
+                "format": "wesley-data-catalog/v2",
+                "semanticProfile": "ken.semantic/v1",
+                "numericProfiles": ["bunny.exact/v1", "ken.binary64.finite/v1"],
+                "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+                "relations": [
+                    {
+                        "name": "Customer",
+                        "layer": "silver",
+                        "grain": ["id"],
+                        "fields": [
+                            {
+                                "id": "id",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "CustomerId",
+                                    "unit": "id",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "score",
+                                "physicalType": "Float64",
+                                "semanticType": {
+                                    "quantityKind": "RiskScore",
+                                    "unit": "ratio",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Order",
+                        "layer": "silver",
+                        "grain": order_grain,
+                        "fields": [
+                            {
+                                "id": "id",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "OrderId",
+                                    "unit": "id",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "buyer",
+                                "physicalType": "String",
+                                "semanticType": {
+                                    "quantityKind": "CustomerId",
+                                    "unit": "id",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            },
+                            {
+                                "id": "score",
+                                "physicalType": "Float64",
+                                "semanticType": {
+                                    "quantityKind": "RiskScore",
+                                    "unit": "ratio",
+                                    "currency": null,
+                                    "temporalRole": null,
+                                    "law": "NON_ADDITIVE",
+                                    "additiveAcross": [],
+                                    "zeroDenominator": null
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .unwrap();
+            let base_doc = ken_catalog::load_catalog_v2_json(&base_json).unwrap();
+            let base_digest = ken_catalog::catalog_digest_hex(&base_doc).unwrap();
+            let comp_json = serde_json::to_string(&json!({
+                "format": "ken.evidence-catalog/v1",
+                "baseCatalogDigest": base_digest,
+                "relations": {
+                    "Customer": {
+                        "privacyUnit": { "domain": "storeA.customer/v1", "key": ["id"] },
+                        "fields": {
+                            "id": { "nullable": false, "domain": "storeA.customer/v1", "roles": ["pseudonymous"] },
+                            "score": { "nullable": false, "domain": null, "roles": ["quasi"] }
+                        }
+                    },
+                    "Order": {
+                        "privacyUnit": { "domain": "storeA.customer/v1", "key": ["buyer"] },
+                        "fields": {
+                            "id": { "nullable": false, "domain": "storeA.order/v1", "roles": ["pseudonymous"] },
+                            "buyer": { "nullable": true, "domain": "storeA.customer/v1", "roles": ["pseudonymous"] },
+                            "score": { "nullable": false, "domain": null, "roles": ["quasi"] }
+                        }
+                    }
+                },
+                "relationships": {
+                    "purchase": {
+                        "from": { "relation": "Order", "key": ["buyer"] },
+                        "to": { "relation": "Customer", "key": ["id"] },
+                        "cardinality": "MANY_TO_ONE",
+                        "alignment": "SAME_CUT",
+                        "roles": ["sensitive"]
+                    }
+                }
+            }))
+            .unwrap();
+            load_checked_catalog_pair_json(&base_json, &comp_json).expect("float score catalog")
+        }
+
+        // Regression G-15a: Unnormalized -0.0 and +0.0 in left grain must trigger DuplicateLeftGrain.
+        #[test]
+        fn duplicate_left_grain_rejects_negative_and_positive_zero() {
+            let pair = float_score_catalog_pair(true);
+            let h = TestHarness::from_pair(pair.clone(), &["Customer", "Order"]);
+            let ir = forward_anti_ir(&pair);
+            let customers = vec![Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("A".to_owned())),
+                    ("score".to_owned(), Value::Binary64Finite(1.0)),
+                ]),
+                vec!["ev:c:A".to_owned()],
+            )];
+            let orders = vec![
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("O1".to_owned())),
+                        ("buyer".to_owned(), Value::Null),
+                        ("score".to_owned(), Value::Binary64Finite(-0.0)),
+                    ]),
+                    vec!["ev:o:1a".to_owned()],
+                ),
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("O1".to_owned())),
+                        ("buyer".to_owned(), Value::Null),
+                        ("score".to_owned(), Value::Binary64Finite(0.0)),
+                    ]),
+                    vec!["ev:o:1b".to_owned()],
+                ),
+            ];
+
+            let (produced, checked) = h.produce_and_admit(
+                &ir,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+            let (res, _) = h.run_anti_join(
+                &ir,
+                &checked,
+                &produced.match_witness,
+                customers,
+                orders,
+                AntiJoinBudget::DEFAULT,
+            );
+            assert!(
+                matches!(res, Err(AntiJoinError::DuplicateLeftGrain { ref relation, .. }) if relation == "Order"),
+                "expected DuplicateLeftGrain on (-0.0, +0.0) grain collision, got {res:?}"
+            );
+        }
+
+        // Regression G-15b: Post-join Group must unify -0.0 and +0.0 keys into one bucket with normalized +0.0.
+        #[test]
+        fn post_join_group_merges_negative_and_positive_zero_into_single_bucket() {
+            let pair = float_score_catalog_pair(false);
+            let h = TestHarness::from_pair(pair.clone(), &["Customer", "Order"]);
+            let base_join = reverse_anti_ir(&pair).root;
+            let group_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Group {
+                    input: Box::new(base_join),
+                    keys: vec![GroupKeyV2 {
+                        alias: "score".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "score".to_owned(),
+                            semantic_type: SemanticType::Binary64Finite,
+                        },
+                    }],
+                    measures: vec![MeasureV2 {
+                        alias: "n".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            };
+
+            let customers = vec![
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("A".to_owned())),
+                        ("score".to_owned(), Value::Binary64Finite(1.5)),
+                    ]),
+                    vec!["ev:c:A".to_owned()],
+                ),
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("B".to_owned())),
+                        ("score".to_owned(), Value::Binary64Finite(-0.0)),
+                    ]),
+                    vec!["ev:c:B".to_owned()],
+                ),
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("C".to_owned())),
+                        ("score".to_owned(), Value::Binary64Finite(0.0)),
+                    ]),
+                    vec!["ev:c:C".to_owned()],
+                ),
+            ];
+            let orders = vec![Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("O1".to_owned())),
+                    ("buyer".to_owned(), Value::String("A".to_owned())),
+                    ("score".to_owned(), Value::Binary64Finite(1.5)),
+                ]),
+                vec!["ev:o:1".to_owned()],
+            )];
+
+            let (produced, checked) = h.produce_and_admit(
+                &group_ir,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let (res, _) = h.run_anti_join(
+                &group_ir,
+                &checked,
+                &produced.match_witness,
+                customers,
+                orders,
+                AntiJoinBudget::DEFAULT,
+            );
+            let outcome = res.expect("grouped -0.0 / +0.0 anti-join must succeed");
+            assert_eq!(
+                outcome.rows.len(),
+                1,
+                "-0.0 and +0.0 must unify into one group bucket"
+            );
+            assert_eq!(outcome.rows[0].fields.get("n"), Some(&int_val(2)));
+            match outcome.rows[0].fields.get("score") {
+                Some(Value::Binary64Finite(f)) => {
+                    assert_eq!(
+                        f.to_bits(),
+                        0.0_f64.to_bits(),
+                        "group key must be normalized to +0.0"
+                    );
+                }
+                other => panic!("expected Binary64Finite(0.0), got {other:?}"),
+            }
+        }
+
+        // Regression G-15d: Empty global post-join Group must enforce budget.max_emitted_rows == 0.
+        #[test]
+        fn post_join_empty_group_enforces_max_emitted_rows_zero() {
+            let h = TestHarness::default_customer_order();
+            let base_join = reverse_anti_ir(&h.pair).root;
+            let group_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: h.pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Group {
+                    input: Box::new(base_join),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "nonbuyers".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            };
+            // Only customer A exists and has an order -> 0 qualifying anti-join rows -> empty global group emits 1 row.
+            let customers = vec![rfc11_customers()[0].clone()];
+            let orders = rfc11_orders();
+
+            let (produced, checked) = h.produce_and_admit(
+                &group_ir,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let (res, _) = h.run_anti_join(
+                &group_ir,
+                &checked,
+                &produced.match_witness,
+                customers,
+                orders,
+                AntiJoinBudget {
+                    max_emitted_rows: 0,
+                    ..AntiJoinBudget::DEFAULT
+                },
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(AntiJoinError::BudgetExceeded {
+                        limit: "maxEmittedRows",
+                        observed: 1,
+                        max: 0,
+                    })
+                ),
+                "expected maxEmittedRows budget overrun on empty global group, got {res:?}"
+            );
+        }
+
+        // Regression G-15e: Post-join Sort must charge and enforce budget.max_comparisons.
+        #[test]
+        fn post_join_sort_enforces_max_comparisons_budget() {
+            let h = TestHarness::default_customer_order();
+            let base_join = reverse_anti_ir(&h.pair).root;
+            let sort_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: h.pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Sort {
+                    input: Box::new(base_join),
+                    keys: vec![SortKeyV2 {
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+            };
+
+            let customers = rfc11_customers();
+            let orders = rfc11_orders();
+            let (produced, checked) = h.produce_and_admit(
+                &sort_ir,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            // Join + emission uses 2 (non-null right orders) + 3 (surviving customers) = 5 comparisons.
+            // Post-join Sort over the 2 nonbuyers (B, C) requires comparison #6.
+            let (res_tight, _) = h.run_anti_join(
+                &sort_ir,
+                &checked,
+                &produced.match_witness,
+                customers.clone(),
+                orders.clone(),
+                AntiJoinBudget {
+                    max_comparisons: 5,
+                    ..AntiJoinBudget::DEFAULT
+                },
+            );
+            assert!(
+                matches!(
+                    res_tight,
+                    Err(AntiJoinError::BudgetExceeded {
+                        limit: "maxComparisons",
+                        observed: 6,
+                        max: 5,
+                    })
+                ),
+                "expected maxComparisons overrun during post-join Sort, got {res_tight:?}"
+            );
+
+            // Allowing 6 comparisons succeeds and reports comparisons_used == 6.
+            let (res_ok, _) = h.run_anti_join(
+                &sort_ir,
+                &checked,
+                &produced.match_witness,
+                customers,
+                orders,
+                AntiJoinBudget {
+                    max_comparisons: 6,
+                    ..AntiJoinBudget::DEFAULT
+                },
+            );
+            let outcome = res_ok.expect("sort with sufficient comparison budget must succeed");
+            assert_eq!(outcome.stats.comparisons_used, 6);
         }
     }
 }

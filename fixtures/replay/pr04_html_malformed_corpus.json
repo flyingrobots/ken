@@ -1,0 +1,270 @@
+{
+  "description": "PR04 / T06 malformed and adversarial HTML carrier refusal corpus covering missing/duplicate/ambiguous payloads, parser-differential smuggling, invalid/truncated/non-canonical base64, and pre-allocation size bounds.",
+  "profile": "ken.html-carrier/v1",
+  "cases": [
+    {
+      "id": "missing_payload",
+      "expectedError": "MissingPayload",
+      "rationale": "HTML document without the designated inert payload element must fail closed.",
+      "html": "<!DOCTYPE html><html><head><title>Empty</title></head><body><p>No payload</p></body></html>"
+    },
+    {
+      "id": "empty_payload_element",
+      "expectedError": "EmptyPayload",
+      "rationale": "Designated inert payload element with only ASCII whitespace carries zero bytes.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">   \n\t\r  </script></body></html>"
+    },
+    {
+      "id": "duplicate_payload_elements",
+      "expectedError": "DuplicatePayload",
+      "rationale": "Two designated inert payload elements create browser-vs-native selection ambiguity.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "duplicate_payload_id_before_script",
+      "expectedError": "DuplicatePayloadId",
+      "rationale": "A non-script element with id=ken-investigation-payload before the script is returned by document.getElementById in browsers.",
+      "html": "<!DOCTYPE html><html><body><div id=\"ken-investigation-payload\">decoy</div><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "duplicate_payload_id_after_script",
+      "expectedError": "DuplicatePayloadId",
+      "rationale": "Whole-document scanning rejects duplicate payload IDs even when they appear after a valid payload element.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script><span id=\"ken-investigation-payload\">trailing-decoy</span></body></html>"
+    },
+    {
+      "id": "duplicate_type_attribute_shadowing",
+      "expectedError": "DuplicateAttribute",
+      "rationale": "HTML5 keeps the first attribute (text/javascript, executable) while naive last-wins parsers see the inert type.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"text/javascript\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "duplicate_id_attribute_shadowing",
+      "expectedError": "DuplicateAttribute",
+      "rationale": "Repeated id attributes diverge between first-wins HTML5 and last-wins maps.",
+      "html": "<!DOCTYPE html><html><body><script id=\"other\" id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "executable_javascript_type_with_payload_id",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "A script with an executable JavaScript MIME type is not an inert data block.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"text/javascript\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "omitted_type_attribute_executable_default",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "Omitting type on <script> defaults to executable JavaScript in browsers.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "unsupported_profile_version",
+      "expectedError": "UnsupportedProfile",
+      "rationale": "Unknown HTML embedding profile versions must be rejected explicitly.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v99\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "missing_profile_attribute",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "Payload element must explicitly commit to data-ken-profile.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "wrong_encoding_attribute",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "Payload element must declare data-ken-encoding=base64.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"hex\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "external_src_on_payload_script",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "A script element carrying src is never accepted as an inline inert carrier.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" src=\"https://example.invalid/carrier.ken\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "event_handler_on_payload_script",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "Event handler attributes (on*) are forbidden on the inert payload element.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" onload=\"alert(1)\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "self_closing_payload_script",
+      "expectedError": "MalformedPayloadElement",
+      "rationale": "HTML5 ignores trailing slash on <script .../> whereas XML parsers close it, creating a parser differential.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\"/>{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "unclosed_payload_script",
+      "expectedError": "UnclosedElement",
+      "rationale": "Missing </script> before EOF must fail closed.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}"
+    },
+    {
+      "id": "malformed_payload_end_tag",
+      "expectedError": "MalformedHtml",
+      "rationale": "Non-standard attributes or slashes inside </script ...> end tag are rejected.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script foo=\"bar\"></body></html>"
+    },
+    {
+      "id": "payload_inside_template",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Elements inside <template> live in a separate DocumentFragment invisible to document.getElementById.",
+      "html": "<!DOCTYPE html><html><body><template><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></template></body></html>"
+    },
+    {
+      "id": "decoy_inside_template_with_real_payload",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "A decoy payload inside <template> alongside a real payload creates DOM-vs-flat-scanner divergence.",
+      "html": "<!DOCTYPE html><html><body><template><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script></template><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "payload_inside_noscript",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Browsers parse <noscript> as RAWTEXT with JS enabled and as HTML with JS disabled.",
+      "html": "<!DOCTYPE html><html><body><noscript><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></noscript></body></html>"
+    },
+    {
+      "id": "noscript_comment_mxss_breakout",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "HTML comment containing </noscript> inside <noscript> breaks out under scripting-enabled RAWTEXT parsing while remaining commented under scripting-disabled parsing.",
+      "html": "<!DOCTYPE html><html><body><noscript><!-- </noscript><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script> --></noscript><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "payload_inside_svg_foreign_content",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Foreign <svg> namespace changes script and self-closing parsing rules.",
+      "html": "<!DOCTYPE html><html><body><svg><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></svg></body></html>"
+    },
+    {
+      "id": "payload_inside_svg_style_foreign_namespace",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Inside <svg>, <style> is parsed in foreign XML/SVG mode rather than HTML RAWTEXT, exposing child <script> tags to browsers.",
+      "html": "<!DOCTYPE html><html><body><svg><style><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script></style></svg><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "payload_inside_math_foreign_content",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Foreign <math> namespace changes tag parsing rules.",
+      "html": "<!DOCTYPE html><html><body><math><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></math></body></html>"
+    },
+    {
+      "id": "cdata_section_smuggling",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "CDATA sections behave differently between HTML and foreign namespaces and are forbidden.",
+      "html": "<!DOCTYPE html><html><body><![CDATA[smuggled]]><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "plaintext_element_smuggling",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<plaintext> consumes the rest of the document until EOF in HTML5.",
+      "html": "<!DOCTYPE html><html><body><plaintext><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "script_double_escaped_state",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "HTML5 script data double-escaped state (<!-- followed by <script>) causes </script> mismatch between naive and HTML5 parsers.",
+      "html": "<!DOCTYPE html><html><body><script><!-- <script>var x = 1;</script> --></script><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "entity_obfuscated_payload_id",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Character-reference obfuscation in payload identity attributes risks browser-vs-native divergence.",
+      "html": "<!DOCTYPE html><html><body><script id=\"&#x6b;en-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "unclosed_html_comment",
+      "expectedError": "UnclosedElement",
+      "rationale": "Unclosed HTML comment swallows trailing markup until EOF.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script><!-- unclosed"
+    },
+    {
+      "id": "truncated_base64_rem1",
+      "expectedError": "TruncatedEncoding",
+      "rationale": "Base64 payload truncated mid-quartet (len % 4 == 1) must fail.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">S0VOQlVORAACA</script></body></html>"
+    },
+    {
+      "id": "truncated_base64_rem2",
+      "expectedError": "TruncatedEncoding",
+      "rationale": "Base64 payload truncated mid-quartet (len % 4 == 2) without padding must fail.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">S0VOQlVORA</script></body></html>"
+    },
+    {
+      "id": "truncated_base64_rem3",
+      "expectedError": "TruncatedEncoding",
+      "rationale": "Base64 payload truncated mid-quartet (len % 4 == 3) without padding must fail.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">S0VOQlVORAA</script></body></html>"
+    },
+    {
+      "id": "invalid_base64_url_safe_chars",
+      "expectedError": "InvalidEncoding",
+      "rationale": "URL-safe base64 (- and _) is outside strict RFC 4648 standard base64.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">S0VO-_==</script></body></html>"
+    },
+    {
+      "id": "invalid_base64_inner_padding",
+      "expectedError": "InvalidEncoding",
+      "rationale": "Padding characters '=' before the final quartet are malformed base64.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AA==AAAA</script></body></html>"
+    },
+    {
+      "id": "non_canonical_base64_trailing_bits",
+      "expectedError": "InvalidEncoding",
+      "rationale": "Non-zero unused bits before '=' padding violate RFC 4648 canonical encoding.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AB==</script></body></html>"
+    },
+    {
+      "id": "corrupt_carrier_magic_in_valid_base64",
+      "expectedError": "Carrier",
+      "rationale": "Valid base64 decoding to non-.ken bytes must still fail carrier verification (only checked data returned).",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">bm90LWEta2VuLWNhcnJpZXI=</script></body></html>"
+    },
+    {
+      "id": "end_tag_quote_smuggled_payload",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Quoted attribute on an end tag hides '>' in WHATWG HTML5 while quote-blind scanners exit the end tag early.",
+      "html": "<!DOCTYPE html><html><body><div></div x='><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script>'></body></html>"
+    },
+    {
+      "id": "noscript_style_rawtext_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<style> inside <noscript> diverges between scripting-enabled RAWTEXT parsing and scripting-disabled HTML parsing.",
+      "html": "<!DOCTYPE html><html><body><noscript><style></noscript><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></style></noscript></body></html>"
+    },
+    {
+      "id": "noscript_attribute_closing_noscript_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "</noscript> inside a start-tag attribute closes <noscript> under scripting-enabled RAWTEXT parsing.",
+      "html": "<!DOCTYPE html><html><body><noscript><a title=\"</noscript><script id='ken-investigation-payload' type='application/vnd.ken.carrier+base64' data-ken-profile='ken.html-carrier/v1' data-ken-encoding='base64'>{{VALID_B64}}</script>\"></a></noscript></body></html>"
+    },
+    {
+      "id": "svg_breakout_p_style_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<p> breaks out of foreign <svg> content in HTML5 browsers, putting a following <style> into HTML RAWTEXT mode.",
+      "html": "<!DOCTYPE html><html><body><svg><p><style></svg><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></style></body></html>"
+    },
+    {
+      "id": "svg_foreignobject_integration_polyglot",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<foreignObject> is an HTML integration point inside <svg> that switches child parsing rules.",
+      "html": "<!DOCTYPE html><html><body><svg><foreignObject><style></svg><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></style></foreignObject></svg></body></html>"
+    },
+    {
+      "id": "leading_zero_numeric_entity_obfuscated_id",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Numeric character references with many leading zeros exceed 16 bytes but decode normally in WHATWG HTML5.",
+      "html": "<!DOCTYPE html><html><body><script id=\"&#0000000000000000107;en-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "semicolonless_numeric_entity_obfuscated_id",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "Semicolon-less numeric character references like &#45 decode in WHATWG HTML5 browsers.",
+      "html": "<!DOCTYPE html><html><body><script id=\"ken&#45investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></body></html>"
+    },
+    {
+      "id": "frameset_element_smuggling",
+      "expectedError": "AmbiguousHtml",
+      "rationale": "<frameset> causes HTML5 browsers to drop <script> elements in frameset insertion mode.",
+      "html": "<!DOCTYPE html><html><frameset><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{{VALID_B64}}</script></frameset></html>"
+    }
+  ]
+}

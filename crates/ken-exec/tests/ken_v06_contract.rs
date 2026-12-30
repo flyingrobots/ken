@@ -1,0 +1,1975 @@
+//! Contract tests for `V06` (`RFC-11` §J05–§J07; `ADR-0002`; `ADR-0004`; `flyingrobots/ken#125`):
+//! Bind matched and absent join evidence to a versioned `ken.join-receipt/v1` receipt
+//! with G0 canonical vectors, observed vs hypothetical subject separation, non-semantic
+//! metadata exclusion, large tagged integer round-tripping, and fail-closed structural
+//! and evidence verification.
+//!
+//! Structured into `ken_v06_contract::golden` and `ken_v06_contract::boundary`
+//! so `cargo test --test ken_v06_contract`, `cargo test ken_v06_contract::golden`,
+//! and `cargo test ken_v06_contract::boundary` execute the exact acceptance probes.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_v06_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::AtomicBool;
+
+    use ken_canon::ExactInt;
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
+    use ken_compiler::evidence::{
+        AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
+    };
+    use ken_compiler::join_coverage::{
+        CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
+        CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
+        JoinCoverageBudget, JoinEvidenceProducerAuth, JoinKeyMultiplicity, JoinKeyScalar,
+        JoinKeyTuple, JoinMatchCoverageMode, JoinProducerRequest, JoinProducerSigningMode,
+        JoinSubjectBinding, LeftInputEvidence, OfflineJoinWitnessVerifier, ProducedJoinEvidence,
+        RightMatchEvidence, admit_join_checked, produce_join_evidence,
+    };
+    use ken_compiler::trust::{
+        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
+        TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp,
+        trust_snapshot_digest_hex,
+    };
+    use ken_compiler::{
+        AdmittedPlan, AggregateOp, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_V2_VERSION,
+        DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, DiagnosticDisclosurePolicy, ExprV2,
+        JOIN_EXECUTION_PROFILE_V2, JoinAuthorizationPolicy, JoinDirection, JoinEqualityPair,
+        JoinKind, JoinNode, JoinOperand, JoinSide, Layer, MeasureV2, ProjectedFieldV2, QueryIr,
+        QueryIrV2, QueryNode, QueryNodeV2, RelationRef, SemanticType,
+    };
+    use ken_exec::{
+        AntiJoinBudget, AntiJoinDispatchRequest, AntiJoinOutcome, DERIVATION_RECEIPT_VERSION,
+        ExecContext, ExecutionMetadata, ForwardJoinBudget, ForwardJoinDispatchRequest,
+        ForwardJoinResult, GrainKey, GrainScalar, InMemoryCutProvider, JOIN_RECEIPT_VERSION,
+        JoinReceipt, JoinReceiptComparisonKind, JoinReceiptError, JoinReceiptEvidenceState,
+        JoinReceiptObligationStatus, JoinReceiptSubjectKind, Row, Value,
+        canonical_join_lineage_digest_hex, canonical_join_receipt_payload_bytes,
+        canonical_join_result_digest_hex, compare_join_receipts, compute_join_receipt_digest_hex,
+        decode_join_receipt_json, emit_anti_join_receipt, emit_derivation_receipt,
+        emit_forward_join_receipt, encode_join_receipt_json, execute_anti_join,
+        execute_forward_join, execute_linear, verify_derivation_receipt, verify_join_receipt,
+        verify_join_receipt_against_anti_outcome, verify_join_receipt_against_forward_result,
+        verify_join_receipt_against_match_witness, verify_join_receipt_json,
+    };
+    use ken_numeric::{EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker};
+    use serde_json::Value as JsonValue;
+
+    const BASE_CATALOG_JSON: &str =
+        include_str!("../../../vectors/evidence_catalog_v1_customer_order_base.json");
+    const COMPANION_CATALOG_JSON: &str =
+        include_str!("../../../vectors/evidence_catalog_v1_customer_order_companion.json");
+    const V06_VECTORS_JSON: &str = include_str!("../../../vectors/join_receipt_v1.json");
+    const V06_FIXTURE_JSON: &str =
+        include_str!("../../../fixtures/joins/j05_v06_join_receipt_cases.json");
+
+    const CUT_A: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const CUT_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const SCENARIO_DIGEST_A: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ADMISSION_POLICY_DIGEST: &str =
+        "6666666666666666666666666666666666666666666666666666666666666666";
+
+    const PROVIDER_KIND: &str = "parley-vous";
+    const NAMESPACE: &str = "storeA";
+    const RESOLVER_VERSION: &str = "ken.resolver/v1";
+    const BRANCH_MAIN: &str = "branch:main";
+
+    const ISSUER_ID: &str = "ken.join-evidence-attester/v1";
+    const VERIFIER_PROFILE_ID: &str = "ken.verifier/v1";
+    const AUDIENCE: &str = "audience:internal-analytics";
+    const POPULATION_SCOPE: &str = "storeA;relations=Customer,Order;layer=silver";
+    const KEY_ID: &str = "key-v06-active-2026";
+    const SECRET_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+    const VALID_FROM: &str = "2026-01-01T00:00:00Z";
+    const CUT_TIME: &str = "2026-06-15T12:00:00Z";
+    const EVAL_TIME: &str = "2026-06-15T12:00:00Z";
+    const DISPATCH_TIME: &str = "2026-06-15T12:05:00Z";
+    const VALID_UNTIL: &str = "2026-12-31T23:59:59Z";
+
+    fn ts(raw: &str) -> UtcTimestamp {
+        UtcTimestamp::parse(raw).expect("valid UTC timestamp")
+    }
+
+    fn exact_int(v: i128) -> Value {
+        let tracker = ExactTracker::new(ExactBudget::default());
+        Value::ExactInt(ExactBigInt::from_i128(v, &tracker).expect("exact int"))
+    }
+
+    fn exact_int_str(raw: &str) -> Value {
+        let mut tracker = ExactTracker::new(ExactBudget::default());
+        Value::ExactInt(ExactBigInt::parse_str(raw, &mut tracker).expect("exact int"))
+    }
+
+    fn seg_int(v: i64) -> CanonicalValue {
+        CanonicalValue::ExactInt(ExactInt::parse(&v.to_string()).expect("exact int"))
+    }
+
+    fn seg_int_str(raw: &str) -> CanonicalValue {
+        CanonicalValue::ExactInt(ExactInt::parse(raw).expect("exact int"))
+    }
+
+    fn metadata(id: &str, plan: &str, elapsed_ms: u64, cache_hit: bool) -> ExecutionMetadata {
+        ExecutionMetadata {
+            invocation_id: id.to_owned(),
+            physical_plan_id: plan.to_owned(),
+            elapsed_ms,
+            cache_hit,
+        }
+    }
+
+    fn default_metadata() -> ExecutionMetadata {
+        metadata("inv-v06-001", "plan-v06-hash-1", 12, false)
+    }
+
+    fn load_catalog_pair() -> CheckedCatalogPair {
+        load_checked_catalog_pair_json(BASE_CATALOG_JSON, COMPANION_CATALOG_JSON)
+            .expect("valid RFC 11 Customer/Order catalog pair")
+    }
+
+    fn pinned_catalog_pair(pair: &CheckedCatalogPair) -> PinnedCatalogPair {
+        PinnedCatalogPair::new(pair.base_digest(), pair.companion_digest())
+            .expect("valid pinned catalog pair")
+    }
+
+    fn subject_binding(relation: &str, cut: &str) -> JoinSubjectBinding {
+        JoinSubjectBinding {
+            relation: relation.to_owned(),
+            layer: Layer::Silver,
+            provider_kind: PROVIDER_KIND.to_owned(),
+            namespace: NAMESPACE.to_owned(),
+            native_cut_digest: cut.to_owned(),
+            cut_timestamp: ts(CUT_TIME),
+            resolver_version: RESOLVER_VERSION.to_owned(),
+            branch_id: BRANCH_MAIN.to_owned(),
+        }
+    }
+
+    fn build_trust_and_verifier() -> (TrustSnapshot, String, OfflineJoinWitnessVerifier) {
+        let mut verifier = OfflineJoinWitnessVerifier::new();
+        let active_key_digest = verifier
+            .register_key(KEY_ID, KEN_HMAC_SHA256_ALG, SECRET_HEX)
+            .expect("register active key");
+        let scope = AuthorityScope {
+            allowed_authority_kinds: vec![AuthorityKind::Attested, AuthorityKind::Reconstructed],
+            allowed_verifier_profiles: vec![VERIFIER_PROFILE_ID.to_owned()],
+            allowed_providers: vec![PROVIDER_KIND.to_owned()],
+            allowed_namespaces: vec![NAMESPACE.to_owned()],
+            allowed_audiences: vec![AUDIENCE.to_owned()],
+            allowed_layers: vec![Layer::Silver],
+            allowed_relations: vec!["Customer".to_owned(), "Order".to_owned()],
+            allowed_claim_kinds: vec![
+                CompletenessKind::CompleteRelation,
+                CompletenessKind::CompleteKeySet,
+                CompletenessKind::EmptyCompleteRange,
+            ],
+            allowed_scope_digests: Vec::new(),
+        };
+        let snapshot = TrustSnapshot {
+            format: TRUST_SNAPSHOT_DOMAIN.to_owned(),
+            snapshot_id: "trust-v06-2026".to_owned(),
+            valid_from: VALID_FROM.to_owned(),
+            valid_until: VALID_UNTIL.to_owned(),
+            freshness_policy: FreshnessPolicy::OfflinePinned,
+            require_pinned_snapshot_digest: true,
+            require_witness_expiry: true,
+            authorities: vec![TrustedAuthority {
+                issuer_id: ISSUER_ID.to_owned(),
+                scope,
+                pinned_keys: vec![TrustedKey {
+                    key_id: KEY_ID.to_owned(),
+                    algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                    key_digest: active_key_digest,
+                    status: KeyStatus::Active,
+                }],
+                valid_from: Some(VALID_FROM.to_owned()),
+                valid_until: Some(VALID_UNTIL.to_owned()),
+                revoked: false,
+            }],
+            revoked_issuers: Vec::new(),
+            revoked_key_ids: Vec::new(),
+            snapshot_digest: None,
+        };
+        let digest = trust_snapshot_digest_hex(&snapshot).expect("trust snapshot digest");
+        (snapshot, digest, verifier)
+    }
+
+    fn build_auth() -> CheckedAuthorization {
+        CheckedAuthorization {
+            audience: AUDIENCE.to_owned(),
+            grant: AudienceGrant::Entitled,
+            population_scope: POPULATION_SCOPE.to_owned(),
+            permitted_observations: BTreeSet::from([
+                ObservationKind::Values,
+                ObservationKind::RowMultiplicity,
+                ObservationKind::RowOrder,
+                ObservationKind::Lineage,
+            ]),
+            authorized_relations: BTreeSet::from(["Customer".to_owned(), "Order".to_owned()]),
+            disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+        }
+    }
+
+    fn customer_rows(ev_suffix: &str) -> (Vec<Row>, Vec<SegmentRow>) {
+        let specs = [
+            ("A", "us-east", format!("ev:customer:A{ev_suffix}")),
+            ("B", "us-west", format!("ev:customer:B{ev_suffix}")),
+            ("C", "eu-west", format!("ev:customer:C{ev_suffix}")),
+        ];
+        let mut exec_rows = Vec::new();
+        let mut seg_rows = Vec::new();
+        for (id, region, ev) in specs {
+            exec_rows.push(Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String(id.to_owned())),
+                    ("region".to_owned(), Value::String(region.to_owned())),
+                ]),
+                vec![ev],
+            ));
+            seg_rows.push(SegmentRow {
+                values: BTreeMap::from([
+                    ("id".to_owned(), CanonicalValue::String(id.to_owned())),
+                    (
+                        "region".to_owned(),
+                        CanonicalValue::String(region.to_owned()),
+                    ),
+                ]),
+            });
+        }
+        (exec_rows, seg_rows)
+    }
+
+    fn order_rows_base(ev_suffix: &str) -> (Vec<Row>, Vec<SegmentRow>) {
+        let specs: [(&str, Option<&str>, i64); 3] = [
+            ("1", Some("A"), 100),
+            ("2", Some("A"), 200),
+            ("3", None, 300),
+        ];
+        build_order_rows(&specs, ev_suffix)
+    }
+
+    fn order_rows_absent_buyer_d(ev_suffix: &str) -> (Vec<Row>, Vec<SegmentRow>) {
+        let specs: [(&str, Option<&str>, i64); 3] = [
+            ("1", Some("A"), 100),
+            ("2", Some("A"), 200),
+            ("3", Some("D"), 300),
+        ];
+        build_order_rows(&specs, ev_suffix)
+    }
+
+    fn order_rows_mixed_null_and_absent(ev_suffix: &str) -> (Vec<Row>, Vec<SegmentRow>) {
+        let specs: [(&str, Option<&str>, i64); 4] = [
+            ("1", Some("A"), 100),
+            ("2", Some("A"), 200),
+            ("3", None, 300),
+            ("4", Some("D"), 400),
+        ];
+        build_order_rows(&specs, ev_suffix)
+    }
+
+    fn build_order_rows(
+        specs: &[(&str, Option<&str>, i64)],
+        ev_suffix: &str,
+    ) -> (Vec<Row>, Vec<SegmentRow>) {
+        let mut exec_rows = Vec::new();
+        let mut seg_rows = Vec::new();
+        for (id, buyer, cents) in specs {
+            let buyer_val = match buyer {
+                Some(b) => Value::String((*b).to_owned()),
+                None => Value::Null,
+            };
+            let buyer_seg = match buyer {
+                Some(b) => CanonicalValue::String((*b).to_owned()),
+                None => CanonicalValue::Null,
+            };
+            exec_rows.push(Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String((*id).to_owned())),
+                    ("buyer".to_owned(), buyer_val),
+                    ("cents".to_owned(), exact_int(i128::from(*cents))),
+                ]),
+                vec![format!("ev:order:{id}{ev_suffix}")],
+            ));
+            seg_rows.push(SegmentRow {
+                values: BTreeMap::from([
+                    ("id".to_owned(), CanonicalValue::String((*id).to_owned())),
+                    ("buyer".to_owned(), buyer_seg),
+                    ("cents".to_owned(), seg_int(*cents)),
+                ]),
+            });
+        }
+        (exec_rows, seg_rows)
+    }
+
+    fn forward_join_node(kind: JoinKind) -> QueryNodeV2 {
+        QueryNodeV2::Join(JoinNode {
+            kind,
+            relationship: "purchase".to_owned(),
+            direction: JoinDirection::Forward,
+            left: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Order".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            right: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Customer".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            equality_pairs: vec![JoinEqualityPair {
+                left_field: "buyer".to_owned(),
+                right_field: "id".to_owned(),
+            }],
+        })
+    }
+
+    fn reverse_anti_join_node() -> QueryNodeV2 {
+        QueryNodeV2::Join(JoinNode {
+            kind: JoinKind::Anti,
+            relationship: "purchase".to_owned(),
+            direction: JoinDirection::Reverse,
+            left: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Customer".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            right: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Order".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            equality_pairs: vec![JoinEqualityPair {
+                left_field: "id".to_owned(),
+                right_field: "buyer".to_owned(),
+            }],
+        })
+    }
+
+    fn wrap_ir_v2(root: QueryNodeV2, pair: &CheckedCatalogPair) -> QueryIrV2 {
+        QueryIrV2 {
+            version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+            companion_digest: pair.companion_digest().to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+            parameters: BTreeMap::new(),
+            root,
+        }
+    }
+
+    fn forward_sum_cents_ir(kind: JoinKind, pair: &CheckedCatalogPair) -> QueryIrV2 {
+        wrap_ir_v2(
+            QueryNodeV2::Group {
+                input: Box::new(forward_join_node(kind)),
+                keys: Vec::new(),
+                measures: vec![MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "cents".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+            pair,
+        )
+    }
+
+    fn forward_detail_ir(kind: JoinKind, pair: &CheckedCatalogPair) -> QueryIrV2 {
+        wrap_ir_v2(
+            QueryNodeV2::Project {
+                input: Box::new(forward_join_node(kind)),
+                fields: vec![
+                    ProjectedFieldV2 {
+                        alias: "order_id".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "cents".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "customer_region".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Right,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                ],
+            },
+            pair,
+        )
+    }
+
+    struct ExecutedForwardBundle {
+        checked: CheckedJoinExecutionContext,
+        produced: ProducedJoinEvidence,
+        ir: QueryIrV2,
+        exec_ctx: ExecContext,
+        result: ForwardJoinResult,
+    }
+
+    fn run_forward_join(
+        ir: QueryIrV2,
+        cut: &str,
+        orders_exec: Vec<Row>,
+        orders_seg: Vec<SegmentRow>,
+        customers_exec: Vec<Row>,
+        customers_seg: Vec<SegmentRow>,
+    ) -> ExecutedForwardBundle {
+        run_forward_join_with_mode(
+            ir,
+            cut,
+            orders_exec,
+            orders_seg,
+            customers_exec,
+            customers_seg,
+            JoinMatchCoverageMode::FullRightRelation,
+        )
+    }
+
+    struct AdmittedJoinFixture {
+        checked: CheckedJoinExecutionContext,
+        produced: ProducedJoinEvidence,
+        pinned: PinnedCatalogPair,
+        trust_digest: String,
+        auth: CheckedAuthorization,
+        join_auth: JoinAuthorizationPolicy,
+        left_subj: JoinSubjectBinding,
+        right_subj: JoinSubjectBinding,
+    }
+
+    fn admit_join_fixture(
+        ir: &QueryIrV2,
+        left_rel: &str,
+        right_rel: &str,
+        cut: &str,
+        orders_seg: Vec<SegmentRow>,
+        customers_seg: Vec<SegmentRow>,
+        desired_mode: JoinMatchCoverageMode,
+    ) -> AdmittedJoinFixture {
+        let pair = load_catalog_pair();
+        let pinned = pinned_catalog_pair(&pair);
+        let (snapshot, trust_digest, verifier) = build_trust_and_verifier();
+        let auth = build_auth();
+        let left_subj = subject_binding(left_rel, cut);
+        let right_subj = subject_binding(right_rel, cut);
+        let join = ir.join_node();
+        let join_auth =
+            JoinAuthorizationPolicy::allow(&join.relationship, join.kind, join.direction);
+
+        let mut store = CutBoundJoinProvider::new(
+            PROVIDER_KIND,
+            NAMESPACE,
+            cut,
+            ts(CUT_TIME),
+            RESOLVER_VERSION,
+            BRANCH_MAIN,
+        )
+        .expect("cut bound provider");
+        store
+            .insert_relation("Order", orders_seg)
+            .expect("insert Order");
+        store
+            .insert_relation("Customer", customers_seg)
+            .expect("insert Customer");
+        let counting = CountingJoinProvider::new(&store);
+        let producer_auth = JoinEvidenceProducerAuth {
+            issuer_id: ISSUER_ID.to_owned(),
+            verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+            trust_snapshot_digest: trust_digest.clone(),
+            signing_mode: JoinProducerSigningMode::Attested {
+                key_id: KEY_ID.to_owned(),
+                algorithm: KEN_HMAC_SHA256_ALG.to_owned(),
+                secret_hex: SECRET_HEX.to_owned(),
+            },
+            valid_from: ts(VALID_FROM),
+            valid_until: ts(VALID_UNTIL),
+        };
+        let cancelled = AtomicBool::new(false);
+        let produced = produce_join_evidence(
+            &JoinProducerRequest {
+                ir,
+                catalog_pair: &pair,
+                left_subject: &left_subj,
+                right_subject: &right_subj,
+                join_authorization: &join_auth,
+                checked_authorization: &auth,
+                desired_mode,
+                budget: JoinCoverageBudget::DEFAULT,
+                producer_auth: &producer_auth,
+                cancelled: &cancelled,
+            },
+            &counting,
+        )
+        .expect("produce join evidence");
+        let right_full = produced.right_full_witness.as_ref().map(|(w, p)| (w, p));
+        let checked = match admit_join_checked(
+            &CheckedJoinAdmissionRequest {
+                ir,
+                catalog_pair: &pair,
+                left_subject: &left_subj,
+                right_subject: &right_subj,
+                join_authorization: &join_auth,
+                checked_authorization: &auth,
+                trust_snapshot: &snapshot,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                evaluation_time: ts(EVAL_TIME),
+                live_revocation_verified: false,
+                left_evidence: Some(LeftInputEvidence {
+                    witness: &produced.left_witness,
+                    proof: &produced.left_proof,
+                    rows: &produced.left_rows,
+                }),
+                right_evidence: RightMatchEvidence::Witnessed {
+                    witness: &produced.match_witness,
+                    proof: &produced.match_proof,
+                    full_right_coverage: right_full,
+                },
+                budget: JoinCoverageBudget::DEFAULT,
+            },
+            &verifier,
+            &verifier,
+        ) {
+            CheckedJoinAdmissionOutcome::Admitted(ctx) => *ctx,
+            other => panic!("expected admitted join, got {other:?}"),
+        };
+        AdmittedJoinFixture {
+            checked,
+            produced,
+            pinned,
+            trust_digest,
+            auth,
+            join_auth,
+            left_subj,
+            right_subj,
+        }
+    }
+
+    fn run_forward_join_with_mode(
+        ir: QueryIrV2,
+        cut: &str,
+        orders_exec: Vec<Row>,
+        orders_seg: Vec<SegmentRow>,
+        customers_exec: Vec<Row>,
+        customers_seg: Vec<SegmentRow>,
+        desired_mode: JoinMatchCoverageMode,
+    ) -> ExecutedForwardBundle {
+        let adm = admit_join_fixture(
+            &ir,
+            "Order",
+            "Customer",
+            cut,
+            orders_seg,
+            customers_seg,
+            desired_mode,
+        );
+        let mut provider = InMemoryCutProvider::new();
+        provider.insert(cut, "Order", orders_exec);
+        provider.insert(cut, "Customer", customers_exec);
+        let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+        let contracts = CheckedJoinDispatchContracts {
+            left_subject: &adm.left_subj,
+            right_subject: &adm.right_subj,
+            catalog_pair: &adm.pinned,
+            join_authorization: &adm.join_auth,
+            checked_authorization: &adm.auth,
+            trust_snapshot_digest: &adm.trust_digest,
+            admission_policy_digest: ADMISSION_POLICY_DIGEST,
+            dispatch_time: ts(DISPATCH_TIME),
+            cancelled: &exec_ctx.cancelled,
+        };
+        let result = execute_forward_join(
+            &ForwardJoinDispatchRequest {
+                checked: &adm.checked,
+                ir: &ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget: ForwardJoinBudget::DEFAULT,
+            },
+            &provider,
+        )
+        .expect("execute forward join");
+
+        ExecutedForwardBundle {
+            checked: adm.checked,
+            produced: adm.produced,
+            ir,
+            exec_ctx,
+            result,
+        }
+    }
+
+    struct ExecutedAntiBundle {
+        checked: CheckedJoinExecutionContext,
+        produced: ProducedJoinEvidence,
+        ir: QueryIrV2,
+        exec_ctx: ExecContext,
+        outcome: AntiJoinOutcome,
+    }
+
+    fn run_anti_join(
+        ir: QueryIrV2,
+        direction: JoinDirection,
+        cut: &str,
+        orders_exec: Vec<Row>,
+        orders_seg: Vec<SegmentRow>,
+        customers_exec: Vec<Row>,
+        customers_seg: Vec<SegmentRow>,
+    ) -> ExecutedAntiBundle {
+        let (left_rel, right_rel) = match direction {
+            JoinDirection::Forward => ("Order", "Customer"),
+            JoinDirection::Reverse => ("Customer", "Order"),
+        };
+        let adm = admit_join_fixture(
+            &ir,
+            left_rel,
+            right_rel,
+            cut,
+            orders_seg,
+            customers_seg,
+            JoinMatchCoverageMode::FullRightRelation,
+        );
+        let mut provider = InMemoryCutProvider::new();
+        provider.insert(cut, "Order", orders_exec);
+        provider.insert(cut, "Customer", customers_exec);
+        let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+        let contracts = CheckedJoinDispatchContracts {
+            left_subject: &adm.left_subj,
+            right_subject: &adm.right_subj,
+            catalog_pair: &adm.pinned,
+            join_authorization: &adm.join_auth,
+            checked_authorization: &adm.auth,
+            trust_snapshot_digest: &adm.trust_digest,
+            admission_policy_digest: ADMISSION_POLICY_DIGEST,
+            dispatch_time: ts(DISPATCH_TIME),
+            cancelled: &exec_ctx.cancelled,
+        };
+        let outcome = execute_anti_join(
+            &AntiJoinDispatchRequest {
+                checked: &adm.checked,
+                match_witness: &adm.produced.match_witness,
+                ir: &ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget: AntiJoinBudget::DEFAULT,
+            },
+            &provider,
+        )
+        .expect("execute anti join");
+
+        ExecutedAntiBundle {
+            checked: adm.checked,
+            produced: adm.produced,
+            ir,
+            exec_ctx,
+            outcome,
+        }
+    }
+
+    fn resign_receipt(mut receipt: JoinReceipt) -> JoinReceipt {
+        receipt.result_digest =
+            canonical_join_result_digest_hex(&receipt.rows).expect("recompute result digest");
+        receipt.lineage_digest = canonical_join_lineage_digest_hex(
+            &receipt.row_lineages,
+            &receipt.lineage_refs,
+            &receipt.match_evidence,
+        )
+        .expect("recompute lineage digest");
+        receipt.receipt_digest =
+            compute_join_receipt_digest_hex(&receipt).expect("recompute receipt digest");
+        receipt
+    }
+
+    fn permute3<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        assert_eq!(items.len(), 3);
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        orders
+            .iter()
+            .map(|idx| idx.iter().map(|&i| items[i].clone()).collect())
+            .collect()
+    }
+
+    mod golden {
+        use super::*;
+
+        #[test]
+        fn reordering_provider_inputs_leaves_canonical_join_receipt_unchanged() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+
+            let cust_exec_perms = permute3(&cust_exec);
+            let cust_seg_perms = permute3(&cust_seg);
+            let ord_exec_perms = permute3(&ord_exec);
+            let ord_seg_perms = permute3(&ord_seg);
+
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+            let mut baseline_left: Option<(JoinReceipt, Vec<u8>)> = None;
+            for ci in 0..6 {
+                for oi in 0..6 {
+                    let b = run_forward_join(
+                        left_ir.clone(),
+                        CUT_A,
+                        ord_exec_perms[oi].clone(),
+                        ord_seg_perms[oi].clone(),
+                        cust_exec_perms[ci].clone(),
+                        cust_seg_perms[ci].clone(),
+                    );
+                    let receipt = emit_forward_join_receipt(
+                        &b.checked,
+                        &b.produced.match_witness,
+                        &b.ir,
+                        &b.exec_ctx,
+                        &b.result,
+                        default_metadata(),
+                    )
+                    .expect("emit forward left receipt");
+                    verify_join_receipt(&receipt).expect("verify forward left receipt");
+                    verify_join_receipt_against_forward_result(
+                        &receipt,
+                        &b.checked,
+                        &b.produced.match_witness,
+                        &b.result,
+                    )
+                    .expect("verify forward left against result");
+                    let payload =
+                        canonical_join_receipt_payload_bytes(&receipt).expect("canonical payload");
+                    if let Some((ref base, ref base_payload)) = baseline_left {
+                        assert_eq!(receipt.receipt_digest, base.receipt_digest);
+                        assert_eq!(receipt.result_digest, base.result_digest);
+                        assert_eq!(receipt.lineage_digest, base.lineage_digest);
+                        assert_eq!(&payload, base_payload);
+                    } else {
+                        baseline_left = Some((receipt, payload));
+                    }
+                }
+            }
+
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let mut baseline_anti: Option<(JoinReceipt, Vec<u8>)> = None;
+            for ci in 0..6 {
+                for oi in 0..6 {
+                    let b = run_anti_join(
+                        anti_ir.clone(),
+                        JoinDirection::Reverse,
+                        CUT_A,
+                        ord_exec_perms[oi].clone(),
+                        ord_seg_perms[oi].clone(),
+                        cust_exec_perms[ci].clone(),
+                        cust_seg_perms[ci].clone(),
+                    );
+                    let receipt = emit_anti_join_receipt(
+                        &b.checked,
+                        &b.produced.match_witness,
+                        &b.ir,
+                        &b.exec_ctx,
+                        &b.outcome,
+                        default_metadata(),
+                    )
+                    .expect("emit reverse anti receipt");
+                    verify_join_receipt(&receipt).expect("verify reverse anti receipt");
+                    verify_join_receipt_against_anti_outcome(
+                        &receipt,
+                        &b.checked,
+                        &b.produced.match_witness,
+                        &b.outcome,
+                    )
+                    .expect("verify reverse anti against outcome");
+                    let payload =
+                        canonical_join_receipt_payload_bytes(&receipt).expect("canonical payload");
+                    if let Some((ref base, ref base_payload)) = baseline_anti {
+                        assert_eq!(receipt.receipt_digest, base.receipt_digest);
+                        assert_eq!(receipt.result_digest, base.result_digest);
+                        assert_eq!(receipt.lineage_digest, base.lineage_digest);
+                        assert_eq!(&payload, base_payload);
+                    } else {
+                        baseline_anti = Some((receipt, payload));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn changing_evidence_behind_unchanged_price_changes_lineage_commitment() {
+            let pair = load_catalog_pair();
+            let sum_left_ir = forward_sum_cents_ir(JoinKind::Left, &pair);
+
+            let (cust_exec_a, cust_seg_a) = customer_rows("");
+            let (ord_null_exec, ord_null_seg) = order_rows_base("");
+            let (ord_absent_exec, ord_absent_seg) = order_rows_absent_buyer_d("");
+            let (ord_alt_ev_exec, ord_alt_ev_seg) = order_rows_base(":revised-ev");
+
+            let b_null = run_forward_join(
+                sum_left_ir.clone(),
+                CUT_A,
+                ord_null_exec,
+                ord_null_seg,
+                cust_exec_a.clone(),
+                cust_seg_a.clone(),
+            );
+            let r_null = emit_forward_join_receipt(
+                &b_null.checked,
+                &b_null.produced.match_witness,
+                &b_null.ir,
+                &b_null.exec_ctx,
+                &b_null.result,
+                default_metadata(),
+            )
+            .expect("emit null-key sum receipt");
+
+            let b_absent = run_forward_join(
+                sum_left_ir.clone(),
+                CUT_A,
+                ord_absent_exec,
+                ord_absent_seg,
+                cust_exec_a.clone(),
+                cust_seg_a.clone(),
+            );
+            let r_absent = emit_forward_join_receipt(
+                &b_absent.checked,
+                &b_absent.produced.match_witness,
+                &b_absent.ir,
+                &b_absent.exec_ctx,
+                &b_absent.result,
+                default_metadata(),
+            )
+            .expect("emit verified-absence sum receipt");
+
+            let b_alt_ev = run_forward_join(
+                sum_left_ir,
+                CUT_A,
+                ord_alt_ev_exec,
+                ord_alt_ev_seg,
+                cust_exec_a,
+                cust_seg_a,
+            );
+            let r_alt_ev = emit_forward_join_receipt(
+                &b_alt_ev.checked,
+                &b_alt_ev.produced.match_witness,
+                &b_alt_ev.ir,
+                &b_alt_ev.exec_ctx,
+                &b_alt_ev.result,
+                default_metadata(),
+            )
+            .expect("emit alt-evidence sum receipt");
+
+            let cmp_absence =
+                compare_join_receipts(&r_null, &r_absent).expect("compare null vs absent");
+            assert_eq!(
+                cmp_absence.kind,
+                JoinReceiptComparisonKind::EqualValuesDistinctEvidence
+            );
+            assert!(cmp_absence.result_digests_equal);
+            assert!(!cmp_absence.lineage_digests_equal);
+            assert!(!cmp_absence.receipt_digests_equal);
+
+            let cmp_ev =
+                compare_join_receipts(&r_null, &r_alt_ev).expect("compare original vs alt ev");
+            assert_eq!(
+                cmp_ev.kind,
+                JoinReceiptComparisonKind::EqualValuesDistinctEvidence
+            );
+            assert!(cmp_ev.result_digests_equal);
+            assert!(!cmp_ev.lineage_digests_equal);
+            assert!(!cmp_ev.receipt_digests_equal);
+        }
+
+        #[test]
+        fn varying_invocation_metadata_preserves_canonical_receipt_digest() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+            let ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b = run_forward_join(ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+
+            let r1 = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                metadata("inv-alpha", "plan-1", 5, false),
+            )
+            .expect("emit r1");
+            let r2 = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                metadata("inv-beta", "plan-99", 9999, true),
+            )
+            .expect("emit r2");
+
+            assert_eq!(r1.result_digest, r2.result_digest);
+            assert_eq!(r1.lineage_digest, r2.lineage_digest);
+            assert_eq!(r1.receipt_digest, r2.receipt_digest);
+            assert_eq!(
+                canonical_join_receipt_payload_bytes(&r1).expect("payload 1"),
+                canonical_join_receipt_payload_bytes(&r2).expect("payload 2")
+            );
+            let cmp = compare_join_receipts(&r1, &r2).expect("compare identical");
+            assert_eq!(cmp.kind, JoinReceiptComparisonKind::Identical);
+
+            let bytes = encode_join_receipt_json(&r2).expect("encode r2");
+            let decoded = verify_join_receipt_json(&bytes).expect("verify r2 json");
+            assert_eq!(decoded, r2);
+            assert_eq!(decoded.metadata.invocation_id, "inv-beta");
+            assert!(decoded.metadata.cache_hit);
+        }
+
+        #[test]
+        fn branch_free_observed_and_hypothetical_subjects_are_separated() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let ir = forward_detail_ir(JoinKind::Inner, &pair);
+            let b = run_forward_join(ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+
+            let observed = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit observed");
+            assert_eq!(observed.subject_kind, JoinReceiptSubjectKind::Observed);
+
+            let mut hypothetical = observed.clone();
+            hypothetical.subject_kind = JoinReceiptSubjectKind::Hypothetical {
+                scenario_id: "scenario:retract-order-2-buyer".to_owned(),
+                scenario_digest: SCENARIO_DIGEST_A.to_owned(),
+                baseline_receipt_digest: observed.receipt_digest.clone(),
+            };
+            hypothetical.receipt_digest =
+                compute_join_receipt_digest_hex(&hypothetical).expect("seal hypothetical");
+
+            verify_join_receipt(&observed).expect("verify observed");
+            verify_join_receipt(&hypothetical).expect("verify hypothetical");
+            assert_eq!(observed.result_digest, hypothetical.result_digest);
+            assert_eq!(observed.lineage_digest, hypothetical.lineage_digest);
+            assert_ne!(observed.receipt_digest, hypothetical.receipt_digest);
+
+            let bytes = encode_join_receipt_json(&hypothetical).expect("encode hypothetical");
+            let decoded = verify_join_receipt_json(&bytes).expect("decode+verify hypothetical");
+            assert_eq!(decoded, hypothetical);
+        }
+
+        #[test]
+        fn large_tagged_integers_round_trip_losslessly_in_join_receipts() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+
+            let big1 = "9007199254740993";
+            let big2 = "123456789012345678901234567890";
+            let big3 = "-9007199254740995";
+
+            let ord_exec = vec![
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("1".to_owned())),
+                        ("buyer".to_owned(), Value::String("A".to_owned())),
+                        ("cents".to_owned(), exact_int_str(big1)),
+                    ]),
+                    vec!["ev:big:1".to_owned()],
+                ),
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("2".to_owned())),
+                        ("buyer".to_owned(), Value::String("A".to_owned())),
+                        ("cents".to_owned(), exact_int_str(big2)),
+                    ]),
+                    vec!["ev:big:2".to_owned()],
+                ),
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("3".to_owned())),
+                        ("buyer".to_owned(), Value::Null),
+                        ("cents".to_owned(), exact_int_str(big3)),
+                    ]),
+                    vec!["ev:big:3".to_owned()],
+                ),
+            ];
+            let ord_seg = vec![
+                SegmentRow {
+                    values: BTreeMap::from([
+                        ("id".to_owned(), CanonicalValue::String("1".to_owned())),
+                        ("buyer".to_owned(), CanonicalValue::String("A".to_owned())),
+                        ("cents".to_owned(), seg_int_str(big1)),
+                    ]),
+                },
+                SegmentRow {
+                    values: BTreeMap::from([
+                        ("id".to_owned(), CanonicalValue::String("2".to_owned())),
+                        ("buyer".to_owned(), CanonicalValue::String("A".to_owned())),
+                        ("cents".to_owned(), seg_int_str(big2)),
+                    ]),
+                },
+                SegmentRow {
+                    values: BTreeMap::from([
+                        ("id".to_owned(), CanonicalValue::String("3".to_owned())),
+                        ("buyer".to_owned(), CanonicalValue::Null),
+                        ("cents".to_owned(), seg_int_str(big3)),
+                    ]),
+                },
+            ];
+
+            let ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b = run_forward_join(ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let receipt = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit big-int receipt");
+
+            let encoded = encode_join_receipt_json(&receipt).expect("encode big-int receipt");
+            let wire_str = std::str::from_utf8(&encoded).expect("utf-8 json");
+            assert!(wire_str.contains(r#"{"$type":"ken.int/v1","value":"9007199254740993"}"#));
+            assert!(
+                wire_str
+                    .contains(r#"{"$type":"ken.int/v1","value":"123456789012345678901234567890"}"#)
+            );
+            assert!(wire_str.contains(r#"{"$type":"ken.int/v1","value":"-9007199254740995"}"#));
+
+            let decoded = verify_join_receipt_json(&encoded).expect("round-trip verify");
+            assert_eq!(decoded, receipt);
+            assert_eq!(
+                decoded.rows[0].fields.get("cents"),
+                Some(&CanonicalValue::ExactInt(ExactInt::parse(big1).unwrap()))
+            );
+            assert_eq!(
+                decoded.rows[1].fields.get("cents"),
+                Some(&CanonicalValue::ExactInt(ExactInt::parse(big2).unwrap()))
+            );
+            assert_eq!(
+                decoded.rows[2].fields.get("cents"),
+                Some(&CanonicalValue::ExactInt(ExactInt::parse(big3).unwrap()))
+            );
+        }
+
+        #[test]
+        fn g0_canonical_vectors_match_independent_sha256_commitments() {
+            // Oracle: independently computed RFC 8785 JCS + SHA-256 vectors in vectors/join_receipt_v1.json
+            let doc: JsonValue =
+                serde_json::from_str(V06_VECTORS_JSON).expect("valid vectors/join_receipt_v1.json");
+            let vectors = doc["vectors"].as_array().expect("vectors array");
+            assert!(
+                vectors.len() >= 5,
+                "expected at least 5 positive G0 vectors"
+            );
+
+            for entry in vectors {
+                let id = entry["id"].as_str().expect("vector id");
+                let input_str = entry["input"].as_str().expect("vector input");
+                let expected_canonical = entry["canonical"].as_str().expect("vector canonical");
+                let expected_result = entry["resultDigest"].as_str().expect("resultDigest");
+                let expected_lineage = entry["lineageDigest"].as_str().expect("lineageDigest");
+                let expected_receipt = entry["receiptDigest"].as_str().expect("receiptDigest");
+
+                let receipt = verify_join_receipt_json(input_str.as_bytes())
+                    .unwrap_or_else(|err| panic!("vector {id} failed verification: {err}"));
+                let canonical_bytes = canonical_join_receipt_payload_bytes(&receipt)
+                    .unwrap_or_else(|err| panic!("vector {id} canonical bytes failed: {err}"));
+                assert_eq!(
+                    std::str::from_utf8(&canonical_bytes).expect("utf-8 canonical"),
+                    expected_canonical,
+                    "vector {id} canonical JCS bytes drifted"
+                );
+                assert_eq!(
+                    receipt.result_digest, expected_result,
+                    "vector {id} resultDigest drifted"
+                );
+                assert_eq!(
+                    receipt.lineage_digest, expected_lineage,
+                    "vector {id} lineageDigest drifted"
+                );
+                assert_eq!(
+                    receipt.receipt_digest, expected_receipt,
+                    "vector {id} receiptDigest drifted"
+                );
+
+                // Re-encoding and re-verifying must be lossless and deterministic.
+                let re_encoded = encode_join_receipt_json(&receipt).expect("re-encode");
+                let round_tripped = verify_join_receipt_json(&re_encoded).expect("re-verify");
+                assert_eq!(round_tripped, receipt, "vector {id} round-trip drifted");
+            }
+
+            let rejects = doc["reject_inputs"]
+                .as_array()
+                .expect("reject_inputs array");
+            assert!(
+                rejects.len() >= 10,
+                "expected at least 10 negative reject_inputs vectors"
+            );
+            for entry in rejects {
+                let id = entry["id"].as_str().expect("reject id");
+                let expected_code = entry["expectedErrorCode"]
+                    .as_str()
+                    .expect("expectedErrorCode");
+                let input_str = entry["input"].as_str().expect("reject input");
+                let err = verify_join_receipt_json(input_str.as_bytes())
+                    .expect_err(&format!("reject vector {id} must fail verification"));
+                assert_eq!(
+                    err.error_code(),
+                    expected_code,
+                    "reject vector {id} returned unexpected error {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn forward_anti_and_grouped_anti_receipts_bind_null_key_and_witnessed_absence() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+
+            // Forward Anti over orders (1:A, 2:A, 3:null, 4:D) emits orders 3 (NullJoinKey) & 4 (VerifiedAbsence).
+            let fwd_anti_ir = wrap_ir_v2(forward_join_node(JoinKind::Anti), &pair);
+            let b_fwd = run_anti_join(
+                fwd_anti_ir,
+                JoinDirection::Forward,
+                CUT_A,
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let r_fwd = emit_anti_join_receipt(
+                &b_fwd.checked,
+                &b_fwd.produced.match_witness,
+                &b_fwd.ir,
+                &b_fwd.exec_ctx,
+                &b_fwd.outcome,
+                default_metadata(),
+            )
+            .expect("emit forward anti receipt");
+            verify_join_receipt_against_anti_outcome(
+                &r_fwd,
+                &b_fwd.checked,
+                &b_fwd.produced.match_witness,
+                &b_fwd.outcome,
+            )
+            .expect("verify forward anti receipt");
+            assert_eq!(r_fwd.row_count, 2);
+            assert!(matches!(
+                r_fwd.row_lineages[0].contributors[0].evidence,
+                JoinReceiptEvidenceState::NullJoinKey { .. }
+            ));
+            assert!(matches!(
+                r_fwd.row_lineages[1].contributors[0].evidence,
+                JoinReceiptEvidenceState::VerifiedAbsence { .. }
+            ));
+            for rl in &r_fwd.row_lineages {
+                for c in &rl.contributors {
+                    assert!(
+                        c.right_evidence_refs.is_empty(),
+                        "anti-join receipt must never expose right_evidence_refs"
+                    );
+                }
+            }
+
+            // Grouped Forward Anti summing unmatched order cents (300 + 400 = 700).
+            let grouped_anti_ir = forward_sum_cents_ir(JoinKind::Anti, &pair);
+            let b_grp = run_anti_join(
+                grouped_anti_ir,
+                JoinDirection::Forward,
+                CUT_A,
+                ord_exec,
+                ord_seg,
+                cust_exec,
+                cust_seg,
+            );
+            let r_grp = emit_anti_join_receipt(
+                &b_grp.checked,
+                &b_grp.produced.match_witness,
+                &b_grp.ir,
+                &b_grp.exec_ctx,
+                &b_grp.outcome,
+                default_metadata(),
+            )
+            .expect("emit grouped anti receipt");
+            verify_join_receipt_against_anti_outcome(
+                &r_grp,
+                &b_grp.checked,
+                &b_grp.produced.match_witness,
+                &b_grp.outcome,
+            )
+            .expect("verify grouped anti receipt");
+            assert_eq!(r_grp.row_count, 1);
+            assert!(r_grp.row_lineages[0].grouped);
+            assert_eq!(r_grp.row_lineages[0].contributors.len(), 2);
+            assert_eq!(r_grp.rows[0].fields.get("total_cents"), Some(&seg_int(700)));
+        }
+
+        #[test]
+        fn key_scoped_and_empty_left_coverage_modes_emit_and_verify_cleanly() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+
+            let b_scoped = run_forward_join_with_mode(
+                left_ir.clone(),
+                CUT_A,
+                ord_exec,
+                ord_seg,
+                cust_exec.clone(),
+                cust_seg.clone(),
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            );
+            let r_scoped = emit_forward_join_receipt(
+                &b_scoped.checked,
+                &b_scoped.produced.match_witness,
+                &b_scoped.ir,
+                &b_scoped.exec_ctx,
+                &b_scoped.result,
+                default_metadata(),
+            )
+            .expect("emit key-scoped receipt");
+            assert_eq!(
+                r_scoped.coverage.coverage_mode,
+                JoinMatchCoverageMode::KeyScopedMultiplicities
+            );
+            assert!(r_scoped.match_evidence.right_full_content_digest.is_none());
+            verify_join_receipt_against_forward_result(
+                &r_scoped,
+                &b_scoped.checked,
+                &b_scoped.produced.match_witness,
+                &b_scoped.result,
+            )
+            .expect("verify key-scoped receipt");
+
+            let b_empty = run_forward_join_with_mode(
+                left_ir,
+                CUT_A,
+                Vec::new(),
+                Vec::new(),
+                cust_exec,
+                cust_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let r_empty = emit_forward_join_receipt(
+                &b_empty.checked,
+                &b_empty.produced.match_witness,
+                &b_empty.ir,
+                &b_empty.exec_ctx,
+                &b_empty.result,
+                default_metadata(),
+            )
+            .expect("emit empty-left receipt");
+            assert_eq!(
+                r_empty.coverage.coverage_mode,
+                JoinMatchCoverageMode::EmptyLeftNoScan
+            );
+            assert_eq!(r_empty.row_count, 0);
+            assert_eq!(r_empty.match_evidence.key_multiplicities, Vec::new());
+            verify_join_receipt_against_forward_result(
+                &r_empty,
+                &b_empty.checked,
+                &b_empty.produced.match_witness,
+                &b_empty.result,
+            )
+            .expect("verify empty-left receipt");
+        }
+
+        #[test]
+        fn legacy_v1_derivation_receipt_remains_intact() {
+            let mut provider = InMemoryCutProvider::new();
+            provider.insert(
+                CUT_A,
+                "Order",
+                vec![Row::with_evidence(
+                    BTreeMap::from([("id".to_owned(), Value::String("1".to_owned()))]),
+                    vec!["ev:order:1".to_owned()],
+                )],
+            );
+            let ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "Order".to_owned(),
+                        schema_digest: None,
+                    },
+                },
+            };
+            let plan = AdmittedPlan {
+                query_ir_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+                cut_digest: CUT_A.to_owned(),
+                catalog_digest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_owned(),
+                obligations: Vec::new(),
+            };
+            let ctx = ExecContext::with_scopes(["Order"]);
+            let rows = execute_linear(&plan, &ir, &provider, &ctx).expect("v1 execute");
+            let v1_receipt =
+                emit_derivation_receipt(&plan, &ir, &ctx, &rows, default_metadata()).expect("v1");
+            assert_eq!(v1_receipt.version, DERIVATION_RECEIPT_VERSION);
+            verify_derivation_receipt(&v1_receipt, &rows).expect("v1 receipt still verifies");
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        #[test]
+        fn presenting_v1_receipt_for_v2_fails_verification() {
+            let mut provider = InMemoryCutProvider::new();
+            provider.insert(
+                CUT_A,
+                "Order",
+                vec![Row::with_evidence(
+                    BTreeMap::from([("id".to_owned(), Value::String("1".to_owned()))]),
+                    vec!["ev:order:1".to_owned()],
+                )],
+            );
+            let ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "Order".to_owned(),
+                        schema_digest: None,
+                    },
+                },
+            };
+            let plan = AdmittedPlan {
+                query_ir_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+                cut_digest: CUT_A.to_owned(),
+                catalog_digest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_owned(),
+                obligations: Vec::new(),
+            };
+            let ctx = ExecContext::with_scopes(["Order"]);
+            let rows = execute_linear(&plan, &ir, &provider, &ctx).expect("v1 execute");
+            let v1_receipt =
+                emit_derivation_receipt(&plan, &ir, &ctx, &rows, default_metadata()).expect("v1");
+            let v1_json = serde_json::to_vec(&v1_receipt).expect("serialize v1 receipt");
+
+            let err = decode_join_receipt_json(&v1_json)
+                .expect_err("v1 receipt must be rejected by v2 decoder");
+            assert_eq!(
+                err,
+                JoinReceiptError::UnsupportedVersion {
+                    found: DERIVATION_RECEIPT_VERSION.to_owned(),
+                    expected: JOIN_RECEIPT_VERSION,
+                }
+            );
+            let err2 = verify_join_receipt_json(&v1_json)
+                .expect_err("v1 receipt must be rejected by v2 verifier");
+            assert_eq!(err2.error_code(), "UNSUPPORTED_VERSION");
+        }
+
+        #[test]
+        fn substituting_different_key_witness_fails_verification() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+
+            let b_cut_a = run_forward_join(
+                left_ir.clone(),
+                CUT_A,
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let b_cut_b = run_forward_join(left_ir, CUT_B, ord_exec, ord_seg, cust_exec, cust_seg);
+
+            let receipt_a = emit_forward_join_receipt(
+                &b_cut_a.checked,
+                &b_cut_a.produced.match_witness,
+                &b_cut_a.ir,
+                &b_cut_a.exec_ctx,
+                &b_cut_a.result,
+                default_metadata(),
+            )
+            .expect("emit receipt A");
+
+            let err = verify_join_receipt_against_match_witness(
+                &receipt_a,
+                &b_cut_b.produced.match_witness,
+            )
+            .expect_err("different witness must fail verification");
+            assert_eq!(err.error_code(), "EVIDENCE_MISMATCH");
+
+            let mut swapped_digest = receipt_a.clone();
+            if let JoinReceiptEvidenceState::VerifiedAbsence {
+                match_witness_digest,
+                ..
+            } = &mut swapped_digest.row_lineages[3].contributors[0].evidence
+            {
+                *match_witness_digest = b_cut_b.checked.match_witness_digest().to_owned();
+            } else {
+                panic!("expected VerifiedAbsence on order 4");
+            }
+            let swapped_signed = resign_receipt(swapped_digest);
+            let err = verify_join_receipt(&swapped_signed)
+                .expect_err("row pointing to different witness digest must fail");
+            assert_eq!(err.error_code(), "EVIDENCE_MISMATCH");
+
+            let mut swapped_key = receipt_a.clone();
+            if let JoinReceiptEvidenceState::VerifiedAbsence { demanded_key, .. } =
+                &mut swapped_key.row_lineages[3].contributors[0].evidence
+            {
+                *demanded_key =
+                    JoinKeyTuple::new(vec![JoinKeyScalar::string("A").unwrap()]).expect("key A");
+            }
+            let swapped_key_signed = resign_receipt(swapped_key);
+            let err = verify_join_receipt(&swapped_key_signed)
+                .expect_err("VerifiedAbsence citing a matched key must fail");
+            assert_eq!(err.error_code(), "EVIDENCE_MISMATCH");
+
+            let mut unknown_key = receipt_a;
+            if let JoinReceiptEvidenceState::VerifiedAbsence { demanded_key, .. } =
+                &mut unknown_key.row_lineages[3].contributors[0].evidence
+            {
+                *demanded_key =
+                    JoinKeyTuple::new(vec![JoinKeyScalar::string("Z").unwrap()]).expect("key Z");
+            }
+            let unknown_key_signed = resign_receipt(unknown_key);
+            let err = verify_join_receipt(&unknown_key_signed)
+                .expect_err("VerifiedAbsence citing unwitnessed key Z must fail");
+            assert_eq!(err.error_code(), "EVIDENCE_MISMATCH");
+        }
+
+        #[test]
+        fn replacing_absence_with_null_key_reason_fails_verification() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let b = run_anti_join(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                ord_exec,
+                ord_seg,
+                cust_exec,
+                cust_seg,
+            );
+            let receipt = emit_anti_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.outcome,
+                default_metadata(),
+            )
+            .expect("emit reverse anti receipt");
+
+            let mut in_place = receipt.clone();
+            in_place.row_lineages[0].contributors[0].evidence =
+                JoinReceiptEvidenceState::NullJoinKey {
+                    null_key_fields: vec!["id".to_owned()],
+                };
+            let err = verify_join_receipt(&in_place)
+                .expect_err("in-place absence->null_key replacement must fail");
+            assert_eq!(err.error_code(), "DIGEST_MISMATCH");
+
+            let forged_null = resign_receipt(in_place);
+            let err = verify_join_receipt_against_anti_outcome(
+                &forged_null,
+                &b.checked,
+                &b.produced.match_witness,
+                &b.outcome,
+            )
+            .expect_err("forged absence->null_key replacement must fail against outcome");
+            assert_eq!(err.error_code(), "EVIDENCE_MISMATCH");
+
+            let mut non_key_null = receipt;
+            non_key_null.row_lineages[0].contributors[0].evidence =
+                JoinReceiptEvidenceState::NullJoinKey {
+                    null_key_fields: vec!["region".to_owned()],
+                };
+            let non_key_forged = resign_receipt(non_key_null);
+            let err = verify_join_receipt(&non_key_forged)
+                .expect_err("NullJoinKey referencing non-key field must fail self-verification");
+            assert_eq!(err.error_code(), "STRUCTURAL_VIOLATION");
+        }
+
+        fn assert_forged_header_and_profile_rejections(base: &JoinReceipt) {
+            let mut r = base.clone();
+            r.query_ir_digest = r.query_ir_digest.to_uppercase();
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            "deadbeef".clone_into(&mut r.base_catalog_digest);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.authorized_scope = vec!["Order".to_owned(), "Customer".to_owned()];
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.authorized_scope = vec![
+                "Customer".to_owned(),
+                "Customer".to_owned(),
+                "Order".to_owned(),
+            ];
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            "   ".clone_into(&mut r.audience);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+            let mut r = base.clone();
+            "pur\0chase".clone_into(&mut r.relationship);
+            assert!(
+                compute_join_receipt_digest_hex(&r).is_err(),
+                "NUL character must be rejected by canonical codec"
+            );
+            assert!(
+                verify_join_receipt(&r).is_err(),
+                "NUL character must be rejected by verify_join_receipt"
+            );
+
+            let mut r = base.clone();
+            "ieee754.loose/v1".clone_into(&mut r.numeric_profile_id);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            "9999999999999999999999999999999999999999999999999999999999999999"
+                .clone_into(&mut r.numeric_profile_digest);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            DEFAULT_EXECUTION_PROFILE.clone_into(&mut r.execution_profile);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.direction = JoinDirection::Reverse;
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            CUT_B.clone_into(&mut r.ordered_subjects[1].native_cut_digest);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.subject_kind = JoinReceiptSubjectKind::Hypothetical {
+                scenario_id: "s1".to_owned(),
+                scenario_digest: "not-hex".to_owned(),
+                baseline_receipt_digest: base.receipt_digest.clone(),
+            };
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+        }
+
+        fn assert_forged_evidence_and_codec_rejections(base: &JoinReceipt) {
+            let mut r = base.clone();
+            r.coverage.obligations[0].status = JoinReceiptObligationStatus::RequiresEvidence;
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.match_evidence.key_multiplicities[0].right_match_count = 2;
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            let zero_entry = r
+                .match_evidence
+                .key_multiplicities
+                .iter_mut()
+                .find(|m| m.right_match_count == 0)
+                .expect("zero-match key D");
+            "7777777777777777777777777777777777777777777777777777777777777777"
+                .clone_into(&mut zero_entry.right_bag_digest);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.join_kind = JoinKind::Inner;
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.join_kind = JoinKind::Anti;
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.match_evidence.key_multiplicities.reverse();
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let dup_json = br#"{"version":"ken.join-receipt/v1","version":"ken.join-receipt/v1"}"#;
+            assert!(decode_join_receipt_json(dup_json).is_err());
+
+            let encoded = encode_join_receipt_json(base).expect("encode base");
+            let mut raw_val: JsonValue = serde_json::from_slice(&encoded).expect("parse");
+            raw_val["subjectKind"]["scenarioDigest"] =
+                JsonValue::String(SCENARIO_DIGEST_A.to_owned());
+            let bad_observed_bytes = serde_json::to_vec(&raw_val).expect("serialize bad observed");
+            assert!(decode_join_receipt_json(&bad_observed_bytes).is_err());
+
+            let (empty_bag_digest, _) = canonical_segment_rows_digest_hex(&[]).unwrap();
+
+            let mut r = base.clone();
+            let matched_entry = r
+                .match_evidence
+                .key_multiplicities
+                .iter_mut()
+                .find(|m| m.right_match_count > 0)
+                .expect("matched key A");
+            empty_bag_digest.clone_into(&mut matched_entry.right_bag_digest);
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            let dup_grain = r.row_lineages[0].contributors[0].left_grain.clone();
+            r.row_lineages[1].contributors[0].left_grain = dup_grain;
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+
+            let mut r = base.clone();
+            r.match_evidence
+                .key_multiplicities
+                .push(JoinKeyMultiplicity {
+                    key: JoinKeyTuple::new(vec![JoinKeyScalar::string("Z").unwrap()]).unwrap(),
+                    right_match_count: 0,
+                    right_bag_digest: empty_bag_digest,
+                });
+            r.match_evidence
+                .key_multiplicities
+                .sort_by(|a, b| a.key.cmp(&b.key));
+            assert!(verify_join_receipt(&resign_receipt(r)).is_err());
+        }
+
+        #[test]
+        fn forged_self_signed_receipts_fail_closed_on_all_structural_invariants() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b = run_forward_join(left_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let base = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit base left receipt");
+
+            assert_forged_header_and_profile_rejections(&base);
+            assert_forged_evidence_and_codec_rejections(&base);
+        }
+
+        type ReceiptMutation = (&'static str, Box<dyn Fn(&mut JoinReceipt)>);
+
+        fn build_header_mutations() -> Vec<ReceiptMutation> {
+            vec![
+                (
+                    "queryIrDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.query_ir_digest)),
+                ),
+                (
+                    "orderedSubjects.left.nativeCutDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.ordered_subjects[0].native_cut_digest)),
+                ),
+                (
+                    "orderedSubjects.right.branchId",
+                    Box::new(|r| "branch:other".clone_into(&mut r.ordered_subjects[1].branch_id)),
+                ),
+                (
+                    "baseCatalogDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.base_catalog_digest)),
+                ),
+                (
+                    "evidenceCatalogDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.evidence_catalog_digest)),
+                ),
+                (
+                    "numericProfileId",
+                    Box::new(|r| "ken.binary64.finite/v1".clone_into(&mut r.numeric_profile_id)),
+                ),
+                (
+                    "executionProfile",
+                    Box::new(|r| "ken.exec/v3".clone_into(&mut r.execution_profile)),
+                ),
+                (
+                    "relationship",
+                    Box::new(|r| "other_link".clone_into(&mut r.relationship)),
+                ),
+                ("joinKind", Box::new(|r| r.join_kind = JoinKind::Inner)),
+                (
+                    "direction",
+                    Box::new(|r| r.direction = JoinDirection::Reverse),
+                ),
+                (
+                    "audience",
+                    Box::new(|r| "audience:other".clone_into(&mut r.audience)),
+                ),
+                (
+                    "populationScope",
+                    Box::new(|r| "storeB".clone_into(&mut r.population_scope)),
+                ),
+                (
+                    "scopeDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.scope_digest)),
+                ),
+                (
+                    "authorizedScope",
+                    Box::new(|r| r.authorized_scope.push("ZExtra".to_owned())),
+                ),
+            ]
+        }
+
+        fn build_coverage_and_lineage_mutations() -> Vec<ReceiptMutation> {
+            vec![
+                (
+                    "coverage.contextBindingDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.context_binding_digest)),
+                ),
+                (
+                    "coverage.decisionDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.decision_digest)),
+                ),
+                (
+                    "coverage.leftWitnessDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.left_witness_digest)),
+                ),
+                (
+                    "coverage.matchWitnessDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.match_witness_digest)),
+                ),
+                (
+                    "coverage.trustSnapshotDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.trust_snapshot_digest)),
+                ),
+                (
+                    "coverage.admissionPolicyDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.admission_policy_digest)),
+                ),
+                (
+                    "coverage.leftPredicatesDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.left_predicates_digest)),
+                ),
+                (
+                    "coverage.rightPredicatesDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.right_predicates_digest)),
+                ),
+                (
+                    "coverage.demandedKeysDigest",
+                    Box::new(|r| CUT_B.clone_into(&mut r.coverage.demanded_keys_digest)),
+                ),
+                (
+                    "coverage.coverageMode",
+                    Box::new(|r| {
+                        r.coverage.coverage_mode = JoinMatchCoverageMode::KeyScopedMultiplicities;
+                    }),
+                ),
+                (
+                    "coverage.leftFilteredRowCount",
+                    Box::new(|r| r.coverage.left_filtered_row_count += 1),
+                ),
+                (
+                    "matchEvidence.witnessId",
+                    Box::new(|r| r.match_evidence.witness_id.push_str("-alt")),
+                ),
+                (
+                    "matchEvidence.leftInputContentDigest",
+                    Box::new(|r| {
+                        CUT_B.clone_into(&mut r.match_evidence.left_input_content_digest);
+                    }),
+                ),
+                (
+                    "rows[0].fields.cents",
+                    Box::new(|r| {
+                        r.rows[0].fields.insert("cents".to_owned(), seg_int(999));
+                    }),
+                ),
+                (
+                    "rowLineages[0].contributors[0].leftGrain",
+                    Box::new(|r| {
+                        r.row_lineages[0].contributors[0].left_grain = GrainKey {
+                            fields: vec!["id".to_owned()],
+                            values: vec![GrainScalar::String("999".to_owned())],
+                        };
+                    }),
+                ),
+                (
+                    "rowLineages[0].contributors[0].rightEvidenceRefs",
+                    Box::new(|r| {
+                        r.row_lineages[0].contributors[0].right_evidence_refs =
+                            vec!["ev:customer:A:alt".to_owned()];
+                    }),
+                ),
+                (
+                    "rowLineages[3].contributors[0].evidence",
+                    Box::new(|r| {
+                        r.row_lineages[3].contributors[0].evidence =
+                            JoinReceiptEvidenceState::NullJoinKey {
+                                null_key_fields: vec!["buyer".to_owned()],
+                            };
+                    }),
+                ),
+                (
+                    "subjectKind",
+                    Box::new(|r| {
+                        r.subject_kind = JoinReceiptSubjectKind::Hypothetical {
+                            scenario_id: "scenario:1".to_owned(),
+                            scenario_digest: SCENARIO_DIGEST_A.to_owned(),
+                            baseline_receipt_digest: CUT_B.to_owned(),
+                        };
+                    }),
+                ),
+            ]
+        }
+
+        #[test]
+        fn semantic_binding_mutations_change_digest_and_fail_verification() {
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b = run_forward_join(left_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let base = emit_forward_join_receipt(
+                &b.checked,
+                &b.produced.match_witness,
+                &b.ir,
+                &b.exec_ctx,
+                &b.result,
+                default_metadata(),
+            )
+            .expect("emit base");
+
+            let mut mutations = build_header_mutations();
+            mutations.extend(build_coverage_and_lineage_mutations());
+
+            let fixture_doc: JsonValue =
+                serde_json::from_str(V06_FIXTURE_JSON).expect("valid j05_v06 fixture JSON");
+            let expected_bindings: Vec<&str> = fixture_doc["bindingMutationTable"]
+                .as_array()
+                .expect("bindingMutationTable array")
+                .iter()
+                .map(|row| row["binding"].as_str().expect("binding name"))
+                .collect();
+            let actual_bindings: Vec<&str> = mutations.iter().map(|(name, _)| *name).collect();
+            assert_eq!(
+                actual_bindings, expected_bindings,
+                "fixture bindingMutationTable must stay 1:1 with tested mutations"
+            );
+
+            for (name, mutate) in mutations {
+                let mut mutated = base.clone();
+                mutate(&mut mutated);
+                assert!(
+                    verify_join_receipt(&mutated).is_err(),
+                    "mutating {name} must fail verify_join_receipt"
+                );
+                let mutated_digest = compute_join_receipt_digest_hex(&mutated)
+                    .expect("compute digest for mutated receipt");
+                assert_ne!(
+                    mutated_digest, base.receipt_digest,
+                    "mutating {name} must alter receipt_digest"
+                );
+            }
+        }
+
+        #[test]
+        fn bare_result_digest_omits_absence_basis_while_join_receipt_binds_it() {
+            // Known failure mode from #125: a bare row digest can omit the basis of an absence claim.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_null_exec, ord_null_seg) = order_rows_base("");
+            let (ord_absent_exec, ord_absent_seg) = order_rows_absent_buyer_d("");
+            let sum_ir = forward_sum_cents_ir(JoinKind::Left, &pair);
+
+            let b_null = run_forward_join(
+                sum_ir.clone(),
+                CUT_A,
+                ord_null_exec,
+                ord_null_seg,
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let b_absent = run_forward_join(
+                sum_ir,
+                CUT_A,
+                ord_absent_exec,
+                ord_absent_seg,
+                cust_exec,
+                cust_seg,
+            );
+            let r_null = emit_forward_join_receipt(
+                &b_null.checked,
+                &b_null.produced.match_witness,
+                &b_null.ir,
+                &b_null.exec_ctx,
+                &b_null.result,
+                default_metadata(),
+            )
+            .expect("emit null receipt");
+            let r_absent = emit_forward_join_receipt(
+                &b_absent.checked,
+                &b_absent.produced.match_witness,
+                &b_absent.ir,
+                &b_absent.exec_ctx,
+                &b_absent.result,
+                default_metadata(),
+            )
+            .expect("emit absent receipt");
+
+            // Bare result digests are identical (both sum to 600), hiding the difference between
+            // NullJoinKey and VerifiedAbsence!
+            assert_eq!(
+                canonical_join_result_digest_hex(&r_null.rows).expect("bare null result"),
+                canonical_join_result_digest_hex(&r_absent.rows).expect("bare absent result"),
+            );
+            assert_eq!(r_null.result_digest, r_absent.result_digest);
+
+            // Full join receipt distinguishes them via lineageDigest and receiptDigest.
+            assert_ne!(r_null.lineage_digest, r_absent.lineage_digest);
+            assert_ne!(r_null.receipt_digest, r_absent.receipt_digest);
+            let cmp = compare_join_receipts(&r_null, &r_absent).expect("compare");
+            assert_eq!(
+                cmp.kind,
+                JoinReceiptComparisonKind::EqualValuesDistinctEvidence
+            );
+        }
+    }
+}
