@@ -88,34 +88,41 @@ pub fn verify_join_receipt_against_match_witness(
     receipt: &JoinReceipt,
     match_witness: &JoinMatchWitness,
 ) -> Result<(), JoinReceiptError> {
+    let _normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
+    Ok(())
+}
+
+fn verify_and_normalize_match_witness(
+    receipt: &JoinReceipt,
+    match_witness: &JoinMatchWitness,
+) -> Result<JoinMatchWitness, JoinReceiptError> {
     verify_join_receipt(receipt)?;
-    validate_join_match_witness(match_witness, &JoinCoverageBudget::DEFAULT).map_err(|err| {
-        JoinReceiptError::EvidenceMismatch {
+    let normalized = validate_join_match_witness(match_witness, &JoinCoverageBudget::DEFAULT)
+        .map_err(|err| JoinReceiptError::EvidenceMismatch {
             field: "matchWitness".to_owned(),
             reason: format!("supplied match witness failed validation: {err}"),
-        }
-    })?;
-    if match_witness.check_result != WitnessCheckResult::Verified {
+        })?;
+    if normalized.check_result != WitnessCheckResult::Verified {
         return Err(JoinReceiptError::EvidenceMismatch {
             field: "matchWitness.checkResult".to_owned(),
             reason: format!(
                 "supplied match witness checkResult must be Verified, found {:?}",
-                match_witness.check_result
+                normalized.check_result
             ),
         });
     }
-    let witness_digest = join_match_witness_digest_hex(match_witness, &JoinCoverageBudget::DEFAULT)
+    let witness_digest = join_match_witness_digest_hex(&normalized, &JoinCoverageBudget::DEFAULT)
         .map_err(|err| JoinReceiptError::Codec {
-            detail: format!("failed to compute match witness digest: {err}"),
-        })?;
+        detail: format!("failed to compute match witness digest: {err}"),
+    })?;
     check_eq(
         "coverage.matchWitnessDigest",
         &receipt.coverage.match_witness_digest,
         &witness_digest,
     )?;
-    verify_match_witness_header_bindings(receipt, match_witness)?;
-    verify_match_witness_coverage_bindings(receipt, match_witness)?;
-    Ok(())
+    verify_match_witness_header_bindings(receipt, &normalized)?;
+    verify_match_witness_coverage_bindings(receipt, &normalized)?;
+    Ok(normalized)
 }
 
 fn verify_match_witness_header_bindings(
@@ -253,7 +260,7 @@ pub fn verify_join_receipt_against_forward_result(
     match_witness: &JoinMatchWitness,
     result: &ForwardJoinResult,
 ) -> Result<(), JoinReceiptError> {
-    verify_join_receipt_against_match_witness(receipt, match_witness)?;
+    let normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
     verify_receipt_against_checked_context(receipt, checked)?;
     check_eq(
         "queryIrDigest",
@@ -279,7 +286,7 @@ pub fn verify_join_receipt_against_forward_result(
     check_eq("joinKind", &receipt.join_kind, &result.kind)?;
     check_eq("direction", &receipt.direction, &result.direction)?;
 
-    let built = build_forward_receipt_rows(result, match_witness)?;
+    let built = build_forward_receipt_rows(result, &normalized)?;
     check_eq("rows", &receipt.rows, &built.rows)?;
     check_eq("rowLineages", &receipt.row_lineages, &built.row_lineages)?;
     check_eq("lineageRefs", &receipt.lineage_refs, &built.lineage_refs)?;
@@ -299,7 +306,7 @@ pub fn verify_join_receipt_against_anti_outcome(
     match_witness: &JoinMatchWitness,
     outcome: &AntiJoinOutcome,
 ) -> Result<(), JoinReceiptError> {
-    verify_join_receipt_against_match_witness(receipt, match_witness)?;
+    let normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
     verify_receipt_against_checked_context(receipt, checked)?;
     check_eq("joinKind", &receipt.join_kind, &JoinKind::Anti)?;
     check_eq(
@@ -320,7 +327,7 @@ pub fn verify_join_receipt_against_anti_outcome(
     check_eq("relationship", &receipt.relationship, &outcome.relationship)?;
     check_eq("direction", &receipt.direction, &outcome.direction)?;
 
-    let built = build_anti_receipt_rows(checked, outcome, match_witness)?;
+    let built = build_anti_receipt_rows(checked, outcome, &normalized)?;
     check_eq("rows", &receipt.rows, &built.rows)?;
     check_eq("rowLineages", &receipt.row_lineages, &built.row_lineages)?;
     check_eq("lineageRefs", &receipt.lineage_refs, &built.lineage_refs)?;

@@ -3087,5 +3087,184 @@ mod ken_v06_contract {
                 "expected StructuralViolation on grouped leftGrain.fields, got {err_grp:?}"
             );
         }
+
+        #[test]
+        fn reversed_forward_match_witness_normalizes_while_unsorted_receipt_rejected() {
+            // CR-6: validate_join_match_witness canonicalizes key_multiplicities order without
+            // altering canonical witness identity. Emission and external witness verification must
+            // use the normalized witness, while a JoinReceipt whose own
+            // matchEvidence.keyMultiplicities is unsorted must still be rejected.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+
+            // Forward Left join with 2 distinct demanded keys ("A", "D").
+            let left_ir = forward_detail_ir(JoinKind::Left, &pair);
+            let b_fwd = run_forward_join(left_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            assert!(
+                b_fwd.produced.match_witness.key_multiplicities.len() >= 2,
+                "fixture must exercise at least 2 distinct demanded keys"
+            );
+
+            let canonical_fwd = emit_forward_join_receipt(
+                &b_fwd.checked,
+                &b_fwd.produced.match_witness,
+                &b_fwd.ir,
+                &b_fwd.exec_ctx,
+                &b_fwd.result,
+                default_metadata(),
+            )
+            .expect("emit canonical forward join receipt");
+
+            let mut reversed_fwd_witness = b_fwd.produced.match_witness.clone();
+            reversed_fwd_witness.key_multiplicities.reverse();
+            assert_ne!(
+                reversed_fwd_witness.key_multiplicities,
+                b_fwd.produced.match_witness.key_multiplicities
+            );
+
+            // 1. Emission succeeds with reversed valid witness and outputs canonically sorted keys.
+            let receipt_from_reversed_fwd = emit_forward_join_receipt(
+                &b_fwd.checked,
+                &reversed_fwd_witness,
+                &b_fwd.ir,
+                &b_fwd.exec_ctx,
+                &b_fwd.result,
+                default_metadata(),
+            )
+            .expect("emit_forward_join_receipt must normalize reversed valid match witness");
+            assert_eq!(
+                receipt_from_reversed_fwd.match_evidence.key_multiplicities,
+                canonical_fwd.match_evidence.key_multiplicities
+            );
+            assert_eq!(
+                receipt_from_reversed_fwd.receipt_digest,
+                canonical_fwd.receipt_digest
+            );
+
+            // 2. Self-verification succeeds.
+            verify_join_receipt(&receipt_from_reversed_fwd)
+                .expect("verify_join_receipt must accept normalized receipt");
+
+            // 3. External verification succeeds against the reversed valid witness.
+            verify_join_receipt_against_match_witness(
+                &receipt_from_reversed_fwd,
+                &reversed_fwd_witness,
+            )
+            .expect("verify_join_receipt_against_match_witness must accept reversed valid witness");
+            verify_join_receipt_against_forward_result(
+                &receipt_from_reversed_fwd,
+                &b_fwd.checked,
+                &reversed_fwd_witness,
+                &b_fwd.result,
+            )
+            .expect(
+                "verify_join_receipt_against_forward_result must accept reversed valid witness",
+            );
+
+            // 4. A JoinReceipt whose own matchEvidence.keyMultiplicities is unsorted is STILL rejected
+            //    even after re-signing its digests, both in-memory and via JSON verification.
+            let mut unsorted_receipt = canonical_fwd;
+            unsorted_receipt.match_evidence.key_multiplicities.reverse();
+            let unsorted_receipt = resign_receipt(unsorted_receipt);
+
+            let err = verify_join_receipt(&unsorted_receipt)
+                .expect_err("JoinReceipt with unsorted matchEvidence.keyMultiplicities must fail");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "matchEvidence.keyMultiplicities"
+                ),
+                "expected StructuralViolation on matchEvidence.keyMultiplicities, got {err:?}"
+            );
+
+            let unsorted_json =
+                encode_join_receipt_json(&unsorted_receipt).expect("encode unsorted receipt json");
+            let json_err = verify_join_receipt_json(&unsorted_json)
+                .expect_err("verify_join_receipt_json must reject unsorted keyMultiplicities");
+            assert!(
+                matches!(
+                    &json_err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "matchEvidence.keyMultiplicities"
+                ),
+                "expected StructuralViolation via JSON on matchEvidence.keyMultiplicities, got {json_err:?}"
+            );
+        }
+
+        #[test]
+        fn reversed_anti_match_witness_normalizes_for_emission_and_verification() {
+            // CR-6: anti-join emission and external verification also normalize valid witnesses
+            // whose key_multiplicities arrive out of canonical order.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_mixed_null_and_absent("");
+
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let b_anti = run_anti_join(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                ord_exec,
+                ord_seg,
+                cust_exec,
+                cust_seg,
+            );
+            assert!(
+                b_anti.produced.match_witness.key_multiplicities.len() >= 3,
+                "anti-join fixture must exercise at least 3 distinct demanded keys"
+            );
+            let canonical_anti = emit_anti_join_receipt(
+                &b_anti.checked,
+                &b_anti.produced.match_witness,
+                &b_anti.ir,
+                &b_anti.exec_ctx,
+                &b_anti.outcome,
+                default_metadata(),
+            )
+            .expect("emit canonical anti-join receipt");
+
+            let mut reversed_anti_witness = b_anti.produced.match_witness.clone();
+            reversed_anti_witness.key_multiplicities.reverse();
+            assert_ne!(
+                reversed_anti_witness.key_multiplicities,
+                b_anti.produced.match_witness.key_multiplicities
+            );
+
+            let receipt_from_reversed_anti = emit_anti_join_receipt(
+                &b_anti.checked,
+                &reversed_anti_witness,
+                &b_anti.ir,
+                &b_anti.exec_ctx,
+                &b_anti.outcome,
+                default_metadata(),
+            )
+            .expect("emit_anti_join_receipt must normalize reversed valid match witness");
+            assert_eq!(
+                receipt_from_reversed_anti.match_evidence.key_multiplicities,
+                canonical_anti.match_evidence.key_multiplicities
+            );
+            assert_eq!(
+                receipt_from_reversed_anti.receipt_digest,
+                canonical_anti.receipt_digest
+            );
+            verify_join_receipt(&receipt_from_reversed_anti)
+                .expect("verify_join_receipt must accept normalized anti-join receipt");
+            verify_join_receipt_against_match_witness(
+                &receipt_from_reversed_anti,
+                &reversed_anti_witness,
+            )
+            .expect(
+                "anti-join verify_join_receipt_against_match_witness must accept reversed witness",
+            );
+            verify_join_receipt_against_anti_outcome(
+                &receipt_from_reversed_anti,
+                &b_anti.checked,
+                &reversed_anti_witness,
+                &b_anti.outcome,
+            )
+            .expect("verify_join_receipt_against_anti_outcome must accept reversed valid witness");
+        }
     }
 }
