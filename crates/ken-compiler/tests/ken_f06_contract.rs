@@ -17,11 +17,11 @@ mod ken_f06_contract {
 
     use ken_canon::ExactInt;
     use ken_compiler::containment::{
-        ClaimVerificationInput, CoverageGapKind, CoveragePlanProposal, CoverageRejectionKind,
-        CoverageSolveOutcome, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget,
-        SegmentContentAdapter, SegmentContentQuery, SegmentContentResult, SegmentRow,
-        VerifiedSegmentClaim, VerifyAndSolveRequest, evaluate_proposal_rows, solve_coverage,
-        verify_and_solve_coverage,
+        AxisAtom, ClaimVerificationInput, CoverageGapKind, CoveragePlanProposal,
+        CoverageRejectionKind, CoverageSolveOutcome, CoverageSolverConfig, CutBoundSegmentStore,
+        CutPoint, ProofBudget, SegmentContentAdapter, SegmentContentQuery, SegmentContentResult,
+        SegmentRow, VerifiedSegmentClaim, VerifyAndSolveRequest, evaluate_proposal_rows,
+        solve_coverage, verify_and_solve_coverage,
     };
     use ken_compiler::domain::{DomainBudget, DomainNormalization, solve_query_demand};
     use ken_compiler::evidence::{
@@ -4130,6 +4130,674 @@ mod ken_f06_contract {
                 &["seg-day-01".to_owned(), "seg-day-02-event".to_owned()]
             );
             assert_eq!(sum_proposal_views(proposal, &covered_bundle.store), 330);
+        }
+
+        fn ken_row_with_commits(day: &str, views: i64, commits: i64) -> SegmentRow {
+            let mut row = ken_row(day, views);
+            row.values.insert(
+                "commits".to_owned(),
+                CanonicalValue::ExactInt(ExactInt::parse(&commits.to_string()).expect("commits")),
+            );
+            row
+        }
+
+        fn fields_without(excluded: &str) -> Vec<TypedFieldRef> {
+            silver_repo_daily_fields()
+                .into_iter()
+                .filter(|f| f.field_id != excluded)
+                .collect()
+        }
+
+        fn silver_day_segment(
+            segment_id: &str,
+            fields: Vec<TypedFieldRef>,
+            lower: &str,
+            upper: &str,
+            rows: Vec<SegmentRow>,
+        ) -> SegmentSpecInput {
+            SegmentSpecInput {
+                segment_id: segment_id.to_owned(),
+                layer: Layer::Silver,
+                fields,
+                domain: ken_day_domain(lower, upper),
+                temporal_axis: Some(day_event_axis()),
+                completeness_kind: CompletenessKind::CompleteRange,
+                rows,
+            }
+        }
+
+        #[test]
+        fn cr1_dense_open_lower_gap_preserves_exact_cut_bounds_and_marks_conservative_domain() {
+            // Oracle (CR-1): for a dense interval demand `[k, z)` with a verified singleton
+            // supplier at `k`, the uncovered gap is exact `(k, z)`. Because RFC 10 intervals only
+            // express half-open `[lowerInclusive, upperExclusive)`, `CoverageGap` must preserve
+            // the exact `AtomicCell` cut bounds (`CutPoint::After(k)`) and mark `uncovered_domain`
+            // as conservative (`!is_uncovered_domain_exact()`).
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+
+            let dense_sql = "\
+                SELECT repo, SUM(views) AS views \
+                FROM gh_profile_repo_daily \
+                WHERE repo = 'flyingrobots/ken' \
+                  AND observed_at >= '2026-01-01T00:00:00Z' \
+                  AND observed_at < '2026-01-02T00:00:00Z' \
+                GROUP BY repo";
+            let dense_norm = normalize_sql(dense_sql, &subject);
+
+            let k = CanonicalValue::String("2026-01-01T00:00:00Z".to_owned());
+            let mid = CanonicalValue::String("2026-01-01T00:00:01Z".to_owned());
+            let z = CanonicalValue::String("2026-01-02T00:00:00Z".to_owned());
+
+            let singleton_k_domain = PopulationDomain {
+                equalities: vec![
+                    FieldEquality {
+                        field_id: "observed_at".to_owned(),
+                        value: k.clone(),
+                    },
+                    FieldEquality {
+                        field_id: "repo".to_owned(),
+                        value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                    },
+                ],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::ObservationTime),
+                unrestricted: false,
+            };
+            let mut row_at_k = ken_row("2026-01-01", 240);
+            row_at_k.values.insert("observed_at".to_owned(), k.clone());
+
+            let dense_bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-obs-singleton-k".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: singleton_k_domain,
+                    temporal_axis: Some(TemporalAxis {
+                        field_id: "observed_at".to_owned(),
+                        temporal_role: TemporalRole::ObservationTime,
+                    }),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![row_at_k],
+                }],
+            );
+
+            let outcome = run_end_to_end(
+                &dense_norm,
+                &dense_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(outcome.status(), CoverageDecisionStatus::RequiresEvidence);
+            assert!(outcome.proposal().is_none());
+
+            let gap = outcome
+                .gaps()
+                .iter()
+                .find(|g| g.kind == CoverageGapKind::MissingRangeCoverage)
+                .expect("expected MissingRangeCoverage gap for dense open-lower remainder");
+            assert!(!gap.is_uncovered_domain_exact());
+            let cell = gap
+                .uncovered_cell
+                .as_ref()
+                .expect("gap must carry exact AtomicCell cut bounds");
+            assert!(!cell.domain_is_exact);
+            let obs_atom = cell
+                .atoms
+                .get("observed_at")
+                .expect("observed_at split atom must be present");
+            assert_eq!(
+                obs_atom,
+                &AxisAtom::CutSpan {
+                    lower: CutPoint::After(k.clone()),
+                    upper: CutPoint::At(z.clone()),
+                }
+            );
+            assert!(!obs_atom.contains_value(&k));
+            assert!(obs_atom.contains_value(&mid));
+            assert!(!obs_atom.contains_value(&z));
+        }
+
+        #[test]
+        fn cr1_discrete_singleton_remainder_gap_remains_exact() {
+            // Oracle (CR-1 discrete control): CalendarDay singleton `2026-01-01` leaves exact
+            // half-open `[2026-01-02, 2026-01-03)` with `is_uncovered_domain_exact() == true`.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let two_day_norm = normalize_sql(RFC10_TWO_DAY_KEN_SQL, &subject);
+            let discrete_singleton_domain = PopulationDomain {
+                equalities: vec![
+                    FieldEquality {
+                        field_id: "day".to_owned(),
+                        value: CanonicalValue::String("2026-01-01".to_owned()),
+                    },
+                    FieldEquality {
+                        field_id: "repo".to_owned(),
+                        value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                    },
+                ],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+                unrestricted: false,
+            };
+            let bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-day-singleton".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: discrete_singleton_domain,
+                    temporal_axis: Some(day_event_axis()),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240)],
+                }],
+            );
+            let outcome = run_end_to_end(
+                &two_day_norm,
+                &bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(outcome.status(), CoverageDecisionStatus::RequiresEvidence);
+            let gap = outcome
+                .gaps()
+                .iter()
+                .find(|g| g.kind == CoverageGapKind::MissingRangeCoverage)
+                .expect("expected discrete MissingRangeCoverage gap");
+            assert!(gap.is_uncovered_domain_exact());
+            let cell = gap
+                .uncovered_cell
+                .as_ref()
+                .expect("discrete gap must carry exact AtomicCell");
+            assert!(cell.domain_is_exact);
+            assert_eq!(
+                cell.atoms.get("day"),
+                Some(&AxisAtom::CutSpan {
+                    lower: CutPoint::At(CanonicalValue::String("2026-01-02".to_owned())),
+                    upper: CutPoint::At(CanonicalValue::String("2026-01-03".to_owned())),
+                })
+            );
+        }
+
+        fn cr2_views_and_commits_norm(subject: &EvidenceSubject) -> DomainNormalization {
+            let sql = "\
+                SELECT repo, SUM(views) AS views, SUM(commits) AS commits \
+                FROM gh_profile_repo_daily \
+                WHERE repo = 'flyingrobots/ken' \
+                  AND day >= '2026-01-01' AND day < '2026-01-03' \
+                GROUP BY repo";
+            normalize_sql(sql, subject)
+        }
+
+        #[test]
+        fn cr2_partial_projection_contradiction_rejects_with_conflicting_overlap() {
+            // Oracle (CR-2 / RFC 10): verified partial projections remain ineligible as suppliers,
+            // but contradictions on shared fields over same-range, sub-range, or partial-only
+            // intersections must reject fail-closed and charge overlap budget.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let norm = cr2_views_and_commits_norm(&subject);
+            let partial_fields = fields_without("commits");
+            let full_rows = vec![
+                ken_row_with_commits("2026-01-01", 240, 5),
+                ken_row_with_commits("2026-01-02", 90, 5),
+            ];
+            let conflict_rows = vec![
+                ken_row_with_commits("2026-01-01", 240, 5),
+                ken_row_with_commits("2026-01-02", 95, 5),
+            ];
+
+            let cases = [
+                (
+                    "same-range-full-vs-partial",
+                    vec![
+                        silver_day_segment(
+                            "seg-a-full",
+                            silver_repo_daily_fields(),
+                            "2026-01-01",
+                            "2026-01-03",
+                            full_rows.clone(),
+                        ),
+                        silver_day_segment(
+                            "seg-b-partial",
+                            partial_fields.clone(),
+                            "2026-01-01",
+                            "2026-01-03",
+                            conflict_rows,
+                        ),
+                    ],
+                ),
+                (
+                    "sub-range-full-vs-partial",
+                    vec![
+                        silver_day_segment(
+                            "seg-a-full",
+                            silver_repo_daily_fields(),
+                            "2026-01-01",
+                            "2026-01-03",
+                            full_rows.clone(),
+                        ),
+                        silver_day_segment(
+                            "seg-b-partial-day2",
+                            partial_fields.clone(),
+                            "2026-01-02",
+                            "2026-01-03",
+                            vec![ken_row_with_commits("2026-01-02", 95, 5)],
+                        ),
+                    ],
+                ),
+                (
+                    "partial-vs-partial-only",
+                    vec![
+                        silver_day_segment(
+                            "seg-p1",
+                            partial_fields.clone(),
+                            "2026-01-01",
+                            "2026-01-03",
+                            full_rows,
+                        ),
+                        silver_day_segment(
+                            "seg-p2",
+                            partial_fields,
+                            "2026-01-02",
+                            "2026-01-03",
+                            vec![ken_row_with_commits("2026-01-02", 95, 5)],
+                        ),
+                    ],
+                ),
+            ];
+
+            for (label, specs) in cases {
+                let bundle = build_attested_bundle(&subject, &snap_digest, specs);
+                let outcome = run_end_to_end(
+                    &norm,
+                    &bundle,
+                    &snapshot,
+                    &snap_digest,
+                    &verifier,
+                    ProofBudget::DEFAULT,
+                );
+                assert_eq!(
+                    outcome.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "case {label} must reject contradictory partial projection"
+                );
+                assert!(outcome.proposal().is_none());
+                assert!(
+                    outcome.rejections().iter().any(|r| matches!(
+                        r.kind,
+                        CoverageRejectionKind::ConflictingOverlap { .. }
+                    ))
+                );
+                assert!(outcome.budget_usage().overlap_checks_used >= 1);
+            }
+        }
+
+        #[test]
+        fn cr2_agreeing_partial_projection_establishes_via_full_supplier_and_charges_budget() {
+            // Oracle (CR-2 positive + budget control): agreeing sub-range partial projection
+            // charges maxOverlapChecks, stays excluded from suppliers/redundants, and establishes.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let norm = cr2_views_and_commits_norm(&subject);
+            let bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![
+                    silver_day_segment(
+                        "seg-a-full",
+                        silver_repo_daily_fields(),
+                        "2026-01-01",
+                        "2026-01-03",
+                        vec![
+                            ken_row_with_commits("2026-01-01", 240, 5),
+                            ken_row_with_commits("2026-01-02", 90, 5),
+                        ],
+                    ),
+                    silver_day_segment(
+                        "seg-b-partial-day2",
+                        fields_without("commits"),
+                        "2026-01-02",
+                        "2026-01-03",
+                        vec![ken_row_with_commits("2026-01-02", 90, 5)],
+                    ),
+                ],
+            );
+
+            let outcome = run_end_to_end(
+                &norm,
+                &bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(outcome.status(), CoverageDecisionStatus::Established);
+            assert!(outcome.budget_usage().overlap_checks_used >= 1);
+            let proposal = outcome.proposal().expect("established proposal");
+            assert_eq!(proposal.selected_segment_ids(), &["seg-a-full".to_owned()]);
+            for req_plan in proposal.requirement_plans() {
+                for assignment in req_plan.assignments() {
+                    assert_eq!(assignment.redundant_segment_ids(), Vec::<String>::new());
+                }
+            }
+            assert_eq!(sum_proposal_views(proposal, &bundle.store), 330);
+
+            let zero_budget_outcome = run_end_to_end(
+                &norm,
+                &bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget {
+                    max_overlap_checks: 0,
+                    ..ProofBudget::DEFAULT
+                },
+            );
+            assert_eq!(
+                zero_budget_outcome.status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert!(zero_budget_outcome.rejections().iter().any(|r| matches!(
+                r.kind,
+                CoverageRejectionKind::ProofBudgetExceeded {
+                    budget: "maxOverlapChecks",
+                    ..
+                }
+            )));
+        }
+
+        fn build_cr3_three_segment_bundle(
+            subject: &EvidenceSubject,
+            snap_digest: &str,
+            ids: (&str, &str, &str),
+            commits_b: i64,
+            commits_c: i64,
+        ) -> BuiltManifestBundle {
+            let (id_a, id_b, id_c) = ids;
+            build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![
+                    silver_day_segment(
+                        id_a,
+                        fields_without("commits"),
+                        "2026-01-01",
+                        "2026-01-03",
+                        vec![
+                            ken_row_with_commits("2026-01-01", 240, 1),
+                            ken_row_with_commits("2026-01-02", 90, 1),
+                        ],
+                    ),
+                    silver_day_segment(
+                        id_b,
+                        silver_repo_daily_fields(),
+                        "2026-01-01",
+                        "2026-01-03",
+                        vec![
+                            ken_row_with_commits("2026-01-01", 240, commits_b),
+                            ken_row_with_commits("2026-01-02", 90, commits_b),
+                        ],
+                    ),
+                    silver_day_segment(
+                        id_c,
+                        silver_repo_daily_fields(),
+                        "2026-01-01",
+                        "2026-01-03",
+                        vec![
+                            ken_row_with_commits("2026-01-01", 240, commits_c),
+                            ken_row_with_commits("2026-01-02", 90, commits_c),
+                        ],
+                    ),
+                ],
+            )
+        }
+
+        #[test]
+        fn cr3_three_segment_non_primary_conflict_is_order_independent() {
+            // Oracle (CR-3 / RFC 10): when three compatible segments overlap on a cell and two
+            // non-primary suppliers disagree on a shared field outside the requirement (`commits`),
+            // every permutation of segment IDs must reject with ConflictingOverlap and charge all
+            // 3 pairwise comparisons to max_overlap_checks.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let norm = normalize_sql(RFC10_TWO_DAY_KEN_SQL, &subject);
+
+            let id_permutations = [
+                ("seg-1", "seg-2", "seg-3"),
+                ("seg-1", "seg-3", "seg-2"),
+                ("seg-2", "seg-1", "seg-3"),
+                ("seg-2", "seg-3", "seg-1"),
+                ("seg-3", "seg-1", "seg-2"),
+                ("seg-3", "seg-2", "seg-1"),
+            ];
+
+            for ids @ (id_a, id_b, id_c) in id_permutations {
+                let bundle = build_cr3_three_segment_bundle(&subject, &snap_digest, ids, 5, 99);
+                let outcome = run_end_to_end(
+                    &norm,
+                    &bundle,
+                    &snapshot,
+                    &snap_digest,
+                    &verifier,
+                    ProofBudget::DEFAULT,
+                );
+                assert_eq!(
+                    outcome.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "permutation ({id_a}, {id_b}, {id_c}) must reject conflicting non-primary overlap"
+                );
+                assert!(outcome.proposal().is_none());
+                assert_eq!(outcome.budget_usage().overlap_checks_used, 3);
+                let (expected_lo, expected_hi) = if id_b < id_c {
+                    (id_b, id_c)
+                } else {
+                    (id_c, id_b)
+                };
+                assert!(outcome.rejections().iter().any(|r| matches!(
+                    &r.kind,
+                    CoverageRejectionKind::ConflictingOverlap {
+                        left_segment_id,
+                        right_segment_id,
+                        ..
+                    } if left_segment_id == expected_lo && right_segment_id == expected_hi
+                )));
+            }
+
+            // Positive + budget control when B and C agree on commits=5.
+            let agreeing_bundle = build_cr3_three_segment_bundle(
+                &subject,
+                &snap_digest,
+                ("seg-1", "seg-2", "seg-3"),
+                5,
+                5,
+            );
+            let agreeing = run_end_to_end(
+                &norm,
+                &agreeing_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(agreeing.status(), CoverageDecisionStatus::Established);
+            assert_eq!(agreeing.budget_usage().overlap_checks_used, 3);
+            assert_eq!(
+                sum_proposal_views(
+                    agreeing.proposal().expect("established proposal"),
+                    &agreeing_bundle.store
+                ),
+                330
+            );
+
+            let budget_exceeded = run_end_to_end(
+                &norm,
+                &agreeing_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget {
+                    max_overlap_checks: 2,
+                    ..ProofBudget::DEFAULT
+                },
+            );
+            assert_eq!(budget_exceeded.status(), CoverageDecisionStatus::Rejected);
+            assert!(budget_exceeded.rejections().iter().any(|r| matches!(
+                r.kind,
+                CoverageRejectionKind::ProofBudgetExceeded {
+                    budget: "maxOverlapChecks",
+                    observed: 3,
+                    max: 2,
+                }
+            )));
+        }
+
+        fn assert_cr4_value_mismatch_rejects(
+            norm: &DomainNormalization,
+            subject: &EvidenceSubject,
+            bundle: &BuiltManifestBundle,
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+        ) {
+            let claim_input = &bundle.claims["claim-seg-day-01-noncanon"];
+            let ContentRef::Local {
+                ref content_digest, ..
+            } = bundle.manifest.segments[0].content_ref
+            else {
+                panic!("expected local content ref");
+            };
+            let expected = ExpectedWitnessBinding {
+                subject: subject.clone(),
+                catalog_pair: catalog_pair(),
+                layer: Layer::Silver,
+                relation: "gh_profile_repo_daily".to_owned(),
+                claim_kind: CompletenessKind::CompleteRange,
+                temporal_axis: Some(day_event_axis()),
+                verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                audience: AUDIENCE_INTERNAL.to_owned(),
+                scope_binding: Some(scope_binding()),
+                domain: Some(bundle.manifest.segments[0].domain.clone()),
+                covered_content_digests: vec![content_digest.clone()],
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+            };
+            let checked_outcome = mint_verified_witness(
+                &claim_input.witness,
+                &expected,
+                &claim_input.proof,
+                snapshot,
+                verifier,
+            );
+            let mut mutated_manifest = bundle.manifest.clone();
+            mutated_manifest.segments[0].domain.equalities[1].value =
+                CanonicalValue::String("2026-01-02".to_owned());
+            mutated_manifest.manifest_digest = None;
+            mutated_manifest.manifest_digest =
+                Some(manifest_digest_hex(&mutated_manifest).expect("rehash mutated manifest"));
+
+            let catalog = gh_profile_catalog();
+            let config = solver_config(snap_digest);
+            let mismatch_outcome = solve_coverage(
+                &norm.footprint,
+                &mutated_manifest,
+                &[VerifiedSegmentClaim {
+                    claim_id: "claim-seg-day-01-noncanon".to_owned(),
+                    segment_id: "seg-day-01-noncanon".to_owned(),
+                    verification: checked_outcome,
+                }],
+                &catalog,
+                &bundle.store,
+                &config,
+            )
+            .expect("solve returns Rejected outcome");
+            assert_eq!(mismatch_outcome.status(), CoverageDecisionStatus::Rejected);
+            assert!(mismatch_outcome.rejections().iter().any(|r| matches!(
+                &r.kind,
+                CoverageRejectionKind::WitnessSegmentBindingMismatch {
+                    claim_id,
+                    segment_id,
+                } if claim_id == "claim-seg-day-01-noncanon" && segment_id == "seg-day-01-noncanon"
+            )));
+        }
+
+        #[test]
+        fn cr4_witness_segment_binding_canonicalizes_domain_order() {
+            // Oracle (CR-4 / F05 parity): a programmatically constructed segment whose equalities
+            // are ordered `[repo, day]` (non-canonical UTF-8 order) must match its F05-verified
+            // witness (`[day, repo]`), while genuinely differing constraint values must still reject.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let single_day_sql = "\
+                SELECT repo, SUM(views) AS views \
+                FROM gh_profile_repo_daily \
+                WHERE repo = 'flyingrobots/ken' \
+                  AND day >= '2026-01-01' AND day < '2026-01-02' \
+                GROUP BY repo";
+            let norm = normalize_sql(single_day_sql, &subject);
+
+            let non_canonical_domain = PopulationDomain {
+                equalities: vec![
+                    FieldEquality {
+                        field_id: "repo".to_owned(),
+                        value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                    },
+                    FieldEquality {
+                        field_id: "day".to_owned(),
+                        value: CanonicalValue::String("2026-01-01".to_owned()),
+                    },
+                ],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+                unrestricted: false,
+            };
+            let bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-day-01-noncanon".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: non_canonical_domain,
+                    temporal_axis: Some(day_event_axis()),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240)],
+                }],
+            );
+
+            let outcome = run_end_to_end(
+                &norm,
+                &bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(outcome.status(), CoverageDecisionStatus::Established);
+            let proposal = outcome.proposal().expect("established proposal");
+            assert_eq!(sum_proposal_views(proposal, &bundle.store), 240);
+
+            assert_cr4_value_mismatch_rejects(
+                &norm,
+                &subject,
+                &bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+            );
         }
     }
 }
