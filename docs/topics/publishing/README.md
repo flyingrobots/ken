@@ -72,7 +72,7 @@ Pass `--submitter-credential-file`, `--audit-credential-file`, and `--operator-c
 Operators recover interrupted handoffs, inspect privileged refusal causes, and execute rollback through authenticated operator subcommands backed by `PublisherDeliveryWorker::open_and_reconcile` and `PublisherStore::disable_publication`.
 
 1. Inspect pending, interrupted, and ambiguous intents after restart with `ken publish recover`; verify `committedGeneration`, `totalExposureCount`, and every `uncommittedTrailingCommits` entry before retrying any handoff.
-2. If an abrupt host crash (`SIGKILL` or power loss) left `<storeRoot>/store.lock` behind and you have confirmed no writer process remains alive, remove the stale lock explicitly via `PublisherStore::break_stale_lock` before running recovery.
+2. If an abrupt host crash (`SIGKILL` or power loss) left either `<storeRoot>/store.lock` or a per-intent handoff lock (`<storeRoot>/locks/intent-*.lock`, which can remain alone after a `SIGKILL` during sink I/O) behind, first confirm that no writer or delivery worker process remains alive, then invoke `PublisherStore::break_stale_lock` (which removes both lock types) before running recovery.
 3. Inspect detailed refusal causes (`release_denied`, `release_review_required`, `unauthorized_submitter`, `reauthorization_blocked`) only with the separate audit credential via `ken publish audit`.
 4. To stop managed delivery immediately during an incident or rollback, run `ken publish rollback`; future submissions through both CLI and workbench immediately return `RELEASE_BLOCKED` with zero delivered bytes while every previously committed exposure, decision, and audit record stays preserved on disk.
 

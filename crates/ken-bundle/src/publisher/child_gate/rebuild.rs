@@ -5,10 +5,14 @@ use std::collections::BTreeSet;
 
 use ken_exec::CheckedExecutionResult;
 use ken_numeric::ExactBudget;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::carrier::decode_carrier_v2;
-use crate::html::{HtmlCarrierProfile, extract_carrier_bytes_from_html};
+use crate::html::{
+    HtmlCarrierProfile, base64_encode_digest, extract_carrier_bytes_from_html,
+    offline_reader_asset_digests,
+};
 use crate::v2::{BundleKindV2, PortableBundleV2};
 
 use super::super::authority::{PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseVerdict};
@@ -35,6 +39,11 @@ const FORBIDDEN_AGGREGATE_ONLY_WIRE_TOKENS: [&str; 7] = [
     "parentArtifactDigest",
     "authorizedParent",
 ];
+
+/// Pinned offline reader bootstrap script (`crates/ken-bundle/src/html/assets/reader.js`),
+/// cross-checked against [`offline_reader_asset_digests`] before excluding its single exact
+/// verified `<script>` body from structural wire-token scanning on `HtmlOfflineReaderV1`.
+const PINNED_OFFLINE_READER_JS: &str = include_str!("../../html/assets/reader.js");
 
 /// Request to rebuild a clean aggregate-only child distribution over a fresh approved
 /// public cut, omitting all private parent references and branch receipts (`PR07`, `T14`).
@@ -363,7 +372,8 @@ pub fn verify_aggregate_only_carrier_clean(
     limits: StagingLimits,
 ) -> Result<(), AggregateOnlyRebuildError> {
     verify_bundle_has_zero_parent_or_branch_roles(bundle, "top_level_bundle")?;
-    scan_bytes_for_forbidden_artifacts(carrier_bytes, "top_level_carrier", forbidden_markers)?;
+    scan_bytes_for_forbidden_markers(carrier_bytes, "top_level_carrier", forbidden_markers)?;
+    scan_top_level_carrier_wire_tokens(carrier_bytes, carrier_kind)?;
 
     let inner_ken_bytes: Vec<u8> = match carrier_kind {
         StagedCarrierKind::KenBinaryV2 => carrier_bytes.to_vec(),
@@ -373,7 +383,8 @@ pub fn verify_aggregate_only_carrier_clean(
                     .map_err(|err| AggregateOnlyRebuildError::LeakDetected {
                         detail: format!("failed extracting embedded .ken from HTML carrier: {err}"),
                     })?;
-            scan_bytes_for_forbidden_artifacts(
+            scan_bytes_for_forbidden_wire_tokens(&extracted.carrier_bytes, "html_embedded_ken")?;
+            scan_bytes_for_forbidden_markers(
                 &extracted.carrier_bytes,
                 "html_embedded_ken",
                 forbidden_markers,
@@ -424,10 +435,65 @@ fn verify_bundle_has_zero_parent_or_branch_roles(
     Ok(())
 }
 
-fn scan_bytes_for_forbidden_artifacts(
+fn scan_top_level_carrier_wire_tokens(
+    carrier_bytes: &[u8],
+    carrier_kind: StagedCarrierKind,
+) -> Result<(), AggregateOnlyRebuildError> {
+    if carrier_kind == StagedCarrierKind::HtmlOfflineReaderV1
+        && let Some((js_start, js_end)) = locate_verified_pinned_reader_js_span(carrier_bytes)
+    {
+        if let Some(prefix) = carrier_bytes.get(..js_start) {
+            scan_bytes_for_forbidden_wire_tokens(prefix, "top_level_carrier")?;
+        }
+        if let Some(suffix) = carrier_bytes.get(js_end..) {
+            scan_bytes_for_forbidden_wire_tokens(suffix, "top_level_carrier")?;
+        }
+        return Ok(());
+    }
+    scan_bytes_for_forbidden_wire_tokens(carrier_bytes, "top_level_carrier")
+}
+
+/// Locates the single exact inline `<script>` body matching the compiled-in pinned
+/// `reader.js` asset (cross-checked against [`offline_reader_asset_digests`]).
+///
+/// Returns `None` if the pinned script is missing, modified, or appears more than once so
+/// callers fail closed by scanning the entire top-level carrier.
+fn locate_verified_pinned_reader_js_span(carrier_bytes: &[u8]) -> Option<(usize, usize)> {
+    const OPEN_TAG: &[u8] = b"<script>";
+    const CLOSE_TAG: &[u8] = b"</script>";
+
+    let reader_js = PINNED_OFFLINE_READER_JS.as_bytes();
+    let actual_pin = format!(
+        "sha256-{}",
+        base64_encode_digest(&Sha256::digest(reader_js))
+    );
+    if actual_pin != offline_reader_asset_digests().script_sha256_integrity {
+        return None;
+    }
+
+    let mut search_from = 0usize;
+    let mut matched_span: Option<(usize, usize)> = None;
+    while let Some(rel) = find_subslice(carrier_bytes.get(search_from..)?, OPEN_TAG) {
+        let tag_start = search_from.checked_add(rel)?;
+        let js_start = tag_start.checked_add(OPEN_TAG.len())?;
+        if let Some(js_end) = js_start.checked_add(reader_js.len())
+            && let Some(close_end) = js_end.checked_add(CLOSE_TAG.len())
+            && carrier_bytes.get(js_start..js_end) == Some(reader_js)
+            && carrier_bytes.get(js_end..close_end) == Some(CLOSE_TAG)
+        {
+            if matched_span.is_some() {
+                return None;
+            }
+            matched_span = Some((js_start, js_end));
+        }
+        search_from = tag_start.checked_add(1)?;
+    }
+    matched_span
+}
+
+fn scan_bytes_for_forbidden_wire_tokens(
     bytes: &[u8],
     surface: &'static str,
-    forbidden_markers: &BTreeSet<String>,
 ) -> Result<(), AggregateOnlyRebuildError> {
     for token in FORBIDDEN_AGGREGATE_ONLY_WIRE_TOKENS {
         if contains_subslice(bytes, token.as_bytes()) {
@@ -436,6 +502,14 @@ fn scan_bytes_for_forbidden_artifacts(
             });
         }
     }
+    Ok(())
+}
+
+fn scan_bytes_for_forbidden_markers(
+    bytes: &[u8],
+    surface: &'static str,
+    forbidden_markers: &BTreeSet<String>,
+) -> Result<(), AggregateOnlyRebuildError> {
     for marker in forbidden_markers {
         if !marker.is_empty() && contains_subslice(bytes, marker.as_bytes()) {
             return Err(AggregateOnlyRebuildError::LeakDetected {
@@ -447,10 +521,14 @@ fn scan_bytes_for_forbidden_artifacts(
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    find_subslice(haystack, needle).is_some()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
+        return None;
     }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn collect_forbidden_provenance_markers(
@@ -592,6 +670,56 @@ mod tests {
                 &bundle,
                 &with_private_digest,
                 StagedCarrierKind::KenBinaryV2,
+                &markers,
+                StagingLimits::default(),
+            ),
+            Err(AggregateOnlyRebuildError::LeakDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn aggregate_only_clean_verifier_permits_pinned_offline_reader_js_and_catches_outer_leaks() {
+        const MINIMAL_VALID_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        let bundle = minimal_baseline_bundle();
+        let rendered = crate::html::render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &crate::html::OfflineReaderShellSpec::default(),
+            MINIMAL_VALID_WASM,
+            crate::html::OfflineReaderLimits::default(),
+        )
+        .expect("render offline reader");
+        let markers = BTreeSet::from(["7".repeat(64)]);
+
+        verify_aggregate_only_carrier_clean(
+            &bundle,
+            &rendered.html_bytes,
+            StagedCarrierKind::HtmlOfflineReaderV1,
+            &markers,
+            StagingLimits::default(),
+        )
+        .expect("clean offline reader passes");
+
+        // Same bytes treated as HtmlInertV1 must still fail closed on parentArtifactDigest.
+        assert!(matches!(
+            verify_aggregate_only_carrier_clean(
+                &bundle,
+                &rendered.html_bytes,
+                StagedCarrierKind::HtmlInertV1,
+                &markers,
+                StagingLimits::default(),
+            ),
+            Err(AggregateOnlyRebuildError::LeakDetected { .. })
+        ));
+
+        let clean_html = String::from_utf8(rendered.html_bytes).expect("utf8 html");
+        let extra_token = clean_html.replacen("<title>", "<title>parentArtifactDigest ", 1);
+        assert!(matches!(
+            verify_aggregate_only_carrier_clean(
+                &bundle,
+                extra_token.as_bytes(),
+                StagedCarrierKind::HtmlOfflineReaderV1,
                 &markers,
                 StagingLimits::default(),
             ),

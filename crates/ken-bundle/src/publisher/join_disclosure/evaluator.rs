@@ -15,7 +15,8 @@ use super::super::classifier::{DisclosureContext, DisclosureReason, PriorRelease
 use super::super::decision::composition::evaluate_restricted_composition;
 use super::super::decision::{
     BranchValueBasis, CandidateCellComponent, CandidateCellRole, DecisionReason,
-    ProtectedWitnessStore, ReleaseCoverageBinding, RestrictedCompositionInput,
+    PriorExposureModeling, ProtectedWitnessStore, ReleaseCoverageBinding,
+    RestrictedCompositionInput,
 };
 use super::super::history::{
     HistoryResolutionReason, PriorExposureRecord, ProtectedHistorySnapshot,
@@ -33,7 +34,8 @@ use super::super::unit_resolution::{
     CheckedCellContributions, UnitResolutionOutcome, UnitResolutionReason,
 };
 use super::inventory::{
-    ClassifiedJoinBundle, JoinCandidateSpec, JoinDisclosureInventory, classify_join_internal,
+    ClassifiedJoinBundle, JoinCandidateSpec, JoinDisclosureInventory, JoinMatchLineageSummary,
+    classify_join_internal,
 };
 use super::units::{JoinedCellResolutionSpec, resolve_joined_cell_units};
 
@@ -302,7 +304,12 @@ pub fn evaluate_join_disclosure(
     );
 
     let earlier_files_requiring_review = if relationship_ungranted {
-        collect_relevant_earlier_files(request.history_snapshot, request.context, &bundle.inventory)
+        collect_relevant_earlier_files(
+            request.history_snapshot,
+            request.witness_store,
+            request.context,
+            &bundle.inventory,
+        )
     } else {
         Vec::new()
     };
@@ -314,7 +321,12 @@ pub fn evaluate_join_disclosure(
             });
     }
 
-    let checked_cells = evaluate_joined_restricted_units(request, resolved_policy, &mut acc);
+    let checked_cells = evaluate_joined_restricted_units(
+        request,
+        resolved_policy,
+        bundle.inventory.join_lineage(),
+        &mut acc,
+    );
 
     let verdict = if !acc.deny_reasons.is_empty() {
         ReleaseVerdict::Deny
@@ -984,6 +996,7 @@ fn is_unclassified_association(assoc: &AssociationRecord) -> bool {
 
 fn collect_relevant_earlier_files(
     history_snapshot: Option<&ProtectedHistorySnapshot>,
+    witness_store: Option<&ProtectedWitnessStore>,
     context: &DisclosureContext,
     join_inv: &JoinDisclosureInventory,
 ) -> Vec<EarlierAudienceFileReview> {
@@ -1016,6 +1029,7 @@ fn collect_relevant_earlier_files(
             }
             if let Some(review) = match_exposure_overlap(
                 exp,
+                witness_store,
                 &target_relations,
                 &target_domains,
                 &target_fields,
@@ -1050,23 +1064,91 @@ fn collect_relevant_earlier_files(
 
 fn match_exposure_overlap(
     exp: &PriorExposureRecord,
+    witness_store: Option<&ProtectedWitnessStore>,
     target_relations: &BTreeSet<&str>,
     target_domains: &BTreeSet<String>,
     target_fields: &BTreeSet<SourceFieldRef>,
     ungranted_relationship: &str,
 ) -> Option<EarlierAudienceFileReview> {
-    let summary = exp.release_summary.as_ref()?;
-    match_summary_overlap(
-        &exp.exposure_id,
-        &exp.domain_id,
-        &exp.audience_id,
-        &exp.artifact_name,
-        summary,
-        target_relations,
-        target_domains,
-        target_fields,
-        ungranted_relationship,
-    )
+    if let Some(summary) = exp.release_summary.as_ref() {
+        return match_summary_overlap(
+            &exp.exposure_id,
+            &exp.domain_id,
+            &exp.audience_id,
+            &exp.artifact_name,
+            summary,
+            target_relations,
+            target_domains,
+            target_fields,
+            ungranted_relationship,
+        );
+    }
+
+    // Without a `PriorReleaseSummary` (e.g. legacy or external exposures), non-overlap with the
+    // ungranted join cannot be proven; extract any matching domains from `witness_store` and
+    // conservatively flag the earlier file for review.
+    let overlapping_domains = witness_store
+        .and_then(|store| store.get(&exp.exposure_id))
+        .map(|witness| collect_witness_overlapping_domains(witness.modeling(), target_domains))
+        .unwrap_or_default();
+
+    Some(EarlierAudienceFileReview {
+        exposure_id: exp.exposure_id.clone(),
+        domain_id: exp.domain_id.clone(),
+        audience_id: exp.audience_id.clone(),
+        artifact_name: exp.artifact_name.clone(),
+        overlapping_relations: BTreeSet::new(),
+        overlapping_domains,
+        overlapping_fields: BTreeSet::new(),
+        ungranted_relationship: ungranted_relationship.to_owned(),
+    })
+}
+
+fn collect_witness_overlapping_domains(
+    modeling: &PriorExposureModeling,
+    target_domains: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut domains = BTreeSet::new();
+    match modeling {
+        PriorExposureModeling::RestrictedCells { cells, known_units } => {
+            for cell in cells {
+                let d = cell.unit_spec().domain();
+                if target_domains.contains(d) {
+                    domains.insert(d.to_owned());
+                }
+            }
+            for ku in known_units {
+                let d = ku.unit.domain();
+                if target_domains.contains(d) {
+                    domains.insert(d.to_owned());
+                }
+            }
+        }
+        PriorExposureModeling::DisclosedKnownUnits {
+            known_units,
+            auxiliary_cells,
+        } => {
+            for ku in known_units {
+                let d = ku.unit.domain();
+                if target_domains.contains(d) {
+                    domains.insert(d.to_owned());
+                }
+            }
+            for cell in auxiliary_cells {
+                let d = cell.unit_spec().domain();
+                if target_domains.contains(d) {
+                    domains.insert(d.to_owned());
+                }
+            }
+        }
+        PriorExposureModeling::UnrelatedToMeasure { unit_spec, .. } => {
+            let d = unit_spec.domain();
+            if target_domains.contains(d) {
+                domains.insert(d.to_owned());
+            }
+        }
+    }
+    domains
 }
 
 #[expect(
@@ -1135,6 +1217,7 @@ fn match_summary_overlap(
 fn evaluate_joined_restricted_units(
     request: &JoinDisclosureEvalRequest<'_>,
     resolved_policy: Option<&ReleasePolicy>,
+    join_lineage: &JoinMatchLineageSummary,
     acc: &mut JoinEvalAcc,
 ) -> Vec<CheckedCellContributions> {
     if request.auth_request.mode != ReleaseMode::RestrictedAggregate {
@@ -1162,6 +1245,7 @@ fn evaluate_joined_restricted_units(
         if !resolve_single_joined_cell(
             policy,
             request.catalog_pair,
+            join_lineage,
             cell_spec,
             &mut checked_cells,
             acc,
@@ -1181,10 +1265,30 @@ fn evaluate_joined_restricted_units(
 fn resolve_single_joined_cell(
     policy: &ReleasePolicy,
     catalog_pair: &CheckedCatalogPair,
+    join_lineage: &JoinMatchLineageSummary,
     cell_spec: &JoinedCellResolutionSpec,
     checked_cells: &mut Vec<CheckedCellContributions>,
     acc: &mut JoinEvalAcc,
 ) -> bool {
+    if cell_spec.left_relation != join_lineage.left_relation
+        || cell_spec.right_relation != join_lineage.right_relation
+    {
+        acc.review_reasons
+            .insert(JoinDisclosureReason::JoinUnitResolutionBlocked {
+                cell_id: cell_spec.cell_id.clone(),
+                verdict: ReleaseVerdict::Review,
+                reasons: vec![UnitResolutionReason::UnresolvedUnitMapping {
+                    detail: format!(
+                        "joined cell relations ({:?}, {:?}) disagreed with QueryIrV2 join operands ({:?}, {:?})",
+                        cell_spec.left_relation,
+                        cell_spec.right_relation,
+                        join_lineage.left_relation,
+                        join_lineage.right_relation
+                    ),
+                }],
+            });
+        return false;
+    }
     match resolve_joined_cell_units(policy, catalog_pair, cell_spec) {
         Ok(UnitResolutionOutcome::Checked(checked)) => {
             checked_cells.push(*checked);
