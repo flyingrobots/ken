@@ -83,7 +83,7 @@ pub fn reconstruct_left_key_demand(
     let mut distinct_keys: BTreeSet<JoinKeyTuple> = BTreeSet::new();
 
     for (row_index, row) in left_rows.iter().enumerate() {
-        if !eval_local_operand_filters(row, &left_filters)? {
+        if !eval_local_operand_filters(row, &left_filters, typed_plan.left_relation(), row_index)? {
             continue;
         }
         filtered_count = filtered_count.saturating_add(1);
@@ -180,16 +180,22 @@ pub fn extract_key_tuple(
 /// Evaluates an ordered chain of local operand filter predicates against `row` using exact
 /// SQL three-valued logic (`WHERE` keeps only `Some(true)`).
 ///
+/// Explicit [`CanonicalValue::Null`] entries in `row.values` evaluate as SQL `NULL`, whereas
+/// absent (withheld / redacted) columns fail closed with [`JoinCoverageError::WithheldFilterField`].
+///
 /// # Errors
 ///
-/// Returns [`JoinCoverageError::PredicateEvalError`] if an unsupported expression
+/// Returns [`JoinCoverageError::WithheldFilterField`] if a referenced filter column is absent
+/// from `row.values`, or [`JoinCoverageError::PredicateEvalError`] if an unsupported expression
 /// (`AggregateRef`, case-insensitive `LIKE`) or invalid literal is encountered.
 pub fn eval_local_operand_filters(
     row: &SegmentRow,
     filters: &[&Expr],
+    relation: &str,
+    row_index: usize,
 ) -> Result<bool, JoinCoverageError> {
     for expr in filters {
-        if eval_bool_expr(row, expr)? != Some(true) {
+        if eval_bool_expr(row, expr, relation, row_index)? != Some(true) {
             return Ok(false);
         }
     }
@@ -211,7 +217,7 @@ pub(crate) fn group_right_rows_by_demanded_keys(
         .collect();
 
     for (row_index, row) in right_rows.iter().enumerate() {
-        if !eval_local_operand_filters(row, right_filters)? {
+        if !eval_local_operand_filters(row, right_filters, right_relation, row_index)? {
             continue;
         }
         let Some(key_tuple) = extract_key_tuple(
@@ -232,12 +238,19 @@ pub(crate) fn group_right_rows_by_demanded_keys(
     Ok(grouped)
 }
 
-fn eval_bool_expr(row: &SegmentRow, expr: &Expr) -> Result<Option<bool>, JoinCoverageError> {
+fn eval_bool_expr(
+    row: &SegmentRow,
+    expr: &Expr,
+    relation: &str,
+    row_index: usize,
+) -> Result<Option<bool>, JoinCoverageError> {
     match expr {
-        Expr::Boolean { bool_op, args } => eval_boolean_op(row, *bool_op, args),
+        Expr::Boolean { bool_op, args } => {
+            eval_boolean_op(row, *bool_op, args, relation, row_index)
+        }
         Expr::Compare { cmp, left, right } => {
-            let lv = eval_scalar_expr(row, left)?;
-            let rv = eval_scalar_expr(row, right)?;
+            let lv = eval_scalar_expr(row, left, relation, row_index)?;
+            let rv = eval_scalar_expr(row, right, relation, row_index)?;
             if matches!(lv, CanonicalValue::Null) || matches!(rv, CanonicalValue::Null) {
                 return Ok(None);
             }
@@ -257,7 +270,7 @@ fn eval_bool_expr(row: &SegmentRow, expr: &Expr) -> Result<Option<bool>, JoinCov
             Ok(Some(matched))
         }
         Expr::IsNull { input, negated } => {
-            let val = eval_scalar_expr(row, input)?;
+            let val = eval_scalar_expr(row, input, relation, row_index)?;
             let is_null = matches!(val, CanonicalValue::Null);
             Ok(Some(if *negated { !is_null } else { is_null }))
         }
@@ -265,7 +278,7 @@ fn eval_bool_expr(row: &SegmentRow, expr: &Expr) -> Result<Option<bool>, JoinCov
             input,
             values,
             negated,
-        } => eval_in_expr(row, input, values, *negated),
+        } => eval_in_expr(row, input, values, *negated, relation, row_index),
         Expr::Like {
             input,
             pattern,
@@ -278,7 +291,7 @@ fn eval_bool_expr(row: &SegmentRow, expr: &Expr) -> Result<Option<bool>, JoinCov
                         .to_owned(),
                 });
             }
-            let val = eval_scalar_expr(row, input)?;
+            let val = eval_scalar_expr(row, input, relation, row_index)?;
             match val {
                 CanonicalValue::Null => Ok(None),
                 CanonicalValue::String(s) => {
@@ -290,13 +303,15 @@ fn eval_bool_expr(row: &SegmentRow, expr: &Expr) -> Result<Option<bool>, JoinCov
                 }),
             }
         }
-        Expr::Field { .. } | Expr::Literal { .. } => match eval_scalar_expr(row, expr)? {
-            CanonicalValue::Null => Ok(None),
-            CanonicalValue::Bool(b) => Ok(Some(b)),
-            other => Err(JoinCoverageError::PredicateEvalError {
-                detail: format!("expected boolean filter expression, found {other:?}"),
-            }),
-        },
+        Expr::Field { .. } | Expr::Literal { .. } => {
+            match eval_scalar_expr(row, expr, relation, row_index)? {
+                CanonicalValue::Null => Ok(None),
+                CanonicalValue::Bool(b) => Ok(Some(b)),
+                other => Err(JoinCoverageError::PredicateEvalError {
+                    detail: format!("expected boolean filter expression, found {other:?}"),
+                }),
+            }
+        }
         Expr::AggregateRef { .. } => Err(JoinCoverageError::PredicateEvalError {
             detail: "aggregate references are forbidden in local join operand filters".to_owned(),
         }),
@@ -307,12 +322,14 @@ fn eval_boolean_op(
     row: &SegmentRow,
     op: BooleanOp,
     args: &[Expr],
+    relation: &str,
+    row_index: usize,
 ) -> Result<Option<bool>, JoinCoverageError> {
     match op {
         BooleanOp::And => {
             let mut saw_unknown = false;
             for arg in args {
-                match eval_bool_expr(row, arg)? {
+                match eval_bool_expr(row, arg, relation, row_index)? {
                     Some(false) => return Ok(Some(false)),
                     None => saw_unknown = true,
                     Some(true) => {}
@@ -323,7 +340,7 @@ fn eval_boolean_op(
         BooleanOp::Or => {
             let mut saw_unknown = false;
             for arg in args {
-                match eval_bool_expr(row, arg)? {
+                match eval_bool_expr(row, arg, relation, row_index)? {
                     Some(true) => return Ok(Some(true)),
                     None => saw_unknown = true,
                     Some(false) => {}
@@ -337,7 +354,7 @@ fn eval_boolean_op(
                     detail: "NOT requires exactly one operand".to_owned(),
                 });
             };
-            Ok(eval_bool_expr(row, inner)?.map(|b| !b))
+            Ok(eval_bool_expr(row, inner, relation, row_index)?.map(|b| !b))
         }
     }
 }
@@ -347,14 +364,16 @@ fn eval_in_expr(
     input: &Expr,
     values: &[Expr],
     negated: bool,
+    relation: &str,
+    row_index: usize,
 ) -> Result<Option<bool>, JoinCoverageError> {
-    let target = eval_scalar_expr(row, input)?;
+    let target = eval_scalar_expr(row, input, relation, row_index)?;
     if matches!(target, CanonicalValue::Null) {
         return Ok(None);
     }
     let mut saw_null = false;
     for candidate_expr in values {
-        let candidate = eval_scalar_expr(row, candidate_expr)?;
+        let candidate = eval_scalar_expr(row, candidate_expr, relation, row_index)?;
         if matches!(candidate, CanonicalValue::Null) {
             saw_null = true;
             continue;
@@ -375,13 +394,20 @@ fn eval_in_expr(
     }
 }
 
-fn eval_scalar_expr(row: &SegmentRow, expr: &Expr) -> Result<CanonicalValue, JoinCoverageError> {
+fn eval_scalar_expr(
+    row: &SegmentRow,
+    expr: &Expr,
+    relation: &str,
+    row_index: usize,
+) -> Result<CanonicalValue, JoinCoverageError> {
     match expr {
-        Expr::Field { field_id, .. } => Ok(row
-            .values
-            .get(field_id)
-            .cloned()
-            .unwrap_or(CanonicalValue::Null)),
+        Expr::Field { field_id, .. } => row.values.get(field_id).cloned().ok_or_else(|| {
+            JoinCoverageError::WithheldFilterField {
+                relation: relation.to_owned(),
+                field_id: field_id.clone(),
+                row_index,
+            }
+        }),
         Expr::Literal { value } => literal_to_canonical(value),
         other => Err(JoinCoverageError::PredicateEvalError {
             detail: format!("expected scalar expression in local filter, found {other:?}"),

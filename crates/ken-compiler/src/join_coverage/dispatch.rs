@@ -3,9 +3,9 @@
 //!
 //! Revalidates every identity bound inside a private [`CheckedJoinExecutionContext`]
 //! (cancellation, query IR digest, relationship authorization, audience entitlement,
-//! scope binding, authorized relations, ordered subjects, cut alignment, branch,
-//! catalog pair, local predicates, trust snapshot, admission policy, and effective
-//! validity window) **before** invoking any downstream join execution closure.
+//! scope binding, disclosure policy, authorized relations, ordered subjects, cut
+//! alignment, branch, catalog pair, local predicates, trust snapshot, admission policy,
+//! and effective validity window) **before** invoking any downstream join execution closure.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -128,6 +128,12 @@ fn revalidate_authorization(
         return Err(JoinDispatchError::AccessDenied {
             reason: AccessDenialKind::ScopeBindingMismatch,
             detail: "dispatch scopeDigest disagreed with admitted join context".to_owned(),
+        });
+    }
+    if auth.disclosure_policy != checked.disclosure_policy() {
+        return Err(JoinDispatchError::AccessDenied {
+            reason: AccessDenialKind::ScopeBindingMismatch,
+            detail: "dispatch disclosurePolicy disagreed with admitted join context".to_owned(),
         });
     }
     if auth.authorized_relations != *checked.authorized_relations() {

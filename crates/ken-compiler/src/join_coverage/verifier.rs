@@ -1,7 +1,7 @@
 //! Issuer authentication and offline verification for `ken.join-match-witness/v1`
 //! records (`RFC-11` §J04, building on `F05` pinned trust snapshots).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ken_canon::domain_digest_hex;
 use serde::{Deserialize, Serialize};
@@ -457,69 +457,11 @@ impl JoinWitnessVerifier for OfflineJoinWitnessVerifier {
         let limits = &EvidenceLimits::DEFAULT;
         let mut sort_budget = SortWorkBudget::new(limits.max_sort_work);
 
-        if validate_digest_hex(
-            &proof.authoritative_inventory_digest,
-            "authoritativeInventoryDigest",
-        )
-        .is_err()
-            || validate_digest_hex(
-                &proof.reconstruction_receipt_digest,
-                "reconstructionReceiptDigest",
-            )
-            .is_err()
-            || validate_identifier(&proof.bound_audience, "boundAudience", limits).is_err()
-        {
-            return AdapterVerdict::Invalid {
-                detail: "malformed match reconstruction proof fields".to_owned(),
+        let (prefixes, resolved_right, expected_receipt) =
+            match validate_match_reconstruction_proof(ctx, proof, limits, &mut sort_budget) {
+                Ok(validated) => validated,
+                Err(detail) => return AdapterVerdict::Invalid { detail },
             };
-        }
-
-        let Ok(prefixes) = canonicalize_digest_set(
-            &proof.verified_prefix_digests,
-            "prefixDigest",
-            "verifiedPrefixDigests",
-            true,
-            limits.max_segments,
-            &mut sort_budget,
-        ) else {
-            return AdapterVerdict::Invalid {
-                detail: "invalid verifiedPrefixDigests in match reconstruction proof".to_owned(),
-            };
-        };
-        let Ok(resolved_right) = canonicalize_digest_set(
-            &proof.resolved_right_digests,
-            "rightBagDigest",
-            "resolvedRightDigests",
-            false,
-            limits.max_segments,
-            &mut sort_budget,
-        ) else {
-            return AdapterVerdict::Invalid {
-                detail: "invalid resolvedRightDigests in match reconstruction proof".to_owned(),
-            };
-        };
-
-        let Ok(expected_receipt) = match_reconstruction_receipt_digest(
-            ctx.witness_digest,
-            ctx.trust_snapshot_digest,
-            ctx.expected_audience,
-            &proof.authoritative_inventory_digest,
-            &prefixes,
-            &resolved_right,
-        ) else {
-            return AdapterVerdict::Invalid {
-                detail: "failed to canonicalize match reconstruction receipt".to_owned(),
-            };
-        };
-
-        if !constant_time_eq(
-            proof.reconstruction_receipt_digest.as_bytes(),
-            expected_receipt.as_bytes(),
-        ) {
-            return AdapterVerdict::Invalid {
-                detail: "match reconstruction receipt digest mismatch".to_owned(),
-            };
-        }
 
         let right_subj = &ctx.witness.ordered_subjects[1];
         let key = (
@@ -899,57 +841,41 @@ fn check_match_horizons(
     let mut eff_from = snap_window.valid_from();
     let mut eff_until = snap_window.valid_until();
 
-    if let Some(auth) = authority {
-        if let Some(from_s) = auth.valid_from.as_deref()
-            && let Ok(f) = UtcTimestamp::parse(from_s)
-        {
-            if evaluation_time < f {
-                gaps.push(WitnessGapReason::StaleAuthority {
-                    issuer_id: auth.issuer_id.clone(),
-                    status: WindowStatus::NotYetValid,
-                });
-            }
-            if f > eff_from {
-                eff_from = f;
-            }
-        }
-        if let Some(until_s) = auth.valid_until.as_deref()
-            && let Ok(u) = UtcTimestamp::parse(until_s)
-        {
-            if evaluation_time >= u {
-                gaps.push(WitnessGapReason::StaleAuthority {
-                    issuer_id: auth.issuer_id.clone(),
-                    status: WindowStatus::Expired,
-                });
-            }
-            if u < eff_until {
-                eff_until = u;
-            }
-        }
+    if let Some(auth) = authority
+        && !apply_optional_horizon_bounds(
+            auth.valid_from.as_deref(),
+            auth.valid_until.as_deref(),
+            evaluation_time,
+            &mut eff_from,
+            &mut eff_until,
+            rejections,
+            gaps,
+            |status| WitnessGapReason::StaleAuthority {
+                issuer_id: auth.issuer_id.clone(),
+                status,
+            },
+        )
+    {
+        return None;
     }
 
     if snapshot.require_witness_expiry && witness.authority_ref.valid_until.is_none() {
         gaps.push(WitnessGapReason::MissingWitnessExpiry);
     }
-    if let Some(from_s) = witness.authority_ref.valid_from.as_deref()
-        && let Ok(f) = UtcTimestamp::parse(from_s)
-    {
-        if evaluation_time < f {
-            gaps.push(WitnessGapReason::WitnessNotYetValid);
-        }
-        if f > eff_from {
-            eff_from = f;
-        }
-    }
-    if let Some(until_s) = witness.authority_ref.valid_until.as_deref()
-        && let Ok(u) = UtcTimestamp::parse(until_s)
-    {
-        if evaluation_time >= u {
-            gaps.push(WitnessGapReason::WitnessExpired);
-        }
-        if u < eff_until {
-            eff_until = u;
-        }
+    if !apply_optional_horizon_bounds(
+        witness.authority_ref.valid_from.as_deref(),
+        witness.authority_ref.valid_until.as_deref(),
+        evaluation_time,
+        &mut eff_from,
+        &mut eff_until,
+        rejections,
+        gaps,
+        |status| match status {
+            WindowStatus::NotYetValid => WitnessGapReason::WitnessNotYetValid,
+            WindowStatus::Expired | WindowStatus::Active => WitnessGapReason::WitnessExpired,
+        },
+    ) {
+        return None;
     }
 
     if witness.effective_valid_from > eff_from {
@@ -960,6 +886,164 @@ fn check_match_horizons(
     }
 
     ValidityWindow::new(eff_from, eff_until, "effectiveJoinWindow").ok()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper narrows optional half-open UTC bounds and records gaps or parse errors"
+)]
+fn apply_optional_horizon_bounds(
+    raw_from: Option<&str>,
+    raw_until: Option<&str>,
+    evaluation_time: UtcTimestamp,
+    eff_from: &mut UtcTimestamp,
+    eff_until: &mut UtcTimestamp,
+    rejections: &mut Vec<WitnessRejectionReason>,
+    gaps: &mut Vec<WitnessGapReason>,
+    gap_for: impl Fn(WindowStatus) -> WitnessGapReason,
+) -> bool {
+    if let Some(from_s) = raw_from {
+        let f = match UtcTimestamp::parse(from_s) {
+            Ok(ts) => ts,
+            Err(err) => {
+                rejections.push(WitnessRejectionReason::MalformedInput {
+                    detail: err.to_string(),
+                });
+                return false;
+            }
+        };
+        if evaluation_time < f {
+            gaps.push(gap_for(WindowStatus::NotYetValid));
+        }
+        if f > *eff_from {
+            *eff_from = f;
+        }
+    }
+    if let Some(until_s) = raw_until {
+        let u = match UtcTimestamp::parse(until_s) {
+            Ok(ts) => ts,
+            Err(err) => {
+                rejections.push(WitnessRejectionReason::MalformedInput {
+                    detail: err.to_string(),
+                });
+                return false;
+            }
+        };
+        if evaluation_time >= u {
+            gaps.push(gap_for(WindowStatus::Expired));
+        }
+        if u < *eff_until {
+            *eff_until = u;
+        }
+    }
+    true
+}
+
+fn validate_match_reconstruction_proof(
+    ctx: &JoinMatchReconstructionContext<'_>,
+    proof: &JoinMatchReconstructionProof,
+    limits: &EvidenceLimits,
+    sort_budget: &mut SortWorkBudget,
+) -> Result<(Vec<String>, Vec<String>, String), String> {
+    if validate_digest_hex(
+        &proof.authoritative_inventory_digest,
+        "authoritativeInventoryDigest",
+    )
+    .is_err()
+        || validate_digest_hex(
+            &proof.reconstruction_receipt_digest,
+            "reconstructionReceiptDigest",
+        )
+        .is_err()
+        || validate_identifier(&proof.bound_audience, "boundAudience", limits).is_err()
+    {
+        return Err("malformed match reconstruction proof fields".to_owned());
+    }
+
+    let prefixes = canonicalize_digest_set(
+        &proof.verified_prefix_digests,
+        "prefixDigest",
+        "verifiedPrefixDigests",
+        true,
+        limits.max_segments,
+        sort_budget,
+    )
+    .map_err(|_| "invalid verifiedPrefixDigests in match reconstruction proof".to_owned())?;
+    let resolved_right = canonicalize_digest_set(
+        &proof.resolved_right_digests,
+        "rightBagDigest",
+        "resolvedRightDigests",
+        false,
+        limits.max_segments,
+        sort_budget,
+    )
+    .map_err(|_| "invalid resolvedRightDigests in match reconstruction proof".to_owned())?;
+
+    let expected_right = expected_witness_right_digests(ctx.witness).map_err(str::to_owned)?;
+    if resolved_right != expected_right {
+        return Err(
+            "match reconstruction resolvedRightDigests disagrees with witness right bag digests"
+                .to_owned(),
+        );
+    }
+
+    let expected_receipt = match_reconstruction_receipt_digest(
+        ctx.witness_digest,
+        ctx.trust_snapshot_digest,
+        ctx.expected_audience,
+        &proof.authoritative_inventory_digest,
+        &prefixes,
+        &resolved_right,
+    )
+    .map_err(|_| "failed to canonicalize match reconstruction receipt".to_owned())?;
+
+    if !constant_time_eq(
+        proof.reconstruction_receipt_digest.as_bytes(),
+        expected_receipt.as_bytes(),
+    ) {
+        return Err("match reconstruction receipt digest mismatch".to_owned());
+    }
+
+    Ok((prefixes, resolved_right, expected_receipt))
+}
+
+fn expected_witness_right_digests(witness: &JoinMatchWitness) -> Result<Vec<String>, &'static str> {
+    match witness.coverage_mode {
+        JoinMatchCoverageMode::EmptyLeftNoScan => {
+            if !witness.key_multiplicities.is_empty() || witness.right_full_content_digest.is_some()
+            {
+                return Err(
+                    "empty_left_no_scan witness must not carry right multiplicities or full content digest",
+                );
+            }
+            Ok(Vec::new())
+        }
+        JoinMatchCoverageMode::KeyScopedMultiplicities => {
+            if witness.right_full_content_digest.is_some() {
+                return Err(
+                    "key_scoped_multiplicities witness must not carry rightFullContentDigest",
+                );
+            }
+            let digests: BTreeSet<String> = witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect();
+            Ok(digests.into_iter().collect())
+        }
+        JoinMatchCoverageMode::FullRightRelation => {
+            let Some(full_digest) = witness.right_full_content_digest.as_ref() else {
+                return Err("full_right_relation witness missing rightFullContentDigest");
+            };
+            let mut digests: BTreeSet<String> = witness
+                .key_multiplicities
+                .iter()
+                .map(|m| m.right_bag_digest.clone())
+                .collect();
+            digests.insert(full_digest.clone());
+            Ok(digests.into_iter().collect())
+        }
+    }
 }
 
 fn match_attestation_payload_digest(

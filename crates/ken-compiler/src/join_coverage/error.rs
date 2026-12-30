@@ -156,6 +156,17 @@ pub enum JoinCoverageError {
         /// Zero-based row index.
         row_index: usize,
     },
+    /// A column referenced by a local operand filter was absent from a row due to
+    /// redaction or incomplete projection (unavailable != SQL NULL).
+    #[error("withheld or missing filter column {relation}.{field_id} at row {row_index}")]
+    WithheldFilterField {
+        /// Relation name.
+        relation: String,
+        /// Missing filter field identifier.
+        field_id: String,
+        /// Zero-based row index.
+        row_index: usize,
+    },
     /// Producer authorization or configuration failed before scanning.
     #[error("producer authorization refused ({reason:?}): {detail}")]
     ProducerAccessDenied {
@@ -207,6 +218,15 @@ pub enum JoinCoverageGapReason {
         /// Zero-based row index.
         row_index: usize,
     },
+    /// A local filter attribute was missing from a verified row (redaction != SQL NULL).
+    WithheldFilterField {
+        /// Relation name.
+        relation: String,
+        /// Missing filter field identifier.
+        field_id: String,
+        /// Zero-based row index.
+        row_index: usize,
+    },
     /// Effective witness or trust validity window was not active at `evaluation_time`.
     StaleEffectiveWindow {
         /// Observed window status (`NotYetValid` or `Expired`).
@@ -227,6 +247,7 @@ impl JoinCoverageGapReason {
             Self::MatchWitnessRequiresEvidence { .. } => "MATCH_WITNESS_REQUIRES_EVIDENCE",
             Self::MissingDemandedKeys { .. } => "MISSING_DEMANDED_KEYS",
             Self::WithheldKeyField { .. } => "WITHHELD_KEY_FIELD",
+            Self::WithheldFilterField { .. } => "WITHHELD_FILTER_FIELD",
             Self::StaleEffectiveWindow { .. } => "STALE_EFFECTIVE_WINDOW",
         }
     }
