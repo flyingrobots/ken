@@ -698,11 +698,16 @@ fn build_signed_match_witness(
             authoritative_inventory_digest,
             verified_prefix_digests,
         } => {
-            let right_digest_set: BTreeSet<String> = witness
+            let mut right_digest_set: BTreeSet<String> = witness
                 .key_multiplicities
                 .iter()
                 .map(|m| m.right_bag_digest.clone())
                 .collect();
+            if witness.coverage_mode == JoinMatchCoverageMode::FullRightRelation
+                && let Some(full_digest) = &witness.right_full_content_digest
+            {
+                right_digest_set.insert(full_digest.clone());
+            }
             let right_digests: Vec<String> = right_digest_set.into_iter().collect();
             JoinMatchWitnessProof::LocalReconstruction(
                 OfflineJoinWitnessVerifier::build_match_reconstruction_proof(

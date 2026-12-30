@@ -845,6 +845,18 @@ fn reconstruct_left_demand_or_record(
             });
             None
         }
+        Err(JoinCoverageError::WithheldFilterField {
+            relation,
+            field_id,
+            row_index,
+        }) => {
+            gaps.push(JoinCoverageGapReason::WithheldFilterField {
+                relation,
+                field_id,
+                row_index,
+            });
+            None
+        }
         Err(err) => {
             rejections.push(JoinCoverageRejectionReason::MalformedInput {
                 detail: err.to_string(),
@@ -904,6 +916,7 @@ struct VerifiedRightArtifacts {
     key_multiplicities: BTreeMap<JoinKeyTuple, u64>,
     effective_window: ValidityWindow,
     extra_witness_digests: Vec<String>,
+    full_right_witness: Option<CheckedWitness>,
 }
 
 fn verify_right_match(
@@ -929,14 +942,21 @@ fn verify_right_match(
         validate_and_digest_match_witness(witness, &request.budget, rejections)?;
     check_match_witness_bindings(request, prep, &normalized, rejections);
 
-    if let Ok(win) = ValidityWindow::new(
+    match ValidityWindow::new(
         normalized.effective_valid_from,
         normalized.effective_valid_until,
         "matchWitness.effectiveWindow",
     ) {
-        let st = win.status_at(request.evaluation_time);
-        if st != WindowStatus::Active {
-            gaps.push(JoinCoverageGapReason::StaleEffectiveWindow { status: st });
+        Ok(win) => {
+            let st = win.status_at(request.evaluation_time);
+            if st != WindowStatus::Active {
+                gaps.push(JoinCoverageGapReason::StaleEffectiveWindow { status: st });
+            }
+        }
+        Err(err) => {
+            rejections.push(JoinCoverageRejectionReason::MalformedInput {
+                detail: err.to_string(),
+            });
         }
     }
 
@@ -964,7 +984,8 @@ fn verify_right_match(
     }
 
     let mut extra_witness_digests = Vec::new();
-    if normalized.coverage_mode == JoinMatchCoverageMode::FullRightRelation {
+    let full_right_witness = if normalized.coverage_mode == JoinMatchCoverageMode::FullRightRelation
+    {
         verify_full_right_f05_witness(
             request,
             prep,
@@ -974,8 +995,10 @@ fn verify_right_match(
             rejections,
             gaps,
             &mut extra_witness_digests,
-        );
-    }
+        )
+    } else {
+        None
+    };
 
     check_forward_cardinality(prep, &normalized, rejections);
     let left_ok = left_verified?;
@@ -988,6 +1011,7 @@ fn verify_right_match(
         key_multiplicities: witnessed_map,
         effective_window,
         extra_witness_digests,
+        full_right_witness,
     })
 }
 
@@ -1339,16 +1363,16 @@ fn verify_full_right_f05_witness(
     rejections: &mut Vec<JoinCoverageRejectionReason>,
     gaps: &mut Vec<JoinCoverageGapReason>,
     extra_witness_digests: &mut Vec<String>,
-) {
+) -> Option<CheckedWitness> {
     let Some((right_cov_w, right_cov_p)) = full_right_coverage else {
         gaps.push(JoinCoverageGapReason::MissingFullRightCoverageWitness);
-        return;
+        return None;
     };
     let Some(expected_right_digest) = witness.right_full_content_digest.as_ref() else {
         rejections.push(JoinCoverageRejectionReason::MalformedInput {
             detail: "FullRightRelation witness missing rightFullContentDigest".to_owned(),
         });
-        return;
+        return None;
     };
 
     let expected_right_subject = EvidenceSubject {
@@ -1399,14 +1423,22 @@ fn verify_full_right_f05_witness(
     match verify_coverage_witness(&ver_req, evidence_verifier) {
         WitnessVerificationOutcome::Established(checked) => {
             extra_witness_digests.push(checked.witness_digest().to_owned());
+            Some(*checked)
         }
         WitnessVerificationOutcome::RequiresEvidence { reasons } => {
             gaps.push(JoinCoverageGapReason::FullRightWitnessRequiresEvidence { reasons });
+            None
         }
         WitnessVerificationOutcome::Rejected { reasons } => {
             rejections.push(JoinCoverageRejectionReason::FullRightWitnessRejected { reasons });
+            None
         }
     }
+}
+
+enum WindowIntersectionError {
+    Stale(WindowStatus),
+    Malformed(String),
 }
 
 fn finalize_admitted(
@@ -1417,14 +1449,26 @@ fn finalize_admitted(
     policy: DiagnosticDisclosurePolicy,
 ) -> CheckedJoinAdmissionOutcome {
     let validity_window = match intersect_effective_window(
+        &prep.validated_snapshot,
         right_ok.effective_window,
         left_ok.checked_witness.witness(),
+        right_ok
+            .full_right_witness
+            .as_ref()
+            .map(CheckedWitness::witness),
         request.evaluation_time,
     ) {
         Ok(w) => w,
-        Err(status) => {
+        Err(WindowIntersectionError::Stale(status)) => {
             return build_requires_evidence(
                 &[JoinCoverageGapReason::StaleEffectiveWindow { status }],
+                prep.typed_plan.query_ir_digest(),
+                policy,
+            );
+        }
+        Err(WindowIntersectionError::Malformed(detail)) => {
+            return build_rejected(
+                &[JoinCoverageRejectionReason::MalformedInput { detail }],
                 prep.typed_plan.query_ir_digest(),
                 policy,
             );
@@ -1478,31 +1522,81 @@ fn finalize_admitted(
 }
 
 fn intersect_effective_window(
+    snapshot: &TrustSnapshot,
     right_window: ValidityWindow,
     left_witness: &CoverageWitness,
+    full_right_witness: Option<&CoverageWitness>,
     evaluation_time: UtcTimestamp,
-) -> Result<ValidityWindow, WindowStatus> {
-    let mut eff_from = right_window.valid_from();
-    let mut eff_until = right_window.valid_until();
-    if let Some(f_s) = left_witness.authority_ref.valid_from.as_deref()
-        && let Ok(f) = UtcTimestamp::parse(f_s)
-        && f > eff_from
-    {
-        eff_from = f;
+) -> Result<ValidityWindow, WindowIntersectionError> {
+    let snapshot_window = snapshot
+        .validity_window()
+        .map_err(|err| WindowIntersectionError::Malformed(err.to_string()))?;
+    let mut eff_from = right_window.valid_from().max(snapshot_window.valid_from());
+    let mut eff_until = right_window
+        .valid_until()
+        .min(snapshot_window.valid_until());
+
+    narrow_window_from_coverage_witness(snapshot, left_witness, &mut eff_from, &mut eff_until)?;
+    if let Some(right_cov) = full_right_witness {
+        narrow_window_from_coverage_witness(snapshot, right_cov, &mut eff_from, &mut eff_until)?;
     }
-    if let Some(u_s) = left_witness.authority_ref.valid_until.as_deref()
-        && let Ok(u) = UtcTimestamp::parse(u_s)
-        && u < eff_until
-    {
-        eff_until = u;
-    }
+
     let window = ValidityWindow::new(eff_from, eff_until, "joinValidityWindow")
-        .map_err(|_| WindowStatus::Expired)?;
+        .map_err(|_| WindowIntersectionError::Stale(WindowStatus::Expired))?;
     let status = window.status_at(evaluation_time);
     if status != WindowStatus::Active {
-        return Err(status);
+        return Err(WindowIntersectionError::Stale(status));
     }
     Ok(window)
+}
+
+fn narrow_window_from_coverage_witness(
+    snapshot: &TrustSnapshot,
+    witness: &CoverageWitness,
+    eff_from: &mut UtcTimestamp,
+    eff_until: &mut UtcTimestamp,
+) -> Result<(), WindowIntersectionError> {
+    narrow_optional_bounds(
+        witness.authority_ref.valid_from.as_deref(),
+        witness.authority_ref.valid_until.as_deref(),
+        eff_from,
+        eff_until,
+    )?;
+    let Some(auth) = snapshot.authority(&witness.authority_ref.issuer_id) else {
+        return Err(WindowIntersectionError::Malformed(format!(
+            "missing trust snapshot authority for accepted witness issuer {:?}",
+            witness.authority_ref.issuer_id
+        )));
+    };
+    narrow_optional_bounds(
+        auth.valid_from.as_deref(),
+        auth.valid_until.as_deref(),
+        eff_from,
+        eff_until,
+    )
+}
+
+fn narrow_optional_bounds(
+    raw_from: Option<&str>,
+    raw_until: Option<&str>,
+    eff_from: &mut UtcTimestamp,
+    eff_until: &mut UtcTimestamp,
+) -> Result<(), WindowIntersectionError> {
+    if let Some(from_s) = raw_from {
+        let parsed = UtcTimestamp::parse(from_s)
+            .map_err(|err| WindowIntersectionError::Malformed(err.to_string()))?;
+        if parsed > *eff_from {
+            *eff_from = parsed;
+        }
+    }
+    if let Some(until_s) = raw_until {
+        let parsed = UtcTimestamp::parse(until_s)
+            .map_err(|err| WindowIntersectionError::Malformed(err.to_string()))?;
+        if parsed < *eff_until {
+            *eff_until = parsed;
+        }
+    }
+    Ok(())
 }
 
 fn build_established_obligations(
