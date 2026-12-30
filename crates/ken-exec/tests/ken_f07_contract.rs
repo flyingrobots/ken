@@ -49,9 +49,9 @@ mod ken_f07_contract {
     use ken_exec::{
         CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION,
         CheckedDispatchContracts, CheckedDispatchRequest, CheckedExecError,
-        CheckedExecutionReceipt, ExecContext, ExecError, ExecutionMetadata, InMemoryCutProvider,
-        Row, ScanSpyFault, ScanSpyOutcome, ScanSpyProvider, Value, execute_checked,
-        verify_checked_execution_receipt,
+        CheckedExecutionReceipt, DERIVATION_RECEIPT_DOMAIN, DERIVATION_RECEIPT_VERSION,
+        ExecContext, ExecError, ExecutionMetadata, InMemoryCutProvider, Row, ScanSpyFault,
+        ScanSpyOutcome, ScanSpyProvider, Value, execute_checked, verify_checked_execution_receipt,
     };
     use ken_numeric::{
         EXACT_PROFILE_ID, ExactBigInt, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID,
@@ -2193,6 +2193,457 @@ mod ken_f07_contract {
                 open_outcome.reason(),
                 Some(CheckedRefusalReason::OpenDisjointnessObligations { .. })
             ));
+            assert_eq!(harness.provider.scan_count(), 0);
+        }
+
+        fn resign_derivation_and_checked_receipt(receipt: &mut CheckedExecutionReceipt) {
+            let dr = &mut receipt.derivation_receipt;
+            let dr_payload = json!({
+                "authorizedScope": dr.authorized_scope,
+                "catalogDigest": dr.catalog_digest,
+                "cutDigest": dr.cut_digest,
+                "executionProfile": dr.execution_profile,
+                "lineageRefs": dr.lineage_refs,
+                "numericProfileDigest": dr.numeric_profile_digest,
+                "numericProfileId": dr.numeric_profile_id,
+                "queryIrDigest": dr.query_ir_digest,
+                "resultDigest": dr.result_digest,
+                "version": DERIVATION_RECEIPT_VERSION,
+            });
+            dr.derivation_digest = domain_digest_hex(DERIVATION_RECEIPT_DOMAIN, &dr_payload)
+                .expect("compute derivation digest");
+            resign_checked_receipt(receipt);
+        }
+
+        type ReceiptCase = (&'static str, fn(&mut CheckedExecutionReceipt));
+
+        fn eb1_self_signed_forged_cases() -> &'static [ReceiptCase] {
+            &[
+                ("empty derivation.query_ir_digest", |r| {
+                    r.derivation_receipt.query_ir_digest.clear();
+                }),
+                ("non-hex derivation.query_ir_digest", |r| {
+                    "not-hex".clone_into(&mut r.derivation_receipt.query_ir_digest);
+                }),
+                ("empty derivation.cut_digest", |r| {
+                    r.derivation_receipt.cut_digest.clear();
+                }),
+                ("uppercase derivation.cut_digest", |r| {
+                    r.derivation_receipt.cut_digest = "A".repeat(64);
+                }),
+                ("empty derivation.catalog_digest", |r| {
+                    r.derivation_receipt.catalog_digest.clear();
+                }),
+                ("short derivation.catalog_digest", |r| {
+                    r.derivation_receipt.catalog_digest = "a".repeat(63);
+                }),
+                ("unratified derivation.numeric_profile_id", |r| {
+                    "unratified/v99".clone_into(&mut r.derivation_receipt.numeric_profile_id);
+                }),
+                ("bogus derivation.numeric_profile_digest", |r| {
+                    "bogus".clone_into(&mut r.derivation_receipt.numeric_profile_digest);
+                }),
+                (
+                    "valid-hex derivation.numeric_profile_digest mismatching profile",
+                    |r| {
+                        r.derivation_receipt.numeric_profile_digest =
+                            profile_digest_hex(NumericProfile::Binary64FiniteV1).unwrap();
+                    },
+                ),
+                ("empty derivation.execution_profile", |r| {
+                    r.derivation_receipt.execution_profile.clear();
+                }),
+                ("blank derivation.execution_profile", |r| {
+                    "   ".clone_into(&mut r.derivation_receipt.execution_profile);
+                }),
+                ("empty derivation.authorized_scope", |r| {
+                    r.derivation_receipt.authorized_scope.clear();
+                }),
+                ("blank entry in derivation.authorized_scope", |r| {
+                    r.derivation_receipt.authorized_scope = vec!["   ".to_owned()];
+                }),
+                ("duplicate entries in derivation.authorized_scope", |r| {
+                    r.derivation_receipt.authorized_scope = vec![
+                        "gh_profile_repo_daily".to_owned(),
+                        "gh_profile_repo_daily".to_owned(),
+                    ];
+                }),
+                ("unsorted derivation.authorized_scope", |r| {
+                    r.derivation_receipt.authorized_scope =
+                        vec!["z_rel".to_owned(), "a_rel".to_owned()];
+                }),
+                ("duplicate accepted_witness_digests", |r| {
+                    let d = r.accepted_witness_digests[0].clone();
+                    r.accepted_witness_digests = vec![d.clone(), d];
+                }),
+                ("unsorted accepted_witness_digests", |r| {
+                    r.accepted_witness_digests = vec!["f".repeat(64), "0".repeat(64)];
+                }),
+                ("duplicate selected_segment_ids", |r| {
+                    let s = r.selected_segment_ids[0].clone();
+                    r.selected_segment_ids = vec![s.clone(), s];
+                }),
+                ("unsorted selected_segment_ids", |r| {
+                    r.selected_segment_ids = vec!["seg-b".to_owned(), "seg-a".to_owned()];
+                }),
+                ("blank entry in selected_segment_ids", |r| {
+                    r.selected_segment_ids = vec!["  ".to_owned()];
+                }),
+                ("duplicate requested_observations", |r| {
+                    r.requested_observations =
+                        vec![ObservationKind::Lineage, ObservationKind::Lineage];
+                }),
+                ("unsorted requested_observations", |r| {
+                    r.requested_observations =
+                        vec![ObservationKind::Values, ObservationKind::Lineage];
+                }),
+                ("blank selected_alternative_id", |r| {
+                    "   ".clone_into(&mut r.selected_alternative_id);
+                }),
+                ("blank audience", |r| {
+                    "   ".clone_into(&mut r.audience);
+                }),
+            ]
+        }
+
+        fn eb1_nul_forged_cases() -> &'static [ReceiptCase] {
+            &[
+                ("NUL in derivation.execution_profile", |r| {
+                    "ken.exec/v1\0evil".clone_into(&mut r.derivation_receipt.execution_profile);
+                }),
+                ("NUL entry in derivation.authorized_scope", |r| {
+                    r.derivation_receipt.authorized_scope =
+                        vec!["gh_profile_repo_daily\0".to_owned()];
+                }),
+                ("NUL entry in selected_segment_ids", |r| {
+                    r.selected_segment_ids = vec!["seg-a\0".to_owned()];
+                }),
+                ("NUL in selected_alternative_id", |r| {
+                    "alt-1\0".clone_into(&mut r.selected_alternative_id);
+                }),
+                ("NUL in audience", |r| {
+                    "audience:internal\0".clone_into(&mut r.audience);
+                }),
+            ]
+        }
+
+        /// Baker Street `EB-1`: `verify_checked_execution_receipt` rejects structurally
+        /// malformed embedded `derivation_receipt` fields and non-canonical / NUL-containing
+        /// checked-receipt lists even when both `derivation_digest` and `checked_receipt_digest`
+        /// are freshly self-signed.
+        #[test]
+        fn eb1_verify_checked_execution_receipt_rejects_malformed_derivation_and_non_canonical_lists()
+         {
+            let harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let checked = harness.admit().into_admitted().expect("admit");
+            let contracts = harness.default_contracts();
+            let req = CheckedDispatchRequest::with_default_budget(
+                &checked,
+                &harness.ir,
+                &contracts,
+                &harness.exec_ctx,
+                TwoDayHarness::sample_metadata("eb1-base"),
+            );
+            let result = execute_checked(&req, &harness.provider).expect("exec");
+
+            // Sanity: re-signing both digests on the valid receipt preserves them identically.
+            let mut baseline = result.receipt.clone();
+            resign_derivation_and_checked_receipt(&mut baseline);
+            assert_eq!(
+                baseline.derivation_receipt.derivation_digest,
+                result.receipt.derivation_receipt.derivation_digest
+            );
+            assert_eq!(
+                baseline.checked_receipt_digest,
+                result.receipt.checked_receipt_digest
+            );
+            verify_checked_execution_receipt(&baseline, &result.rows)
+                .expect("valid re-signed receipt must pass");
+
+            // Positive control: canonical multi-element sorted unique lists + Binary64 profile.
+            let mut canonical_multi = result.receipt.clone();
+            canonical_multi.derivation_receipt.numeric_profile_id =
+                KEN_BINARY64_PROFILE_ID.to_owned();
+            canonical_multi.derivation_receipt.numeric_profile_digest =
+                profile_digest_hex(NumericProfile::Binary64FiniteV1).unwrap();
+            canonical_multi.derivation_receipt.authorized_scope =
+                vec!["alpha_rel".to_owned(), "gh_profile_repo_daily".to_owned()];
+            canonical_multi.accepted_witness_digests = vec!["1".repeat(64), "2".repeat(64)];
+            canonical_multi.selected_segment_ids = vec!["seg-a".to_owned(), "seg-b".to_owned()];
+            canonical_multi.requested_observations =
+                vec![ObservationKind::Lineage, ObservationKind::Values];
+            resign_derivation_and_checked_receipt(&mut canonical_multi);
+            verify_checked_execution_receipt(&canonical_multi, &result.rows)
+                .expect("canonical multi-element receipt must pass");
+
+            for (label, mutate) in eb1_self_signed_forged_cases() {
+                let mut forged = result.receipt.clone();
+                mutate(&mut forged);
+                resign_derivation_and_checked_receipt(&mut forged);
+                let err = verify_checked_execution_receipt(&forged, &result.rows).expect_err(
+                    &format!("self-signed forged checked receipt ({label}) must be rejected"),
+                );
+                assert!(
+                    matches!(
+                        err,
+                        CheckedExecError::Exec(ExecError::ReceiptMismatch { .. })
+                    ),
+                    "{label}: expected ReceiptMismatch, got {err:?}"
+                );
+            }
+
+            for (label, mutate) in eb1_nul_forged_cases() {
+                let mut forged = result.receipt.clone();
+                mutate(&mut forged);
+                let err = verify_checked_execution_receipt(&forged, &result.rows).expect_err(
+                    &format!("NUL-containing receipt ({label}) must be rejected"),
+                );
+                assert!(
+                    matches!(
+                        err,
+                        CheckedExecError::Exec(ExecError::ReceiptMismatch { .. })
+                    ),
+                    "{label}: expected ReceiptMismatch, got {err:?}"
+                );
+            }
+        }
+
+        fn verify_baseline_claim(harness: &TwoDayHarness) -> Vec<VerifiedSegmentClaim> {
+            let claim_input = harness.claim_inputs.get("claim-two-day").unwrap();
+            let expected = expected_binding_for_segment(
+                harness,
+                harness.manifest.segments[0].temporal_axis.clone(),
+                VERIFIER_PROFILE_ID,
+            );
+            let verification = verify_manifest_witness(
+                &ManifestVerificationRequest {
+                    manifest: &harness.manifest,
+                    claim_id: "claim-two-day",
+                    witness_request: VerificationRequest {
+                        witness: &claim_input.witness,
+                        expected: &expected,
+                        proof: &claim_input.proof,
+                        trust_snapshot: &harness.trust_snapshot,
+                        evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                        live_revocation_verified: false,
+                        limits: &EvidenceLimits::DEFAULT,
+                    },
+                },
+                &harness.verifier,
+            );
+            assert!(verification.as_established().is_some());
+            vec![VerifiedSegmentClaim {
+                claim_id: "claim-two-day".to_owned(),
+                segment_id: "seg-ken-days-01-02".to_owned(),
+                verification,
+            }]
+        }
+
+        fn admit_with_open_disjointness(
+            harness: &TwoDayHarness,
+            required_disjointness: &BTreeSet<String>,
+        ) -> CheckedAdmissionOutcome {
+            let req = CheckedAdmissionRequest {
+                ir: &harness.ir,
+                operation: OperationKind::Query,
+                requested_observations: &[ObservationKind::Values, ObservationKind::Lineage],
+                subject: &harness.subject,
+                catalog: &harness.catalog,
+                catalog_pair: &harness.catalog_pair,
+                field_types: &harness.field_types,
+                manifest: &harness.manifest,
+                claim_inputs: &harness.claim_inputs,
+                trust_snapshot: &harness.trust_snapshot,
+                authorization: &harness.authorization,
+                evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                live_revocation_verified: false,
+                disjointness_evidence: &[],
+                required_disjointness_fields: required_disjointness,
+                footprint_limits: FootprintLimits::DEFAULT,
+                domain_budget: DomainBudget::DEFAULT,
+                solver_config: &harness.solver_config,
+            };
+            admit_checked_query(&req, &harness.verifier, &harness.store)
+        }
+
+        fn admit_claims_with_open_disjointness(
+            harness: &TwoDayHarness,
+            verified_claims: &[VerifiedSegmentClaim],
+            required_disjointness: &BTreeSet<String>,
+        ) -> CheckedAdmissionOutcome {
+            let req = CheckedAdmissionWithClaimsRequest {
+                ir: &harness.ir,
+                operation: OperationKind::Query,
+                requested_observations: &[ObservationKind::Values, ObservationKind::Lineage],
+                subject: &harness.subject,
+                catalog: &harness.catalog,
+                catalog_pair: &harness.catalog_pair,
+                field_types: &harness.field_types,
+                manifest: &harness.manifest,
+                verified_claims,
+                trust_snapshot: &harness.trust_snapshot,
+                authorization: &harness.authorization,
+                evaluation_time: UtcTimestamp::parse(EVAL_TIME).unwrap(),
+                live_revocation_verified: false,
+                disjointness_evidence: &[],
+                required_disjointness_fields: required_disjointness,
+                footprint_limits: FootprintLimits::DEFAULT,
+                domain_budget: DomainBudget::DEFAULT,
+                solver_config: &harness.solver_config,
+            };
+            admit_checked_query_with_claims(&req, &harness.store)
+        }
+
+        fn assert_eb2_revoked_and_tampered_override_open_disjointness(
+            required_disjointness: &BTreeSet<String>,
+        ) {
+            // Revoked issuer + open disjointness -> Rejected in both entrypoints (redacted).
+            let mut revoked_h = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            let verified_claims = verify_baseline_claim(&revoked_h);
+            revoked_h
+                .trust_snapshot
+                .revoked_issuers
+                .push(ISSUER_ID.to_owned());
+            revoked_h.trust_snapshot.snapshot_digest = None;
+            let td = trust_snapshot_digest_hex(&revoked_h.trust_snapshot).unwrap();
+            revoked_h.trust_snapshot.snapshot_digest = Some(td.clone());
+            revoked_h.solver_config.trust_profile_digest = td;
+
+            let q_out = admit_with_open_disjointness(&revoked_h, required_disjointness);
+            assert_eq!(q_out.status(), CoverageDecisionStatus::Rejected);
+            let c_out = admit_claims_with_open_disjointness(
+                &revoked_h,
+                &verified_claims,
+                required_disjointness,
+            );
+            assert_eq!(c_out.status(), CoverageDecisionStatus::Rejected);
+            for outcome in [&q_out, &c_out] {
+                let diag = outcome.consumer_diagnostic();
+                assert!(diag.redacted);
+                assert_eq!(diag.code, "UNAVAILABLE");
+                assert!(!diag.message.contains(ISSUER_ID));
+                assert!(!diag.message.contains("views"));
+            }
+            assert_eq!(revoked_h.provider.scan_count(), 0);
+
+            // Tampered attestation + open disjointness -> Rejected.
+            let mut tampered_h = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let ci = tampered_h.claim_inputs.get_mut("claim-two-day").unwrap();
+            if let WitnessProof::Attestation(att) = &mut ci.proof {
+                att.signature = "0".repeat(64);
+            } else {
+                panic!("expected attestation proof");
+            }
+            assert_eq!(
+                admit_with_open_disjointness(&tampered_h, required_disjointness).status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert_eq!(tampered_h.provider.scan_count(), 0);
+        }
+
+        fn assert_eb2_manifest_errors_override_open_disjointness(
+            required_disjointness: &BTreeSet<String>,
+        ) {
+            // Manifest subject mismatch + open disjointness -> Rejected in both entrypoints.
+            let mut subject_h = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let verified_claims = verify_baseline_claim(&subject_h);
+            CUT2_DIGEST.clone_into(&mut subject_h.manifest.subject.native_cut_digest);
+            subject_h.manifest.manifest_digest = None;
+            let md = manifest_digest_hex(&subject_h.manifest).unwrap();
+            subject_h.manifest.manifest_digest = Some(md);
+
+            assert_eq!(
+                admit_with_open_disjointness(&subject_h, required_disjointness).status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert_eq!(
+                admit_claims_with_open_disjointness(
+                    &subject_h,
+                    &verified_claims,
+                    required_disjointness,
+                )
+                .status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert_eq!(subject_h.provider.scan_count(), 0);
+
+            // Malformed CoverageManifest (tampered digest) + open disjointness -> Rejected in both.
+            let mut malformed_h = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::FullInternal,
+            );
+            let malformed_claims = verify_baseline_claim(&malformed_h);
+            malformed_h.manifest.manifest_digest = Some("0".repeat(64));
+
+            assert_eq!(
+                admit_with_open_disjointness(&malformed_h, required_disjointness).status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert_eq!(
+                admit_claims_with_open_disjointness(
+                    &malformed_h,
+                    &malformed_claims,
+                    required_disjointness,
+                )
+                .status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert_eq!(malformed_h.provider.scan_count(), 0);
+        }
+
+        /// Baker Street `EB-2`: RFC 10 `Rejected` verdicts from coverage/trust/manifest
+        /// verification must strictly prevail over open S05 disjointness obligations
+        /// (`RequiresEvidence`) across both `admit_checked_query` and
+        /// `admit_checked_query_with_claims`, while preserving `RedactedGeneric` disclosure.
+        #[test]
+        fn eb2_coverage_and_trust_rejections_prevail_over_open_disjointness_obligations() {
+            let required_disjointness = BTreeSet::from(["views".to_owned()]);
+            assert_eb2_revoked_and_tampered_override_open_disjointness(&required_disjointness);
+            assert_eb2_manifest_errors_override_open_disjointness(&required_disjointness);
+
+            // Control: valid coverage + open disjointness still returns RequiresEvidence
+            // (OpenDisjointnessObligations) in BOTH entrypoints and redacts cleanly.
+            let harness = TwoDayHarness::new(
+                AUDIENCE_INTERNAL,
+                AudienceGrant::Entitled,
+                DiagnosticDisclosurePolicy::RedactedGeneric,
+            );
+            let verified_claims = verify_baseline_claim(&harness);
+            for outcome in [
+                admit_with_open_disjointness(&harness, &required_disjointness),
+                admit_claims_with_open_disjointness(
+                    &harness,
+                    &verified_claims,
+                    &required_disjointness,
+                ),
+            ] {
+                assert_eq!(outcome.status(), CoverageDecisionStatus::RequiresEvidence);
+                assert!(matches!(
+                    outcome.reason(),
+                    Some(CheckedRefusalReason::OpenDisjointnessObligations { .. })
+                ));
+                let diag = outcome.consumer_diagnostic();
+                assert!(diag.redacted);
+                assert_eq!(diag.code, "UNAVAILABLE");
+                assert!(!diag.message.contains("views"));
+            }
             assert_eq!(harness.provider.scan_count(), 0);
         }
     }
