@@ -19,7 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use ken_canon::decode_strict_json;
 use ken_delta::{
@@ -507,20 +508,13 @@ impl StagedChildInvestigation {
         &self,
         staging_dir: &Path,
         relocated_dir: &Path,
-    ) -> Result<
-        (
-            std::path::PathBuf,
-            std::path::PathBuf,
-            Option<std::path::PathBuf>,
-        ),
-        ChildAssemblyError,
-    > {
-        fs::create_dir_all(staging_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
-        fs::create_dir_all(relocated_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), ChildAssemblyError> {
+        let (canon_stage, canon_reloc) =
+            prepare_canonical_disjoint_staging_dirs(staging_dir, relocated_dir)?;
 
-        let stg_ken = staging_dir.join("child.ken");
-        let stg_inert = staging_dir.join("child.inert.html");
-        let stg_reader = staging_dir.join("child.reader.html");
+        let stg_ken = canon_stage.join("child.ken");
+        let stg_inert = canon_stage.join("child.inert.html");
+        let stg_reader = canon_stage.join("child.reader.html");
 
         write_carrier_v2_to_path(&self.bundle, &stg_ken, self.limits.bundle)?;
         fs::write(&stg_inert, &self.inert_html.html_bytes)
@@ -530,12 +524,12 @@ impl StagedChildInvestigation {
                 .map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
         }
 
-        let rel_ken = relocated_dir.join("child.ken");
-        let rel_inert = relocated_dir.join("child.inert.html");
+        let rel_ken = canon_reloc.join("child.ken");
+        let rel_inert = canon_reloc.join("child.inert.html");
         let rel_reader = self
             .offline_reader_html
             .as_ref()
-            .map(|_| relocated_dir.join("child.reader.html"));
+            .map(|_| canon_reloc.join("child.reader.html"));
 
         fs::copy(&stg_ken, &rel_ken).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
         fs::copy(&stg_inert, &rel_inert).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
@@ -544,8 +538,8 @@ impl StagedChildInvestigation {
                 .map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
         }
 
-        fs::remove_dir_all(staging_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
-        if staging_dir.exists() {
+        fs::remove_dir_all(&canon_stage).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
+        if canon_stage.exists() || staging_dir.exists() {
             return Err(ChildAssemblyError::RelocatedReplayFailed {
                 detail: format!(
                     "original staging directory {} still exists after removal",
@@ -844,13 +838,17 @@ pub fn assemble_staged_child_investigation(
 ///
 /// Matches every entry declared by the embedded `parentManifest` against the child's verified
 /// embedded blobs by `(sha256, size_bytes)` and re-verifies the reconstructed parent with
-/// [`verify_bundle_v2`]. Fails closed if `child` is not a branch, omits `parentManifest`,
-/// references nested scenario ancestry, or lacks any embedded blob required by the parent
-/// manifest.
+/// [`verify_bundle_v2`]. Fails closed with [`ChildAssemblyError::UnresolvedParentReference`] if
+/// `child` is not a branch, omits `parentManifest`, references nested scenario ancestry, or lacks
+/// any embedded blob required by the parent manifest — including when the parent manifest declared
+/// non-semantic [`BundleRoleV2::Auxiliary`] blobs that were excluded during child assembly
+/// (because reconstructing a byte-identical verified parent bundle requires every entry declared
+/// in `parentManifest`).
 ///
 /// # Errors
 ///
-/// Returns [`ChildAssemblyError`] on unresolved parent references, nested ancestry, or
+/// Returns [`ChildAssemblyError`] on unresolved parent references (including non-semantic
+/// [`BundleRoleV2::Auxiliary`] parent blobs excluded during child assembly), nested ancestry, or
 /// verification failure.
 pub fn reconstruct_parent_bundle_from_child(
     child: &PortableBundleV2,
@@ -1841,7 +1839,7 @@ fn index_embedded_blobs_by_digest(child: &PortableBundleV2) -> BTreeMap<(&str, u
     by_digest
 }
 
-fn validate_disjoint_staging_dirs(
+fn assert_paths_disjoint(
     staging_dir: &Path,
     relocated_dir: &Path,
 ) -> Result<(), ChildAssemblyError> {
@@ -1857,6 +1855,133 @@ fn validate_disjoint_staging_dirs(
         });
     }
     Ok(())
+}
+
+fn reject_symlink_or_non_dir(
+    path: &Path,
+    label: &'static str,
+    allow_missing: bool,
+) -> Result<(), ChildAssemblyError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ChildAssemblyError::InvalidStagingDirectory {
+                    detail: format!("{label} must not be a symbolic link"),
+                });
+            }
+            if !meta.file_type().is_dir() {
+                return Err(ChildAssemblyError::InvalidStagingDirectory {
+                    detail: format!("{label} exists and is not a directory"),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if allow_missing && err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ChildAssemblyError::Io(err.to_string())),
+    }
+}
+
+fn normalize_staging_path(path: &Path, label: &'static str) -> Result<PathBuf, ChildAssemblyError> {
+    if path.as_os_str().is_empty() {
+        return Err(ChildAssemblyError::InvalidStagingDirectory {
+            detail: format!("{label} must not be empty"),
+        });
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(ChildAssemblyError::InvalidStagingDirectory {
+                    detail: format!("{label} must not contain parent-directory (`..`) components"),
+                });
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    Ok(normalized)
+}
+
+fn resolve_existing_prefix(
+    normalized: &Path,
+    label: &'static str,
+) -> Result<PathBuf, ChildAssemblyError> {
+    let mut cursor = normalized;
+    let mut missing_suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(_) => {
+                let mut resolved = fs::canonicalize(cursor).map_err(|err| {
+                    ChildAssemblyError::InvalidStagingDirectory {
+                        detail: format!("{label} contains an unresolvable path ancestor: {err}"),
+                    }
+                })?;
+                for part in missing_suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(file_name) = cursor.file_name() else {
+                    return Err(ChildAssemblyError::InvalidStagingDirectory {
+                        detail: format!("{label} has no resolvable ancestor directory"),
+                    });
+                };
+                missing_suffix.push(file_name.to_os_string());
+                match cursor.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+                    _ => {
+                        let mut resolved = fs::canonicalize(Path::new(".")).map_err(|e| {
+                            ChildAssemblyError::InvalidStagingDirectory {
+                                detail: format!("failed to canonicalize working directory: {e}"),
+                            }
+                        })?;
+                        for part in missing_suffix.into_iter().rev() {
+                            resolved.push(part);
+                        }
+                        return Ok(resolved);
+                    }
+                }
+            }
+            Err(err) => return Err(ChildAssemblyError::Io(err.to_string())),
+        }
+    }
+}
+
+fn validate_disjoint_staging_dirs(
+    staging_dir: &Path,
+    relocated_dir: &Path,
+) -> Result<(), ChildAssemblyError> {
+    let norm_stage = normalize_staging_path(staging_dir, "staging_dir")?;
+    let norm_reloc = normalize_staging_path(relocated_dir, "relocated_dir")?;
+    reject_symlink_or_non_dir(&norm_stage, "staging_dir", true)?;
+    reject_symlink_or_non_dir(&norm_reloc, "relocated_dir", true)?;
+    assert_paths_disjoint(&norm_stage, &norm_reloc)?;
+
+    let resolved_stage = resolve_existing_prefix(&norm_stage, "staging_dir")?;
+    let resolved_reloc = resolve_existing_prefix(&norm_reloc, "relocated_dir")?;
+    assert_paths_disjoint(&resolved_stage, &resolved_reloc)?;
+    Ok(())
+}
+
+fn prepare_canonical_disjoint_staging_dirs(
+    staging_dir: &Path,
+    relocated_dir: &Path,
+) -> Result<(PathBuf, PathBuf), ChildAssemblyError> {
+    validate_disjoint_staging_dirs(staging_dir, relocated_dir)?;
+    fs::create_dir_all(staging_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
+    fs::create_dir_all(relocated_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
+    reject_symlink_or_non_dir(staging_dir, "staging_dir", false)?;
+    reject_symlink_or_non_dir(relocated_dir, "relocated_dir", false)?;
+    let canon_stage =
+        fs::canonicalize(staging_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
+    let canon_reloc =
+        fs::canonicalize(relocated_dir).map_err(|e| ChildAssemblyError::Io(e.to_string()))?;
+    assert_paths_disjoint(&canon_stage, &canon_reloc)?;
+    Ok((canon_stage, canon_reloc))
 }
 
 #[cfg(test)]
@@ -1909,5 +2034,130 @@ mod tests {
             validate_disjoint_staging_dirs(nested, base),
             Err(ChildAssemblyError::InvalidStagingDirectory { .. })
         ));
+    }
+
+    #[test]
+    fn parent_dir_traversal_aliasing_staging_dirs_are_rejected() {
+        let stage = Path::new("/tmp/ken-child-f6/stage");
+        let aliased = Path::new("/tmp/ken-child-f6/other/../stage");
+        let nested_aliased = Path::new("/tmp/ken-child-f6/other/../stage/sub");
+        let rel_stage = Path::new("stage");
+        let rel_aliased = Path::new("other/../stage");
+        let dot_aliased = Path::new("/tmp/ken-child-f6/./stage");
+
+        for (lhs, rhs) in [
+            (stage, aliased),
+            (aliased, stage),
+            (stage, nested_aliased),
+            (rel_stage, rel_aliased),
+            (rel_aliased, rel_stage),
+            (stage, dot_aliased),
+            (Path::new(""), stage),
+            (stage, Path::new("")),
+        ] {
+            assert!(
+                matches!(
+                    validate_disjoint_staging_dirs(lhs, rhs),
+                    Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+                ),
+                "expected InvalidStagingDirectory for ({}, {})",
+                lhs.display(),
+                rhs.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_aliasing_staging_dirs_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("ken-child-f6-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let stage_real = root.join("stage_real");
+        let reloc_real = root.join("reloc_real");
+        let unrelated_real = root.join("unrelated_real");
+        fs::create_dir_all(&stage_real).expect("create stage_real");
+        fs::create_dir_all(&reloc_real).expect("create reloc_real");
+        fs::create_dir_all(&unrelated_real).expect("create unrelated_real");
+
+        let link_to_reloc = root.join("link_to_reloc");
+        let link_to_stage = root.join("link_to_stage");
+        let link_to_unrelated = root.join("link_to_unrelated");
+        let dangling_link = root.join("dangling_link");
+        symlink(&reloc_real, &link_to_reloc).expect("symlink to reloc");
+        symlink(&stage_real, &link_to_stage).expect("symlink to stage");
+        symlink(&unrelated_real, &link_to_unrelated).expect("symlink to unrelated");
+        symlink(root.join("does_not_exist"), &dangling_link).expect("dangling symlink");
+
+        // Direct symlink aliasing and non-directory symlink targets must be rejected.
+        for (lhs, rhs) in [
+            (link_to_reloc.as_path(), reloc_real.as_path()),
+            (stage_real.as_path(), link_to_stage.as_path()),
+            (link_to_unrelated.as_path(), reloc_real.as_path()),
+            (stage_real.as_path(), link_to_unrelated.as_path()),
+            (dangling_link.as_path(), reloc_real.as_path()),
+        ] {
+            assert!(
+                matches!(
+                    validate_disjoint_staging_dirs(lhs, rhs),
+                    Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+                ),
+                "expected symlink rejection for ({}, {})",
+                lhs.display(),
+                rhs.display()
+            );
+        }
+
+        // Non-existent descendant through a symlink pointing into relocated_dir must be rejected.
+        let nested_via_symlink = link_to_reloc.join("nested_child");
+        assert!(
+            matches!(
+                validate_disjoint_staging_dirs(&nested_via_symlink, &reloc_real),
+                Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+            ),
+            "expected symlink-ancestor overlap rejection"
+        );
+        assert!(
+            matches!(
+                validate_disjoint_staging_dirs(&reloc_real, &nested_via_symlink),
+                Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+            ),
+            "expected reverse symlink-ancestor overlap rejection"
+        );
+
+        // Truly disjoint real directories (even under macOS /var -> /private/var) succeed.
+        assert!(
+            validate_disjoint_staging_dirs(&stage_real, &reloc_real).is_ok(),
+            "disjoint real directories must be accepted"
+        );
+        assert!(
+            validate_disjoint_staging_dirs(&root.join("fresh_stage"), &root.join("fresh_reloc"))
+                .is_ok(),
+            "disjoint non-existent directories under real parent must be accepted"
+        );
+
+        // Post-create canonical preparation creates and returns canonical disjoint paths.
+        let fresh_stage = root.join("prep_stage");
+        let fresh_reloc = root.join("prep_reloc");
+        let (canon_stage, canon_reloc) =
+            prepare_canonical_disjoint_staging_dirs(&fresh_stage, &fresh_reloc)
+                .expect("disjoint fresh dirs prepare cleanly");
+        assert_ne!(canon_stage, canon_reloc);
+        assert!(!canon_stage.starts_with(&canon_reloc));
+        assert!(!canon_reloc.starts_with(&canon_stage));
+        assert!(canon_stage.is_dir());
+        assert!(canon_reloc.is_dir());
+
+        // Non-directory existing path is also rejected.
+        let regular_file = root.join("not_a_dir.txt");
+        fs::write(&regular_file, b"hello").expect("write regular file");
+        assert!(matches!(
+            validate_disjoint_staging_dirs(&regular_file, &reloc_real),
+            Err(ChildAssemblyError::InvalidStagingDirectory { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
