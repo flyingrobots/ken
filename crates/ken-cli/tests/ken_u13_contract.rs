@@ -24,12 +24,12 @@ mod ken_u13_contract {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use ken_bundle::publisher::{
-        AdapterInterface, AnalysisLimits, AtomicFileDeliverySink, AudienceRecord, BranchValueBasis,
-        CandidateCellComponent, CandidateCellRole, CandidateQuerySpec, CatalogPairBinding,
-        CellResolutionRequest, CheckedCellContributions, CommitCandidateInput, CommitStatement,
-        ContributionBounds, ContributionRecord, DeliveryIntentState, DisclosureClassifier,
-        DisclosureContext, EffectiveInterval, ExactContributionBounds, FaultPlan,
-        FieldClassification, GateOperatorError, GrantEffect, HistoryAvailability,
+        AdapterInterface, AnalysisLimits, AtomicFileDeliverySink, AudienceRecord, AuditEntryMeta,
+        BranchValueBasis, CandidateCellComponent, CandidateCellRole, CandidateQuerySpec,
+        CatalogPairBinding, CellResolutionRequest, CheckedCellContributions, CommitCandidateInput,
+        CommitStatement, ContributionBounds, ContributionRecord, DeliveryIntentState,
+        DisclosureClassifier, DisclosureContext, EffectiveInterval, ExactContributionBounds,
+        FaultPlan, FieldClassification, GateOperatorError, GrantEffect, HistoryAvailability,
         HistoryQueryRequest, HistoryResolutionOutcome, HistoryWatermarkCheck, InstrumentedSink,
         ManagedGateConfig, ManagedPublicResponse, ManagedPublicationGate, ManagedSubmission,
         OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode, PrivilegedAuditLog,
@@ -53,12 +53,14 @@ mod ken_u13_contract {
         CliManagedPublishRequest, MANAGED_PUBLISH_CONFIG_VERSION, MANAGED_PUBLISH_REQUEST_VERSION,
         ManagedCliPublisher, ManagedPublishCliError, ManagedPublishLimits,
         append_privileged_audit_records_path, load_managed_publish_config_path,
-        load_secret_credential_path, read_privileged_audit_records_path,
-        run_cli_submission_from_path,
+        load_secret_credential_path, parse_managed_publish_config_json,
+        read_privileged_audit_records_path, run_cli_submission_from_path,
+        run_cli_submission_from_path_at,
     };
     use ken_compiler::{
         DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer, MeasureLaw,
         ProjectedField, QueryIr, QueryNode, RelationMeta, RelationRef, SemanticType,
+        query_ir_digest_hex,
     };
     use ken_exec::{ExecContext, InMemoryCutProvider, Row, Value};
     use ken_numeric::{EXACT_PROFILE_ID, ExactBudget};
@@ -417,14 +419,12 @@ mod ken_u13_contract {
             .expect("valid policy")
     }
 
-    fn init_store(
+    fn init_store_with_policy(
         root: &Path,
         fix: &Dc08Fixture,
-        pair: &CheckedCatalogPair,
+        policy: ReleasePolicy,
         publication_enabled: bool,
-        review_triggers: BTreeSet<String>,
     ) -> (PublisherStore, ReleasePolicy) {
-        let policy = build_policy(fix, pair, review_triggers);
         let overlap = build_overlap_index(fix);
         let mut config = StoreInitConfig::new(
             "store.dc08.managed",
@@ -441,6 +441,180 @@ mod ken_u13_contract {
         config.publication_enabled = publication_enabled;
         let store = PublisherStore::initialize(root, config).expect("initialize store");
         (store, policy)
+    }
+
+    fn init_store(
+        root: &Path,
+        fix: &Dc08Fixture,
+        pair: &CheckedCatalogPair,
+        publication_enabled: bool,
+        review_triggers: BTreeSet<String>,
+    ) -> (PublisherStore, ReleasePolicy) {
+        let policy = build_policy(fix, pair, review_triggers);
+        init_store_with_policy(root, fix, policy, publication_enabled)
+    }
+
+    fn live_now_epoch_secs() -> i64 {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_secs();
+        i64::try_from(secs).expect("epoch fits i64")
+    }
+
+    fn init_store_live_window(
+        root: &Path,
+        fix: &Dc08Fixture,
+        pair: &CheckedCatalogPair,
+        publication_enabled: bool,
+        review_triggers: BTreeSet<String>,
+    ) -> (PublisherStore, ReleasePolicy) {
+        let mut spec = build_policy_spec(fix, pair, review_triggers);
+        let end = fix
+            .policy
+            .interval_end_epoch_secs
+            .max(live_now_epoch_secs() + 86_400);
+        let interval = EffectiveInterval::new(fix.policy.interval_start_epoch_secs, end)
+            .expect("live effective interval");
+        spec.effective_interval = interval;
+        for grant in &mut spec.grants {
+            grant.effective_interval = interval;
+        }
+        let policy = ReleasePolicy::from_spec(spec).expect("valid live policy");
+        init_store_with_policy(root, fix, policy, publication_enabled)
+    }
+
+    fn verified_admission_json(cut_seed: &str, op_kind: &str) -> serde_json::Value {
+        let cut_digest = sha256_hex(format!("cut:{cut_seed}").as_bytes());
+        let cov_digest = sha256_hex(format!("coverage:{cut_seed}:{op_kind}").as_bytes());
+        let fp_digest = sha256_hex(format!("footprint:{cut_seed}:{op_kind}").as_bytes());
+        json!({
+            "coverageEstablished": true,
+            "coverageDecisionDigest": cov_digest,
+            "footprintDigest": fp_digest,
+            "operationKind": op_kind,
+            "sourceCutDigests": [cut_digest]
+        })
+    }
+
+    fn verified_admission_for_cut(cut_digest: &str, op_kind: &str) -> serde_json::Value {
+        let cov_digest = sha256_hex(format!("coverage:{cut_digest}:{op_kind}").as_bytes());
+        let fp_digest = sha256_hex(format!("footprint:{cut_digest}:{op_kind}").as_bytes());
+        json!({
+            "coverageEstablished": true,
+            "coverageDecisionDigest": cov_digest,
+            "footprintDigest": fp_digest,
+            "operationKind": op_kind,
+            "sourceCutDigests": [cut_digest]
+        })
+    }
+
+    fn build_classified_cli_bundle(
+        pair: &CheckedCatalogPair,
+        query_spec: &CandidateQuerySpec,
+        scope: &str,
+        requested_fields: &BTreeSet<String>,
+        admission_json: &serde_json::Value,
+        result_rows: &[BTreeMap<String, serde_json::Value>],
+        label: &str,
+        note: Option<&str>,
+    ) -> PortableBundleV2 {
+        let query_val = serde_json::to_value(&query_spec.query).expect("query json");
+        let query_json = canonicalize_value_jcs(&query_val).expect("canon query");
+        let query_ir_digest = query_ir_digest_hex(&query_spec.query).expect("query digest");
+        let base_catalog_val = serde_json::to_value(pair.base()).expect("base catalog");
+        let base_catalog_bytes = canonicalize_value_jcs(&base_catalog_val).expect("canon base");
+        let companion_catalog_bytes = pair.companion_canonical_bytes().expect("canon companion");
+        let source_cuts = admission_json["sourceCutDigests"].clone();
+        let coverage_manifest_bytes = canonicalize_value_jcs(&json!({
+            "queryAccess": "established",
+            "coverageDecisionDigest": admission_json["coverageDecisionDigest"],
+            "footprintDigest": admission_json["footprintDigest"],
+            "operationKind": admission_json["operationKind"],
+            "sourceCutDigests": source_cuts,
+            "queryIrDigest": query_ir_digest,
+        }))
+        .expect("canon coverage");
+        let pinned_json = canonicalize_value_jcs(&json!({
+            "label": label,
+            "scope": scope,
+            "sourceCutDigests": source_cuts,
+        }))
+        .expect("canon pinned");
+        let result_json = canonicalize_value_jcs(&json!({
+            "label": label,
+            "scope": scope,
+            "requestedFields": requested_fields,
+            "rows": result_rows,
+            "note": note,
+        }))
+        .expect("canon result");
+        let lineage_json = canonicalize_value_jcs(&json!({
+            "lineage": [],
+            "queryIrDigest": query_ir_digest,
+            "sourceCutDigests": source_cuts,
+        }))
+        .expect("canon lineage");
+        let entries = vec![
+            BundleEntryInputV2::Embedded {
+                path: "query/public.json".to_owned(),
+                role: BundleRoleV2::Query,
+                bytes: query_json,
+            },
+            BundleEntryInputV2::Embedded {
+                path: "catalog/base.json".to_owned(),
+                role: BundleRoleV2::BaseCatalog,
+                bytes: base_catalog_bytes,
+            },
+            BundleEntryInputV2::Embedded {
+                path: "catalog/evidence.json".to_owned(),
+                role: BundleRoleV2::EvidenceCatalog,
+                bytes: companion_catalog_bytes,
+            },
+            BundleEntryInputV2::Embedded {
+                path: "profiles/numeric.json".to_owned(),
+                role: BundleRoleV2::NumericProfile,
+                bytes: canonicalize_value_jcs(&json!({
+                    "numericProfile": query_spec.query.numeric_profile,
+                }))
+                .expect("canon numeric"),
+            },
+            BundleEntryInputV2::Embedded {
+                path: "profiles/execution.json".to_owned(),
+                role: BundleRoleV2::ExecutionProfile,
+                bytes: canonicalize_value_jcs(&json!({
+                    "executionProfile": query_spec.query.execution_profile,
+                }))
+                .expect("canon exec"),
+            },
+            BundleEntryInputV2::Embedded {
+                path: "coverage/manifest.json".to_owned(),
+                role: BundleRoleV2::CoverageManifest,
+                bytes: coverage_manifest_bytes,
+            },
+            BundleEntryInputV2::Embedded {
+                path: "inputs/pinned.json".to_owned(),
+                role: BundleRoleV2::PinnedInput,
+                bytes: pinned_json,
+            },
+            BundleEntryInputV2::Embedded {
+                path: "expected/result.json".to_owned(),
+                role: BundleRoleV2::ExpectedResult,
+                bytes: result_json,
+            },
+            BundleEntryInputV2::Embedded {
+                path: "expected/lineage.json".to_owned(),
+                role: BundleRoleV2::ExpectedLineage,
+                bytes: lineage_json,
+            },
+        ];
+        export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export classified bundle")
     }
 
     fn build_gate_config(
@@ -978,13 +1152,26 @@ mod ken_u13_contract {
             let wb_store_dir = tmp.path().join("store-wb");
             let bin_store_dir = tmp.path().join("store-bin");
 
-            let (cli_store, policy) =
-                init_store(&cli_store_dir, &fix, &pair, true, BTreeSet::new());
-            let (wb_store, _) = init_store(&wb_store_dir, &fix, &pair, true, BTreeSet::new());
-            let (_bin_store, _) = init_store(&bin_store_dir, &fix, &pair, true, BTreeSet::new());
+            let live_ts = live_now_epoch_secs();
+            let mut live_spec = build_policy_spec(&fix, &pair, BTreeSet::new());
+            let live_interval = EffectiveInterval::new(
+                fix.policy.interval_start_epoch_secs,
+                fix.policy.interval_end_epoch_secs.max(live_ts + 86_400),
+            )
+            .expect("live effective interval");
+            live_spec.effective_interval = live_interval;
+            for grant in &mut live_spec.grants {
+                grant.effective_interval = live_interval;
+            }
+            let policy = ReleasePolicy::from_spec(live_spec).expect("valid live policy");
+
+            let (cli_store, _) = init_store_with_policy(&cli_store_dir, &fix, policy.clone(), true);
+            let (wb_store, _) = init_store_with_policy(&wb_store_dir, &fix, policy.clone(), true);
+            let (_bin_store, _) =
+                init_store_with_policy(&bin_store_dir, &fix, policy.clone(), true);
 
             let dest = &fix.destinations[0];
-            let auth_req = build_auth_request(
+            let mut auth_req = build_auth_request(
                 &fix,
                 &pair,
                 ReleaseMode::PublicMaterial,
@@ -998,18 +1185,107 @@ mod ken_u13_contract {
                 HistoryAvailability::Available,
                 BTreeSet::new(),
             );
-            let query_spec = build_candidate_query("cand.golden.ken", "display_name");
-            let staged = match stage_candidate_for(
-                &fix,
+            auth_req.evaluated_at_epoch_secs = live_ts;
+            let query_spec = CandidateQuerySpec {
+                dataset_id: "cli.req.golden.ken.001".to_owned(),
+                query: QueryIr {
+                    version: DATA_QUERY_IR_VERSION.to_owned(),
+                    numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                    execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    parameters: BTreeMap::new(),
+                    root: QueryNode::Project {
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                name: "ClinicRoster".to_owned(),
+                                layer: Layer::Silver,
+                                schema_digest: None,
+                            },
+                        }),
+                        fields: vec![ProjectedField {
+                            alias: "display_name".to_owned(),
+                            expr: Expr::Field {
+                                field_id: "display_name".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        }],
+                    },
+                },
+                hidden_joins: Vec::new(),
+                extra_surfaces: vec![
+                    ken_bundle::publisher::SurfaceAttachment {
+                        logical_location: "artifact.bundle_label".to_owned(),
+                        surface_kind: ken_bundle::publisher::SurfaceKind::Metadata,
+                        source_fields: BTreeSet::new(),
+                        stable_references: BTreeSet::new(),
+                        explicit_roles: BTreeSet::from([ken_catalog::EvidenceRole::Public]),
+                        association_label: None,
+                        unclassified: false,
+                    },
+                    ken_bundle::publisher::SurfaceAttachment {
+                        logical_location: "artifact.bundle_note".to_owned(),
+                        surface_kind: ken_bundle::publisher::SurfaceKind::BranchNote,
+                        source_fields: BTreeSet::new(),
+                        stable_references: BTreeSet::new(),
+                        explicit_roles: BTreeSet::from([ken_catalog::EvidenceRole::Public]),
+                        association_label: None,
+                        unclassified: false,
+                    },
+                ],
+                stable_references: Vec::new(),
+            };
+            let admission_json = verified_admission_json("golden-ken", "public_projection");
+            let golden_rows = vec![BTreeMap::from([(
+                "display_name".to_owned(),
+                json!("North Clinic"),
+            )])];
+            let bundle = build_classified_cli_bundle(
                 &pair,
-                &policy,
-                &auth_req,
                 &query_spec,
+                &fix.policy.scope,
+                &BTreeSet::from(["display_name".to_owned()]),
+                &admission_json,
+                &golden_rows,
                 "golden-ken",
-                false,
-                None,
-                BTreeSet::new(),
-            ) {
+                Some("approved-public-summary"),
+            );
+            let mut registry = TrustedPolicyRegistry::new([fix.policy.issuer_id.clone()]);
+            registry.register_policy(policy.clone()).expect("register");
+            let authorizer = ReleaseAuthorizer::new(registry);
+            let disclosure = DisclosureClassifier::new()
+                .evaluate(
+                    &pair,
+                    &authorizer,
+                    &auth_req,
+                    &query_spec,
+                    &DisclosureContext::default(),
+                )
+                .expect("disclosure eval");
+            let renderer = RendererApproval {
+                template_id: "template.ken-v2/v1".to_owned(),
+                output_shape: "bundle.portable/v2".to_owned(),
+                carrier_kind: StagedCarrierKind::KenBinaryV2,
+                approved_shell_version: None,
+                approved_wasm_sha256: None,
+                approved_script_sha256_integrity: None,
+                approved_style_sha256_integrity: None,
+                approved_worker_sha256: None,
+                allowed_bundle_roles: RendererApproval::standard_baseline_roles(),
+                allow_nested_carriers: false,
+                allow_external_entries: false,
+            };
+            let staged = match stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &disclosure,
+                staged_projection: None,
+                bundle: &bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage golden ken")
+            {
                 StagingOutcome::Staged(c) => *c,
                 other @ StagingOutcome::Blocked { .. } => {
                     panic!("expected staged golden ken candidate, got {other:?}")
@@ -1030,7 +1306,7 @@ mod ken_u13_contract {
                 &history_req,
                 StagedCandidateInput::Staged(&staged),
                 None,
-                fix.policy.evaluated_at_epoch_secs,
+                live_ts,
             );
 
             // 1. Pre-commit abort proves zero recipient-visible file exists before commit.
@@ -1221,7 +1497,9 @@ mod ken_u13_contract {
                 "carrierKind": "ken_binary_v2",
                 "bundleLabel": "golden-ken",
                 "bundleNote": "approved-public-summary",
-                "protectedMarkers": []
+                "protectedMarkers": [],
+                "admission": admission_json,
+                "resultRows": golden_rows
             });
             fs::write(&req_path, serde_json::to_string_pretty(&req_json).unwrap())
                 .expect("write req");
@@ -2782,7 +3060,8 @@ mod ken_u13_contract {
                     InstrumentedSink::new(dest)
                 };
 
-                let (public_resp, public_log_json, intent_opt) = match iface {
+                let (public_resp, public_log_json, intent_opt, delivered_bytes_count) = match iface
+                {
                     AdapterInterface::Cli => {
                         let out = cli_adapter.publish(
                             &CliManagedPublishRequest {
@@ -2804,6 +3083,7 @@ mod ken_u13_contract {
                             out.public_response,
                             serde_json::to_string(&out.public_log).unwrap(),
                             out.committed_intent_id,
+                            out.delivered_bytes_count,
                         )
                     }
                     AdapterInterface::OfflineReader => {
@@ -2822,6 +3102,7 @@ mod ken_u13_contract {
                             out.public_response,
                             serde_json::to_string(&out.public_log).unwrap(),
                             out.committed_intent_id,
+                            out.delivered_bytes_count,
                         )
                     }
                     wb_iface => {
@@ -2868,6 +3149,7 @@ mod ken_u13_contract {
                             out.public_response,
                             serde_json::to_string(&out.public_log).unwrap(),
                             out.committed_intent_id,
+                            out.delivered_bytes_count,
                         )
                     }
                 };
@@ -2902,9 +3184,27 @@ mod ken_u13_contract {
                     allowed_count += 1;
                 } else {
                     assert_eq!(public_resp, ManagedPublicResponse::blocked());
-                    if inject_interrupt && !iface.is_offline_reader() {
+                    let observed_interrupted = sink.attempts().len() == 1
+                        && delivered_bytes_count == 16
+                        && matches!(
+                            sink.attempts()[0].outcome,
+                            ken_bundle::publisher::SinkWriteOutcome::PartialTransferInterrupted {
+                                bytes_written: 16,
+                                ..
+                            }
+                        );
+                    if inject_interrupt && !iface.is_offline_reader() && observed_interrupted {
                         interrupted_count += 1;
                     } else {
+                        assert_eq!(
+                            sink.attempts().len(),
+                            0,
+                            "pre-sink refusal round {round} ({iface:?}) must not invoke sink"
+                        );
+                        assert_eq!(
+                            delivered_bytes_count, 0,
+                            "non-interrupt refusal round {round} ({iface:?}) must report 0 delivered bytes"
+                        );
                         assert_eq!(
                             sink.total_bytes_written(),
                             0,
@@ -2937,7 +3237,8 @@ mod ken_u13_contract {
             let store_dir = tmp.path().join("store");
             let recipient_dir = tmp.path().join("recipient");
             fs::create_dir_all(&recipient_dir).unwrap();
-            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+            let (_store, _) =
+                init_store_live_window(&store_dir, &fix, &pair, true, BTreeSet::new());
 
             let cfg_path = tmp.path().join("config.json");
             let sub_cred_path = tmp.path().join("submitter.cred");
@@ -3006,7 +3307,8 @@ mod ken_u13_contract {
                 "carrierKind": "html_inert_v1",
                 "bundleLabel": "bin-deny",
                 "bundleNote": fix.synthetic_markers[0],
-                "protectedMarkers": [fix.synthetic_markers[0]]
+                "protectedMarkers": [fix.synthetic_markers[0]],
+                "admission": verified_admission_json("bin-deny", "public_projection")
             });
             fs::write(
                 &deny_req_path,
@@ -3042,7 +3344,8 @@ mod ken_u13_contract {
                 "carrierKind": "html_inert_v1",
                 "bundleLabel": "bin-review",
                 "bundleNote": "clean-note",
-                "protectedMarkers": []
+                "protectedMarkers": [],
+                "admission": verified_admission_json("bin-review", "public_projection")
             });
             fs::write(
                 &review_req_path,
@@ -3366,19 +3669,21 @@ mod ken_u13_contract {
                 "carrierKind": "ken_binary_v2",
                 "bundleLabel": "multi-sensitive",
                 "bundleNote": "clean-note",
-                "protectedMarkers": []
+                "protectedMarkers": [],
+                "admission": verified_admission_json("multi-sensitive", "public_projection")
             });
             fs::write(&multi_req_path, serde_json::to_string(&multi_req).unwrap()).unwrap();
 
             let blocked_out = tmp.path().join("multi-sensitive.ken");
             let audit_file = tmp.path().join("multi-audit.jsonl");
             let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
-            let outcome = run_cli_submission_from_path(
+            let outcome = run_cli_submission_from_path_at(
                 &cli_cfg,
                 &multi_req_path,
                 &blocked_out,
                 Some(&submitter_secret),
                 Some(&audit_file),
+                fix.policy.evaluated_at_epoch_secs,
                 ManagedPublishLimits::default(),
             )
             .expect("submission runs");
@@ -3436,16 +3741,19 @@ mod ken_u13_contract {
                 "carrierKind": "ken_binary_v2",
                 "bundleLabel": "multi-public",
                 "bundleNote": "clean-note",
-                "protectedMarkers": []
+                "protectedMarkers": [],
+                "admission": verified_admission_json("multi-public", "public_projection"),
+                "resultRows": [{"display_name": "East Clinic", "public_ward": "W-02"}]
             });
             fs::write(&ok_req_path, serde_json::to_string(&ok_req).unwrap()).unwrap();
             let ok_out = tmp.path().join("multi-public.ken");
-            let ok_outcome = run_cli_submission_from_path(
+            let ok_outcome = run_cli_submission_from_path_at(
                 &cli_cfg,
                 &ok_req_path,
                 &ok_out,
                 Some(&submitter_secret),
                 None,
+                fix.policy.evaluated_at_epoch_secs,
                 ManagedPublishLimits::default(),
             )
             .expect("public multi-field submission runs");
@@ -3599,17 +3907,20 @@ mod ken_u13_contract {
                 "carrierKind": "ken_binary_v2",
                 "bundleLabel": evil_label,
                 "bundleNote": "approved-public-summary",
-                "protectedMarkers": []
+                "protectedMarkers": [],
+                "admission": verified_admission_json("label-escape", "public_projection"),
+                "resultRows": [{"display_name": "Clinic Escaped"}]
             });
             fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
 
             let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
-            let outcome = run_cli_submission_from_path(
+            let outcome = run_cli_submission_from_path_at(
                 &cli_cfg,
                 &req_path,
                 &out_path,
                 Some(&submitter_secret),
                 None,
+                fix.policy.evaluated_at_epoch_secs,
                 ManagedPublishLimits::default(),
             )
             .expect("submission runs");
@@ -3618,24 +3929,6 @@ mod ken_u13_contract {
             let bytes = fs::read(&out_path).expect("read delivered carrier");
             let bundle = decode_carrier_v2(&bytes, BundleLimitsV2::default())
                 .expect("decode delivered v2 carrier");
-
-            let query_bytes = bundle
-                .files
-                .iter()
-                .find(|(p, _)| p == "query/public.json")
-                .map(|(_, b)| b.as_slice())
-                .expect("query/public.json entry present");
-            let query_val: serde_json::Value = serde_json::from_slice(query_bytes)
-                .expect("query/public.json must be valid canonical JSON");
-            let query_obj = query_val
-                .as_object()
-                .expect("query/public.json must be a JSON object");
-            assert_eq!(query_obj.len(), 1, "no injected keys in query/public.json");
-            assert_eq!(query_obj.get("injected"), None);
-            assert_eq!(
-                query_obj.get("label").and_then(serde_json::Value::as_str),
-                Some(evil_label)
-            );
 
             let pinned_bytes = bundle
                 .files
@@ -3648,14 +3941,31 @@ mod ken_u13_contract {
             let pinned_obj = pinned_val
                 .as_object()
                 .expect("inputs/pinned.json must be a JSON object");
-            assert_eq!(
-                pinned_obj.len(),
-                1,
-                "no injected keys in inputs/pinned.json"
-            );
             assert_eq!(pinned_obj.get("injected"), None);
             assert_eq!(
-                pinned_obj.get("pinned").and_then(serde_json::Value::as_str),
+                pinned_obj.get("label").and_then(serde_json::Value::as_str),
+                Some(evil_label)
+            );
+
+            let result_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "expected/result.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("expected/result.json entry present");
+            let result_val: serde_json::Value = serde_json::from_slice(result_bytes)
+                .expect("expected/result.json must be valid canonical JSON");
+            let result_obj = result_val
+                .as_object()
+                .expect("expected/result.json must be a JSON object");
+            assert_eq!(result_obj.get("injected"), None);
+            assert_eq!(
+                result_obj.get("ward"),
+                None,
+                "hardcoded ward stub must not exist"
+            );
+            assert_eq!(
+                result_obj.get("label").and_then(serde_json::Value::as_str),
                 Some(evil_label)
             );
         }
@@ -3794,7 +4104,9 @@ mod ken_u13_contract {
                 "carrierKind": "ken_binary_v2",
                 "bundleLabel": "audit-precheck",
                 "bundleNote": "approved-public-summary",
-                "protectedMarkers": []
+                "protectedMarkers": [],
+                "admission": verified_admission_json("audit-precheck", "public_projection"),
+                "resultRows": [{"display_name": "South Clinic"}]
             });
             fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
 
@@ -4013,16 +4325,19 @@ mod ken_u13_contract {
             // 5. Positive control: the exact same Allow request succeeds with a fresh safe audit log.
             let ok_audit = tmp.path().join("audit-ok.jsonl");
             let ok_out = tmp.path().join("out-ok.ken");
-            let ok_outcome = run_cli_submission_from_path(
+            let ok_outcome = run_cli_submission_from_path_at(
                 &cli_cfg,
                 &req_path,
                 &ok_out,
                 Some(&submitter_secret),
                 Some(&ok_audit),
+                fix.policy.evaluated_at_epoch_secs,
                 ManagedPublishLimits::default(),
             )
             .expect("valid Allow request with safe audit log succeeds");
             assert!(ok_outcome.success);
+            assert!(ok_outcome.audit_log_persisted);
+            assert!(ok_outcome.audit_export_error.is_none());
             assert!(ok_out.exists());
             assert!(store.read_snapshot().unwrap().generation() > before_gen);
             assert!(store.read_snapshot().unwrap().total_exposure_count() > before_exposures);
@@ -4038,6 +4353,1297 @@ mod ken_u13_contract {
                 records[0].reason,
                 PrivilegedAuditReason::Delivered { .. }
             ));
+        }
+
+        #[test]
+        fn cli_config_rejects_surrounding_whitespace_on_secrets_without_echoing_values() {
+            let padded_secret = "  padded-secret-never-echo\n";
+            for (label, cfg_json) in [
+                (
+                    "submitter_secret_spaces",
+                    json!({
+                        "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                        "enabled": true,
+                        "storeRoot": "/tmp/nonexistent-store",
+                        "authorizedSubmitters": { "sub": padded_secret }
+                    }),
+                ),
+                (
+                    "audit_access_secret_spaces",
+                    json!({
+                        "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                        "enabled": true,
+                        "storeRoot": "/tmp/nonexistent-store",
+                        "auditAccessSecret": padded_secret
+                    }),
+                ),
+                (
+                    "operator_secret_spaces",
+                    json!({
+                        "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                        "enabled": true,
+                        "storeRoot": "/tmp/nonexistent-store",
+                        "operatorSecret": padded_secret
+                    }),
+                ),
+                (
+                    "operator_secret_whitespace_only",
+                    json!({
+                        "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                        "enabled": true,
+                        "storeRoot": "/tmp/nonexistent-store",
+                        "operatorSecret": "   \t  "
+                    }),
+                ),
+                (
+                    "audit_access_secret_whitespace_only",
+                    json!({
+                        "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                        "enabled": true,
+                        "storeRoot": "/tmp/nonexistent-store",
+                        "auditAccessSecret": "\n"
+                    }),
+                ),
+            ] {
+                let raw = serde_json::to_string(&cfg_json).unwrap();
+                let res = parse_managed_publish_config_json(&raw);
+                assert!(
+                    matches!(res, Err(ManagedPublishCliError::InvalidConfig { .. })),
+                    "CR-3 {label}: expected InvalidConfig for whitespace-padded secret, got {res:?}"
+                );
+                let err_msg = res.unwrap_err().to_string();
+                assert!(
+                    !err_msg.contains("padded-secret-never-echo"),
+                    "CR-3 {label}: error must never echo credential: {err_msg}"
+                );
+            }
+
+            // Positive control: clean trimmed secrets parse and agree with load_secret_credential_path.
+            let tmp = TempDirGuard::new("cr3-clean-secrets");
+            let cred_path = tmp.path().join("submitter.cred");
+            fs::write(&cred_path, format!("  {SUBMITTER_SECRET_RAW}\n")).unwrap();
+            let loaded_cred =
+                load_secret_credential_path(&cred_path, ManagedPublishLimits::default())
+                    .expect("load trimmed cred");
+            let clean_cfg_raw = serde_json::to_string(&json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": tmp.path().join("store").display().to_string(),
+                "authorizedSubmitters": { "sub": SUBMITTER_SECRET_RAW },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            }))
+            .unwrap();
+            let parsed =
+                parse_managed_publish_config_json(&clean_cfg_raw).expect("clean config parses");
+            assert!(
+                parsed
+                    .to_gate_config()
+                    .verify_submitter("sub", &loaded_cred)
+            );
+        }
+
+        #[test]
+        fn cli_submission_preserves_committed_delivery_when_post_publish_audit_export_fails() {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("cr4-audit-export-failure");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let req_path = tmp.path().join("allow-req.json");
+            let req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.cr4.export-fail.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "cr4.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json").display().to_string(),
+                "companionCatalogPath": repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json").display().to_string(),
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "cr4-test",
+                "bundleNote": "clean-note",
+                "protectedMarkers": [],
+                "admission": verified_admission_json("cr4-test", "public_projection"),
+                "resultRows": [{"display_name": "North Clinic"}]
+            });
+            fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+
+            // Hold the sidecar lock file as a regular file so post-publish JSONL export times out.
+            let audit_file = tmp.path().join("audit-contended.jsonl");
+            let lock_file = tmp.path().join("audit-contended.jsonl.lock");
+            fs::write(&lock_file, b"held-lock").unwrap();
+
+            let out_path = tmp.path().join("delivered.ken");
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+            let outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &req_path,
+                &out_path,
+                Some(&submitter_secret),
+                Some(&audit_file),
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect(
+                "CR-4: committed delivery must NOT be discarded as Err when audit export fails",
+            );
+
+            let _ = fs::remove_file(&lock_file);
+
+            assert!(outcome.success, "committed delivery remains authoritative");
+            assert!(outcome.public_response.is_allowed());
+            assert!(outcome.committed_intent_id.is_some());
+            assert!(outcome.delivered_bytes_count > 0);
+            assert!(out_path.exists(), "delivered recipient file exists");
+            assert!(!outcome.audit_log_persisted);
+            assert!(
+                outcome.audit_export_error.is_some(),
+                "caller must be signaled that audit export needs operator recovery"
+            );
+            assert_no_marker_or_secret_in_text(
+                "cr4_stdout",
+                &outcome.stdout_json,
+                &fix.synthetic_markers,
+                &[SUBMITTER_SECRET_RAW, AUDIT_SECRET_RAW, OPERATOR_SECRET_RAW],
+            );
+            assert!(
+                !outcome.stdout_json.contains("audit"),
+                "public stdout_json must not leak audit export diagnostics: {}",
+                outcome.stdout_json
+            );
+        }
+
+        #[test]
+        fn cli_submission_refuses_already_delivered_when_output_target_not_created() {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("cr5-already-delivered");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let req_path = tmp.path().join("req.json");
+            let req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.cr5.replay.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "cr5.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json").display().to_string(),
+                "companionCatalogPath": repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json").display().to_string(),
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "cr5-replay",
+                "bundleNote": "clean-note",
+                "protectedMarkers": [],
+                "admission": verified_admission_json("cr5-replay", "public_projection"),
+                "resultRows": [{"display_name": "West Clinic"}]
+            });
+            fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+            let audit_file = tmp.path().join("cr5-audit.jsonl");
+            let out1 = tmp.path().join("first.ken");
+            let first = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &req_path,
+                &out1,
+                Some(&submitter_secret),
+                Some(&audit_file),
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("first delivery succeeds");
+            assert!(first.success);
+            assert!(out1.exists());
+
+            // Replay exact same requestId with a new missing --out path: must NOT report Allowed!
+            let out2 = tmp.path().join("second-missing.ken");
+            let replay = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &req_path,
+                &out2,
+                Some(&submitter_secret),
+                Some(&audit_file),
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            );
+            let audit_records = read_privileged_audit_records_path(
+                &cli_cfg,
+                &audit_file,
+                &SubmitterSecret::new(AUDIT_SECRET_RAW),
+                ManagedPublishLimits::default(),
+            )
+            .expect("read audit records");
+            assert!(
+                matches!(
+                    replay,
+                    Err(ManagedPublishCliError::AlreadyDeliveredTargetMissing)
+                ),
+                "CR-5: AlreadyDelivered replay with missing --out must return AlreadyDeliveredTargetMissing, got {replay:?}; audit_records={audit_records:?}"
+            );
+            assert!(
+                !out2.exists(),
+                "AlreadyDelivered replay must not create a second file"
+            );
+            assert_eq!(audit_records.len(), 2);
+            assert!(matches!(
+                audit_records[1].reason,
+                PrivilegedAuditReason::AlreadyDelivered { .. }
+            ));
+        }
+
+        #[test]
+        fn concurrent_privileged_audit_appends_produce_zero_interleaved_jsonl_lines() {
+            let tmp = TempDirGuard::new("cr6-concurrent-audit");
+            let audit_file = tmp.path().join("shared-audit.jsonl");
+            let audit_secret = SubmitterSecret::new(AUDIT_SECRET_RAW);
+
+            let thread_count = 8usize;
+            let per_thread = 15usize;
+            let mut handles = Vec::with_capacity(thread_count);
+            for tid in 0..thread_count {
+                let path = audit_file.clone();
+                let secret = audit_secret.clone();
+                handles.push(std::thread::spawn(move || {
+                    for seq in 0..per_thread {
+                        let mut log = PrivilegedAuditLog::new(secret.clone());
+                        let req_id = format!("req.cr6.t{tid:02}.s{seq:02}");
+                        log.record_entry(
+                            AuditEntryMeta {
+                                recorded_at_epoch_secs: 1_775_000_000 + i64::try_from(seq).unwrap(),
+                                interface: AdapterInterface::Cli,
+                                submitter_id: "publisher.worker.primary",
+                                request_id: &req_id,
+                                destination: "dest.public-cdn",
+                            },
+                            false,
+                            PrivilegedAuditReason::ReleaseDenied {
+                                decision_id: Some("a".repeat(64)),
+                                reasons: vec![format!(
+                                    "thread={tid};seq={seq};payload={}",
+                                    "x".repeat(120)
+                                )],
+                            },
+                        );
+                        let recs = log.read_authorized(&secret).expect("read recs");
+                        append_privileged_audit_records_path(&path, recs)
+                            .expect("concurrent append succeeds");
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("thread finished cleanly");
+            }
+
+            let lock_file = tmp.path().join("shared-audit.jsonl.lock");
+            assert!(
+                !lock_file.exists(),
+                "RAII lock guard must clean up sidecar lock file"
+            );
+
+            let raw = fs::read_to_string(&audit_file).expect("read shared audit file");
+            let lines: Vec<&str> = raw.lines().collect();
+            assert_eq!(
+                lines.len(),
+                thread_count * per_thread,
+                "every concurrent append must produce one complete JSONL line"
+            );
+            let mut seen_ids = BTreeSet::new();
+            for (idx, line) in lines.iter().enumerate() {
+                let rec: ken_bundle::publisher::PrivilegedAuditRecord = serde_json::from_str(line)
+                    .unwrap_or_else(|e| {
+                        panic!("CR-6 line {idx} was corrupted/interleaved: {e}\nline={line}")
+                    });
+                assert!(
+                    seen_ids.insert(rec.request_id.clone()),
+                    "duplicate request_id {}",
+                    rec.request_id
+                );
+            }
+            assert_eq!(seen_ids.len(), thread_count * per_thread);
+
+            // Symlink at sidecar lock path must be refused.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let sym_target = tmp.path().join("lock-target");
+                fs::write(&sym_target, b"sentinel").unwrap();
+                symlink(&sym_target, &lock_file).unwrap();
+                let mut log = PrivilegedAuditLog::new(audit_secret.clone());
+                log.record_entry(
+                    AuditEntryMeta {
+                        recorded_at_epoch_secs: 1_775_000_000,
+                        interface: AdapterInterface::Cli,
+                        submitter_id: "publisher.worker.primary",
+                        request_id: "req.cr6.symlink-lock",
+                        destination: "dest.public-cdn",
+                    },
+                    false,
+                    PrivilegedAuditReason::ManagedPublishingDisabled,
+                );
+                let recs = log.read_authorized(&audit_secret).unwrap();
+                let err = append_privileged_audit_records_path(&audit_file, recs);
+                assert!(
+                    matches!(err, Err(ManagedPublishCliError::UnsafePath { .. })),
+                    "symlink sidecar lock must be refused with UnsafePath, got {err:?}"
+                );
+                let _ = fs::remove_file(&lock_file);
+            }
+        }
+
+        #[test]
+        fn cli_submission_uses_trusted_clock_and_blocks_expired_grant_despite_stale_request_timestamp()
+         {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("cr7-trusted-clock");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            // Request JSON carries a stale historical timestamp inside the expired window.
+            let req_path = tmp.path().join("stale-ts-req.json");
+            let req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.cr7.expired.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "cr7.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "evaluatedAtEpochSecs": fix.policy.evaluated_at_epoch_secs,
+                "baseCatalogPath": repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json").display().to_string(),
+                "companionCatalogPath": repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json").display().to_string(),
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "cr7-clock",
+                "bundleNote": "clean-note",
+                "protectedMarkers": [],
+                "admission": verified_admission_json("cr7-clock", "public_projection"),
+                "resultRows": [{"display_name": "North Clinic"}]
+            });
+            fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+            let audit_file = tmp.path().join("cr7-audit.jsonl");
+            let expired_out = tmp.path().join("expired.ken");
+            let past_expiry = fix.policy.interval_end_epoch_secs + 1;
+
+            let expired = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &req_path,
+                &expired_out,
+                Some(&submitter_secret),
+                Some(&audit_file),
+                past_expiry,
+                ManagedPublishLimits::default(),
+            )
+            .expect("expired run returns uniform block");
+            assert!(
+                !expired.success,
+                "CR-7: expired grant must block when trusted clock is past expiry"
+            );
+            assert_eq!(expired.public_response, ManagedPublicResponse::blocked());
+            assert!(!expired_out.exists());
+
+            let audit_records = read_privileged_audit_records_path(
+                &cli_cfg,
+                &audit_file,
+                &SubmitterSecret::new(AUDIT_SECRET_RAW),
+                ManagedPublishLimits::default(),
+            )
+            .expect("read audit records");
+            assert_eq!(audit_records.len(), 1);
+            assert_eq!(audit_records[0].recorded_at_epoch_secs, past_expiry);
+            assert!(matches!(
+                audit_records[0].reason,
+                PrivilegedAuditReason::ReleaseDenied { .. }
+            ));
+
+            // Positive control: trusted clock inside active interval succeeds for a fresh requestId.
+            let active_req_path = tmp.path().join("active-ts-req.json");
+            let mut active_req = req;
+            active_req["requestId"] = json!("req.cr7.active.001");
+            fs::write(
+                &active_req_path,
+                serde_json::to_string(&active_req).unwrap(),
+            )
+            .unwrap();
+            let active_out = tmp.path().join("active.ken");
+            let active = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &active_req_path,
+                &active_out,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("active clock run succeeds");
+            assert!(active.success);
+            assert!(active_out.exists());
+        }
+
+        #[test]
+        fn cli_submission_fails_closed_when_admission_evidence_missing_unestablished_or_cut_mismatched()
+         {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("cr8-admission");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let base_req = |req_id: &str, admission: Option<serde_json::Value>| {
+                let mut obj = json!({
+                    "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                    "requestId": req_id,
+                    "submitterId": fix.authorized_submitter_id,
+                    "artifactName": format!("{req_id}.ken"),
+                    "sessionExportAuthorized": true,
+                    "policyId": fix.policy.policy_id,
+                    "policyRevision": fix.policy.policy_revision,
+                    "principal": fix.authorized_principal,
+                    "audience": fix.entitled_audience,
+                    "purpose": "purpose.public-report",
+                    "destination": fix.destinations[0],
+                    "operation": "export_bundle",
+                    "providerNamespace": fix.policy.provider_namespace,
+                    "scope": fix.policy.scope,
+                    "mode": "public_material",
+                    "requestedFields": ["display_name"],
+                    "outputShape": "bundle.portable/v2",
+                    "template": "template.ken-v2/v1",
+                    "distributionConditions": ["cond.no-redistribution"],
+                    "baseCatalogPath": repo_root().join("fixtures/publisher/dc03_catalog_base_v2.json").display().to_string(),
+                    "companionCatalogPath": repo_root().join("fixtures/publisher/dc03_evidence_companion_v1.json").display().to_string(),
+                    "declaredCompositionDomain": fix.domains.partner_a_domain,
+                    "carrierKind": "ken_binary_v2",
+                    "bundleLabel": "cr8-admission",
+                    "bundleNote": "clean-note",
+                    "protectedMarkers": [],
+                    "resultRows": [{"display_name": "North Clinic"}]
+                });
+                if let Some(adm) = admission {
+                    obj["admission"] = adm;
+                }
+                obj
+            };
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+
+            for (case_name, adm_opt) in [
+                ("missing_admission", None),
+                (
+                    "not_established",
+                    Some(json!({
+                        "coverageEstablished": false,
+                        "coverageDecisionDigest": sha256_hex(b"cov-unest"),
+                        "footprintDigest": sha256_hex(b"fp-unest"),
+                        "operationKind": "public_projection",
+                        "sourceCutDigests": [sha256_hex(b"cut-unest")]
+                    })),
+                ),
+                (
+                    "empty_source_cuts",
+                    Some(json!({
+                        "coverageEstablished": true,
+                        "coverageDecisionDigest": sha256_hex(b"cov-empty"),
+                        "footprintDigest": sha256_hex(b"fp-empty"),
+                        "operationKind": "public_projection",
+                        "sourceCutDigests": []
+                    })),
+                ),
+                (
+                    "missing_footprint_digest",
+                    Some(json!({
+                        "coverageEstablished": true,
+                        "coverageDecisionDigest": sha256_hex(b"cov-nofp"),
+                        "operationKind": "public_projection",
+                        "sourceCutDigests": [sha256_hex(b"cut-nofp")]
+                    })),
+                ),
+            ] {
+                let req_path = tmp.path().join(format!("req-{case_name}.json"));
+                let out_path = tmp.path().join(format!("out-{case_name}.ken"));
+                let req = base_req(&format!("req.cr8.{case_name}"), adm_opt);
+                fs::write(&req_path, serde_json::to_string(&req).unwrap()).unwrap();
+                let outcome = run_cli_submission_from_path_at(
+                    &cli_cfg,
+                    &req_path,
+                    &out_path,
+                    Some(&submitter_secret),
+                    None,
+                    fix.policy.evaluated_at_epoch_secs,
+                    ManagedPublishLimits::default(),
+                )
+                .expect("case runs");
+                assert!(
+                    !outcome.success,
+                    "CR-8 {case_name}: must fail closed when admission evidence is missing or incomplete"
+                );
+                assert_eq!(outcome.public_response, ManagedPublicResponse::blocked());
+                assert!(!out_path.exists());
+            }
+
+            // Malformed non-64-hex digest is rejected at schema validation.
+            let bad_req_path = tmp.path().join("req-bad-hex.json");
+            let bad_out = tmp.path().join("out-bad-hex.ken");
+            let bad_req = base_req(
+                "req.cr8.bad-hex",
+                Some(json!({
+                    "coverageEstablished": true,
+                    "coverageDecisionDigest": "not-a-sha256",
+                    "footprintDigest": sha256_hex(b"fp"),
+                    "operationKind": "public_projection",
+                    "sourceCutDigests": [sha256_hex(b"cut")]
+                })),
+            );
+            fs::write(&bad_req_path, serde_json::to_string(&bad_req).unwrap()).unwrap();
+            let malformed_outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &bad_req_path,
+                &bad_out,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            );
+            assert!(matches!(
+                malformed_outcome,
+                Err(ManagedPublishCliError::InvalidRequest { .. })
+            ));
+
+            // Positive control: verified admission succeeds and binds real digests into coverage/manifest.json.
+            let ok_adm = verified_admission_json("cr8-verified", "public_projection");
+            let ok_req_path = tmp.path().join("req-ok.json");
+            let ok_out = tmp.path().join("out-ok.ken");
+            fs::write(
+                &ok_req_path,
+                serde_json::to_string(&base_req("req.cr8.ok", Some(ok_adm.clone()))).unwrap(),
+            )
+            .unwrap();
+            let ok_outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &ok_req_path,
+                &ok_out,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("verified admission succeeds");
+            assert!(ok_outcome.success);
+            let bundle = decode_carrier_v2(&fs::read(&ok_out).unwrap(), BundleLimitsV2::default())
+                .expect("decode carrier");
+            let cov_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "coverage/manifest.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("coverage manifest present");
+            let cov_val: serde_json::Value = serde_json::from_slice(cov_bytes).unwrap();
+            assert_eq!(
+                cov_val["coverageDecisionDigest"],
+                ok_adm["coverageDecisionDigest"]
+            );
+            assert_eq!(cov_val["footprintDigest"], ok_adm["footprintDigest"]);
+            assert_eq!(cov_val["sourceCutDigests"], ok_adm["sourceCutDigests"]);
+            let cov_str = String::from_utf8_lossy(cov_bytes);
+            assert!(!cov_str.contains(&"d".repeat(64)));
+            assert!(!cov_str.contains(&"e".repeat(64)));
+            assert!(!cov_str.contains(&"f".repeat(64)));
+        }
+
+        #[test]
+        fn cli_submission_completes_restricted_aggregate_with_valid_composition_and_blocks_without_opt_in_or_composition()
+         {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("cr9-restricted-cli");
+            let store_dir = tmp.path().join("store");
+
+            // Build policy granting `display_name` + `visit_count` for RestrictedAggregate on ClinicRoster.
+            let mut spec = build_policy_spec(&fix, &pair, BTreeSet::new());
+            let end = fix
+                .policy
+                .interval_end_epoch_secs
+                .max(live_now_epoch_secs() + 86_400);
+            let interval = EffectiveInterval::new(fix.policy.interval_start_epoch_secs, end)
+                .expect("live interval");
+            spec.effective_interval = interval;
+            spec.exportable_fields.insert("visit_count".to_owned());
+            spec.field_classifications
+                .insert("visit_count".to_owned(), FieldClassification::Protected);
+            for grant in &mut spec.grants {
+                grant.effective_interval = interval;
+                if grant.mode == ReleaseMode::RestrictedAggregate {
+                    grant.allowed_fields.insert("visit_count".to_owned());
+                }
+            }
+            let policy = ReleasePolicy::from_spec(spec).expect("valid restricted policy");
+            let (_store, _) = init_store_with_policy(&store_dir, &fix, policy, true);
+
+            let cfg_disabled_path = tmp.path().join("cfg-no-restricted.json");
+            let cfg_enabled_path = tmp.path().join("cfg-yes-restricted.json");
+            let sub_cred_path = tmp.path().join("submitter.cred");
+            fs::write(&sub_cred_path, format!("{SUBMITTER_SECRET_RAW}\n")).unwrap();
+
+            for (path, allow_restricted) in [(&cfg_disabled_path, false), (&cfg_enabled_path, true)]
+            {
+                let cfg_json = json!({
+                    "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                    "enabled": true,
+                    "storeRoot": store_dir.display().to_string(),
+                    "allowRestrictedAggregate": allow_restricted,
+                    "authorizedSubmitters": {
+                        &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                    },
+                    "auditAccessSecret": AUDIT_SECRET_RAW,
+                    "operatorSecret": OPERATOR_SECRET_RAW
+                });
+                fs::write(path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+            }
+            let cfg_disabled = load_managed_publish_config_path(
+                &cfg_disabled_path,
+                ManagedPublishLimits::default(),
+            )
+            .expect("load disabled cfg");
+            let cfg_enabled = load_managed_publish_config_path(
+                &cfg_enabled_path,
+                ManagedPublishLimits::default(),
+            )
+            .expect("load enabled cfg");
+
+            let wt = &fix.restricted_worked_trace;
+            let cand_a = &wt.candidates["A"];
+            let records_json: Vec<serde_json::Value> = cand_a
+                .unit_indices
+                .iter()
+                .enumerate()
+                .map(|(i, &idx)| {
+                    let u = &wt.units[idx];
+                    json!({
+                        "grainId": format!("{}.g.{i}", cand_a.cell_id),
+                        "unitKeys": { &wt.unit_key_fields[0]: u.unit },
+                        "contributionMinorUnits": u.contribution
+                    })
+                })
+                .collect();
+
+            let restricted_comp_json = json!({
+                "cutDigest": wt.cut_digest,
+                "measureName": "visit_count",
+                "timeBasis": wt.time_basis,
+                "unitDomain": wt.unit_domain,
+                "unitKeyFields": wt.unit_key_fields,
+                "candidateCells": [{
+                    "componentId": "comp.A",
+                    "cellId": cand_a.cell_id,
+                    "role": "baseline",
+                    "publicLabels": { "clinic": "all-wards" },
+                    "records": records_json
+                }]
+            });
+
+            let base_cat = repo_root()
+                .join("fixtures/publisher/dc03_catalog_base_v2.json")
+                .display()
+                .to_string();
+            let comp_cat = repo_root()
+                .join("fixtures/publisher/dc03_evidence_companion_v1.json")
+                .display()
+                .to_string();
+            let admission_matching = verified_admission_for_cut(&wt.cut_digest, "aggregate_query");
+
+            let make_restricted_req = |req_id: &str,
+                                       adm: serde_json::Value,
+                                       rc: Option<serde_json::Value>,
+                                       total_val: i64| {
+                let mut obj = json!({
+                    "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                    "requestId": req_id,
+                    "submitterId": fix.authorized_submitter_id,
+                    "artifactName": format!("{req_id}.ken"),
+                    "sessionExportAuthorized": true,
+                    "policyId": fix.policy.policy_id,
+                    "policyRevision": fix.policy.policy_revision,
+                    "principal": fix.authorized_principal,
+                    "audience": fix.entitled_audience,
+                    "purpose": "purpose.partner-aggregate",
+                    "destination": fix.destinations[1],
+                    "operation": "export_bundle",
+                    "providerNamespace": fix.policy.provider_namespace,
+                    "scope": fix.policy.scope,
+                    "mode": "restricted_aggregate",
+                    "requestedFields": ["display_name", "visit_count"],
+                    "outputShape": "bundle.portable/v2",
+                    "template": "template.ken-v2/v1",
+                    "distributionConditions": ["cond.no-redistribution"],
+                    "baseCatalogPath": base_cat,
+                    "companionCatalogPath": comp_cat,
+                    "declaredCompositionDomain": fix.domains.partner_a_domain,
+                    "carrierKind": "ken_binary_v2",
+                    "bundleLabel": "cr9-restricted",
+                    "bundleNote": "approved-restricted-summary",
+                    "protectedMarkers": [],
+                    "admission": adm,
+                    "resultRows": [{
+                        "display_name": "all-wards",
+                        "visit_count": total_val
+                    }],
+                    "projection": {
+                        "publicRelation": "PublicVisitSummary",
+                        "approvedLabels": [{
+                            "sourceField": "display_name",
+                            "publicLabel": "clinic"
+                        }],
+                        "approvedMeasures": [{
+                            "sourceField": "visit_count",
+                            "publicLabel": "visit_count"
+                        }]
+                    }
+                });
+                if let Some(rc_val) = rc {
+                    obj["restrictedComposition"] = rc_val;
+                }
+                obj
+            };
+
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+
+            // 1. Blocked when allowRestrictedAggregate == false (even with valid restrictedComposition).
+            let req1_path = tmp.path().join("req-no-optin.json");
+            let out1 = tmp.path().join("out-no-optin.ken");
+            fs::write(
+                &req1_path,
+                serde_json::to_string(&make_restricted_req(
+                    "req.cr9.no-optin",
+                    admission_matching.clone(),
+                    Some(restricted_comp_json.clone()),
+                    267,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let res1 = run_cli_submission_from_path_at(
+                &cfg_disabled,
+                &req1_path,
+                &out1,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("no-optin runs");
+            assert!(!res1.success);
+            assert_eq!(res1.public_response, ManagedPublicResponse::blocked());
+            assert!(!out1.exists());
+
+            // 2. Blocked when restrictedComposition is missing (even with allowRestrictedAggregate == true).
+            let req2_path = tmp.path().join("req-missing-rc.json");
+            let out2 = tmp.path().join("out-missing-rc.ken");
+            fs::write(
+                &req2_path,
+                serde_json::to_string(&make_restricted_req(
+                    "req.cr9.missing-rc",
+                    admission_matching.clone(),
+                    None,
+                    267,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let res2 = run_cli_submission_from_path_at(
+                &cfg_enabled,
+                &req2_path,
+                &out2,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("missing-rc runs");
+            assert!(!res2.success);
+            assert_eq!(res2.public_response, ManagedPublicResponse::blocked());
+            assert!(!out2.exists());
+
+            // 3. Blocked when admission.sourceCutDigests does not bind restrictedComposition.cutDigest.
+            let req3_path = tmp.path().join("req-wrong-cut.json");
+            let out3 = tmp.path().join("out-wrong-cut.ken");
+            fs::write(
+                &req3_path,
+                serde_json::to_string(&make_restricted_req(
+                    "req.cr9.wrong-cut",
+                    verified_admission_json("unrelated-cut", "aggregate_query"),
+                    Some(restricted_comp_json.clone()),
+                    267,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let res3 = run_cli_submission_from_path_at(
+                &cfg_enabled,
+                &req3_path,
+                &out3,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("wrong-cut runs");
+            assert!(!res3.success);
+            assert!(!out3.exists());
+
+            // 4. Blocked when resultRows measure total disagrees with U03 CheckedCellAnchor (268 != 267).
+            let req4_path = tmp.path().join("req-tampered-sum.json");
+            let out4 = tmp.path().join("out-tampered-sum.ken");
+            fs::write(
+                &req4_path,
+                serde_json::to_string(&make_restricted_req(
+                    "req.cr9.tampered-sum",
+                    admission_matching.clone(),
+                    Some(restricted_comp_json.clone()),
+                    268,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let res4 = run_cli_submission_from_path_at(
+                &cfg_enabled,
+                &req4_path,
+                &out4,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("tampered-sum runs");
+            assert!(
+                !res4.success,
+                "CheckedCellAnchor must refuse projected total 268 != verified sum 267"
+            );
+            assert!(!out4.exists());
+
+            // 5. End-to-end GREEN through the real `ken publish submit` binary!
+            let req_ok_path = tmp.path().join("req-ok-restricted.json");
+            let out_ok = tmp.path().join("out-ok-restricted.ken");
+            let audit_ok = tmp.path().join("audit-ok-restricted.jsonl");
+            fs::write(
+                &req_ok_path,
+                serde_json::to_string_pretty(&make_restricted_req(
+                    "req.cr9.allowed.001",
+                    admission_matching,
+                    Some(restricted_comp_json),
+                    267,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let proc = Command::new(ken_bin())
+                .args([
+                    "publish",
+                    "submit",
+                    "--config",
+                    cfg_enabled_path.to_str().unwrap(),
+                    "--request",
+                    req_ok_path.to_str().unwrap(),
+                    "--out",
+                    out_ok.to_str().unwrap(),
+                    "--submitter-credential-file",
+                    sub_cred_path.to_str().unwrap(),
+                    "--audit-log",
+                    audit_ok.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run ken publish submit restricted");
+            assert!(
+                proc.status.success(),
+                "CR-9: authorized RestrictedAggregate via CLI binary must succeed; stdout={} stderr={}",
+                String::from_utf8_lossy(&proc.stdout),
+                String::from_utf8_lossy(&proc.stderr)
+            );
+            assert!(out_ok.exists());
+            let bundle = decode_carrier_v2(&fs::read(&out_ok).unwrap(), BundleLimitsV2::default())
+                .expect("decode restricted carrier");
+            let proj_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "cut/projected_claim.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("U06 projected claim embedded in delivered restricted carrier");
+            let proj_text = String::from_utf8_lossy(proj_bytes);
+            assert!(proj_text.contains("267"));
+            assert!(
+                !proj_text.contains("emp-01"),
+                "protected unit IDs must never leak"
+            );
+            assert!(
+                !proj_text.contains("W-01"),
+                "no hardcoded stub in restricted carrier"
+            );
+        }
+
+        #[test]
+        fn cli_submission_builds_real_classified_bundle_with_staged_projection_and_catches_note_markers_and_unprojected_fields()
+         {
+            let fix = load_dc08_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempDirGuard::new("cr10-real-bundle-and-surfaces");
+            let store_dir = tmp.path().join("store");
+            let (_store, _) = init_store(&store_dir, &fix, &pair, true, BTreeSet::new());
+
+            let cfg_path = tmp.path().join("config.json");
+            let cfg_json = json!({
+                "version": MANAGED_PUBLISH_CONFIG_VERSION,
+                "enabled": true,
+                "storeRoot": store_dir.display().to_string(),
+                "allowRestrictedAggregate": false,
+                "authorizedSubmitters": {
+                    &fix.authorized_submitter_id: SUBMITTER_SECRET_RAW
+                },
+                "auditAccessSecret": AUDIT_SECRET_RAW,
+                "operatorSecret": OPERATOR_SECRET_RAW
+            });
+            fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+            let cli_cfg =
+                load_managed_publish_config_path(&cfg_path, ManagedPublishLimits::default())
+                    .expect("load cli config");
+
+            let base_cat = repo_root()
+                .join("fixtures/publisher/dc03_catalog_base_v2.json")
+                .display()
+                .to_string();
+            let comp_cat = repo_root()
+                .join("fixtures/publisher/dc03_evidence_companion_v1.json")
+                .display()
+                .to_string();
+            let submitter_secret = SubmitterSecret::new(SUBMITTER_SECRET_RAW);
+
+            // 1. Real classified bundle embeds verified QueryIr, real catalog bytes, and real request rows (no W-01 stub).
+            let real_req_path = tmp.path().join("real-req.json");
+            let real_out = tmp.path().join("real-out.ken");
+            let real_req = json!({
+                "version": MANAGED_PUBLISH_REQUEST_VERSION,
+                "requestId": "req.cr10.real.001",
+                "submitterId": fix.authorized_submitter_id,
+                "artifactName": "real.ken",
+                "sessionExportAuthorized": true,
+                "policyId": fix.policy.policy_id,
+                "policyRevision": fix.policy.policy_revision,
+                "principal": fix.authorized_principal,
+                "audience": fix.entitled_audience,
+                "purpose": "purpose.public-report",
+                "destination": fix.destinations[0],
+                "operation": "export_bundle",
+                "providerNamespace": fix.policy.provider_namespace,
+                "scope": fix.policy.scope,
+                "mode": "public_material",
+                "requestedFields": ["display_name", "public_ward"],
+                "outputShape": "bundle.portable/v2",
+                "template": "template.ken-v2/v1",
+                "distributionConditions": ["cond.no-redistribution"],
+                "baseCatalogPath": base_cat,
+                "companionCatalogPath": comp_cat,
+                "declaredCompositionDomain": fix.domains.partner_a_domain,
+                "carrierKind": "ken_binary_v2",
+                "bundleLabel": "cr10-real",
+                "bundleNote": "clean-public-summary",
+                "protectedMarkers": [],
+                "admission": verified_admission_json("cr10-real", "public_projection"),
+                "resultRows": [
+                    {"display_name": "Harbor Clinic", "public_ward": "North-7"}
+                ]
+            });
+            fs::write(&real_req_path, serde_json::to_string(&real_req).unwrap()).unwrap();
+            let real_outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &real_req_path,
+                &real_out,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("real bundle submission runs");
+            assert!(real_outcome.success);
+            let bundle =
+                decode_carrier_v2(&fs::read(&real_out).unwrap(), BundleLimitsV2::default())
+                    .expect("decode real carrier");
+
+            let query_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "query/public.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("query entry present");
+            let decoded_ir: QueryIr = serde_json::from_slice(query_bytes)
+                .expect("query/public.json must be real QueryIr");
+            assert_eq!(decoded_ir.version, DATA_QUERY_IR_VERSION);
+
+            let base_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "catalog/base.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("base catalog present");
+            let expected_base =
+                canonicalize_value_jcs(&serde_json::to_value(pair.base()).unwrap()).unwrap();
+            assert_eq!(
+                base_bytes,
+                expected_base.as_slice(),
+                "catalog/base.json must carry real CheckedCatalogPair base bytes"
+            );
+
+            let comp_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "catalog/evidence.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("evidence catalog present");
+            assert_eq!(
+                comp_bytes,
+                pair.companion_canonical_bytes().unwrap().as_slice(),
+                "catalog/evidence.json must carry real CheckedCatalogPair companion bytes"
+            );
+
+            let result_bytes = bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "expected/result.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("expected/result.json present");
+            let result_str = String::from_utf8_lossy(result_bytes);
+            assert!(result_str.contains("Harbor Clinic"));
+            assert!(result_str.contains("North-7"));
+            assert!(
+                !result_str.contains("W-01"),
+                "hardcoded W-01 stub must be gone"
+            );
+
+            // 2. Forbidden marker in bundleNote is caught by DisclosureClassifier extra surface & staging!
+            let marker = &fix.synthetic_markers[2];
+            let note_req_path = tmp.path().join("note-marker-req.json");
+            let note_out = tmp.path().join("note-marker.ken");
+            let note_audit = tmp.path().join("note-marker-audit.jsonl");
+            let mut note_req = real_req.clone();
+            note_req["requestId"] = json!("req.cr10.note-marker.001");
+            note_req["bundleNote"] = json!(format!("Approved summary leaking {marker}"));
+            note_req["protectedMarkers"] = json!([marker]);
+            fs::write(&note_req_path, serde_json::to_string(&note_req).unwrap()).unwrap();
+            let note_outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &note_req_path,
+                &note_out,
+                Some(&submitter_secret),
+                Some(&note_audit),
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("note marker submission runs");
+            assert!(
+                !note_outcome.success,
+                "CR-10: forbidden marker in bundleNote must be blocked by disclosure/staging"
+            );
+            assert_eq!(
+                note_outcome.public_response,
+                ManagedPublicResponse::blocked()
+            );
+            assert!(!note_out.exists());
+            assert_no_marker_or_secret_in_text(
+                "cr10_note_stdout",
+                &note_outcome.stdout_json,
+                &fix.synthetic_markers,
+                &[SUBMITTER_SECRET_RAW],
+            );
+
+            // 3. Unprojected field in resultRows is caught and blocked!
+            let unproj_req_path = tmp.path().join("unprojected-field-req.json");
+            let unproj_out = tmp.path().join("unprojected-field.ken");
+            let mut unproj_req = real_req.clone();
+            unproj_req["requestId"] = json!("req.cr10.unproj.001");
+            unproj_req["requestedFields"] = json!(["display_name"]);
+            unproj_req["resultRows"] = json!([
+                {"display_name": "Harbor Clinic", "diagnosis_code": "FORBIDDEN-DX"}
+            ]);
+            fs::write(
+                &unproj_req_path,
+                serde_json::to_string(&unproj_req).unwrap(),
+            )
+            .unwrap();
+            let unproj_outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &unproj_req_path,
+                &unproj_out,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("unprojected field submission runs");
+            assert!(
+                !unproj_outcome.success,
+                "CR-10: unprojected field in resultRows must be refused"
+            );
+            assert_eq!(
+                unproj_outcome.public_response,
+                ManagedPublicResponse::blocked()
+            );
+            assert!(!unproj_out.exists());
+
+            // 4. StagedProjection path in PublicMaterial binds projection-to-payload checks end-to-end.
+            let proj_req_path = tmp.path().join("public-proj-req.json");
+            let proj_out = tmp.path().join("public-proj.ken");
+            let mut proj_req = real_req;
+            proj_req["requestId"] = json!("req.cr10.proj.001");
+            proj_req["projection"] = json!({
+                "publicRelation": "PublicClinicSummary",
+                "approvedLabels": [{
+                    "sourceField": "display_name",
+                    "publicLabel": "clinic_name"
+                }],
+                "approvedMeasures": [{
+                    "sourceField": "public_ward",
+                    "publicLabel": "ward_code"
+                }]
+            });
+            fs::write(&proj_req_path, serde_json::to_string(&proj_req).unwrap()).unwrap();
+            let proj_outcome = run_cli_submission_from_path_at(
+                &cli_cfg,
+                &proj_req_path,
+                &proj_out,
+                Some(&submitter_secret),
+                None,
+                fix.policy.evaluated_at_epoch_secs,
+                ManagedPublishLimits::default(),
+            )
+            .expect("public projection submission runs");
+            assert!(
+                proj_outcome.success,
+                "CR-10: PublicMaterial with valid U06 StagedProjection must succeed"
+            );
+            let proj_bundle =
+                decode_carrier_v2(&fs::read(&proj_out).unwrap(), BundleLimitsV2::default())
+                    .expect("decode projected carrier");
+            let claim_bytes = proj_bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "cut/projected_claim.json")
+                .map(|(_, b)| b.as_slice())
+                .expect("projected claim embedded when projection is configured");
+            let claim_text = String::from_utf8_lossy(claim_bytes);
+            assert!(claim_text.contains("Harbor Clinic"));
+            assert!(claim_text.contains("North-7"));
         }
     }
 }

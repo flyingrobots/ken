@@ -20,5 +20,5 @@ pub use config::{
 };
 pub use submission::{
     CliSubmissionOutcome, append_privileged_audit_records_path, read_privileged_audit_records_path,
-    run_cli_submission_from_path,
+    run_cli_submission_from_path, run_cli_submission_from_path_at,
 };
