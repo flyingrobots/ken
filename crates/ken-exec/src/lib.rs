@@ -52,9 +52,11 @@
 
 pub mod aggregate;
 pub mod anti_join;
+pub mod branch;
 pub mod checked;
 pub mod exec;
 pub mod forward_join;
+pub mod join_receipt;
 mod like;
 pub mod observed_values;
 pub mod receipt;
@@ -70,6 +72,13 @@ pub use anti_join::{
     AntiJoinOutcome, AntiJoinOutputRow, AntiJoinRowBasis, DEFAULT_MAX_ANTI_JOIN_COMPARISONS,
     DEFAULT_MAX_ANTI_JOIN_EMITTED_ROWS, NullKeyAbsence, WitnessedAbsence,
     canonical_anti_join_rows_digest_hex, execute_anti_join,
+};
+pub use branch::{
+    BranchCutProvider, BranchExecError, BranchExecutionCounts, BranchExecutionOutcome,
+    BranchRefusalReason, BranchRelationSchema, ExecutedBranch, ParleyBranchRequest,
+    PlanOperatorStep, ResolvedBranchRequest, decode_silver_rows, execute_resolved_scenario_branch,
+    format_silver_evidence_ref, orchestrate_parley_scenario_branch,
+    replay_baseline_with_withheld_expected, trace_query_plan, verify_replayed_baseline,
 };
 pub use checked::{
     CHECKED_EXECUTION_RECEIPT_DOMAIN, CHECKED_EXECUTION_RECEIPT_VERSION, CheckedDispatchContracts,
@@ -87,6 +96,19 @@ pub use forward_join::{
     ForwardJoinPhase, ForwardJoinResult, ForwardJoinTraceEvent, ForwardJoinTraceFault,
     ForwardJoinTracer, ForwardJoinUsage, GrainKey, GrainScalar, JoinMatchState, JoinRowLineage,
     JoinUnmatchedReason, execute_forward_join, execute_forward_join_traced,
+};
+pub use join_receipt::{
+    JOIN_RECEIPT_DOMAIN, JOIN_RECEIPT_LINEAGE_DOMAIN, JOIN_RECEIPT_RESULT_DOMAIN,
+    JOIN_RECEIPT_VERSION, JoinReceipt, JoinReceiptComparison, JoinReceiptComparisonKind,
+    JoinReceiptContributor, JoinReceiptCoverageBinding, JoinReceiptError, JoinReceiptEvidenceState,
+    JoinReceiptMatchEvidence, JoinReceiptObligation, JoinReceiptObligationStatus,
+    JoinReceiptOutputRow, JoinReceiptRowLineage, JoinReceiptSubjectKind,
+    canonical_join_lineage_digest_hex, canonical_join_receipt_payload_bytes,
+    canonical_join_result_digest_hex, compare_join_receipts, compute_join_receipt_digest_hex,
+    decode_join_receipt_json, emit_anti_join_receipt, emit_forward_join_receipt,
+    encode_join_receipt_json, verify_join_receipt, verify_join_receipt_against_anti_outcome,
+    verify_join_receipt_against_forward_result, verify_join_receipt_against_match_witness,
+    verify_join_receipt_json,
 };
 pub use observed_values::{
     ObservationEquivalenceClaim, ObservedValueDiff, ObservedValuesComparison,

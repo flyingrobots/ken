@@ -607,7 +607,19 @@ pub(crate) fn validate_sha256_hex(
     Ok(())
 }
 
-pub(crate) fn validate_manifest_integrity(manifest: &CutManifest) -> Result<(), CutManifestError> {
+/// Validates the structural integrity, ordering, and domain-separated digest of a
+/// [`CutManifest`] without touching source storage.
+///
+/// Checks format, provider kind, namespace, lowercase 64-hex digests, strictly sorted
+/// unique logical names, and recomputed canonical `CUT_MANIFEST_DOMAIN` digest. A
+/// structurally valid empty manifest (`entries.is_empty()`) passes integrity validation
+/// so coverage callers can classify omitted files as incomplete prefix evidence.
+///
+/// # Errors
+///
+/// Returns [`CutManifestError`] if metadata, entry names, entry ordering, digest format,
+/// or the recomputed manifest digest is invalid.
+pub fn validate_manifest_integrity(manifest: &CutManifest) -> Result<(), CutManifestError> {
     if manifest.format != CUT_MANIFEST_FORMAT {
         return Err(CutManifestError::UnsupportedFormat {
             found: manifest.format.clone(),

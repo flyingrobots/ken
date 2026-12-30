@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ken_canon::domain_digest_hex;
 use ken_compiler::evidence::CoverageDecisionStatus;
 use ken_compiler::operations::{
     OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
@@ -17,6 +18,7 @@ use ken_compiler::operations::{
 use ken_compiler::trust::ScopeBinding;
 use ken_compiler::{ConsumerDiagnostic, DiagnosticDisclosurePolicy};
 use parley_vous_core::port::Filesystem;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::coverage::{
@@ -24,16 +26,26 @@ use crate::coverage::{
     validate_authoritative_inventory, verify_cut_against_inventory,
 };
 use crate::manifest::{
-    CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, VerifiedCut, validate_manifest_integrity,
-    verify_manifest,
+    CutFileSource, CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, VerifiedCut,
+    VerifiedCutEntry, validate_manifest_integrity, verify_manifest,
 };
 use crate::overlay::{AssertionOverlay, compute_assertion_overlay_digest};
 use crate::resolve::{
-    Assertion, AssertionId, AssertionKind, BranchFactTrace, ResolutionEvidence, ResolveError,
-    SilverRow, ValidatedNativeHistory, build_source_history_inventory_from_validated,
-    parse_assertion, resolve_validated_history_with_exclusions, validate_native_history,
+    Assertion, AssertionId, AssertionKind, BranchFactTrace, ResolutionDisposition,
+    ResolutionEvidence, ResolveError, SilverRow, ValidatedNativeHistory,
+    build_source_history_inventory_from_validated, parse_assertion,
+    resolve_validated_history_with_exclusions, validate_native_history,
 };
-use crate::scan::{ScanError, scan_verified_cut, verify_and_scan_cut_with_limit};
+use crate::scan::{ScanError, scan_verified_cut, verify_and_scan_cut_with_limit_cancellable};
+
+/// Domain separator for immutable [`ResolvedScenario`] provenance sealing (`RFC 13`, `PR02`).
+pub const RESOLVED_SCENARIO_PROVENANCE_DOMAIN: &str = "ken.resolved-scenario-provenance/v1";
+
+/// Cooperative cancellation signal emitted by [`resolve_parley_scenario_cancellable`]
+/// when the caller's cancellation predicate fires during history scanning or replay (`RFC 13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("scenario resolution cancelled")]
+pub struct ScenarioCancelled;
 
 /// Default maximum simultaneous retraction targets allowed in a scenario resolution.
 pub const DEFAULT_MAX_SCENARIO_TARGETS: usize = 1_024;
@@ -143,6 +155,11 @@ impl BranchResolutionTrace {
 ///
 /// Retains both baseline resolution (unchanged native cut identity) and counterfactual
 /// branch rows and trace without writing to source storage or minting a new observed cut.
+///
+/// Sealed with a private canonical provenance digest computed exclusively by
+/// [`resolve_parley_scenario`] / [`resolve_parley_scenario_cancellable`] over every
+/// field so downstream executors can detect any caller mutation via
+/// [`Self::verify_provenance`] before trusting pre-resolved branch rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedScenario {
     /// Always `true`: marks this resolution as counterfactual, never observed testimony.
@@ -165,6 +182,52 @@ pub struct ResolvedScenario {
     pub branch_rows: Vec<SilverRow>,
     /// Counterfactual branch resolution trace retaining separate native and hypothetical exclusions.
     pub trace: BranchResolutionTrace,
+    /// Canonical F08 source-history inventory digest derived from the verified Bronze history.
+    source_history_digest: Option<String>,
+    /// Private domain-separated SHA-256 commitment sealing all fields of this resolution.
+    provenance_digest: String,
+}
+
+impl ResolvedScenario {
+    /// Returns the private resolver provenance commitment digest bound to this resolution.
+    #[must_use]
+    pub fn provenance_digest(&self) -> &str {
+        &self.provenance_digest
+    }
+
+    /// Returns the canonical F08 source-history inventory digest verified during resolution,
+    /// when available.
+    #[must_use]
+    pub fn source_history_digest(&self) -> Option<&str> {
+        self.source_history_digest.as_deref()
+    }
+
+    /// Recomputes the canonical domain-separated SHA-256 provenance digest over all current
+    /// fields of `self` and checks constant-time equality against the sealed private
+    /// provenance commitment produced by `ken-history`.
+    ///
+    /// Returns `false` if any public field (including `branch_rows`, `baseline_rows`,
+    /// `baseline_evidence`, `trace`, `verified_cut`, or metadata bindings) was mutated
+    /// after resolution.
+    #[must_use]
+    pub fn verify_provenance(&self) -> bool {
+        let Ok(recomputed) = compute_resolved_scenario_provenance_digest(
+            self.is_counterfactual,
+            &self.scenario_id,
+            &self.overlay_digest,
+            &self.base_cut_id,
+            &self.inventory_digest,
+            &self.verified_cut,
+            &self.baseline_rows,
+            &self.baseline_evidence,
+            &self.branch_rows,
+            &self.trace,
+            self.source_history_digest.as_deref(),
+        ) else {
+            return false;
+        };
+        ct_eq_hex_64(&recomputed, &self.provenance_digest)
+    }
 }
 
 /// Typed refusal reasons for counterfactual scenario resolution (`RFC 13`, `PR02`).
@@ -465,77 +528,138 @@ pub fn resolve_parley_scenario(
     root: &str,
     request: &ScenarioResolutionRequest<'_>,
 ) -> ScenarioResolutionOutcome {
+    match resolve_parley_scenario_cancellable(fs, root, request, || false) {
+        Ok(outcome) => outcome,
+        Err(err) => rejected(
+            ScenarioRefusalReason::InvalidAuthorityOrManifest {
+                detail: err.to_string(),
+            },
+            request.disclosure_policy,
+        ),
+    }
+}
+
+/// Resolves a complete Parley-vous counterfactual scenario over immutable verified history
+/// with cooperative cancellation checked between files, chunks, records, and targets
+/// (`RFC 13`, `PR02`).
+///
+/// Enforces the exact same fail-closed validation order as [`resolve_parley_scenario`],
+/// returning `Err(ScenarioCancelled)` immediately without reading remaining files or
+/// records once `is_cancelled()` returns `true`.
+///
+/// # Errors
+///
+/// Returns [`ScenarioCancelled`] if `is_cancelled()` returns `true` at any check point.
+pub fn resolve_parley_scenario_cancellable(
+    fs: &impl Filesystem,
+    root: &str,
+    request: &ScenarioResolutionRequest<'_>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<ScenarioResolutionOutcome, ScenarioCancelled> {
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
+
     let policy = request.disclosure_policy;
 
     let overlay_digest = match check_bindings_and_authority(request) {
         Ok(d) => d,
-        Err(outcome) => return *outcome,
+        Err(outcome) => return Ok(*outcome),
     };
 
-    let (verified_cut, scanned) = match verify_and_scan_complete_prefix(fs, root, request) {
-        Ok(v) => v,
-        Err(outcome) => return *outcome,
-    };
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
+
+    let (verified_cut, scanned) =
+        match verify_and_scan_complete_prefix_cancellable(fs, root, request, &is_cancelled)? {
+            Ok(v) => v,
+            Err(outcome) => return Ok(*outcome),
+        };
+
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
 
     let canonical_source_history = match check_cut_and_source_history(request, &scanned.cut_id) {
         Ok(inv) => inv,
-        Err(outcome) => return *outcome,
+        Err(outcome) => return Ok(*outcome),
     };
 
-    let assertions = match parse_all_assertions(&scanned.records, policy) {
-        Ok(a) => a,
-        Err(outcome) => return *outcome,
-    };
+    let assertions =
+        match parse_all_assertions_cancellable(&scanned.records, policy, &is_cancelled)? {
+            Ok(a) => a,
+            Err(outcome) => return Ok(*outcome),
+        };
+
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
 
     let native_history = match validate_native_history(&assertions) {
         Ok(h) => h,
         Err(err) => {
-            return rejected(
+            return Ok(rejected(
                 ScenarioRefusalReason::InvalidNativeHistory {
                     detail: err.to_string(),
                 },
                 policy,
-            );
+            ));
         }
     };
 
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
+
     if native_history.fact_count() > request.budget.max_facts {
-        return rejected(
+        return Ok(rejected(
             ScenarioRefusalReason::BudgetExceeded {
                 limit: "maxFacts",
                 observed: native_history.fact_count(),
                 max: request.budget.max_facts,
             },
             policy,
-        );
+        ));
     }
 
     let fact_relations = match extract_fact_relations(&native_history, policy) {
         Ok(r) => r,
-        Err(outcome) => return *outcome,
+        Err(outcome) => return Ok(*outcome),
     };
 
     let scoped_facts = collect_scoped_facts(&native_history, &fact_relations, request.relation);
 
-    if let Some(canonical_inv) = canonical_source_history.as_ref()
-        && let Err(outcome) = cross_check_source_history_against_native(
-            request,
-            canonical_inv,
-            &scanned.cut_id,
-            &native_history,
-            &scoped_facts,
-        )
-    {
-        return *outcome;
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
     }
 
-    let hypothetical_retracted =
-        match validate_overlay_targets(request, &native_history, &fact_relations) {
-            Ok(set) => set,
-            Err(outcome) => return *outcome,
-        };
+    let verified_source_history_digest = match resolve_source_history_digest_for_scenario(
+        request,
+        canonical_source_history.as_ref(),
+        &scanned.cut_id,
+        &native_history,
+        &scoped_facts,
+    ) {
+        Ok(d) => d,
+        Err(outcome) => return Ok(*outcome),
+    };
 
-    build_resolved_scenario(
+    let hypothetical_retracted = match validate_overlay_targets_cancellable(
+        request,
+        &native_history,
+        &fact_relations,
+        &is_cancelled,
+    )? {
+        Ok(set) => set,
+        Err(outcome) => return Ok(*outcome),
+    };
+
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
+
+    Ok(build_resolved_scenario(
         request,
         overlay_digest,
         verified_cut,
@@ -543,7 +667,45 @@ pub fn resolve_parley_scenario(
         &native_history,
         &hypothetical_retracted,
         &scoped_facts,
-    )
+        verified_source_history_digest,
+    ))
+}
+
+fn resolve_source_history_digest_for_scenario(
+    request: &ScenarioResolutionRequest<'_>,
+    canonical_source_history: Option<&SourceHistoryInventory>,
+    cut_id: &str,
+    native_history: &ValidatedNativeHistory<'_>,
+    scoped_facts: &BTreeSet<String>,
+) -> Result<Option<String>, Box<ScenarioResolutionOutcome>> {
+    let policy = request.disclosure_policy;
+    if let Some(canonical_inv) = canonical_source_history {
+        cross_check_source_history_against_native(
+            request,
+            canonical_inv,
+            cut_id,
+            native_history,
+            scoped_facts,
+        )?;
+        let digest = canonical_inv.canonical_digest_hex().map_err(|err| {
+            Box::new(rejected(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory {
+                    detail: err.to_string(),
+                },
+                policy,
+            ))
+        })?;
+        Ok(Some(digest))
+    } else {
+        Ok(build_source_history_inventory_from_validated(
+            request.relation,
+            cut_id,
+            native_history,
+            Some(scoped_facts),
+        )
+        .and_then(|inv| inv.canonical_digest_hex())
+        .ok())
+    }
 }
 
 fn collect_scoped_facts(
@@ -559,6 +721,7 @@ fn collect_scoped_facts(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_resolved_scenario(
     request: &ScenarioResolutionRequest<'_>,
     overlay_digest: String,
@@ -567,6 +730,7 @@ fn build_resolved_scenario(
     native_history: &ValidatedNativeHistory<'_>,
     hypothetical_retracted: &BTreeSet<AssertionId>,
     scoped_facts: &BTreeSet<String>,
+    source_history_digest: Option<String>,
 ) -> ScenarioResolutionOutcome {
     let empty_hyp = BTreeSet::new();
     let (baseline_rows, baseline_traces) =
@@ -582,8 +746,10 @@ fn build_resolved_scenario(
         Some(scoped_facts),
     );
 
+    let scenario_id = request.overlay.scenario_id().to_owned();
+    let inventory_digest = request.inventory.digest.clone();
     let trace = BranchResolutionTrace {
-        scenario_id: request.overlay.scenario_id().to_owned(),
+        scenario_id: scenario_id.clone(),
         overlay_digest: overlay_digest.clone(),
         base_cut_id: base_cut_id.clone(),
         provider: request.overlay.provider().to_owned(),
@@ -593,18 +759,302 @@ fn build_resolved_scenario(
         facts: branch_traces,
     };
 
+    let provenance_digest = match compute_resolved_scenario_provenance_digest(
+        true,
+        &scenario_id,
+        &overlay_digest,
+        &base_cut_id,
+        &inventory_digest,
+        &verified_cut,
+        &baseline_rows,
+        &baseline_evidence,
+        &branch_rows,
+        &trace,
+        source_history_digest.as_deref(),
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            return rejected(
+                ScenarioRefusalReason::InvalidNativeHistory {
+                    detail: format!("failed to seal resolved scenario provenance: {err}"),
+                },
+                request.disclosure_policy,
+            );
+        }
+    };
+
     ScenarioResolutionOutcome::Resolved(Box::new(ResolvedScenario {
         is_counterfactual: true,
-        scenario_id: request.overlay.scenario_id().to_owned(),
+        scenario_id,
         overlay_digest,
         base_cut_id,
-        inventory_digest: request.inventory.digest.clone(),
+        inventory_digest,
         verified_cut,
         baseline_rows,
         baseline_evidence,
         branch_rows,
         trace,
+        source_history_digest,
+        provenance_digest,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_resolved_scenario_provenance_digest(
+    is_counterfactual: bool,
+    scenario_id: &str,
+    overlay_digest: &str,
+    base_cut_id: &str,
+    inventory_digest: &str,
+    verified_cut: &VerifiedCut,
+    baseline_rows: &[SilverRow],
+    baseline_evidence: &[ResolutionEvidence],
+    branch_rows: &[SilverRow],
+    trace: &BranchResolutionTrace,
+    source_history_digest: Option<&str>,
+) -> Result<String, ken_canon::CanonError> {
+    let mut payload = Map::new();
+    payload.insert(
+        "is_counterfactual".to_owned(),
+        Value::Bool(is_counterfactual),
+    );
+    payload.insert(
+        "scenario_id".to_owned(),
+        Value::String(scenario_id.to_owned()),
+    );
+    payload.insert(
+        "overlay_digest".to_owned(),
+        Value::String(overlay_digest.to_owned()),
+    );
+    payload.insert(
+        "base_cut_id".to_owned(),
+        Value::String(base_cut_id.to_owned()),
+    );
+    payload.insert(
+        "inventory_digest".to_owned(),
+        Value::String(inventory_digest.to_owned()),
+    );
+    payload.insert("verified_cut".to_owned(), encode_verified_cut(verified_cut));
+    payload.insert(
+        "baseline_rows".to_owned(),
+        Value::Array(baseline_rows.iter().map(encode_silver_row).collect()),
+    );
+    payload.insert(
+        "baseline_evidence".to_owned(),
+        Value::Array(
+            baseline_evidence
+                .iter()
+                .map(encode_resolution_evidence)
+                .collect(),
+        ),
+    );
+    payload.insert(
+        "branch_rows".to_owned(),
+        Value::Array(branch_rows.iter().map(encode_silver_row).collect()),
+    );
+    payload.insert("trace".to_owned(), encode_branch_trace(trace));
+    payload.insert(
+        "source_history_digest".to_owned(),
+        match source_history_digest {
+            Some(d) => Value::String(d.to_owned()),
+            None => Value::Null,
+        },
+    );
+
+    domain_digest_hex(RESOLVED_SCENARIO_PROVENANCE_DOMAIN, &Value::Object(payload))
+}
+
+fn encode_verified_cut(cut: &VerifiedCut) -> Value {
+    let mut obj = Map::new();
+    obj.insert("digest".to_owned(), Value::String(cut.digest.clone()));
+    obj.insert("namespace".to_owned(), Value::String(cut.namespace.clone()));
+    obj.insert(
+        "entries".to_owned(),
+        Value::Array(cut.entries.iter().map(encode_verified_cut_entry).collect()),
+    );
+    Value::Object(obj)
+}
+
+fn encode_verified_cut_entry(entry: &VerifiedCutEntry) -> Value {
+    let source = match entry.source {
+        CutFileSource::Receipt => "receipt",
+        CutFileSource::History => "history",
+    };
+    let mut obj = Map::new();
+    obj.insert(
+        "logical_name".to_owned(),
+        Value::String(entry.logical_name.clone()),
+    );
+    obj.insert("source".to_owned(), Value::String(source.to_owned()));
+    obj.insert(
+        "committed_bytes".to_owned(),
+        Value::String(entry.committed_bytes.to_string()),
+    );
+    obj.insert(
+        "observed_bytes".to_owned(),
+        Value::String(entry.observed_bytes.to_string()),
+    );
+    obj.insert(
+        "appended_bytes".to_owned(),
+        Value::String(entry.appended_bytes.to_string()),
+    );
+    obj.insert(
+        "line_count".to_owned(),
+        Value::String(entry.line_count.to_string()),
+    );
+    obj.insert("sha256".to_owned(), Value::String(entry.sha256.clone()));
+    Value::Object(obj)
+}
+
+fn encode_assertion_id(id: &AssertionId) -> Value {
+    let mut obj = Map::new();
+    obj.insert("run".to_owned(), Value::String(id.run.clone()));
+    obj.insert("seq".to_owned(), Value::String(id.seq.to_string()));
+    Value::Object(obj)
+}
+
+const fn disposition_label(disposition: ResolutionDisposition) -> &'static str {
+    match disposition {
+        ResolutionDisposition::Asserted => "asserted",
+        ResolutionDisposition::Tombstoned => "tombstoned",
+        ResolutionDisposition::Empty => "empty",
+    }
+}
+
+fn encode_silver_row(row: &SilverRow) -> Value {
+    let mut obj = Map::new();
+    obj.insert("fact_id".to_owned(), Value::String(row.fact_id.clone()));
+    obj.insert("payload".to_owned(), row.payload.clone());
+    obj.insert("winner".to_owned(), encode_assertion_id(&row.winner));
+    obj.insert(
+        "evidence_sha256".to_owned(),
+        Value::String(row.evidence_sha256.clone()),
+    );
+    obj.insert(
+        "effective_at".to_owned(),
+        Value::String(row.effective_at.to_string()),
+    );
+    obj.insert(
+        "observed_at".to_owned(),
+        Value::String(row.observed_at.to_string()),
+    );
+    Value::Object(obj)
+}
+
+fn encode_resolution_evidence(ev: &ResolutionEvidence) -> Value {
+    let mut obj = Map::new();
+    obj.insert("fact_id".to_owned(), Value::String(ev.fact_id.clone()));
+    obj.insert(
+        "disposition".to_owned(),
+        Value::String(disposition_label(ev.disposition).to_owned()),
+    );
+    obj.insert(
+        "winner".to_owned(),
+        ev.winner.as_ref().map_or(Value::Null, encode_assertion_id),
+    );
+    obj.insert(
+        "winning_evidence_sha256".to_owned(),
+        ev.winning_evidence_sha256
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
+    obj.insert(
+        "considered".to_owned(),
+        Value::Array(ev.considered.iter().map(encode_assertion_id).collect()),
+    );
+    obj.insert(
+        "retracted".to_owned(),
+        Value::Array(ev.retracted.iter().map(encode_assertion_id).collect()),
+    );
+    Value::Object(obj)
+}
+
+fn encode_branch_trace(trace: &BranchResolutionTrace) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "scenario_id".to_owned(),
+        Value::String(trace.scenario_id.clone()),
+    );
+    obj.insert(
+        "overlay_digest".to_owned(),
+        Value::String(trace.overlay_digest.clone()),
+    );
+    obj.insert(
+        "base_cut_id".to_owned(),
+        Value::String(trace.base_cut_id.clone()),
+    );
+    obj.insert("provider".to_owned(), Value::String(trace.provider.clone()));
+    obj.insert(
+        "namespace".to_owned(),
+        Value::String(trace.namespace.clone()),
+    );
+    obj.insert("relation".to_owned(), Value::String(trace.relation.clone()));
+    obj.insert(
+        "scope_digest".to_owned(),
+        Value::String(trace.scope_digest.clone()),
+    );
+    obj.insert(
+        "facts".to_owned(),
+        Value::Array(trace.facts.iter().map(encode_branch_fact_trace).collect()),
+    );
+    Value::Object(obj)
+}
+
+fn encode_branch_fact_trace(fact: &BranchFactTrace) -> Value {
+    let mut obj = Map::new();
+    obj.insert("fact_id".to_owned(), Value::String(fact.fact_id.clone()));
+    obj.insert(
+        "disposition".to_owned(),
+        Value::String(disposition_label(fact.disposition).to_owned()),
+    );
+    obj.insert(
+        "winner".to_owned(),
+        fact.winner
+            .as_ref()
+            .map_or(Value::Null, encode_assertion_id),
+    );
+    obj.insert(
+        "winning_evidence_sha256".to_owned(),
+        fact.winning_evidence_sha256
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
+    obj.insert(
+        "considered".to_owned(),
+        Value::Array(fact.considered.iter().map(encode_assertion_id).collect()),
+    );
+    obj.insert(
+        "native_retracted".to_owned(),
+        Value::Array(
+            fact.native_retracted
+                .iter()
+                .map(encode_assertion_id)
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "hypothetical_retracted".to_owned(),
+        Value::Array(
+            fact.hypothetical_retracted
+                .iter()
+                .map(encode_assertion_id)
+                .collect(),
+        ),
+    );
+    Value::Object(obj)
+}
+
+fn ct_eq_hex_64(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != 64 || bb.len() != 64 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Builds a complete F08 [`SourceHistoryInventory`] directly from a verified complete
@@ -932,35 +1382,48 @@ fn verify_admission_token_scope(
     Ok(())
 }
 
-fn verify_and_scan_complete_prefix(
+type PrefixScanOutcome =
+    Result<(VerifiedCut, crate::scan::ScannedCut), Box<ScenarioResolutionOutcome>>;
+
+fn verify_and_scan_complete_prefix_cancellable(
     fs: &impl Filesystem,
     root: &str,
     request: &ScenarioResolutionRequest<'_>,
-) -> Result<(VerifiedCut, crate::scan::ScannedCut), Box<ScenarioResolutionOutcome>> {
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<PrefixScanOutcome, ScenarioCancelled> {
+    if is_cancelled() {
+        return Err(ScenarioCancelled);
+    }
     let policy = request.disclosure_policy;
 
     if let Err(err) = verify_cut_against_inventory(request.inventory, request.manifest) {
-        return Err(Box::new(classify_coverage_error(err, policy)));
+        return Ok(Err(Box::new(classify_coverage_error(err, policy))));
     }
 
-    match verify_and_scan_cut_with_limit(fs, root, request.manifest, request.budget.max_assertions)
-    {
-        Ok(pair) => Ok(pair),
-        Err(ScanError::RecordLimitExceeded { observed, max }) => Err(Box::new(rejected(
+    match verify_and_scan_cut_with_limit_cancellable(
+        fs,
+        root,
+        request.manifest,
+        request.budget.max_assertions,
+        is_cancelled,
+    ) {
+        Ok(pair) => Ok(Ok(pair)),
+        Err(ScanError::Cancelled) => Err(ScenarioCancelled),
+        Err(ScanError::RecordLimitExceeded { observed, max }) => Ok(Err(Box::new(rejected(
             ScenarioRefusalReason::BudgetExceeded {
                 limit: "maxAssertions",
                 observed,
                 max,
             },
             policy,
-        ))),
-        Err(ScanError::Manifest(err)) => Err(Box::new(classify_manifest_error(err, policy))),
-        Err(err) => Err(Box::new(rejected(
+        )))),
+        Err(ScanError::Manifest(err)) => Ok(Err(Box::new(classify_manifest_error(err, policy)))),
+        Err(err) => Ok(Err(Box::new(rejected(
             ScenarioRefusalReason::InvalidAuthorityOrManifest {
                 detail: err.to_string(),
             },
             policy,
-        ))),
+        )))),
     }
 }
 
@@ -1183,23 +1646,32 @@ fn cross_check_source_history_against_native(
     Ok(())
 }
 
-fn parse_all_assertions(
+type ParsedAssertionsOutcome = Result<Vec<Assertion>, Box<ScenarioResolutionOutcome>>;
+
+fn parse_all_assertions_cancellable(
     records: &[crate::scan::ScannedRecord],
     policy: DiagnosticDisclosurePolicy,
-) -> Result<Vec<Assertion>, Box<ScenarioResolutionOutcome>> {
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<ParsedAssertionsOutcome, ScenarioCancelled> {
     let mut assertions = Vec::with_capacity(records.len());
     for record in records {
-        let parsed = parse_assertion(record).map_err(|err| {
-            Box::new(rejected(
-                ScenarioRefusalReason::InvalidNativeHistory {
-                    detail: err.to_string(),
-                },
-                policy,
-            ))
-        })?;
+        if is_cancelled() {
+            return Err(ScenarioCancelled);
+        }
+        let parsed = match parse_assertion(record) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(Err(Box::new(rejected(
+                    ScenarioRefusalReason::InvalidNativeHistory {
+                        detail: err.to_string(),
+                    },
+                    policy,
+                ))));
+            }
+        };
         assertions.push(parsed);
     }
-    Ok(assertions)
+    Ok(Ok(assertions))
 }
 
 fn extract_strict_fact_relations(
@@ -1264,41 +1736,47 @@ fn filter_facts_for_relation(
     Ok(collect_scoped_facts(history, &fact_relations, relation))
 }
 
-fn validate_overlay_targets(
+type ValidatedTargetsOutcome = Result<BTreeSet<AssertionId>, Box<ScenarioResolutionOutcome>>;
+
+fn validate_overlay_targets_cancellable(
     request: &ScenarioResolutionRequest<'_>,
     history: &ValidatedNativeHistory<'_>,
     fact_relations: &BTreeMap<String, String>,
-) -> Result<BTreeSet<AssertionId>, Box<ScenarioResolutionOutcome>> {
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<ValidatedTargetsOutcome, ScenarioCancelled> {
     let policy = request.disclosure_policy;
     let mut hypothetical = BTreeSet::new();
 
     for target in request.overlay.targets() {
+        if is_cancelled() {
+            return Err(ScenarioCancelled);
+        }
         let native_id = target.assertion_id();
         let Some(assertion) = history.by_id.get(&native_id) else {
-            return Err(Box::new(rejected(
+            return Ok(Err(Box::new(rejected(
                 ScenarioRefusalReason::NonexistentTarget {
                     fact_id: target.fact_id().to_owned(),
                     assertion_id: native_id,
                 },
                 policy,
-            )));
+            ))));
         };
 
         if assertion.fact_id != target.fact_id() {
-            return Err(Box::new(rejected(
+            return Ok(Err(Box::new(rejected(
                 ScenarioRefusalReason::CrossFactTarget {
                     target_fact_id: target.fact_id().to_owned(),
                     actual_fact_id: assertion.fact_id.clone(),
                     assertion_id: native_id,
                 },
                 policy,
-            )));
+            ))));
         }
 
         if let Some(actual_rel) = fact_relations.get(&assertion.fact_id)
             && actual_rel != request.relation
         {
-            return Err(Box::new(rejected(
+            return Ok(Err(Box::new(rejected(
                 ScenarioRefusalReason::TargetRelationMismatch {
                     target_relation: request.relation.to_owned(),
                     actual_relation: actual_rel.clone(),
@@ -1306,33 +1784,33 @@ fn validate_overlay_targets(
                     assertion_id: native_id,
                 },
                 policy,
-            )));
+            ))));
         }
 
         if matches!(assertion.kind, AssertionKind::Retract { .. }) {
-            return Err(Box::new(rejected(
+            return Ok(Err(Box::new(rejected(
                 ScenarioRefusalReason::RetractionOfRetraction {
                     fact_id: assertion.fact_id.clone(),
                     assertion_id: native_id,
                 },
                 policy,
-            )));
+            ))));
         }
 
         if history.native_retracted_ids.contains(&native_id) {
-            return Err(Box::new(rejected(
+            return Ok(Err(Box::new(rejected(
                 ScenarioRefusalReason::TargetAlreadyRetracted {
                     fact_id: assertion.fact_id.clone(),
                     assertion_id: native_id,
                 },
                 policy,
-            )));
+            ))));
         }
 
         hypothetical.insert(native_id);
     }
 
-    Ok(hypothetical)
+    Ok(Ok(hypothetical))
 }
 
 fn classify_coverage_error(

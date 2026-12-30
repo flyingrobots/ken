@@ -36,14 +36,24 @@ function jcsString(s: string): string {
   return JSON.stringify(s);
 }
 
+function assertNoUnsafeUntaggedIntegers(rawJson: string): void {
+  const stripped = rawJson.replace(/"(?:\\.|[^"\\])*"/g, "");
+  for (const match of stripped.matchAll(/-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    const token = match[0];
+    if (!token.includes(".") && !token.includes("e") && !token.includes("E")) {
+      const n = BigInt(token);
+      if (n > BigInt(MAX_SAFE) || n < BigInt(-MAX_SAFE)) {
+        throw new Error(`unsafe untagged integer ${token}`);
+      }
+    }
+  }
+}
+
 function canonicalizeJcs(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error("nonfinite number");
-    if (Number.isInteger(value) && (value > MAX_SAFE || value < -MAX_SAFE)) {
-      throw new Error(`unsafe integer ${value}`);
-    }
     return Object.is(value, -0) ? "0" : String(value);
   }
   if (typeof value === "string") return jcsString(value);
@@ -71,6 +81,7 @@ const doc = JSON.parse(readFileSync(vectorsPath, "utf8"));
 
 let passed = 0;
 for (const v of doc.vectors) {
+  assertNoUnsafeUntaggedIntegers(v.input);
   const parsed = JSON.parse(v.input);
   const actual = canonicalizeJcs(parsed);
   if (actual !== v.canonical) {

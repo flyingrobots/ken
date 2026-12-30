@@ -1,0 +1,134 @@
+{
+  "format": "ken.test-fixture.t03-ranked-branch-execution/v1",
+  "probe": "PR03",
+  "issue": "flyingrobots/ken#95",
+  "description": "Complete Parley-vous Bronze history fixtures for T03 (PR03, EF06): covers ranked leader promotion (15 -> 10 losing first place to runner-up 12 under DESC LIMIT 1), E19 unchanged-value changed-evidence at 150, fully-retracted empty grouped vs scalar COUNT=0 and scalar SUM=null, and WHERE filter-crossing emptying grouped and scalar inputs.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "datasets": {
+    "ranked151210": {
+      "namespace": "pr03-ranked",
+      "relation": "items",
+      "authorizationScope": "scope:pr03:ranked-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+            "{\"run\":\"run-a\",\"seq\":3,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+            "{\"run\":\"run-a\",\"seq\":4,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":15}}"
+          ]
+        }
+      ],
+      "scenarioId": "retract-r1-correction-promotes-runner-up",
+      "targets": [
+        { "factId": "r1", "run": "run-a", "seq": 2 }
+      ],
+      "expectedBaselineWinner": {
+        "group": "g1",
+        "total": 15,
+        "factId": "r1",
+        "run": "run-a",
+        "seq": 2
+      },
+      "expectedBranchWinner": {
+        "group": "g2",
+        "total": 12,
+        "factId": "r2",
+        "run": "run-a",
+        "seq": 3
+      }
+    },
+    "e19UnchangedValue": {
+      "namespace": "pr03-e19",
+      "relation": "metrics",
+      "authorizationScope": "scope:pr03:e19-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-e19\",\"seq\":2,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        }
+      ],
+      "scenarioId": "retract-e19-same-value-changes-evidence",
+      "targets": [
+        { "factId": "e1", "run": "run-e19", "seq": 2 }
+      ],
+      "expectedBaselineWinner": {
+        "group": "g_e19",
+        "total": 150,
+        "factId": "e1",
+        "run": "run-e19",
+        "seq": 2
+      },
+      "expectedBranchWinner": {
+        "group": "g_e19",
+        "total": 150,
+        "factId": "e1",
+        "run": "run-e19",
+        "seq": 1
+      }
+    },
+    "emptyAfterRetraction": {
+      "namespace": "pr03-empty",
+      "relation": "items",
+      "authorizationScope": "scope:pr03:empty-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-empty\",\"seq\":1,\"fact_id\":\"x1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":42}}"
+          ]
+        }
+      ],
+      "scenarioId": "retract-sole-assertion-empties-population",
+      "targets": [
+        { "factId": "x1", "run": "run-empty", "seq": 1 }
+      ]
+    },
+    "filterCrossingToEmpty": {
+      "namespace": "pr03-filter-empty",
+      "relation": "items",
+      "authorizationScope": "scope:pr03:filter-empty-complete",
+      "files": [
+        {
+          "logicalName": "history/01_base.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-flt\",\"seq\":1,\"fact_id\":\"f1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":5}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-flt\",\"seq\":2,\"fact_id\":\"f1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":25}}"
+          ]
+        }
+      ],
+      "scenarioId": "retract-drops-below-filter-threshold",
+      "targets": [
+        { "factId": "f1", "run": "run-flt", "seq": 2 }
+      ],
+      "filterThreshold": 20
+    }
+  }
+}
