@@ -786,19 +786,19 @@ impl CheckedExecutionContext {
     /// Selected plan alternative ID from the established footprint.
     #[must_use]
     pub fn selected_alternative_id(&self) -> &str {
-        &self.proposal.selected_alternative_id
+        self.proposal.selected_alternative_id()
     }
 
     /// Canonical UTF-8 sorted segment IDs selected to cover the plan.
     #[must_use]
     pub fn selected_segment_ids(&self) -> &[String] {
-        &self.proposal.selected_segment_ids
+        self.proposal.selected_segment_ids()
     }
 
     /// Canonical UTF-8 sorted accepted witness digests discharging the plan.
     #[must_use]
     pub fn accepted_witness_digests(&self) -> &[String] {
-        &self.proposal.accepted_witness_digests
+        self.proposal.accepted_witness_digests()
     }
 
     /// Lowercase 64-hex digest of the pinned `ken.trust-snapshot/v1` used at admission.
@@ -1848,8 +1848,8 @@ fn build_admitted_context(
     let policy = authorization.disclosure_policy;
     if decision.status != CoverageDecisionStatus::Established
         || decision.footprint_digest != pre.footprint_digest
-        || proposal.decision_digest != decision_digest
-        || proposal.accepted_witness_digests.is_empty()
+        || proposal.decision_digest() != decision_digest
+        || proposal.accepted_witness_digests().is_empty()
     {
         return rejected_outcome(
             CheckedRefusalReason::ContractBindingMismatch {
@@ -1875,7 +1875,7 @@ fn build_admitted_context(
     let validity_window = match compute_effective_validity_window(
         &pre.validated_snapshot,
         pre.snapshot_window,
-        &proposal.accepted_witness_digests,
+        proposal.accepted_witness_digests(),
         witness_index,
         evaluation_time,
     ) {
@@ -1893,7 +1893,7 @@ fn build_admitted_context(
         &pre.query_ir_digest,
         pre.footprint.operation,
         &requested_observations,
-        &proposal.subject,
+        proposal.subject(),
         catalog_pair,
         authorization,
         &pre.scanned_relation,
@@ -1915,8 +1915,8 @@ fn build_admitted_context(
         }
     };
 
-    let manifest_digest = proposal.manifest_digest.clone();
-    let subject = proposal.subject.clone();
+    let manifest_digest = proposal.manifest_digest().to_owned();
+    let subject = proposal.subject().clone();
 
     CheckedAdmissionOutcome::Admitted(Box::new(CheckedExecutionContext {
         binding_digest,
@@ -1975,17 +1975,17 @@ fn compute_checked_context_digest(
         .collect();
     permitted_observations.sort_unstable();
     let payload = json!({
-        "acceptedWitnessDigests": proposal.accepted_witness_digests,
+        "acceptedWitnessDigests": proposal.accepted_witness_digests(),
         "admissionPolicyDigest": admission_policy_digest,
         "admittedAt": admitted_at.to_canonical_string(),
         "audience": authorization.audience,
         "authorizedRelations": authorized_relations,
         "baseCatalogDigest": catalog_pair.base_catalog_digest(),
-        "decisionDigest": proposal.decision_digest,
+        "decisionDigest": proposal.decision_digest(),
         "disclosurePolicy": authorization.disclosure_policy,
         "evidenceCatalogDigest": catalog_pair.evidence_catalog_digest(),
-        "footprintDigest": proposal.footprint_digest,
-        "manifestDigest": proposal.manifest_digest,
+        "footprintDigest": proposal.footprint_digest(),
+        "manifestDigest": proposal.manifest_digest(),
         "operation": operation,
         "permittedObservations": permitted_observations,
         "populationScope": authorization.population_scope,
@@ -1996,8 +1996,8 @@ fn compute_checked_context_digest(
             "name": scanned_relation.name,
             "schemaDigest": scanned_relation.schema_digest,
         },
-        "selectedAlternativeId": proposal.selected_alternative_id,
-        "selectedSegmentIds": proposal.selected_segment_ids,
+        "selectedAlternativeId": proposal.selected_alternative_id(),
+        "selectedSegmentIds": proposal.selected_segment_ids(),
         "subject": subject,
         "trustSnapshotDigest": trust_snapshot_digest,
         "validFrom": validity_window.valid_from().to_canonical_string(),
