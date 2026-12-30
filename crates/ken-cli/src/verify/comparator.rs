@@ -38,8 +38,9 @@ use ken_delta::{
 use ken_exec::{DerivationReceipt, Row, verify_replayed_baseline};
 
 use crate::verify::evaluator::{
-    EvaluatedBranchOutput, EvaluatedInputs, IsolatedEvaluationOutput, build_checked_authorization,
-    build_offline_verifier, build_source_rehearsal_variant, field_types_from_catalog,
+    EvaluatedBranchOutput, EvaluatedInputs, IsolatedEvaluationOutput, authorized_inventory_records,
+    build_checked_authorization, build_offline_verifier, build_source_rehearsal_variant,
+    field_types_from_catalog,
 };
 use crate::verify::predicate::{
     eval_silver_predicates, extract_silver_where_predicates, validate_and_check_silver_predicates,
@@ -618,12 +619,15 @@ fn compare_expected_explanation(
         .map(|m| m.grain.clone())
         .unwrap_or_default();
     let grain_refs: Vec<&str> = grain_owned.iter().map(String::as_str).collect();
-    let rank_field_owned = infer_rank_field(&inputs.ir.root).unwrap_or_else(|| {
-        grain_owned
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "group".to_owned())
-    });
+    let rank_field_owned = match &claimed.measure_attribution {
+        BranchMeasureAttribution::AdditiveWithRankBoundary { group_field, .. } => {
+            resolve_projected_field_alias(&inputs.ir.root, group_field)
+        }
+        BranchMeasureAttribution::RankBoundary { .. } => {
+            infer_rank_boundary_field(&inputs.ir.root, &grain_owned)
+        }
+        _ => String::new(),
+    };
 
     let needs_where_predicate = matches!(
         claimed.measure_attribution,
@@ -716,18 +720,7 @@ fn compare_expected_explanation(
             }
         }
         BranchMeasureAttribution::RankBoundary { rank } => {
-            if let Some(query_limit) = infer_limit_count(&inputs.ir.root)
-                && rank.limit != query_limit
-            {
-                failures.push(VerificationFailure {
-                    section: "replay".to_owned(),
-                    code: "EXPECTED_EXPLANATION_LIMIT_MISMATCH".to_owned(),
-                    detail: format!(
-                        "claimed rank boundary limit {} disagreed with query IR limit {query_limit}",
-                        rank.limit
-                    ),
-                });
-            }
+            check_rank_boundary_limit(&inputs.ir.root, rank.limit, failures);
             BranchDeltaStrategy::RankBoundary {
                 grain_fields: &grain_refs,
                 rank_field: &rank_field_owned,
@@ -740,18 +733,7 @@ fn compare_expected_explanation(
             rank,
             ..
         } => {
-            if let Some(query_limit) = infer_limit_count(&inputs.ir.root)
-                && rank.limit != query_limit
-            {
-                failures.push(VerificationFailure {
-                    section: "replay".to_owned(),
-                    code: "EXPECTED_EXPLANATION_LIMIT_MISMATCH".to_owned(),
-                    detail: format!(
-                        "claimed rank boundary limit {} disagreed with query IR limit {query_limit}",
-                        rank.limit
-                    ),
-                });
-            }
+            check_rank_boundary_limit(&inputs.ir.root, rank.limit, failures);
             BranchDeltaStrategy::AdditiveWithRankBoundary {
                 grain_fields: &grain_refs,
                 group_field,
@@ -1197,7 +1179,7 @@ fn verify_historical_trust(
 
     let hist_verifier = match build_offline_verifier(
         &policy.historical_trust.pinned_keys,
-        &inputs.inventory_records,
+        authorized_inventory_records(policy, inputs),
     ) {
         Ok(v) => v,
         Err(detail) => {
@@ -1361,13 +1343,99 @@ fn failed_historical(
     }
 }
 
-fn infer_rank_field(node: &ken_compiler::QueryNode) -> Option<String> {
+fn check_rank_boundary_limit(
+    root: &ken_compiler::QueryNode,
+    claimed_limit: usize,
+    failures: &mut Vec<VerificationFailure>,
+) {
+    match infer_limit_count(root) {
+        Some(query_limit) if claimed_limit == query_limit => {}
+        Some(query_limit) => {
+            failures.push(VerificationFailure {
+                section: "replay".to_owned(),
+                code: "EXPECTED_EXPLANATION_LIMIT_MISMATCH".to_owned(),
+                detail: format!(
+                    "claimed rank boundary limit {claimed_limit} disagreed with query IR limit {query_limit}"
+                ),
+            });
+        }
+        None => {
+            failures.push(VerificationFailure {
+                section: "replay".to_owned(),
+                code: "EXPECTED_EXPLANATION_MISSING_LIMIT".to_owned(),
+                detail: format!(
+                    "claimed rank boundary with limit {claimed_limit} requires a Limit node in query IR"
+                ),
+            });
+        }
+    }
+}
+
+/// Maps a source/group field name bottom-up through any `Group` and `Project` aliases in `node`.
+fn resolve_projected_field_alias(node: &ken_compiler::QueryNode, source_field: &str) -> String {
+    match node {
+        ken_compiler::QueryNode::Scan { .. } => source_field.to_owned(),
+        ken_compiler::QueryNode::Filter { input, .. }
+        | ken_compiler::QueryNode::Sort { input, .. }
+        | ken_compiler::QueryNode::Limit { input, .. } => {
+            resolve_projected_field_alias(input, source_field)
+        }
+        ken_compiler::QueryNode::Group { input, keys, .. } => {
+            let cur = resolve_projected_field_alias(input, source_field);
+            keys.iter()
+                .find_map(|k| match &k.expr {
+                    ken_compiler::Expr::Field { field_id, .. } if field_id == &cur => {
+                        Some(k.alias.clone())
+                    }
+                    _ if k.alias == cur => Some(k.alias.clone()),
+                    _ => None,
+                })
+                .unwrap_or(cur)
+        }
+        ken_compiler::QueryNode::Project { input, fields } => {
+            let cur = resolve_projected_field_alias(input, source_field);
+            fields
+                .iter()
+                .find_map(|f| match &f.expr {
+                    ken_compiler::Expr::Field { field_id, .. } if field_id == &cur => {
+                        Some(f.alias.clone())
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    fields
+                        .iter()
+                        .find(|f| f.alias == cur)
+                        .map(|f| f.alias.clone())
+                })
+                .unwrap_or(cur)
+        }
+    }
+}
+
+/// Derives the rank boundary key field from `Group::keys` (mapped through enclosing `Project`
+/// aliases when present), falling back to catalog grain (mapped through `Project` aliases)
+/// rather than blindly taking `Project::fields[0]`.
+fn infer_rank_boundary_field(node: &ken_compiler::QueryNode, grain: &[String]) -> String {
+    if let Some(group_key) = infer_group_key_field(node) {
+        return resolve_projected_field_alias(node, &group_key);
+    }
+    if let Some(grain_field) = grain.first() {
+        return resolve_projected_field_alias(node, grain_field);
+    }
+    "group".to_owned()
+}
+
+fn infer_group_key_field(node: &ken_compiler::QueryNode) -> Option<String> {
     match node {
         ken_compiler::QueryNode::Limit { input, .. }
         | ken_compiler::QueryNode::Sort { input, .. }
-        | ken_compiler::QueryNode::Filter { input, .. } => infer_rank_field(input),
-        ken_compiler::QueryNode::Project { fields, .. } => fields.first().map(|f| f.alias.clone()),
-        ken_compiler::QueryNode::Group { keys, .. } => keys.first().map(|k| k.alias.clone()),
+        | ken_compiler::QueryNode::Filter { input, .. }
+        | ken_compiler::QueryNode::Project { input, .. } => infer_group_key_field(input),
+        ken_compiler::QueryNode::Group { keys, .. } => keys.first().map(|k| match &k.expr {
+            ken_compiler::Expr::Field { field_id, .. } => field_id.clone(),
+            _ => k.alias.clone(),
+        }),
         ken_compiler::QueryNode::Scan { .. } => None,
     }
 }

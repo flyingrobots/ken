@@ -399,6 +399,13 @@ pub struct RecipientVerifyPolicy {
     pub admission_policy_digest: String,
     /// Recipient's own pinned verification keys for current admission.
     pub pinned_keys: Vec<PinnedKeyMaterial>,
+    /// Lowercase 64-hex digests of recipient-trusted authoritative cut inventories
+    /// (`AuthoritativeInventory::digest`) permitted for keyless `LocalReconstruction`
+    /// proof verification and rotated-trust local reconstruction.
+    ///
+    /// Defaults to empty (fail-closed) when omitted in `ken.verify-policy/v1`:
+    /// untrusted carrier inventories are never registered into `OfflineTrustVerifier`.
+    pub authorized_inventory_digests: BTreeSet<String>,
     /// Optional recipient local reconstructor identity authorized in `current_trust_snapshot`.
     pub local_reconstructor: Option<LocalReconstructorPolicy>,
     /// Separate policy governing historical coverage verification.

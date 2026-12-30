@@ -413,6 +413,10 @@ struct VerifyPolicyFile {
     /// Recipient's own pinned verification keys.
     #[serde(default)]
     pinned_keys: Vec<PinnedKeyMaterial>,
+    /// Optional lowercase 64-hex digests of recipient-trusted authoritative cut inventories
+    /// authorized for `LocalReconstruction` verification (defaults empty, fail-closed).
+    #[serde(default)]
+    authorized_inventory_digests: Vec<String>,
     /// Optional recipient local reconstructor identity authorized in `current_trust_snapshot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_reconstructor: Option<LocalReconstructorPolicy>,
@@ -485,15 +489,14 @@ pub fn parse_verify_policy_json(
     .map_err(|e| VerifyError::InvalidPolicy {
         detail: format!("invalid currentTrustSnapshot: {e}"),
     })?;
-    let mut authorized_snapshot_digests = BTreeSet::new();
-    for d in wire.historical_trust.authorized_snapshot_digests {
-        if d.len() != 64 || !d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(VerifyError::InvalidPolicy {
-                detail: format!("invalid authorizedSnapshotDigest {d:?}"),
-            });
-        }
-        authorized_snapshot_digests.insert(d);
-    }
+    let authorized_inventory_digests = parse_hex64_digest_set(
+        wire.authorized_inventory_digests,
+        "authorizedInventoryDigest",
+    )?;
+    let authorized_snapshot_digests = parse_hex64_digest_set(
+        wire.historical_trust.authorized_snapshot_digests,
+        "authorizedSnapshotDigest",
+    )?;
     let disclosure_policy = match wire.disclosure_policy {
         Some(WireDisclosurePolicy::RedactedGeneric) | None => {
             DiagnosticDisclosurePolicy::RedactedGeneric
@@ -522,6 +525,7 @@ pub fn parse_verify_policy_json(
         current_trust_snapshot: wire.current_trust_snapshot,
         admission_policy_digest,
         pinned_keys: wire.pinned_keys,
+        authorized_inventory_digests,
         local_reconstructor: wire.local_reconstructor,
         historical_trust: HistoricalTrustPolicy {
             mode: wire.historical_trust.mode,
@@ -533,4 +537,20 @@ pub fn parse_verify_policy_json(
         exact_budget: ExactBudget::default(),
         scenario_budget: ScenarioResolutionBudget::default(),
     })
+}
+
+fn parse_hex64_digest_set(
+    digests: Vec<String>,
+    field_label: &str,
+) -> Result<BTreeSet<String>, VerifyError> {
+    let mut out = BTreeSet::new();
+    for d in digests {
+        if d.len() != 64 || !d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(VerifyError::InvalidPolicy {
+                detail: format!("invalid {field_label} {d:?}"),
+            });
+        }
+        out.insert(d);
+    }
+    Ok(out)
 }
