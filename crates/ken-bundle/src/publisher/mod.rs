@@ -76,6 +76,7 @@ mod linkage;
 pub mod policy;
 pub mod projection;
 pub mod residual_classes;
+pub mod rollout;
 pub mod staging;
 pub mod store;
 pub mod unit_resolution;
@@ -174,6 +175,18 @@ pub use residual_classes::{
     KnownUnitDisclosure, ModeledCell, ModeledCellRole, RESIDUAL_PARTITION_DOMAIN,
     ResidualClassError, ResidualClassOutcome, ResidualClassReason, ResidualClassReport,
     ResidualClassRequest, ResidualClassSummary, evaluate_residual_classes,
+};
+pub use rollout::{
+    CapabilityEvaluation, CapabilityGateStatus, CapabilityProfile, CapabilityProfileRequest,
+    ChecklistError, DisabledPublisherRehearsalReport, EvidenceFamily, EvidenceProbeId,
+    GateBlockReason, LegacyV1ReceiptAnchor, LegacyV1VerificationReport, LostHistoryRehearsalReport,
+    NegativeControlProof, NegativeControlVerdict, ProbeVerdict, RELEASE_CHECKLIST_DOMAIN,
+    RELEASE_CHECKLIST_VERSION, ROLLOUT_REHEARSAL_REPORT_DOMAIN, ROLLOUT_REHEARSAL_REPORT_VERSION,
+    RatifiedAdrId, RehearsalError, ReleaseChecklist, ReleaseRolloutProfile, RetainedProbeRun,
+    RolloutGateEvaluation, RolloutRehearsalVerdict, VERSION_SUPPORT_MATRIX_VERSION, VersionPin,
+    WithdrawnAuthorityRehearsalReport, default_canonical_version_pins,
+    rehearse_disabled_publisher_preserves_exposures, rehearse_lost_history_and_operator_recovery,
+    rehearse_withdrawn_authority_preserves_exposures, verify_legacy_v1_receipt_readable,
 };
 pub use staging::{
     ApprovedOfflineReaderAssets, RendererApproval, STAGED_BYTE_INVENTORY_DOMAIN,

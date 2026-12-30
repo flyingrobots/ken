@@ -1,0 +1,860 @@
+{
+  "fixtureVersion": "ken.z03-rollout-rehearsal-fixture/v1",
+  "card": "Z03",
+  "probes": ["DC06", "DC08", "EF10"],
+  "description": "Synthetic release-checklist, capability-matrix, version-pin, independent negative-control, legacy v1 G6 compatibility, and disabled/missing-policy/missing-ledger rollout rehearsal fixture for flyingrobots/ken#131 (Z03).",
+  "candidateDigest": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "ownerSignoffRef": "signoff.data-owner.staging-rehearsal.2026-12-30",
+  "legacyV1Fixture": {
+    "receiptDocPath": "docs/topics/verification/g6-exam-receipt.md",
+    "bundleFormatVersion": "ken.investigation-bundle/v1",
+    "cutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "catalogDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "queryIrDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "numericProfile": "bunny.exact/v1",
+    "executionProfile": "ken.exec/v1",
+    "resultDigest": "4444444444444444444444444444444444444444444444444444444444444444",
+    "lineageDigest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "operationalRehearsal": {
+    "issuerId": "ken.policy-owner.synthetic/v1",
+    "policyId": "policy.z03.rollout-rehearsal",
+    "policyRevision": 1,
+    "providerNamespace": "parley.synthetic",
+    "scope": "ClinicRoster",
+    "principal": "analyst.alice",
+    "submitterId": "publisher.worker.z03",
+    "audiencePublic": "audience.z03.public",
+    "audiencePartner": "audience.z03.partner",
+    "audienceUnentitled": "audience.z03.unentitled",
+    "domainPublic": "domain.public.z03",
+    "domainPartner": "comp.z03.partner",
+    "domainMissing": "comp.z03.missing-partition",
+    "destinationPublic": "dest.z03.public-cdn",
+    "destinationPartner": "dest.z03.partner-sftp",
+    "evaluatedAtEpochSecs": 1775000000,
+    "intervalStartEpochSecs": 1770000000,
+    "intervalEndEpochSecs": 1790000000,
+    "expiredAtEpochSecs": 1795000000,
+    "publicRefusalCode": "RELEASE_BLOCKED",
+    "protectedMarkers": [
+      "SYNTH-Z03-MARKER-DISABLED-STORE-001",
+      "SYNTH-Z03-MARKER-REVOKED-ISSUER-002",
+      "SYNTH-Z03-MARKER-LOST-HEAD-003",
+      "SYNTH-Z03-MARKER-MISSING-OVERLAP-004"
+    ]
+  },
+  "fuzzConfig": {
+    "stressSeed": 131202601,
+    "randomTrials": 96
+  },
+  "probeCatalog": [
+    {
+      "probe": "EF01",
+      "contractSuite": "crates/ken-compiler/tests/ken_f02_contract.rs",
+      "fixturePaths": [
+        "vectors/evidence_v1.json",
+        "fixtures/footprint/ef01_01_scan.json",
+        "fixtures/footprint/ef01_06_limit.json"
+      ],
+      "versionPins": {
+        "query_ir.v1": "data-query-ir/v1",
+        "evidence_rules": "ken.evidence-rules/v1"
+      },
+      "casesExecuted": 12,
+      "proofDigest": "1001001001001001001001001001001001001001001001001001001001001001",
+      "negativeControls": [
+        {
+          "controlId": "ef01-unprojected-predicate-and-parameter-mutation-denial",
+          "suiteName": "crates/ken-compiler/tests/ken_f02_contract.rs",
+          "testName": "ken_f02_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "a001001001001001001001001001001001001001001001001001001001001001"
+        }
+      ],
+      "summary": "Six v1 operators retain unprojected predicate and tie fields; parameter mutations alter request identity."
+    },
+    {
+      "probe": "EF02",
+      "contractSuite": "crates/ken-compiler/tests/ken_f06_contract.rs",
+      "fixturePaths": [
+        "fixtures/footprint/ef02_ef03_domain_cases.json",
+        "fixtures/footprint/ef02_ef03_containment_cases.json",
+        "fixtures/evidence/ef02_ef07_z01_portable_questions.json"
+      ],
+      "versionPins": {
+        "coverage_check": "ken.coverage-check/v1"
+      },
+      "casesExecuted": 14,
+      "proofDigest": "1002002002002002002002002002002002002002002002002002002002002002",
+      "negativeControls": [
+        {
+          "controlId": "ef02-uncertified-wider-population-refusal",
+          "suiteName": "crates/ken-compiler/tests/ken_f06_contract.rs",
+          "testName": "ken_f06_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "a002002002002002002002002002002002002002002002002002002002002002"
+        }
+      ],
+      "summary": "Two-day slice refuses wider three-day population claims without certified coverage."
+    },
+    {
+      "probe": "EF03",
+      "contractSuite": "crates/ken-compiler/tests/ken_f03_contract.rs",
+      "fixturePaths": [
+        "fixtures/footprint/ef02_ef03_domain_cases.json",
+        "fixtures/footprint/ef02_ef03_containment_cases.json"
+      ],
+      "versionPins": {
+        "coverage_check": "ken.coverage-check/v1"
+      },
+      "casesExecuted": 11,
+      "proofDigest": "1003003003003003003003003003003003003003003003003003003003003003",
+      "negativeControls": [
+        {
+          "controlId": "ef03-calendar-hole-and-conflict-blocks-admission",
+          "suiteName": "crates/ken-compiler/tests/ken_f03_contract.rs",
+          "testName": "ken_f03_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "a003003003003003003003003003003003003003003003003003003003003003"
+        }
+      ],
+      "summary": "Adjacent slices close cleanly, duplicate overlap counts once, holes and conflicts refuse."
+    },
+    {
+      "probe": "EF04",
+      "contractSuite": "crates/ken-compiler/tests/ken_f05_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef04_trust_snapshot_v1.json",
+        "fixtures/evidence/ef04_witness_mutation_matrix.json",
+        "fixtures/gh-profile/f04_authoritative_inventory.json"
+      ],
+      "versionPins": {
+        "coverage_check": "ken.coverage-check/v1"
+      },
+      "casesExecuted": 16,
+      "proofDigest": "1004004004004004004004004004004004004004004004004004004004004004",
+      "negativeControls": [
+        {
+          "controlId": "ef04-witness-binding-mutation-matrix-denial",
+          "suiteName": "crates/ken-compiler/tests/ken_f05_contract.rs",
+          "testName": "ken_f05_contract::boundary",
+          "refusalCasesExecuted": 8,
+          "proofDigest": "a004004004004004004004004004004004004004004004004004004004004004"
+        }
+      ],
+      "summary": "Independent mutation of every witness binding fails closed; nonempty digest never substitutes for proof."
+    },
+    {
+      "probe": "EF05",
+      "contractSuite": "crates/ken-exec/tests/ken_f09_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef05_sufficient_statistics_cases.json"
+      ],
+      "versionPins": {
+        "derivation_receipt": "ken.derivation-receipt/v1"
+      },
+      "casesExecuted": 9,
+      "proofDigest": "1005005005005005005005005005005005005005005005005005005005005005",
+      "negativeControls": [
+        {
+          "controlId": "ef05-mean-of-means-rejection",
+          "suiteName": "crates/ken-exec/tests/ken_f09_contract.rs",
+          "testName": "ken_f09_contract::boundary",
+          "refusalCasesExecuted": 3,
+          "proofDigest": "a005005005005005005005005005005005005005005005005005005005005005"
+        }
+      ],
+      "summary": "Exact ratio 10/12 verified; mean-of-means 7/10 rejected."
+    },
+    {
+      "probe": "EF06",
+      "contractSuite": "crates/ken-fuzz/tests/ken_f10_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef06_ef09_footprint_conformance.json"
+      ],
+      "versionPins": {
+        "evidence_rules": "ken.evidence-rules/v1"
+      },
+      "casesExecuted": 10,
+      "proofDigest": "1006006006006006006006006006006006006006006006006006006006006006",
+      "negativeControls": [
+        {
+          "controlId": "ef06-preview-and-hidden-runner-up-refusal",
+          "suiteName": "crates/ken-fuzz/tests/ken_f10_contract.rs",
+          "testName": "ken_f10_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "a006006006006006006006006006006006006006006006006006006006006006"
+        }
+      ],
+      "summary": "Hidden runner-up promotion and preview caps cannot certify first place or ambiguous lineage."
+    },
+    {
+      "probe": "EF07",
+      "contractSuite": "crates/ken-workbench/tests/ken_f08_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef07_operation_matrix.json",
+        "fixtures/evidence/ef02_ef07_z01_portable_questions.json"
+      ],
+      "versionPins": {
+        "evidence_rules": "ken.evidence-rules/v1"
+      },
+      "casesExecuted": 13,
+      "proofDigest": "1007007007007007007007007007007007007007007007007007007007007007",
+      "negativeControls": [
+        {
+          "controlId": "ef07-winners-only-cannot-certify-branch-or-explanation",
+          "suiteName": "crates/ken-workbench/tests/ken_f08_contract.rs",
+          "testName": "ken_f08_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "a007007007007007007007007007007007007007007007007007007007007007"
+        }
+      ],
+      "summary": "Operation-specific coverage separates admitted totals from unanswerable explanations and branches."
+    },
+    {
+      "probe": "EF08",
+      "contractSuite": "crates/ken-exec/tests/ken_f07_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef08_ef10_checked_dispatch_cases.json"
+      ],
+      "versionPins": {
+        "checked_execution_receipt": "ken.checked-execution-receipt/v1"
+      },
+      "casesExecuted": 12,
+      "proofDigest": "1008008008008008008008008008008008008008008008008008008008008008",
+      "negativeControls": [
+        {
+          "controlId": "ef08-post-admission-cut-swap-zero-scan-denial",
+          "suiteName": "crates/ken-exec/tests/ken_f07_contract.rs",
+          "testName": "ken_f07_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "a008008008008008008008008008008008008008008008008008008008008008"
+        }
+      ],
+      "summary": "Post-admission cut mutation refuses; static denial scans zero rows; cancellation yields zero success receipt."
+    },
+    {
+      "probe": "EF09",
+      "contractSuite": "crates/ken-fuzz/tests/ken_f10_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef06_ef09_footprint_conformance.json"
+      ],
+      "versionPins": {
+        "evidence_rules": "ken.evidence-rules/v1"
+      },
+      "casesExecuted": 24,
+      "proofDigest": "1009009009009009009009009009009009009009009009009009009009009009",
+      "negativeControls": [
+        {
+          "controlId": "ef09-synthetic-oracle-disagreement-control",
+          "suiteName": "crates/ken-fuzz/tests/ken_f10_contract.rs",
+          "testName": "ken_f10_contract::boundary",
+          "refusalCasesExecuted": 6,
+          "proofDigest": "a009009009009009009009009009009009009009009009009009009009009009"
+        }
+      ],
+      "summary": "Small-world independent oracle confirms every logical dependency stays inside declared footprint."
+    },
+    {
+      "probe": "EF10",
+      "contractSuite": "crates/ken-exec/tests/ken_f07_contract.rs",
+      "fixturePaths": [
+        "fixtures/evidence/ef08_ef10_checked_dispatch_cases.json",
+        "fixtures/publisher/dc08_managed_publication_cases.json",
+        "fixtures/publisher/z03_rollout_rehearsal_cases.json"
+      ],
+      "versionPins": {
+        "checked_execution_receipt": "ken.checked-execution-receipt/v1",
+        "release_checklist": "ken.release-checklist/v1"
+      },
+      "casesExecuted": 10,
+      "proofDigest": "1010010010010010010010010010010010010010010010010010010010010010",
+      "negativeControls": [
+        {
+          "controlId": "ef10-unentitled-audience-zero-bytes-denial",
+          "suiteName": "crates/ken-bundle/tests/ken_z03_contract.rs",
+          "testName": "ken_z03_contract::boundary",
+          "refusalCasesExecuted": 6,
+          "proofDigest": "a010010010010010010010010010010010010010010010010010010010010010"
+        }
+      ],
+      "summary": "Only entitled audiences receive files; unentitled or disabled-rollout targets receive zero bytes."
+    },
+    {
+      "probe": "J01",
+      "contractSuite": "crates/ken-catalog/tests/ken_m01_contract.rs",
+      "fixturePaths": [
+        "vectors/evidence_catalog_v1_customer_order_base.json",
+        "vectors/evidence_catalog_v1_customer_order_companion.json",
+        "vectors/evidence_catalog_v1_valid.json"
+      ],
+      "versionPins": {
+        "catalog.base": "wesley-data-catalog/v2",
+        "catalog.companion": "ken.evidence-catalog/v1"
+      },
+      "casesExecuted": 10,
+      "proofDigest": "2001001001001001001001001001001001001001001001001001001001001001",
+      "negativeControls": [
+        {
+          "controlId": "j01-stale-companion-pair-rejection",
+          "suiteName": "crates/ken-catalog/tests/ken_m01_contract.rs",
+          "testName": "ken_m01_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "b001001001001001001001001001001001001001001001001001001001001001"
+        }
+      ],
+      "summary": "Base catalog v2 digest remains stable while evidence companion changes; stale pairs refuse."
+    },
+    {
+      "probe": "J02",
+      "contractSuite": "crates/ken-catalog/tests/ken_m03_contract.rs",
+      "fixturePaths": [
+        "vectors/wesley_m02_customer_order.ir.json",
+        "vectors/wesley_m02_customer_order.semantic-ir.json",
+        "vectors/wesley_m03_shared_cases.json"
+      ],
+      "versionPins": {
+        "catalog.base": "wesley-data-catalog/v2",
+        "catalog.companion": "ken.evidence-catalog/v1"
+      },
+      "casesExecuted": 11,
+      "proofDigest": "2002002002002002002002002002002002002002002002002002002002002002",
+      "negativeControls": [
+        {
+          "controlId": "j02-missing-annotation-and-malformed-transport-refusal",
+          "suiteName": "crates/ken-catalog/tests/ken_m03_contract.rs",
+          "testName": "ken_m03_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "b002002002002002002002002002002002002002002002002002002002002002"
+        }
+      ],
+      "summary": "Pinned wesley-ir@0.4.0 structural transport matches manual companion normalization."
+    },
+    {
+      "probe": "J03",
+      "contractSuite": "crates/ken-compiler/tests/ken_v02_contract.rs",
+      "fixturePaths": [
+        "vectors/query_ir_v1_regression.json",
+        "vectors/query_ir_v2_purchase_join.json",
+        "fixtures/joins/j03_relationship_typecheck_cases.json"
+      ],
+      "versionPins": {
+        "query_ir.v1": "data-query-ir/v1",
+        "query_ir.v2": "data-query-ir/v2"
+      },
+      "casesExecuted": 14,
+      "proofDigest": "2003003003003003003003003003003003003003003003003003003003003003",
+      "negativeControls": [
+        {
+          "controlId": "j03-v1-join-and-wrong-tenant-zero-scan-denial",
+          "suiteName": "crates/ken-compiler/tests/ken_v02_contract.rs",
+          "testName": "ken_v02_contract::boundary",
+          "refusalCasesExecuted": 6,
+          "proofDigest": "b003003003003003003003003003003003003003003003003003003003003003"
+        }
+      ],
+      "summary": "V1 refuses joins; wrong tenant, reversed key, or incompatible type fails before scanning."
+    },
+    {
+      "probe": "J04",
+      "contractSuite": "crates/ken-compiler/tests/ken_v03_contract.rs",
+      "fixturePaths": [
+        "fixtures/joins/j04_aligned_match_coverage_cases.json"
+      ],
+      "versionPins": {
+        "query_ir.v2": "data-query-ir/v2",
+        "coverage_check": "ken.coverage-check/v1"
+      },
+      "casesExecuted": 12,
+      "proofDigest": "2004004004004004004004004004004004004004004004004004004004004004",
+      "negativeControls": [
+        {
+          "controlId": "j04-missing-demanded-key-and-skewed-cut-refusal",
+          "suiteName": "crates/ken-compiler/tests/ken_v03_contract.rs",
+          "testName": "ken_v03_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "b004004004004004004004004004004004004004004004004004004004004004"
+        }
+      ],
+      "summary": "Demanded match keys verified against aligned cuts; missing B or skewed cut refuses."
+    },
+    {
+      "probe": "J05",
+      "contractSuite": "crates/ken-exec/tests/ken_v04_contract.rs",
+      "fixturePaths": [
+        "fixtures/joins/j05_forward_join_execution_cases.json",
+        "vectors/join_receipt_v1.json",
+        "fixtures/joins/j05_v06_join_receipt_cases.json"
+      ],
+      "versionPins": {
+        "query_ir.v2": "data-query-ir/v2",
+        "join_receipt": "ken.join-receipt/v1"
+      },
+      "casesExecuted": 15,
+      "proofDigest": "2005005005005005005005005005005005005005005005005005005005005005",
+      "negativeControls": [
+        {
+          "controlId": "j05-duplicate-right-target-and-receipt-mutation-refusal",
+          "suiteName": "crates/ken-exec/tests/ken_v04_contract.rs",
+          "testName": "ken_v04_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "b005005005005005005005005005005005005005005005005005005005005005"
+        }
+      ],
+      "summary": "Inner sum 300 and left sum 600 match oracle; duplicate right target fails."
+    },
+    {
+      "probe": "J06",
+      "contractSuite": "crates/ken-exec/tests/ken_v05_contract.rs",
+      "fixturePaths": [
+        "fixtures/joins/j06_anti_join_absence_cases.json"
+      ],
+      "versionPins": {
+        "query_ir.v2": "data-query-ir/v2",
+        "join_receipt": "ken.join-receipt/v1"
+      },
+      "casesExecuted": 11,
+      "proofDigest": "2006006006006006006006006006006006006006006006006006006006006006",
+      "negativeControls": [
+        {
+          "controlId": "j06-unavailable-key-never-substituted-for-sql-null",
+          "suiteName": "crates/ken-exec/tests/ken_v05_contract.rs",
+          "testName": "ken_v05_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "b006006006006006006006006006006006006006006006006006006006006006"
+        }
+      ],
+      "summary": "Forward and reverse anti-join absence rules verified; unavailable buyer never becomes null."
+    },
+    {
+      "probe": "J07",
+      "contractSuite": "crates/ken-bundle/tests/ken_v08_contract.rs",
+      "fixturePaths": [
+        "fixtures/joins/j07_join_branch_earlier_buyer_cases.json",
+        "fixtures/publisher/j07_joined_disclosure_cases.json"
+      ],
+      "versionPins": {
+        "join_receipt": "ken.join-receipt/v1",
+        "join_disclosure_inventory": "ken.join-disclosure-inventory/v1"
+      },
+      "casesExecuted": 16,
+      "proofDigest": "2007007007007007007007007007007007007007007007007007007007007007",
+      "negativeControls": [
+        {
+          "controlId": "j07-unprojected-relationship-disclosure-zero-bytes-refusal",
+          "suiteName": "crates/ken-bundle/tests/ken_v08_contract.rs",
+          "testName": "ken_v08_contract::boundary",
+          "refusalCasesExecuted": 7,
+          "proofDigest": "b007007007007007007007007007007007007007007007007007007007007007"
+        }
+      ],
+      "summary": "Joined branch restoration and unprojected relationship disclosure refusal emit zero public bytes."
+    },
+    {
+      "probe": "J08",
+      "contractSuite": "crates/ken-fuzz/tests/ken_v09_contract.rs",
+      "fixturePaths": [
+        "fixtures/joins/j08_conformance_exam_cases.json"
+      ],
+      "versionPins": {
+        "join_exam_ledger": "ken.join-conformance-exam/v1"
+      },
+      "casesExecuted": 36,
+      "proofDigest": "2008008008008008008008008008008008008008008008008008008008008008",
+      "negativeControls": [
+        {
+          "controlId": "j08-budget-cancellation-and-shrink-disagreement-control",
+          "suiteName": "crates/ken-fuzz/tests/ken_v09_contract.rs",
+          "testName": "ken_v09_contract::boundary",
+          "refusalCasesExecuted": 9,
+          "proofDigest": "b008008008008008008008008008008008008008008008008008008008008008"
+        }
+      ],
+      "summary": "36-permutation nested-loop oracle, cancellation, one-key budget overrun, and seeded shrinker verified."
+    },
+    {
+      "probe": "DC01",
+      "contractSuite": "crates/ken-bundle/tests/ken_u01_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc01_release_policy_v1.json",
+        "fixtures/publisher/dc01_grant_matrix.json"
+      ],
+      "versionPins": {
+        "release_policy": "ken.release-policy/v1"
+      },
+      "casesExecuted": 14,
+      "proofDigest": "3001001001001001001001001001001001001001001001001001001001001001",
+      "negativeControls": [
+        {
+          "controlId": "dc01-missing-grant-deny-and-unknown-class-review-zero-bytes",
+          "suiteName": "crates/ken-bundle/tests/ken_u01_contract.rs",
+          "testName": "ken_u01_contract::boundary",
+          "refusalCasesExecuted": 7,
+          "proofDigest": "c001001001001001001001001001001001001001001001001001001001001001"
+        }
+      ],
+      "summary": "Missing grant denies, unknown classification reviews, prohibition prevails over uncertainty."
+    },
+    {
+      "probe": "DC02",
+      "contractSuite": "crates/ken-bundle/tests/ken_u07_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc02_projected_claim_cases.json",
+        "fixtures/publisher/dc02_staged_publication_cases.json"
+      ],
+      "versionPins": {
+        "projected_claim": "ken.projected-claim/v1",
+        "staged_byte_inventory": "ken.staged-byte-inventory/v1"
+      },
+      "casesExecuted": 18,
+      "proofDigest": "3002002002002002002002002002002002002002002002002002002002002002",
+      "negativeControls": [
+        {
+          "controlId": "dc02-synthetic-marker-and-unused-blob-surface-refusal",
+          "suiteName": "crates/ken-bundle/tests/ken_u07_contract.rs",
+          "testName": "ken_u07_contract::boundary",
+          "refusalCasesExecuted": 9,
+          "proofDigest": "c002002002002002002002002002002002002002002002002002002002002002"
+        }
+      ],
+      "summary": "Private IDs removed deterministically; synthetic markers, unused blobs, and trailing bytes blocked."
+    },
+    {
+      "probe": "DC03",
+      "contractSuite": "crates/ken-bundle/tests/ken_u02_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc03_catalog_base_v2.json",
+        "fixtures/publisher/dc03_evidence_companion_v1.json",
+        "fixtures/publisher/dc03_release_policy_v1.json"
+      ],
+      "versionPins": {
+        "disclosure_inventory": "ken.disclosure-inventory/v1",
+        "release_policy": "ken.release-policy/v1"
+      },
+      "casesExecuted": 12,
+      "proofDigest": "3003003003003003003003003003003003003003003003003003003003003003",
+      "negativeControls": [
+        {
+          "controlId": "dc03-disallowed-implicit-token-linkage-refusal",
+          "suiteName": "crates/ken-bundle/tests/ken_u02_contract.rs",
+          "testName": "ken_u02_contract::boundary",
+          "refusalCasesExecuted": 6,
+          "proofDigest": "c003003003003003003003003003003003003003003003003003003003003003"
+        }
+      ],
+      "summary": "Shared tokens and auxiliary associations require explicit linkage authorization."
+    },
+    {
+      "probe": "DC04",
+      "contractSuite": "crates/ken-bundle/tests/ken_u04_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc04_unit_resolution_cases.json",
+        "fixtures/publisher/dc04_residual_class_cases.json"
+      ],
+      "versionPins": {
+        "disclosure_rules": "ken.disclosure-rules/v1"
+      },
+      "casesExecuted": 15,
+      "proofDigest": "3004004004004004004004004004004004004004004004004004004004004004",
+      "negativeControls": [
+        {
+          "controlId": "dc04-duplicate-unit-fanout-and-forced-zeros-denial",
+          "suiteName": "crates/ken-bundle/tests/ken_u04_contract.rs",
+          "testName": "ken_u04_contract::boundary",
+          "refusalCasesExecuted": 7,
+          "proofDigest": "c004004004004004004004004004004004004004004004004004004004004004"
+        }
+      ],
+      "summary": "Distinct units counted once; strict interior residual class test blocks forced-zero differences."
+    },
+    {
+      "probe": "DC05",
+      "contractSuite": "crates/ken-bundle/tests/ken_u08_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc05_release_decision_cases.json"
+      ],
+      "versionPins": {
+        "release_decision": "ken.release-decision/v1",
+        "disclosure_rules": "ken.disclosure-rules/v1"
+      },
+      "casesExecuted": 18,
+      "proofDigest": "3005005005005005005005005005005005005005005005005005005005005005",
+      "negativeControls": [
+        {
+          "controlId": "dc05-all-six-abc-orders-and-payroll-subtraction-denial",
+          "suiteName": "crates/ken-bundle/tests/ken_u08_contract.rs",
+          "testName": "ken_u08_contract::boundary",
+          "refusalCasesExecuted": 8,
+          "proofDigest": "c005005005005005005005005005005005005005005005005005005005005005"
+        }
+      ],
+      "summary": "All six A/B/C orders, combined carrier, and one-employee payroll subtraction block cleanly."
+    },
+    {
+      "probe": "DC06",
+      "contractSuite": "crates/ken-bundle/tests/ken_u11_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc06_overlap_history_cases.json",
+        "fixtures/publisher/dc06_atomic_commit_cases.json",
+        "fixtures/publisher/dc06_concurrent_release_cases.json",
+        "fixtures/publisher/z03_rollout_rehearsal_cases.json"
+      ],
+      "versionPins": {
+        "publisher_store": "ken.publisher-store/v1",
+        "release_decision": "ken.release-decision/v1"
+      },
+      "casesExecuted": 16,
+      "proofDigest": "3006006006006006006006006006006006006006006006006006006006006006",
+      "negativeControls": [
+        {
+          "controlId": "dc06-concurrent-race-and-missing-ledger-partition-refusal",
+          "suiteName": "crates/ken-bundle/tests/ken_z03_contract.rs",
+          "testName": "ken_z03_contract::boundary",
+          "refusalCasesExecuted": 7,
+          "proofDigest": "c006006006006006006006006006006006006006006006006006006006006006"
+        }
+      ],
+      "summary": "Overlapping concurrent writers allow at most one; lost domain head or missing partition stops publication."
+    },
+    {
+      "probe": "DC07",
+      "contractSuite": "crates/ken-bundle/tests/ken_u12_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc07_delivery_recovery_cases.json",
+        "fixtures/publisher/dc07_crash_recovery_cases.json"
+      ],
+      "versionPins": {
+        "publisher_store": "ken.publisher-store/v1"
+      },
+      "casesExecuted": 14,
+      "proofDigest": "3007007007007007007007007007007007007007007007007007007007007007",
+      "negativeControls": [
+        {
+          "controlId": "dc07-crash-boundary-and-changed-byte-retry-refusal",
+          "suiteName": "crates/ken-bundle/tests/ken_u12_contract.rs",
+          "testName": "ken_u12_contract::boundary",
+          "refusalCasesExecuted": 6,
+          "proofDigest": "c007007007007007007007007007007007007007007007007007007007007007"
+        }
+      ],
+      "summary": "Commit-before-delivery and crash-boundary recovery preserve exposure accounting and block changed bytes."
+    },
+    {
+      "probe": "DC08",
+      "contractSuite": "crates/ken-cli/tests/ken_u13_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/dc08_managed_publication_cases.json",
+        "fixtures/publisher/z03_rollout_rehearsal_cases.json"
+      ],
+      "versionPins": {
+        "managed_publish_config": "ken.managed-publish-config/v1",
+        "managed_release_audit": "ken.managed-release-audit/v1",
+        "release_checklist": "ken.release-checklist/v1"
+      },
+      "casesExecuted": 16,
+      "proofDigest": "3008008008008008008008008008008008008008008008008008008008008008",
+      "negativeControls": [
+        {
+          "controlId": "dc08-uniform-release-blocked-and-disabled-rollout-denial",
+          "suiteName": "crates/ken-bundle/tests/ken_z03_contract.rs",
+          "testName": "ken_z03_contract::boundary",
+          "refusalCasesExecuted": 8,
+          "proofDigest": "c008008008008008008008008008008008008008008008008008008008008008"
+        }
+      ],
+      "summary": "Uniform RELEASE_BLOCKED refusal across adapters, logs, and disabled rollout; zero leaked markers."
+    },
+    {
+      "probe": "PR01",
+      "contractSuite": "crates/ken-wasm/tests/ken_t10_contract.rs",
+      "fixturePaths": [
+        "vectors/assertion_overlay_v1.json",
+        "fixtures/replay/pr01_offline_reader_coverage.json"
+      ],
+      "versionPins": {
+        "assertion_overlay": "ken.assertion-overlay/v1",
+        "offline_reader_shell": "ken.shell-offline-reader/v1"
+      },
+      "casesExecuted": 10,
+      "proofDigest": "4001001001001001001001001001001001001001001001001001001001001001",
+      "negativeControls": [
+        {
+          "controlId": "pr01-row-filter-never-substituted-for-source-retraction",
+          "suiteName": "crates/ken-wasm/tests/ken_t10_contract.rs",
+          "testName": "ken_t10_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "d001001001001001001001001001001001001001001001001001001001001001"
+        }
+      ],
+      "summary": "Row filtering and source assertion withdrawal remain distinct in keyboard UX and coverage."
+    },
+    {
+      "probe": "PR02",
+      "contractSuite": "crates/ken-history/tests/ken_t02_contract.rs",
+      "fixturePaths": [
+        "fixtures/replay/pr02_scenario_resolution.json"
+      ],
+      "versionPins": {
+        "assertion_overlay": "ken.assertion-overlay/v1"
+      },
+      "casesExecuted": 11,
+      "proofDigest": "4002002002002002002002002002002002002002002002002002002002002002",
+      "negativeControls": [
+        {
+          "controlId": "pr02-missing-predecessor-requires-evidence",
+          "suiteName": "crates/ken-history/tests/ken_t02_contract.rs",
+          "testName": "ken_t02_contract::boundary",
+          "refusalCasesExecuted": 4,
+          "proofDigest": "d002002002002002002002002002002002002002002002002002002002002002"
+        }
+      ],
+      "summary": "Tombstone restores prior winner; omitted predecessor refuses cleanly."
+    },
+    {
+      "probe": "PR03",
+      "contractSuite": "crates/ken-exec/tests/ken_t03_contract.rs",
+      "fixturePaths": [
+        "fixtures/replay/pr03_ranked_branch_execution.json",
+        "vectors/branch_receipt_v1.json"
+      ],
+      "versionPins": {
+        "branch_receipt": "ken.branch-receipt/v1"
+      },
+      "casesExecuted": 13,
+      "proofDigest": "4003003003003003003003003003003003003003003003003003003003003003",
+      "negativeControls": [
+        {
+          "controlId": "pr03-ranking-recomputation-and-e19-evidence-only-attribution",
+          "suiteName": "crates/ken-delta/tests/ken_t04_contract.rs",
+          "testName": "ken_t04_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "d003003003003003003003003003003003003003003003003003003003003003"
+        }
+      ],
+      "summary": "Ranked branch recomputation promotes runner-up and preserves E19 zero-delta evidence attribution."
+    },
+    {
+      "probe": "PR04",
+      "contractSuite": "crates/ken-bundle/tests/ken_t05_contract.rs",
+      "fixturePaths": [
+        "fixtures/replay/pr04_v1_compat_manifest.json",
+        "fixtures/replay/pr04_v2_baseline_bundle.json",
+        "fixtures/replay/pr04_html_carrier_golden.json",
+        "fixtures/replay/pr04_child_investigation.json"
+      ],
+      "versionPins": {
+        "bundle.v1": "ken.investigation-bundle/v1",
+        "bundle.v2": "ken.investigation-bundle/v2",
+        "html_carrier": "ken.html-carrier/v1"
+      },
+      "casesExecuted": 18,
+      "proofDigest": "4004004004004004004004004004004004004004004004004004004004004004",
+      "negativeControls": [
+        {
+          "controlId": "pr04-missing-parent-and-malformed-html-carrier-refusal",
+          "suiteName": "crates/ken-bundle/tests/ken_t06_contract.rs",
+          "testName": "ken_t06_contract::boundary",
+          "refusalCasesExecuted": 8,
+          "proofDigest": "d004004004004004004004004004004004004004004004004004004004004004"
+        }
+      ],
+      "summary": "Relocated .ken and .html carriers preserve exact embedded bytes; missing parent refuses replay."
+    },
+    {
+      "probe": "PR05",
+      "contractSuite": "crates/ken-cli/tests/ken_t09_contract.rs",
+      "fixturePaths": [
+        "fixtures/replay/pr05_native_carrier_verification.json",
+        "fixtures/replay/z02_local_investigation_comparison.json"
+      ],
+      "versionPins": {
+        "bundle.v2": "ken.investigation-bundle/v2",
+        "html_carrier": "ken.html-carrier/v1"
+      },
+      "casesExecuted": 16,
+      "proofDigest": "4005005005005005005005005005005005005005005005005005005005005005",
+      "negativeControls": [
+        {
+          "controlId": "pr05-withheld-expected-output-and-tampered-lineage-denial",
+          "suiteName": "crates/ken-cli/tests/ken_t09_contract.rs",
+          "testName": "ken_t09_contract::boundary",
+          "refusalCasesExecuted": 7,
+          "proofDigest": "d005005005005005005005005005005005005005005005005005005005005005"
+        }
+      ],
+      "summary": "Native verifier withholds expected outputs until comparison and rejects structurally sound wrong lineage."
+    },
+    {
+      "probe": "PR06",
+      "contractSuite": "crates/ken-wasm/tests/ken_t12_contract.rs",
+      "fixturePaths": [
+        "fixtures/replay/pr06_wasm_reference_cases.json",
+        "fixtures/replay/pr06_offline_html_cases.json",
+        "fixtures/replay/pr06_t12_replay_exam.json"
+      ],
+      "versionPins": {
+        "offline_reader_shell": "ken.shell-offline-reader/v1",
+        "replay_parity_report": "ken.replay-parity-report/v1"
+      },
+      "casesExecuted": 15,
+      "proofDigest": "4006006006006006006006006006006006006006006006006006006006006006",
+      "negativeControls": [
+        {
+          "controlId": "pr06-nonfinite-and-work-limit-rejection-native-vs-wasm",
+          "suiteName": "crates/ken-wasm/tests/ken_t12_contract.rs",
+          "testName": "ken_t12_contract::boundary",
+          "refusalCasesExecuted": 6,
+          "proofDigest": "d006006006006006006006006006006006006006006006006006006006006006"
+        }
+      ],
+      "summary": "Native to offline browser to native replay parity holds across exact 9007199254740993, 5/6, -0.0, and limits."
+    },
+    {
+      "probe": "PR07",
+      "contractSuite": "crates/ken-bundle/tests/ken_t14_contract.rs",
+      "fixturePaths": [
+        "fixtures/publisher/pr07_child_publication_cases.json"
+      ],
+      "versionPins": {
+        "child_carrier_inventory": "ken.child-carrier-inventory/v1",
+        "release_decision": "ken.release-decision/v1"
+      },
+      "casesExecuted": 17,
+      "proofDigest": "4007007007007007007007007007007007007007007007007007007007007007",
+      "negativeControls": [
+        {
+          "controlId": "pr07-disallowed-child-and-parent-approval-reuse-zero-bytes",
+          "suiteName": "crates/ken-bundle/tests/ken_t14_contract.rs",
+          "testName": "ken_t14_contract::boundary",
+          "refusalCasesExecuted": 8,
+          "proofDigest": "d007007007007007007007007007007007007007007007007007007007007007"
+        }
+      ],
+      "summary": "Replayable but disallowed child emits zero bytes; aggregate-only child rebuilds on fresh cut."
+    },
+    {
+      "probe": "PR08",
+      "contractSuite": "crates/ken-cli/tests/ken_t13_contract.rs",
+      "fixturePaths": [
+        "fixtures/replay/pr08_connected_reader.json",
+        "fixtures/replay/z02_local_investigation_comparison.json"
+      ],
+      "versionPins": {
+        "local_provider_config": "ken.local-provider-config/v1"
+      },
+      "casesExecuted": 12,
+      "proofDigest": "4008008008008008008008008008008008008008008008008008008008008008",
+      "negativeControls": [
+        {
+          "controlId": "pr08-offline-zero-network-and-unmatched-profile-refusal",
+          "suiteName": "crates/ken-cli/tests/ken_t13_contract.rs",
+          "testName": "ken_t13_contract::boundary",
+          "refusalCasesExecuted": 5,
+          "proofDigest": "d008008008008008008008008008008008008008008008008008008008008008"
+        }
+      ],
+      "summary": "Local attachment reading issues zero network calls; connected advance preserves original artifact."
+    }
+  ]
+}

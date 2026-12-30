@@ -84,6 +84,12 @@ jobs:
           "Tests (debug, Linux)"
           cargo test --workspace --all-features --locked
 
+      - name: Run Z03 release-rehearsal capability gate
+        run: >-
+          .github/scripts/cargo-test-summary.sh
+          "Z03 Release Rehearsal Gate"
+          cargo test -p ken-bundle --test ken_z03_contract --locked
+
   test-release:
     name: Tests (release, Linux)
     runs-on: ubuntu-latest
