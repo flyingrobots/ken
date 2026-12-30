@@ -52,9 +52,9 @@ impl StagingBudget {
         }
     }
 
-    /// Consumes one bounded analysis work step; returns `false` if exhausted.
-    pub(crate) fn tick(&mut self) -> bool {
-        let next = self.work_steps.saturating_add(1);
+    /// Consumes `steps` bounded analysis work steps; returns `false` if exhausted.
+    pub(crate) fn consume_steps(&mut self, steps: u64) -> bool {
+        let next = self.work_steps.saturating_add(steps);
         self.work_steps = next;
         if next > self.max_work_steps {
             self.review_reasons
@@ -66,6 +66,11 @@ impl StagingBudget {
             return false;
         }
         true
+    }
+
+    /// Consumes one bounded analysis work step; returns `false` if exhausted.
+    pub(crate) fn tick(&mut self) -> bool {
+        self.consume_steps(1)
     }
 
     /// Reserves `additional_bytes` from the cumulative decoded-byte budget before allocation.
@@ -194,6 +199,65 @@ impl MarkerMatcher {
             private_leaks: private_set.into_iter().collect(),
         }
     }
+
+    /// Scans raw binary bytes directly for configured explicit protected markers and `U06`
+    /// private-derivation leaks without applying text-only credential or URL heuristics.
+    #[must_use]
+    pub(crate) fn scan_raw_bytes(
+        &self,
+        bytes: &[u8],
+        surface: SurfaceCategory,
+        location: &str,
+        budget: &mut StagingBudget,
+    ) -> RawByteScanOutcome {
+        const BYTES_PER_WORK_STEP: usize = 65_536;
+        let steps = u64::try_from(bytes.len().div_ceil(BYTES_PER_WORK_STEP))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if !budget.consume_steps(steps) {
+            return RawByteScanOutcome::BudgetExhausted;
+        }
+        if bytes.is_empty() {
+            return RawByteScanOutcome::Clean;
+        }
+        let mut matched = false;
+        for marker in &self.explicit_markers {
+            if find_subslice(bytes, marker.as_bytes()).is_some() {
+                budget.push_deny(StagingBlockReason::ProtectedMarkerDetected {
+                    surface,
+                    location: location.to_owned(),
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                });
+                matched = true;
+            }
+        }
+        for leak in &self.private_leaks {
+            if find_subslice(bytes, leak.as_bytes()).is_some() {
+                budget.push_deny(StagingBlockReason::ProtectedMarkerDetected {
+                    surface,
+                    location: location.to_owned(),
+                    violation: SurfaceViolationKind::PrivateDerivationLeak,
+                });
+                matched = true;
+            }
+        }
+        if matched {
+            RawByteScanOutcome::Matched
+        } else {
+            RawByteScanOutcome::Clean
+        }
+    }
+}
+
+/// Outcome of scanning raw binary bytes against explicit protected markers and private leaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawByteScanOutcome {
+    /// No explicit protected markers or private leaks were detected within budget.
+    Clean,
+    /// One or more protected markers or private leaks were detected and recorded as `Deny`.
+    Matched,
+    /// Work-step budget was exhausted before scanning completed (`Review` recorded).
+    BudgetExhausted,
 }
 
 /// Inspects a single logical surface string for synthetic protected markers, `U06` private
@@ -1168,6 +1232,16 @@ struct HtmlSurfaceScanState {
     in_noscript: bool,
 }
 
+/// Shared bounded-inspection context passed through HTML surface scanning into nested
+/// JSON/JSONL and carrier checks.
+pub(crate) struct HtmlSurfaceContext<'a> {
+    pub(crate) carrier_nesting_depth: usize,
+    pub(crate) inventory_depth: usize,
+    pub(crate) renderer: &'a RendererApproval,
+    pub(crate) matcher: &'a MarkerMatcher,
+    pub(crate) limits: &'a StagingLimits,
+}
+
 /// Scans an HTML document without execution to detect hidden comments, unused blobs,
 /// unexpected `<script>` / `<template>` / `hidden` elements, and protected markers across
 /// every fallback, tooltip, attribute, and metadata surface.
@@ -1175,8 +1249,9 @@ pub(crate) fn inspect_html_document_surfaces(
     html: &str,
     carrier_kind: StagedCarrierKind,
     scope: HtmlSurfaceScope,
-    matcher: &MarkerMatcher,
+    ctx: &HtmlSurfaceContext<'_>,
     budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
 ) {
     let bytes = html.as_bytes();
     let mut pos = 0usize;
@@ -1202,7 +1277,7 @@ pub(crate) fn inspect_html_document_surfaces(
                     state.nested_scripts.is_nested_html(),
                     state.in_fallback_element || state.in_noscript,
                 );
-                inspect_text_surface(text, surface, "html.text", matcher, budget);
+                inspect_text_surface(text, surface, "html.text", ctx.matcher, budget);
             }
             break;
         };
@@ -1214,7 +1289,7 @@ pub(crate) fn inspect_html_document_surfaces(
                 state.nested_scripts.is_nested_html(),
                 state.in_fallback_element || state.in_noscript,
             );
-            inspect_text_surface(text, surface, "html.text", matcher, budget);
+            inspect_text_surface(text, surface, "html.text", ctx.matcher, budget);
         }
 
         let tail = bytes.get(lt..).unwrap_or(&[]);
@@ -1224,7 +1299,7 @@ pub(crate) fn inspect_html_document_surfaces(
                 lt,
                 tail,
                 state.nested_scripts.is_nested_html(),
-                matcher,
+                ctx.matcher,
                 budget,
             );
             continue;
@@ -1235,7 +1310,9 @@ pub(crate) fn inspect_html_document_surfaces(
         };
         let tag_end = lt.saturating_add(gt_rel).saturating_add(1);
         let tag_slice = html.get(lt..tag_end).unwrap_or("");
-        pos = handle_html_tag_surface(html, lt, tag_end, tag_slice, &mut state, matcher, budget);
+        pos = handle_html_tag_surface(
+            html, lt, tag_end, tag_slice, &mut state, ctx, budget, regions,
+        );
     }
 }
 
@@ -1265,14 +1342,16 @@ fn scan_html_comment_surface(
     end
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_html_tag_surface(
     html: &str,
     lt: usize,
     tag_end: usize,
     tag_slice: &str,
     state: &mut HtmlSurfaceScanState,
-    matcher: &MarkerMatcher,
+    ctx: &HtmlSurfaceContext<'_>,
     budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
 ) -> usize {
     if tag_slice.starts_with("</") {
         let close_name = extract_tag_name(tag_slice.get(2..).unwrap_or(""));
@@ -1308,7 +1387,7 @@ fn handle_html_tag_surface(
         });
     }
 
-    inspect_html_tag_attributes(&tag_name, &attrs, is_nested_html, matcher, budget);
+    inspect_html_tag_attributes(&tag_name, &attrs, is_nested_html, ctx.matcher, budget);
 
     if matches!(tag_name.as_str(), "title" | "h1" | "p") {
         state.in_fallback_element = true;
@@ -1319,22 +1398,24 @@ fn handle_html_tag_surface(
         return tag_end;
     }
     if tag_name == "script" {
-        return scan_script_body_surface(html, lt, tag_end, &attrs, state, matcher, budget);
+        return scan_script_body_surface(html, lt, tag_end, &attrs, state, ctx, budget, regions);
     }
     if tag_name == "style" {
-        return scan_style_body_surface(html, lt, tag_end, state, matcher, budget);
+        return scan_style_body_surface(html, lt, tag_end, state, ctx.matcher, budget);
     }
     tag_end
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_script_body_surface(
     html: &str,
     lt: usize,
     tag_end: usize,
     attrs: &[HtmlTagAttribute],
     state: &mut HtmlSurfaceScanState,
-    matcher: &MarkerMatcher,
+    ctx: &HtmlSurfaceContext<'_>,
     budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
 ) -> usize {
     state.script_count = state.script_count.saturating_add(1);
     let script_id = attrs
@@ -1356,9 +1437,10 @@ fn scan_script_body_surface(
             state.nested_scripts = NestedScriptState::AlreadySkippedVerifiedInertPayload;
             return next_pos;
         }
+        let script_loc = format!("html.script#{}", state.script_count);
         if is_executable_nested_script(attrs) {
             budget.push_deny(StagingBlockReason::UnusedBlob {
-                location: format!("html.script#{}@{lt}", state.script_count),
+                location: format!("{script_loc}@{lt}"),
                 detail: format!(
                     "executable <script> element is forbidden in nested HTML (id={script_id:?}, type={script_type:?})"
                 ),
@@ -1368,9 +1450,17 @@ fn scan_script_body_surface(
             inspect_text_surface(
                 body,
                 SurfaceCategory::NestedFile,
-                &format!("html.script#{}", state.script_count),
-                matcher,
+                &script_loc,
+                ctx.matcher,
                 budget,
+            );
+            inspect_nested_script_structured_body(
+                body,
+                script_type,
+                &script_loc,
+                ctx,
+                budget,
+                regions,
             );
         }
     } else if !is_approved_script_slot(
@@ -1388,12 +1478,79 @@ fn scan_script_body_surface(
                 body,
                 SurfaceCategory::Script,
                 &format!("html.script#{}", state.script_count),
-                matcher,
+                ctx.matcher,
                 budget,
             );
         }
     }
     next_pos
+}
+
+fn is_json_script_type(script_type: Option<&str>) -> bool {
+    let Some(raw_type) = script_type else {
+        return false;
+    };
+    let essence = raw_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/json"
+        || essence == "text/json"
+        || essence == "application/jsonl"
+        || essence == "application/jsonlines"
+        || essence == "application/x-ndjson"
+        || essence == "application/ndjson"
+        || essence.ends_with("+json")
+        || essence.ends_with("+jsonl")
+}
+
+fn inspect_nested_script_structured_body(
+    body: &str,
+    script_type: Option<&str>,
+    script_loc: &str,
+    ctx: &HtmlSurfaceContext<'_>,
+    budget: &mut StagingBudget,
+    regions: &mut Vec<StagedByteRegion>,
+) {
+    let bytes = body.as_bytes();
+    let Some(first_non_ws) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
+        return;
+    };
+    let explicit_json_type = is_json_script_type(script_type);
+    if !explicit_json_type && !matches!(first_non_ws, b'{' | b'[' | b'"') {
+        inspect_possible_base64_nested_carrier(
+            body,
+            script_loc,
+            ctx.carrier_nesting_depth,
+            ctx.inventory_depth,
+            ctx.renderer,
+            ctx.matcher,
+            ctx.limits,
+            budget,
+            regions,
+        );
+        return;
+    }
+
+    let entry_path = if explicit_json_type {
+        format!("{script_loc}.json")
+    } else {
+        script_loc.to_owned()
+    };
+    inspect_json_entry_bytes(
+        bytes,
+        BundleRoleV2::PinnedInput,
+        &entry_path,
+        ctx.carrier_nesting_depth,
+        ctx.inventory_depth,
+        ctx.renderer,
+        ctx.matcher,
+        ctx.limits,
+        budget,
+        regions,
+    );
 }
 
 fn is_verified_inert_payload_script(attrs: &[HtmlTagAttribute]) -> bool {
