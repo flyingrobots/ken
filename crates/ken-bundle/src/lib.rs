@@ -35,10 +35,27 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod bundle;
+pub mod carrier;
 pub mod publisher;
+pub mod v2;
 
 pub use bundle::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_DOMAIN, BundleEntrySpec, BundleError, BundleLimits,
-    BundleManifest, PortableBundle, export_bundle, import_bundle_to_dir, load_and_verify_from_dir,
-    verify_bundle,
+    BundleManifest, BundleVersion, PortableBundle, VersionedBundle, VersionedManifest,
+    export_bundle, import_bundle_to_dir, inspect_manifest_version, load_and_verify_from_dir,
+    load_and_verify_versioned_from_dir, parse_versioned_manifest, verify_bundle,
+    verify_versioned_bundle,
+};
+pub use carrier::{
+    CARRIER_HEADER_LEN, CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, decode_carrier_v2,
+    decode_carrier_v2_reader, encode_carrier_v2, inspect_carrier_version,
+    read_carrier_v2_from_path, write_carrier_v2_to_path,
+};
+pub use v2::{
+    BUNDLE_V2_FORMAT_VERSION, BUNDLE_V2_MANIFEST_DOMAIN, BundleEntryInputV2, BundleEntryV2,
+    BundleKindV2, BundleLimitsV2, BundleManifestV2, BundleRoleV2, BundleV2Error,
+    CarrierCapabilitiesV2, EntryAvailabilityV2, EntryResolutionV2, ExternalDependencyV2,
+    ParentRefV2, PortableBundleV2, RoleMapV2, encode_manifest_v2_jcs, export_bundle_v2,
+    import_bundle_v2_to_dir, load_and_verify_v2_from_dir, parse_manifest_v2_bytes,
+    verify_bundle_v2,
 };

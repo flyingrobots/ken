@@ -507,6 +507,38 @@ pub(crate) fn segment_intersects_requirement(
     Ok(true)
 }
 
+/// Checks whether a candidate segment's [`ParsedDomain`] is completely contained inside `req`
+/// (`seg ⊆ req`), used to prevent overhanging sufficient-statistics cohorts from being sliced
+/// (`RFC 10 §4`, `EF05`).
+pub(crate) fn segment_subset_of_requirement(
+    seg: &ParsedDomain,
+    req: &ParsedDomain,
+    rel_meta: &RelationMeta,
+    field_types: &BTreeMap<String, SemanticType>,
+) -> Result<bool, PartitionFailure> {
+    if req.unrestricted {
+        return Ok(true);
+    }
+    if seg.unrestricted {
+        return Ok(false);
+    }
+    for (field_id, r_axis) in &req.axes {
+        let spec = r_axis.spec.clone();
+        let s_axis = seg.axis_or_unrestricted(field_id, &spec);
+        let subset =
+            s_axis
+                .is_subset_of(r_axis)
+                .map_err(|err| PartitionFailure::MalformedDomain {
+                    reason: err.to_string(),
+                })?;
+        if !subset {
+            return Ok(false);
+        }
+    }
+    let _ = (rel_meta, field_types);
+    Ok(true)
+}
+
 /// Partitions `req` against all intersecting `segments` into mutually disjoint [`AtomicCell`]s.
 ///
 /// Every returned cell has the property that for every segment `S`, either `S` completely covers

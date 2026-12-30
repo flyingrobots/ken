@@ -28,11 +28,19 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod inspector;
+pub mod operation_adapter;
 pub mod sql_tab;
 
 pub use inspector::{
     DeltaTransitionView, ExplainDeltaView, InspectorError, LineageInspectionView, LineageLink,
     REDACTED_EVIDENCE, build_explain_delta_view, inspect_lineage,
+};
+pub use operation_adapter::{
+    CheckedExplainDeltaView, WorkbenchOperationBadge, WorkbenchOperationError,
+    WorkbenchOperationMatrixResult, WorkbenchOperationMatrixView, badge_from_outcome,
+    build_checked_explain_delta_view, evaluate_workbench_operation_matrix,
+    guard_workbench_source_replay_token, guard_workbench_value_context_not_used_for_replay,
+    operation_label,
 };
 pub use sql_tab::{
     CatalogSuggestion, DiagnosticSeverity, PreviewStatus, ResultPreview, SemanticDiagnostic,

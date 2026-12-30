@@ -53,9 +53,11 @@
 pub mod aggregate;
 pub mod checked;
 pub mod exec;
+pub mod observed_values;
 pub mod receipt;
 pub mod rehearsal;
 pub mod spy;
+pub mod sufficient_stats;
 
 pub use aggregate::{eval_gold_ratio, eval_group, execute_query, execute_with_budget};
 pub use checked::{
@@ -65,6 +67,11 @@ pub use checked::{
 };
 pub use exec::{
     CutProvider, ExecContext, ExecError, InMemoryCutProvider, Row, Value, execute_linear,
+};
+pub use observed_values::{
+    ObservationEquivalenceClaim, ObservedValueDiff, ObservedValuesComparison,
+    ValuesAndDerivationComparison, build_observed_values, compare_observed_values,
+    compare_receipts_values_and_derivation, compare_rows_values_and_derivation,
 };
 pub use receipt::{
     DERIVATION_RECEIPT_DOMAIN, DERIVATION_RECEIPT_VERSION, DERIVATION_RESULT_DOMAIN,
@@ -78,3 +85,10 @@ pub use rehearsal::{
     verify_rehearsal_receipt,
 };
 pub use spy::{ScanSpyEvent, ScanSpyFault, ScanSpyLog, ScanSpyOutcome, ScanSpyProvider};
+pub use sufficient_stats::{
+    CHECKED_SUFFICIENT_STATS_RECEIPT_DOMAIN, CHECKED_SUFFICIENT_STATS_RECEIPT_VERSION,
+    CheckedSufficientStatsDispatchRequest, CheckedSufficientStatsReceipt,
+    CheckedSufficientStatsResult, CohortFetchResult, CutBoundSufficientStatsStore,
+    SufficientStatsExecBudget, SufficientStatsProvider, SufficientStatsSpyProvider,
+    execute_checked_sufficient_stats, verify_checked_sufficient_stats_receipt,
+};
