@@ -859,6 +859,97 @@ impl CheckedCellContributions {
         }
         cloned
     }
+
+    /// Reconstructs and cryptographically verifies a [`CheckedCellContributions`] loaded
+    /// from protected publisher storage (`U09`), recomputing its exact total and canonical
+    /// `ken.publisher-contribution-map/v1` digest and validating every unit bound and `k` rule.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reconstructs and verifies all immutable fields of CheckedCellContributions from private storage"
+    )]
+    pub(crate) fn reconstruct_verified(
+        cell_id: String,
+        cut_digest: String,
+        measure_name: String,
+        time_basis: String,
+        unit_spec: &ProtectionUnitSpec,
+        min_distinct_units: u64,
+        bounds: ExactContributionBounds,
+        contributions: BTreeMap<ProtectedUnitKey, i128>,
+        input_record_count: usize,
+        preaggregated_unit_count: usize,
+        expected_map_digest: &str,
+    ) -> Result<Self, UnitResolutionError> {
+        validate_non_empty("cellId", &cell_id)?;
+        validate_non_empty("cutDigest", &cut_digest)?;
+        validate_non_empty("measureName", &measure_name)?;
+        validate_non_empty("timeBasis", &time_basis)?;
+        let validated_spec =
+            ProtectionUnitSpec::new(unit_spec.domain(), unit_spec.key_fields().to_vec())?;
+        let validated_bounds =
+            ExactContributionBounds::new(bounds.min_minor_units(), bounds.max_minor_units())?;
+        if min_distinct_units < 2 {
+            return Err(UnitResolutionError::InvalidThreshold {
+                found: min_distinct_units,
+            });
+        }
+        let mut cell_total_minor_units: i128 = 0;
+        for (unit, amount) in &contributions {
+            if unit.domain() != validated_spec.domain()
+                || unit.components().len() != validated_spec.key_fields().len()
+            {
+                return Err(UnitResolutionError::InvalidUnitSpec {
+                    detail: "stored unit key disagreed with protection unit spec".to_owned(),
+                });
+            }
+            if !validated_bounds.contains(*amount) {
+                return Err(UnitResolutionError::InvalidBounds {
+                    min_minor_units: validated_bounds.min_minor_units(),
+                    max_minor_units: validated_bounds.max_minor_units(),
+                });
+            }
+            cell_total_minor_units =
+                cell_total_minor_units.checked_add(*amount).ok_or_else(|| {
+                    UnitResolutionError::InvalidIdentifier {
+                        field: "cellTotal",
+                        detail: "stored cell total overflowed i128".to_owned(),
+                    }
+                })?;
+        }
+        let map_digest = compute_contribution_map_digest_from_fields(
+            &cell_id,
+            &cut_digest,
+            &measure_name,
+            &time_basis,
+            &validated_spec,
+            min_distinct_units,
+            validated_bounds,
+            &contributions,
+            cell_total_minor_units,
+        )?;
+        if map_digest != expected_map_digest {
+            return Err(UnitResolutionError::InvalidIdentifier {
+                field: "mapDigest",
+                detail: format!(
+                    "recomputed map digest {map_digest} disagreed with stored digest {expected_map_digest}"
+                ),
+            });
+        }
+        Ok(Self {
+            cell_id,
+            cut_digest,
+            measure_name,
+            time_basis,
+            unit_spec: validated_spec,
+            min_distinct_units,
+            bounds: validated_bounds,
+            contributions,
+            cell_total_minor_units,
+            input_record_count,
+            preaggregated_unit_count,
+            map_digest,
+        })
+    }
 }
 
 /// Outcome of `U03` per-cell protected-unit resolution.
@@ -1342,8 +1433,36 @@ fn compute_contribution_map_digest(
     contributions: &BTreeMap<ProtectedUnitKey, i128>,
     cell_total: i128,
 ) -> Result<String, UnitResolutionError> {
-    let min_int = ExactInt::parse(&request.bounds.min_minor_units().to_string())?;
-    let max_int = ExactInt::parse(&request.bounds.max_minor_units().to_string())?;
+    compute_contribution_map_digest_from_fields(
+        &request.cell_id,
+        &request.cut_digest,
+        &request.measure_name,
+        &request.time_basis,
+        &request.unit_spec,
+        request.min_distinct_units,
+        request.bounds,
+        contributions,
+        cell_total,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes canonical ken.publisher-contribution-map/v1 digest across all bound cell fields"
+)]
+fn compute_contribution_map_digest_from_fields(
+    cell_id: &str,
+    cut_digest: &str,
+    measure_name: &str,
+    time_basis: &str,
+    unit_spec: &ProtectionUnitSpec,
+    min_distinct_units: u64,
+    bounds: ExactContributionBounds,
+    contributions: &BTreeMap<ProtectedUnitKey, i128>,
+    cell_total: i128,
+) -> Result<String, UnitResolutionError> {
+    let min_int = ExactInt::parse(&bounds.min_minor_units().to_string())?;
+    let max_int = ExactInt::parse(&bounds.max_minor_units().to_string())?;
     let total_int = ExactInt::parse(&cell_total.to_string())?;
 
     let mut entries = Vec::with_capacity(contributions.len());
@@ -1362,15 +1481,15 @@ fn compute_contribution_map_digest(
 
     let payload = json!({
         "format": CONTRIBUTION_MAP_DOMAIN,
-        "cellId": request.cell_id,
-        "cutDigest": request.cut_digest,
-        "measureName": request.measure_name,
-        "timeBasis": request.time_basis,
+        "cellId": cell_id,
+        "cutDigest": cut_digest,
+        "measureName": measure_name,
+        "timeBasis": time_basis,
         "unitSpec": {
-            "domain": request.unit_spec.domain(),
-            "keyFields": request.unit_spec.key_fields(),
+            "domain": unit_spec.domain(),
+            "keyFields": unit_spec.key_fields(),
         },
-        "minDistinctUnits": request.min_distinct_units,
+        "minDistinctUnits": min_distinct_units,
         "bounds": {
             "minMinorUnits": encode_exact_int(&min_int),
             "maxMinorUnits": encode_exact_int(&max_int),

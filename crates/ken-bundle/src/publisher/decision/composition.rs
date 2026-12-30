@@ -308,6 +308,12 @@ impl ProtectedWitnessStore {
     pub fn get(&self, exposure_id: &str) -> Option<&PriorExposureWitness> {
         self.witnesses.get(exposure_id)
     }
+
+    /// Returns all stored protected witnesses in canonical `exposure_id` order.
+    #[must_use]
+    pub const fn witnesses(&self) -> &BTreeMap<String, PriorExposureWitness> {
+        &self.witnesses
+    }
 }
 
 /// Complete restricted exact-sum composition input for a candidate publication (`RFC 12` §4, `U08`).

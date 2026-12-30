@@ -507,6 +507,10 @@ impl ReleasePolicy {
     pub(crate) const fn spec(&self) -> &ReleasePolicySpec {
         &self.spec
     }
+
+    pub(crate) fn canonical_policy_json(&self) -> serde_json::Value {
+        policy_spec_to_json(&self.spec)
+    }
 }
 
 /// Errors produced when decoding or validating a `ken.release-policy/v1` document.
@@ -1077,8 +1081,8 @@ fn validate_single_grant(
     Ok(())
 }
 
-fn compute_policy_digest(spec: &ReleasePolicySpec) -> Result<String, PolicyError> {
-    let payload = json!({
+fn policy_spec_to_json(spec: &ReleasePolicySpec) -> serde_json::Value {
+    json!({
         "analysisLimits": spec.analysis_limits,
         "auxiliaryKnowledgeAssumptions": spec.auxiliary_knowledge_assumptions,
         "catalogPair": spec.catalog_pair,
@@ -1108,7 +1112,11 @@ fn compute_policy_digest(spec: &ReleasePolicySpec) -> Result<String, PolicyError
         "revision": spec.revision,
         "unitOfProtection": spec.unit_of_protection,
         "version": spec.version,
-    });
+    })
+}
+
+fn compute_policy_digest(spec: &ReleasePolicySpec) -> Result<String, PolicyError> {
+    let payload = policy_spec_to_json(spec);
     Ok(domain_digest_hex(RELEASE_POLICY_DOMAIN, &payload)?)
 }
 
