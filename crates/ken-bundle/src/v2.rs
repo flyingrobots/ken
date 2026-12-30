@@ -1057,9 +1057,10 @@ pub fn import_bundle_v2_to_dir(
 /// Loads embedded entries from a relocated directory `src_dir` against `manifest`
 /// and runs full [`verify_bundle_v2`] verification (`RFC 13` §4, `PR04`).
 ///
-/// Rejects symlinks (preventing directory cycles and escapes), undeclared files
-/// inside `src_dir`, local files present at `external` paths, missing embedded
-/// entries, and byte/count overruns before allocation.
+/// Rejects symlinks (including `src_dir` itself, preventing directory cycles
+/// and escapes), undeclared files inside `src_dir`, local files present at
+/// `external` paths, missing embedded entries, and byte/count overruns before
+/// allocation.
 ///
 /// # Errors
 ///
@@ -1069,6 +1070,16 @@ pub fn load_and_verify_v2_from_dir(
     manifest: &BundleManifestV2,
     limits: BundleLimitsV2,
 ) -> Result<PortableBundleV2, BundleV2Error> {
+    let src_meta = fs::symlink_metadata(src_dir).map_err(|e| BundleV2Error::Io(e.to_string()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(BundleV2Error::CycleDetected {
+            detail: format!(
+                "bundle directory {} must not be a symlink",
+                src_dir.display()
+            ),
+        });
+    }
+
     validate_manifest_v2_standalone(manifest, limits)?;
 
     let mut discovered_paths = BTreeSet::new();
@@ -1569,8 +1580,8 @@ struct ParentChainContext<'a> {
 struct ParentChainState {
     /// Artifact digests already observed along the active parent chain.
     visited_digests: BTreeSet<String>,
-    /// Manifest paths already observed along the active parent chain.
-    visited_paths: BTreeSet<String>,
+    /// Resolved root-bundle entry paths already traversed along the active parent chain.
+    visited_root_paths: BTreeSet<String>,
 }
 
 /// Borrowed parent-link view of a manifest (or in-progress export) for chain verification.
@@ -1605,7 +1616,7 @@ fn compute_parent_replay_readiness(
     };
     let mut state = ParentChainState {
         visited_digests: BTreeSet::new(),
-        visited_paths: BTreeSet::new(),
+        visited_root_paths: BTreeSet::new(),
     };
     verify_parent_link(
         ParentLinkView {
@@ -1632,7 +1643,7 @@ fn verify_parent_chain(
     };
     let mut state = ParentChainState {
         visited_digests: BTreeSet::from([manifest.artifact_digest.clone()]),
-        visited_paths: BTreeSet::new(),
+        visited_root_paths: BTreeSet::new(),
     };
     verify_parent_link(
         ParentLinkView {
@@ -1648,25 +1659,40 @@ fn verify_parent_chain(
 }
 
 fn resolve_parent_manifest_bytes<'a>(
-    parent_path: &'a str,
+    parent_path: &str,
     parent_entry: &BundleEntryV2,
     ctx: &ParentChainContext<'a>,
     depth: usize,
 ) -> Result<Option<(&'a str, &'a [u8])>, BundleV2Error> {
-    if let Some(&bytes) = ctx.files_by_path.get(parent_path) {
-        return Ok(Some((parent_path, bytes)));
-    }
     if depth == 0 {
-        return Err(BundleV2Error::MissingDependency {
-            role: BundleRoleV2::ParentManifest,
-            path: parent_path.to_owned(),
-        });
+        let Some((&resolved_path, &bytes)) = ctx.files_by_path.get_key_value(parent_path) else {
+            return Err(BundleV2Error::MissingDependency {
+                role: BundleRoleV2::ParentManifest,
+                path: parent_path.to_owned(),
+            });
+        };
+        return Ok(Some((resolved_path, bytes)));
     }
-    if let Some(matched) = ctx.root_entries.iter().find(|entry| {
+
+    // At depth >= 1, `parent_path` is in the ancestor manifest's namespace rather
+    // than the root bundle's. Prefer a root embedded entry at `parent_path` only
+    // when it matches `(sha256, size_bytes)`; otherwise locate the embedded blob
+    // across `ctx.root_entries` by `(sha256, size_bytes)`.
+    let matches_parent = |entry: &&BundleEntryV2| {
         matches!(entry.availability, EntryAvailabilityV2::Embedded)
             && entry.sha256 == parent_entry.sha256
             && entry.size_bytes == parent_entry.size_bytes
-    }) && let Some(&bytes) = ctx.files_by_path.get(matched.path.as_str())
+    };
+    if let Some(matched) = ctx
+        .root_entries
+        .iter()
+        .find(|entry| entry.path == parent_path && matches_parent(entry))
+        && let Some(&bytes) = ctx.files_by_path.get(matched.path.as_str())
+    {
+        return Ok(Some((matched.path.as_str(), bytes)));
+    }
+    if let Some(matched) = ctx.root_entries.iter().find(matches_parent)
+        && let Some(&bytes) = ctx.files_by_path.get(matched.path.as_str())
     {
         return Ok(Some((matched.path.as_str(), bytes)));
     }
@@ -1713,7 +1739,6 @@ fn parse_and_check_parent_manifest(
 }
 
 fn enter_parent_step(
-    parent_path: &str,
     resolved_path: &str,
     depth: usize,
     max_parent_depth: usize,
@@ -1731,10 +1756,9 @@ fn enter_parent_step(
             actual: next_depth,
         });
     }
-    state.visited_paths.insert(parent_path.to_owned());
-    if resolved_path != parent_path && !state.visited_paths.insert(resolved_path.to_owned()) {
+    if !state.visited_root_paths.insert(resolved_path.to_owned()) {
         return Err(BundleV2Error::CycleDetected {
-            detail: format!("cyclic parentManifest path {resolved_path:?}"),
+            detail: format!("cyclic resolved parentManifest path {resolved_path:?}"),
         });
     }
     Ok(next_depth)
@@ -1766,23 +1790,12 @@ fn verify_parent_link(
     ) {
         return Ok(false);
     }
-    if state.visited_paths.contains(parent_path) {
-        return Err(BundleV2Error::CycleDetected {
-            detail: format!("cyclic parentManifest path {parent_path:?}"),
-        });
-    }
     let Some((resolved_path, parent_bytes)) =
         resolve_parent_manifest_bytes(parent_path, parent_entry, ctx, depth)?
     else {
         return Ok(false);
     };
-    let next_depth = enter_parent_step(
-        parent_path,
-        resolved_path,
-        depth,
-        ctx.limits.max_parent_depth,
-        state,
-    )?;
+    let next_depth = enter_parent_step(resolved_path, depth, ctx.limits.max_parent_depth, state)?;
     let parent_manifest =
         parse_and_check_parent_manifest(parent_bytes, parent_ref, ctx.limits, state)?;
     let ancestors_ready = if parent_manifest.kind == BundleKindV2::Branch {
