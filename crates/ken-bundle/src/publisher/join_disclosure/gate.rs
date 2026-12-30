@@ -19,8 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ken_catalog::CheckedCatalogPair;
 use ken_compiler::{
-    AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, Measure,
-    ProjectedField, QueryIr, QueryNode, RelationRef, SemanticType,
+    DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, ExprV2, GroupKey, GroupKeyV2, JoinSide,
+    Layer, Measure, MeasureV2, ProjectedField, QueryIr, QueryNode, QueryNodeV2, RelationRef,
+    SemanticType,
 };
 use ken_numeric::EXACT_PROFILE_ID;
 
@@ -29,7 +30,7 @@ use crate::v2::PortableBundleV2;
 use super::super::authority::{ReleaseAuthRequest, ReleaseVerdict, SessionExportState};
 use super::super::classifier::{
     AuxiliaryAssociation, CandidateQuerySpec, DisclosureClassifier, DisclosureContext,
-    HiddenJoinDependency,
+    HiddenJoinDependency, SurfaceAttachment,
 };
 use super::super::decision::{
     BranchValueBasis, CandidateCellComponent, CandidateCellRole, PriorExposureModeling,
@@ -44,8 +45,8 @@ use super::super::gate::{
 use super::super::history::{
     HistoryQueryRequest, HistoryResolutionOutcome, resolve_history_snapshot,
 };
-use super::super::inventory::SourceFieldRef;
-use super::super::policy::ReleaseMode;
+use super::super::inventory::{SourceFieldRef, SurfaceKind};
+use super::super::policy::{ReleaseMode, ReleasePolicy};
 use super::super::projection::StagedProjection;
 use super::super::residual_classes::KnownUnitDisclosure;
 use super::super::staging::{
@@ -355,6 +356,7 @@ impl ManagedJoinPublicationGate {
             build_effective_commit_auth_request(submission.auth_request, policy, &join_decision);
         let (bridge_queries, bridge_labels, package_id) = build_ledger_bridge_queries(
             submission.catalog_pair,
+            policy,
             submission.candidate,
             &join_decision,
             &context.prior_releases,
@@ -533,26 +535,31 @@ fn stage_join_candidate(
 
 fn build_effective_commit_auth_request(
     auth_request: &ReleaseAuthRequest,
-    policy: &super::super::policy::ReleasePolicy,
+    policy: &ReleasePolicy,
     decision: &JoinDisclosureDecision,
 ) -> ReleaseAuthRequest {
     let mut effective = auth_request.clone();
     let inv = decision.join_inventory().disclosure_inventory();
     let spec = policy.spec();
+    let mut all_sources = BTreeSet::new();
     for entry in inv.entries().values() {
-        for src in entry
-            .value_dependencies
+        all_sources.extend(entry.value_dependencies.iter().cloned());
+        all_sources.extend(entry.hidden_dependencies.iter().cloned());
+    }
+    all_sources.extend(
+        inv.after_projection_graph()
+            .hidden_context_dependencies
             .iter()
-            .chain(entry.hidden_dependencies.iter())
-        {
-            let canonical = src.canonical_id();
-            if spec.exportable_fields.contains(&canonical) {
-                effective.requested_fields.insert(canonical);
-            } else if spec.exportable_fields.contains(&src.field_id) {
-                effective.requested_fields.insert(src.field_id.clone());
-            } else {
-                effective.requested_fields.insert(canonical);
-            }
+            .cloned(),
+    );
+    for src in &all_sources {
+        let canonical = src.canonical_id();
+        if spec.exportable_fields.contains(&canonical) {
+            effective.requested_fields.insert(canonical);
+        } else if spec.exportable_fields.contains(&src.field_id) {
+            effective.requested_fields.insert(src.field_id.clone());
+        } else {
+            effective.requested_fields.insert(canonical);
         }
     }
     for assoc in inv.associations().values() {
@@ -598,6 +605,7 @@ fn build_restricted_composition_input(
 
 fn build_ledger_bridge_queries(
     catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
     candidate: &JoinCandidateSpec,
     decision: &JoinDisclosureDecision,
     prior_releases: &[super::super::classifier::PriorReleaseSummary],
@@ -616,11 +624,27 @@ fn build_ledger_bridge_queries(
         presence_only: lineage.both_join_keys_dropped,
     };
 
-    let left_root = build_relation_projection_root(
+    let mut extra_surfaces = candidate.extra_surfaces.clone();
+    let hidden_surface_fields = collect_non_projected_hidden_dependencies(decision);
+    if !hidden_surface_fields.is_empty() {
+        let location =
+            unique_surface_location(&extra_surfaces, "metadata.join_hidden_dependencies");
+        extra_surfaces.push(SurfaceAttachment {
+            logical_location: location,
+            surface_kind: SurfaceKind::Metadata,
+            source_fields: hidden_surface_fields.clone(),
+            stable_references: BTreeSet::new(),
+            explicit_roles: BTreeSet::new(),
+            association_label: Some(lineage.relationship.clone()),
+            unclassified: false,
+        });
+    }
+
+    let left_root = build_side_bridge_root(
         &lineage.left_relation,
+        JoinSide::Left,
+        &candidate.query.root,
         decision.projected_left_fields(),
-        &lineage.left_key_fields,
-        lineage.has_grouping,
     );
     let left_ds_id = if decision.projected_right_fields().is_empty() {
         candidate.dataset_id.clone()
@@ -637,12 +661,12 @@ fn build_ledger_bridge_queries(
             execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
         },
         hidden_joins: vec![hidden_join],
-        extra_surfaces: candidate.extra_surfaces.clone(),
+        extra_surfaces,
         stable_references: candidate.stable_references.clone(),
     };
 
     let mut labels = base_labels.clone();
-    let public_domains = collect_public_join_domains(catalog_pair, lineage);
+    let public_domains = collect_public_join_domains(catalog_pair, policy, lineage);
     bind_prior_public_domain_labels(
         &left_ds_id,
         &lineage.relationship,
@@ -663,11 +687,11 @@ fn build_ledger_bridge_queries(
         prior_releases,
         &mut labels,
     );
-    let right_root = build_relation_projection_root(
+    let right_root = build_side_bridge_root(
         &lineage.right_relation,
+        JoinSide::Right,
+        &candidate.query.root,
         decision.projected_right_fields(),
-        &lineage.right_key_fields,
-        false,
     );
     let right_spec = CandidateQuerySpec {
         dataset_id: right_ds_id.clone(),
@@ -688,6 +712,7 @@ fn build_ledger_bridge_queries(
         &left_ds_id,
         &right_ds_id,
         lineage,
+        &hidden_surface_fields,
         &mut labels,
     );
 
@@ -698,8 +723,45 @@ fn build_ledger_bridge_queries(
     )
 }
 
+fn collect_non_projected_hidden_dependencies(
+    decision: &JoinDisclosureDecision,
+) -> BTreeSet<SourceFieldRef> {
+    let inv = decision.join_inventory().disclosure_inventory();
+    let mut projected_value_deps = BTreeSet::new();
+    let mut hidden_deps = BTreeSet::new();
+    for entry in inv.entries().values() {
+        projected_value_deps.extend(entry.value_dependencies.iter().cloned());
+        hidden_deps.extend(entry.hidden_dependencies.iter().cloned());
+    }
+    hidden_deps.extend(
+        inv.after_projection_graph()
+            .hidden_context_dependencies
+            .iter()
+            .cloned(),
+    );
+    for projected in &projected_value_deps {
+        hidden_deps.remove(projected);
+    }
+    hidden_deps
+}
+
+fn unique_surface_location(existing: &[SurfaceAttachment], base: &str) -> String {
+    if !existing.iter().any(|s| s.logical_location == base) {
+        return base.to_owned();
+    }
+    let mut idx = 0usize;
+    loop {
+        let candidate = format!("{base}.{idx}");
+        if !existing.iter().any(|s| s.logical_location == candidate) {
+            return candidate;
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
 fn collect_public_join_domains(
     catalog_pair: &CheckedCatalogPair,
+    policy: &ReleasePolicy,
     lineage: &super::inventory::JoinMatchLineageSummary,
 ) -> BTreeSet<String> {
     let mut public_domains = BTreeSet::new();
@@ -710,7 +772,12 @@ fn collect_public_join_domains(
     {
         if let Some(ev) = catalog_pair.field_evidence(&key_ref.relation, &key_ref.field_id)
             && let Some(domain) = &ev.domain
-            && is_purely_public_join_domain(catalog_pair, &lineage.relationship, domain)
+            && is_purely_public_join_domain(
+                catalog_pair,
+                Some(policy),
+                &lineage.relationship,
+                domain,
+            )
         {
             public_domains.insert(domain.clone());
         }
@@ -745,6 +812,7 @@ fn bind_pair_domain_labels(
     left_ds_id: &str,
     right_ds_id: &str,
     lineage: &super::inventory::JoinMatchLineageSummary,
+    hidden_surface_fields: &BTreeSet<SourceFieldRef>,
     labels: &mut BTreeMap<String, String>,
 ) {
     let (ds_a, ds_b) = if left_ds_id <= right_ds_id {
@@ -756,6 +824,7 @@ fn bind_pair_domain_labels(
         .left_key_fields
         .iter()
         .chain(lineage.right_key_fields.iter())
+        .chain(hidden_surface_fields.iter())
     {
         if let Some(ev) = catalog_pair.field_evidence(&key_ref.relation, &key_ref.field_id)
             && let Some(domain) = &ev.domain
@@ -768,11 +837,11 @@ fn bind_pair_domain_labels(
     }
 }
 
-fn build_relation_projection_root(
+fn build_side_bridge_root(
     relation: &str,
+    side: JoinSide,
+    query_root: &QueryNodeV2,
     projected_fields: &BTreeSet<String>,
-    fallback_keys: &[SourceFieldRef],
-    grouped: bool,
 ) -> QueryNode {
     let scan = QueryNode::Scan {
         relation: RelationRef {
@@ -781,33 +850,29 @@ fn build_relation_projection_root(
             schema_digest: None,
         },
     };
-    let field_names: Vec<String> = if projected_fields.is_empty() {
-        fallback_keys.iter().map(|k| k.field_id.clone()).collect()
-    } else {
-        projected_fields.iter().cloned().collect()
-    };
 
-    if grouped {
-        let measures = field_names
-            .iter()
-            .map(|f| Measure {
-                alias: format!("sum_{f}"),
-                op: AggregateOp::Sum,
-                expr: Some(Expr::Field {
-                    field_id: f.clone(),
-                    semantic_type: SemanticType::ExactInt,
-                }),
-                semantic_type: SemanticType::ExactInt,
-            })
-            .collect();
-        return QueryNode::Group {
-            input: Box::new(scan),
-            keys: Vec::new(),
+    if let Some((keys, measures, alias_map, surviving_aliases)) =
+        find_outermost_group_context(query_root)
+    {
+        return build_side_group_root(
+            scan,
+            side,
+            keys,
             measures,
+            &alias_map,
+            surviving_aliases.as_ref(),
+            projected_fields,
+        );
+    }
+
+    if projected_fields.is_empty() {
+        return QueryNode::Project {
+            input: Box::new(scan),
+            fields: Vec::new(),
         };
     }
 
-    let fields = field_names
+    let fields = projected_fields
         .iter()
         .map(|f| ProjectedField {
             alias: f.clone(),
@@ -821,6 +886,384 @@ fn build_relation_projection_root(
     QueryNode::Project {
         input: Box::new(scan),
         fields,
+    }
+}
+
+type GroupContext<'a> = (
+    &'a [GroupKeyV2],
+    &'a [MeasureV2],
+    BTreeMap<String, ExprV2>,
+    Option<BTreeSet<String>>,
+);
+
+fn find_outermost_group_context(root: &QueryNodeV2) -> Option<GroupContext<'_>> {
+    let mut cursor = root;
+    let mut surviving_aliases: Option<BTreeSet<String>> = None;
+    loop {
+        match cursor {
+            QueryNodeV2::Group {
+                input,
+                keys,
+                measures,
+            } => {
+                let mut alias_map = BTreeMap::new();
+                collect_inner_project_aliases(input, &mut alias_map);
+                return Some((keys, measures, alias_map, surviving_aliases));
+            }
+            QueryNodeV2::Project { input, fields } => {
+                let mut referenced = BTreeSet::new();
+                for f in fields {
+                    collect_v2_alias_refs(&f.expr, &mut referenced);
+                }
+                surviving_aliases = Some(match surviving_aliases {
+                    Some(prev) => prev.intersection(&referenced).cloned().collect(),
+                    None => referenced,
+                });
+                cursor = input.as_ref();
+            }
+            QueryNodeV2::Filter { input, .. }
+            | QueryNodeV2::Sort { input, .. }
+            | QueryNodeV2::Limit { input, .. } => {
+                cursor = input.as_ref();
+            }
+            QueryNodeV2::Join(_) => return None,
+        }
+    }
+}
+
+fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<String, ExprV2>) {
+    match node {
+        QueryNodeV2::Project { input, fields } => {
+            collect_inner_project_aliases(input, alias_map);
+            for f in fields {
+                alias_map.insert(f.alias.clone(), f.expr.clone());
+            }
+        }
+        QueryNodeV2::Filter { input, .. }
+        | QueryNodeV2::Sort { input, .. }
+        | QueryNodeV2::Limit { input, .. }
+        | QueryNodeV2::Group { input, .. } => {
+            collect_inner_project_aliases(input, alias_map);
+        }
+        QueryNodeV2::Join(_) => {}
+    }
+}
+
+fn collect_v2_alias_refs(expr: &ExprV2, out: &mut BTreeSet<String>) {
+    match expr {
+        ExprV2::AliasRef { alias, .. } | ExprV2::AggregateRef { alias, .. } => {
+            out.insert(alias.clone());
+        }
+        ExprV2::JoinField { .. } | ExprV2::Literal { .. } => {}
+        ExprV2::Compare { left, right, .. } => {
+            collect_v2_alias_refs(left, out);
+            collect_v2_alias_refs(right, out);
+        }
+        ExprV2::Boolean { args, .. } => {
+            for arg in args {
+                collect_v2_alias_refs(arg, out);
+            }
+        }
+        ExprV2::IsNull { input, .. } | ExprV2::Like { input, .. } => {
+            collect_v2_alias_refs(input, out);
+        }
+        ExprV2::In { input, values, .. } => {
+            collect_v2_alias_refs(input, out);
+            for v in values {
+                collect_v2_alias_refs(v, out);
+            }
+        }
+    }
+}
+
+fn build_side_group_root(
+    scan: QueryNode,
+    side: JoinSide,
+    keys: &[GroupKeyV2],
+    measures: &[MeasureV2],
+    alias_map: &BTreeMap<String, ExprV2>,
+    surviving_aliases: Option<&BTreeSet<String>>,
+    projected_fields: &BTreeSet<String>,
+) -> QueryNode {
+    let mut used_aliases = BTreeSet::new();
+    let v1_keys = mirror_group_keys_for_side(
+        side,
+        keys,
+        alias_map,
+        surviving_aliases,
+        projected_fields,
+        &mut used_aliases,
+    );
+    let v1_measures = mirror_measures_for_side(
+        side,
+        measures,
+        alias_map,
+        surviving_aliases,
+        projected_fields,
+        &mut used_aliases,
+    );
+
+    if v1_keys.is_empty() && v1_measures.is_empty() {
+        return QueryNode::Project {
+            input: Box::new(scan),
+            fields: Vec::new(),
+        };
+    }
+
+    QueryNode::Group {
+        input: Box::new(scan),
+        keys: v1_keys,
+        measures: v1_measures,
+    }
+}
+
+fn mirror_group_keys_for_side(
+    side: JoinSide,
+    keys: &[GroupKeyV2],
+    alias_map: &BTreeMap<String, ExprV2>,
+    surviving_aliases: Option<&BTreeSet<String>>,
+    projected_fields: &BTreeSet<String>,
+    used_aliases: &mut BTreeSet<String>,
+) -> Vec<GroupKey> {
+    let mut v1_keys = Vec::new();
+    for key in keys {
+        if surviving_aliases.is_some_and(|set| !set.contains(&key.alias)) {
+            continue;
+        }
+        let mut refs = Vec::new();
+        collect_expr_side_fields(&key.expr, alias_map, &mut refs);
+        let side_fields: Vec<(String, SemanticType)> = refs
+            .iter()
+            .filter(|(s, f, _)| *s == side && projected_fields.contains(f))
+            .map(|(_, f, ty)| (f.clone(), *ty))
+            .collect();
+        if side_fields.is_empty() {
+            continue;
+        }
+        let all_same_side = refs
+            .iter()
+            .all(|(s, f, _)| *s == side && projected_fields.contains(f));
+        if all_same_side
+            && let Some(v1_expr) = translate_v2_expr_for_side(&key.expr, side, alias_map)
+        {
+            let alias = alloc_unique_alias(used_aliases, &key.alias);
+            v1_keys.push(GroupKey {
+                alias,
+                expr: v1_expr,
+            });
+        } else {
+            for (field_id, semantic_type) in side_fields {
+                let alias = alloc_unique_alias(used_aliases, &format!("{}_{field_id}", key.alias));
+                v1_keys.push(GroupKey {
+                    alias,
+                    expr: Expr::Field {
+                        field_id,
+                        semantic_type,
+                    },
+                });
+            }
+        }
+    }
+    v1_keys
+}
+
+fn mirror_measures_for_side(
+    side: JoinSide,
+    measures: &[MeasureV2],
+    alias_map: &BTreeMap<String, ExprV2>,
+    surviving_aliases: Option<&BTreeSet<String>>,
+    projected_fields: &BTreeSet<String>,
+    used_aliases: &mut BTreeSet<String>,
+) -> Vec<Measure> {
+    let mut v1_measures = Vec::new();
+    for measure in measures {
+        if surviving_aliases.is_some_and(|set| !set.contains(&measure.alias)) {
+            continue;
+        }
+        let Some(expr) = &measure.expr else {
+            if side == JoinSide::Left {
+                let alias = alloc_unique_alias(used_aliases, &measure.alias);
+                v1_measures.push(Measure {
+                    alias,
+                    op: measure.op,
+                    expr: None,
+                    semantic_type: measure.semantic_type,
+                });
+            }
+            continue;
+        };
+        let mut refs = Vec::new();
+        collect_expr_side_fields(expr, alias_map, &mut refs);
+        if refs.is_empty() {
+            if side == JoinSide::Left
+                && let Some(v1_expr) = translate_v2_expr_for_side(expr, side, alias_map)
+            {
+                let alias = alloc_unique_alias(used_aliases, &measure.alias);
+                v1_measures.push(Measure {
+                    alias,
+                    op: measure.op,
+                    expr: Some(v1_expr),
+                    semantic_type: measure.semantic_type,
+                });
+            }
+            continue;
+        }
+        let side_fields: Vec<(String, SemanticType)> = refs
+            .iter()
+            .filter(|(s, f, _)| *s == side && projected_fields.contains(f))
+            .map(|(_, f, ty)| (f.clone(), *ty))
+            .collect();
+        if side_fields.is_empty() {
+            continue;
+        }
+        let all_same_side = refs
+            .iter()
+            .all(|(s, f, _)| *s == side && projected_fields.contains(f));
+        if all_same_side && let Some(v1_expr) = translate_v2_expr_for_side(expr, side, alias_map) {
+            let alias = alloc_unique_alias(used_aliases, &measure.alias);
+            v1_measures.push(Measure {
+                alias,
+                op: measure.op,
+                expr: Some(v1_expr),
+                semantic_type: measure.semantic_type,
+            });
+        } else {
+            for (field_id, semantic_type) in side_fields {
+                let alias =
+                    alloc_unique_alias(used_aliases, &format!("{}_{field_id}", measure.alias));
+                v1_measures.push(Measure {
+                    alias,
+                    op: measure.op,
+                    expr: Some(Expr::Field {
+                        field_id,
+                        semantic_type,
+                    }),
+                    semantic_type: measure.semantic_type,
+                });
+            }
+        }
+    }
+    v1_measures
+}
+
+fn alloc_unique_alias(used: &mut BTreeSet<String>, base: &str) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut idx = 0usize;
+    loop {
+        let candidate = format!("{base}_{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+fn collect_expr_side_fields(
+    expr: &ExprV2,
+    alias_map: &BTreeMap<String, ExprV2>,
+    out: &mut Vec<(JoinSide, String, SemanticType)>,
+) {
+    match expr {
+        ExprV2::JoinField {
+            side,
+            field_id,
+            semantic_type,
+        } => out.push((*side, field_id.clone(), *semantic_type)),
+        ExprV2::AliasRef { alias, .. } => {
+            if let Some(mapped) = alias_map.get(alias) {
+                collect_expr_side_fields(mapped, alias_map, out);
+            }
+        }
+        ExprV2::AggregateRef { .. } | ExprV2::Literal { .. } => {}
+        ExprV2::Compare { left, right, .. } => {
+            collect_expr_side_fields(left, alias_map, out);
+            collect_expr_side_fields(right, alias_map, out);
+        }
+        ExprV2::Boolean { args, .. } => {
+            for arg in args {
+                collect_expr_side_fields(arg, alias_map, out);
+            }
+        }
+        ExprV2::IsNull { input, .. } | ExprV2::Like { input, .. } => {
+            collect_expr_side_fields(input, alias_map, out);
+        }
+        ExprV2::In { input, values, .. } => {
+            collect_expr_side_fields(input, alias_map, out);
+            for v in values {
+                collect_expr_side_fields(v, alias_map, out);
+            }
+        }
+    }
+}
+
+fn translate_v2_expr_for_side(
+    expr: &ExprV2,
+    target_side: JoinSide,
+    alias_map: &BTreeMap<String, ExprV2>,
+) -> Option<Expr> {
+    match expr {
+        ExprV2::JoinField {
+            side,
+            field_id,
+            semantic_type,
+        } => (*side == target_side).then(|| Expr::Field {
+            field_id: field_id.clone(),
+            semantic_type: *semantic_type,
+        }),
+        ExprV2::AliasRef { alias, .. } => alias_map
+            .get(alias)
+            .and_then(|mapped| translate_v2_expr_for_side(mapped, target_side, alias_map)),
+        ExprV2::AggregateRef { .. } => None,
+        ExprV2::Literal { value } => Some(Expr::Literal {
+            value: value.clone(),
+        }),
+        ExprV2::Compare { cmp, left, right } => Some(Expr::Compare {
+            cmp: *cmp,
+            left: Box::new(translate_v2_expr_for_side(left, target_side, alias_map)?),
+            right: Box::new(translate_v2_expr_for_side(right, target_side, alias_map)?),
+        }),
+        ExprV2::Boolean { bool_op, args } => {
+            let translated = args
+                .iter()
+                .map(|a| translate_v2_expr_for_side(a, target_side, alias_map))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Expr::Boolean {
+                bool_op: *bool_op,
+                args: translated,
+            })
+        }
+        ExprV2::IsNull { input, negated } => Some(Expr::IsNull {
+            input: Box::new(translate_v2_expr_for_side(input, target_side, alias_map)?),
+            negated: *negated,
+        }),
+        ExprV2::In {
+            input,
+            values,
+            negated,
+        } => {
+            let translated_values = values
+                .iter()
+                .map(|v| translate_v2_expr_for_side(v, target_side, alias_map))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Expr::In {
+                input: Box::new(translate_v2_expr_for_side(input, target_side, alias_map)?),
+                values: translated_values,
+                negated: *negated,
+            })
+        }
+        ExprV2::Like {
+            input,
+            pattern,
+            case_insensitive,
+            negated,
+        } => Some(Expr::Like {
+            input: Box::new(translate_v2_expr_for_side(input, target_side, alias_map)?),
+            pattern: pattern.clone(),
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
     }
 }
 
