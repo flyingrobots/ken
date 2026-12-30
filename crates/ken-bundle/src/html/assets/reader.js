@@ -281,7 +281,7 @@
     }
   }
 
-  function renderDeltaList(deltas) {
+  function renderDeltaList(deltas, operationKind) {
     if (!deltaListEl) {
       return;
     }
@@ -290,12 +290,20 @@
       deltaListEl.setAttribute("data-ken-visible", "false");
       return;
     }
+    const absentReason =
+      operationKind === "retractSourceAssertion" ? "retracted" : "filtered";
     for (let i = 0; i < deltas.length; i += 1) {
       const d = deltas[i];
       const li = document.createElement("li");
       if (d.status === "absent") {
         li.textContent =
-          "group " + String(d.group) + ": " + String(d.baseline) + " -> absent (filtered)";
+          "group " +
+          String(d.group) +
+          ": " +
+          String(d.baseline) +
+          " -> absent (" +
+          absentReason +
+          ")";
       } else if (d.delta !== null && d.delta !== undefined) {
         li.textContent =
           "group " +
@@ -478,7 +486,7 @@
     if (res.isCounterfactual) {
       setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
       renderRecomputedRows(res.rows);
-      renderDeltaList(res.deltaSummary);
+      renderDeltaList(res.deltaSummary, res.operationKind);
       setStatus(
         "hypothetical",
         String(res.hypotheticalLabel || ("Hypothetical · " + res.operationLabel)),
