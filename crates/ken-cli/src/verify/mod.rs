@@ -42,8 +42,8 @@ pub use wire::{
     COVERAGE_CLAIM_PROOFS_FORMAT, CoverageClaimProofEntry, CoverageClaimProofsEntry,
     EXPECTED_RESULT_VERSION, ExecutionProfileEntry, ExpectedResultEntry, ExpectedRowEntry,
     NumericProfileEntry, PINNED_PARLEY_CUT_FORMAT, PinnedParleyCutEntry, ResolutionProfileEntry,
-    WireWitnessProof, decode_expected_result_json, encode_rows_to_expected_result,
-    parse_verify_policy_json,
+    WireWitnessProof, decode_expected_result_json, decode_expected_result_json_for_profile,
+    encode_rows_to_expected_result, parse_verify_policy_json,
 };
 
 /// Wire version tag for canonical native verification reports (`PR05`, `T09`).
@@ -55,6 +55,65 @@ pub const VERIFY_POLICY_VERSION: &str = "ken.verify-policy/v1";
 /// Default canonical 64-hex admission policy digest when not overridden by recipient policy.
 pub const DEFAULT_VERIFY_ADMISSION_POLICY_DIGEST: &str =
     "6666666666666666666666666666666666666666666666666666666666666666";
+
+/// Default maximum cumulative rows retained across all verified segments in
+/// [`ken_compiler::containment::CutBoundSegmentStore`] during native verification.
+pub const DEFAULT_MAX_VERIFY_SEGMENT_ROWS: usize = 100_000;
+
+/// Generic diagnostic message substituted for raw internal failure details under
+/// [`DiagnosticDisclosurePolicy::RedactedGeneric`].
+pub const REDACTED_FAILURE_DETAIL: &str =
+    "verification failed (internal details redacted under diagnostic disclosure policy)";
+
+/// Redacts internal failure details in-place when `disclosure_policy` is
+/// [`DiagnosticDisclosurePolicy::RedactedGeneric`], preserving only the safe
+/// machine-readable `section` and `code`.
+pub(crate) fn redact_failures_for_policy(
+    disclosure_policy: DiagnosticDisclosurePolicy,
+    failures: &mut [VerificationFailure],
+) {
+    if disclosure_policy == DiagnosticDisclosurePolicy::RedactedGeneric {
+        for failure in failures {
+            REDACTED_FAILURE_DETAIL.clone_into(&mut failure.detail);
+        }
+    }
+}
+
+/// Computes the component-wise minimum of two `usize` values.
+#[must_use]
+const fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// Computes the component-wise minimum of `a` and `b` across every [`BundleLimitsV2`] field.
+#[must_use]
+pub const fn intersect_bundle_limits(a: BundleLimitsV2, b: BundleLimitsV2) -> BundleLimitsV2 {
+    BundleLimitsV2 {
+        max_carrier_bytes: min_usize(a.max_carrier_bytes, b.max_carrier_bytes),
+        max_manifest_bytes: min_usize(a.max_manifest_bytes, b.max_manifest_bytes),
+        max_entries: min_usize(a.max_entries, b.max_entries),
+        max_path_bytes: min_usize(a.max_path_bytes, b.max_path_bytes),
+        max_entry_bytes: min_usize(a.max_entry_bytes, b.max_entry_bytes),
+        max_total_bytes: min_usize(a.max_total_bytes, b.max_total_bytes),
+        max_parent_depth: min_usize(a.max_parent_depth, b.max_parent_depth),
+    }
+}
+
+/// Builds effective [`HtmlCarrierLimits`] enforcing the component-wise minimum of
+/// `limits.bundle` and `limits.html.bundle` across every bundle limit field (as well as
+/// bounding `max_decoded_bytes` by the effective `max_carrier_bytes`).
+#[must_use]
+pub const fn effective_html_limits(limits: VerifyLimits) -> HtmlCarrierLimits {
+    let effective_bundle = intersect_bundle_limits(limits.bundle, limits.html.bundle);
+    HtmlCarrierLimits {
+        bundle: effective_bundle,
+        max_decoded_bytes: min_usize(
+            limits.html.max_decoded_bytes,
+            effective_bundle.max_carrier_bytes,
+        ),
+        ..limits.html
+    }
+}
 
 /// Carrier format selector passed to [`verify_carrier_bytes`] or [`verify_carrier_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -399,6 +458,13 @@ pub struct RecipientVerifyPolicy {
     pub admission_policy_digest: String,
     /// Recipient's own pinned verification keys for current admission.
     pub pinned_keys: Vec<PinnedKeyMaterial>,
+    /// Lowercase 64-hex digests of recipient-trusted authoritative cut inventories
+    /// (`AuthoritativeInventory::digest`) permitted for keyless `LocalReconstruction`
+    /// proof verification and rotated-trust local reconstruction.
+    ///
+    /// Defaults to empty (fail-closed) when omitted in `ken.verify-policy/v1`:
+    /// untrusted carrier inventories are never registered into `OfflineTrustVerifier`.
+    pub authorized_inventory_digests: BTreeSet<String>,
     /// Optional recipient local reconstructor identity authorized in `current_trust_snapshot`.
     pub local_reconstructor: Option<LocalReconstructorPolicy>,
     /// Separate policy governing historical coverage verification.
@@ -420,6 +486,9 @@ pub struct VerifyLimits {
     pub html: HtmlCarrierLimits,
     /// Maximum byte size of a recipient policy JSON file loaded from disk.
     pub max_policy_bytes: usize,
+    /// Maximum cumulative rows retained across all verified segments in
+    /// [`ken_compiler::containment::CutBoundSegmentStore`].
+    pub max_rows: usize,
 }
 
 impl Default for VerifyLimits {
@@ -429,6 +498,7 @@ impl Default for VerifyLimits {
             bundle: html.bundle,
             html,
             max_policy_bytes: 2 * 1024 * 1024,
+            max_rows: DEFAULT_MAX_VERIFY_SEGMENT_ROWS,
         }
     }
 }
@@ -580,17 +650,22 @@ pub fn verify_bundle_v2_native(
     let mut reader = isolated_store.reader();
 
     // Stage C: Current-authority coverage admission + isolated native replay.
-    let eval = evaluator::evaluate_isolated(
+    let mut eval = evaluator::evaluate_isolated(
         &mut reader,
         bundle.manifest.kind,
         policy,
         caps.offline_complete,
+        limits,
     )?;
     let evaluator_access_trace = reader.into_trace();
 
     // Stage D & E: Post-evaluation commitment comparison + separate historical trust check.
-    let (replay, historical_trust) =
+    let (mut replay, mut historical_trust) =
         comparator::compare_and_verify_historical(bundle, &eval, policy, limits.bundle);
+
+    redact_failures_for_policy(policy.disclosure_policy, &mut eval.coverage_facts.failures);
+    redact_failures_for_policy(policy.disclosure_policy, &mut replay.failures);
+    redact_failures_for_policy(policy.disclosure_policy, &mut historical_trust.failures);
 
     let overall_status = compute_overall_status(
         byte_integrity.status,

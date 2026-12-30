@@ -10,7 +10,8 @@ cd "$REPO_ROOT"
 if command -v rustup >/dev/null 2>&1; then
   RUSTUP_CARGO="$(rustup which cargo 2>/dev/null || true)"
   if [[ -n "$RUSTUP_CARGO" ]]; then
-    export PATH="$(dirname "$RUSTUP_CARGO"):$PATH"
+    RUSTUP_BIN="$(dirname "$RUSTUP_CARGO")"
+    export PATH="$RUSTUP_BIN:$PATH"
   fi
 fi
 
@@ -21,9 +22,29 @@ if [[ ! -d "$SYSROOT/lib/rustlib/wasm32-unknown-unknown/lib" ]]; then
   exit 1
 fi
 
+resolve_target_dir() {
+  local metadata
+  metadata="$(cargo metadata --format-version 1 --no-deps --locked --manifest-path "$REPO_ROOT/Cargo.toml")"
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+const fs = require("node:fs");
+const meta = JSON.parse(fs.readFileSync(0, "utf8"));
+if (!meta.target_directory || typeof meta.target_directory !== "string") {
+  process.exit(1);
+}
+process.stdout.write(meta.target_directory);
+' <<<"$metadata"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"], end="")' <<<"$metadata"
+  else
+    printf '%s' "${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+  fi
+}
+
 cargo build -p ken-wasm --target wasm32-unknown-unknown --release --locked
 
-WASM_PATH="$REPO_ROOT/target/wasm32-unknown-unknown/release/ken_wasm.wasm"
+TARGET_DIR="$(resolve_target_dir)"
+WASM_PATH="$TARGET_DIR/wasm32-unknown-unknown/release/ken_wasm.wasm"
 if [[ ! -f "$WASM_PATH" ]]; then
   echo "error: expected compiled WASM artifact at $WASM_PATH" >&2
   exit 1

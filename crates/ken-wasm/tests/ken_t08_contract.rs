@@ -2545,5 +2545,35 @@ mod ken_t08_contract {
             .expect_err("max_rows: 1 over 2 resolved rows must fail with BudgetExhausted");
             assert_eq!(row_err.code, WasmErrorCode::BudgetExhausted);
         }
+
+        /// Oracle: `JB-1` parity — `ReplayInvestigation` must validate
+        /// `BundleRoleV2::ResolutionProfile` against `PARLEY_RESOLVER_VERSION`
+        /// and fail closed with `MalformedCarrier` on an unsupported resolver version.
+        #[test]
+        fn replay_investigation_rejects_unsupported_resolver_version() {
+            let fx = load_fixture();
+            let mut computed = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            computed.inputs_base.resolution_profile_json =
+                serde_json::to_vec(&CarrierResolutionProfileDoc {
+                    resolver_version: "ken.resolver/v999".to_owned(),
+                })
+                .expect("serialize unsupported resolver profile");
+            let (_, _, bad_b64) = build_baseline_investigation_carrier_v2_base64(
+                computed.inputs_base,
+                &WasmLimits::default(),
+            )
+            .expect("build carrier with unsupported resolverVersion");
+
+            let (_, resp) = invoke_native_replay_investigation(&bad_b64, None, false);
+            assert!(
+                matches!(
+                    resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                            && error.message.contains("unsupported resolver version")
+                ),
+                "unsupported resolverVersion in ResolutionProfile must fail with MalformedCarrier, got {resp:?}"
+            );
+        }
     }
 }
