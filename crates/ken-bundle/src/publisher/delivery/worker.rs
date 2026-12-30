@@ -148,15 +148,24 @@ impl PublisherDeliveryWorker {
     /// after verifying request identity, intent state, live authority, and exact byte identity
     /// atomically under the store's exclusive writer lock before invoking `sink`.
     ///
+    /// Live handoffs for the same committed intent are serialized across threads and OS
+    /// processes via a per-intent handoff lock held across `[begin -> sink -> finalize]`
+    /// without holding `<root>/store.lock` across sink I/O, so unrelated intents proceed
+    /// freely while concurrent workers targeting the same intent cannot supersede an active
+    /// transfer (`CR-1`).
+    ///
     /// # Errors
     ///
     /// Returns [`DeliveryError`] if `request_id` is unknown, subject/destination/bytes
-    /// conflict, sink destination mismatches, or committed blob verification fails.
+    /// conflict, sink destination mismatches, lock acquisition fails, or committed blob
+    /// verification fails.
     pub fn deliver_request<S: DeliverySink>(
         &self,
         handoff: &HandoffRequest<'_>,
         sink: &mut S,
     ) -> Result<DeliveryHandoffOutcome, DeliveryError> {
+        let intent_id = self.resolve_committed_intent_id(&handoff.request_id)?;
+        let _handoff_lock = self.store.acquire_intent_handoff_lock(&intent_id)?;
         match self.begin_reauthorized_delivery(handoff, sink.destination_id())? {
             PreparedDelivery::Early(outcome) => Ok(outcome),
             PreparedDelivery::ReadyToTransfer {
@@ -194,6 +203,8 @@ impl PublisherDeliveryWorker {
                 detail: "ambiguous commit detail must be non-empty".to_owned(),
             });
         }
+        let intent_id = self.resolve_committed_intent_id(request_id)?;
+        let _handoff_lock = self.store.acquire_intent_handoff_lock(&intent_id)?;
         self.store.with_locked_verified_state(|locked| {
             let (intent, _) = lookup_committed_intent_locked(locked, request_id)?;
             let next_state = DeliveryIntentState::AmbiguousCommit {
@@ -233,6 +244,8 @@ impl PublisherDeliveryWorker {
         resolution: AmbiguousCommitResolution,
         recorded_at_epoch_secs: i64,
     ) -> Result<DeliveryIntentRecord, DeliveryError> {
+        let intent_id = self.resolve_committed_intent_id(request_id)?;
+        let _handoff_lock = self.store.acquire_intent_handoff_lock(&intent_id)?;
         self.store.with_locked_verified_state(|locked| {
             let (intent, _) = lookup_committed_intent_locked(locked, request_id)?;
             if !matches!(intent.state(), DeliveryIntentState::AmbiguousCommit { .. }) {
@@ -264,6 +277,14 @@ impl PublisherDeliveryWorker {
                 value: updated,
             })
         })
+    }
+
+    fn resolve_committed_intent_id(&self, request_id: &str) -> Result<String, DeliveryError> {
+        self.store
+            .lookup_intent_id_for_request(request_id)?
+            .ok_or_else(|| DeliveryError::UnknownRequestId {
+                request_id: request_id.to_owned(),
+            })
     }
 
     fn begin_reauthorized_delivery(
@@ -1111,8 +1132,8 @@ fn build_reconciled_state(
                 });
             }
             Ok((
-                DeliveryIntentState::BlockedOnReauthorization {
-                    reason: reason.clone(),
+                DeliveryIntentState::AmbiguousCommit {
+                    detail: reason.clone(),
                 },
                 reason,
             ))
