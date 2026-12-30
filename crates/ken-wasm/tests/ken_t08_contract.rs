@@ -42,7 +42,7 @@ mod ken_t08_contract {
         export_bundle_v2, extract_carrier_bytes_from_html, render_offline_html_reader_v2,
         verify_bundle_v2, write_offline_html_reader_v2_to_path,
     };
-    use ken_canon::domain_digest_hex;
+    use ken_canon::{canonicalize_value_jcs, domain_digest_hex};
     use ken_compiler::evidence::TypedFieldRef;
     use ken_compiler::{
         AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE,
@@ -1469,11 +1469,37 @@ mod ken_t08_contract {
                 serde_json::from_value(result).expect("decode binary64 result");
             assert_eq!(b64_parsed.numeric_profile_id, KEN_BINARY64_PROFILE_ID);
             assert_eq!(b64_parsed.replay_match, ReplayMatchStatus::Matched);
+            assert_eq!(
+                b64_parsed.rows.len(),
+                fx.binary64_negative_zero_case.expected_totals.len(),
+                "expected exact binary64 group row count"
+            );
+            let mut observed_totals: BTreeMap<String, f64> = BTreeMap::new();
             for row in &b64_parsed.rows {
                 let g = row.fields["group"].as_str().expect("group");
                 let observed = row.fields["total"].as_f64().expect("finite f64 total");
-                let expected = fx.binary64_negative_zero_case.expected_totals[g];
-                assert_eq!(observed.to_bits(), expected.to_bits());
+                assert!(
+                    observed_totals.insert(g.to_owned(), observed).is_none(),
+                    "duplicate binary64 group key {g:?}"
+                );
+            }
+            let observed_keys: Vec<&String> = observed_totals.keys().collect();
+            let expected_keys: Vec<&String> = fx
+                .binary64_negative_zero_case
+                .expected_totals
+                .keys()
+                .collect();
+            assert_eq!(
+                observed_keys, expected_keys,
+                "observed binary64 groups must match expected keys (`p` and `z`)"
+            );
+            for (g, expected) in &fx.binary64_negative_zero_case.expected_totals {
+                let observed = observed_totals[g];
+                assert_eq!(
+                    observed.to_bits(),
+                    expected.to_bits(),
+                    "binary64 total bits mismatch for group {g:?}"
+                );
             }
         }
 
@@ -2573,6 +2599,348 @@ mod ken_t08_contract {
                             && error.message.contains("unsupported resolver version")
                 ),
                 "unsupported resolverVersion in ResolutionProfile must fail with MalformedCarrier, got {resp:?}"
+            );
+        }
+
+        /// Oracle: `F-1` — a baseline carrier with empty `ExpectedResult` (`{}`) and matching
+        /// `ExpectedLineage` (either canonical `ken.branch-lineage/v1` or lightweight
+        /// `lineageRefs`) compares zero result values/digests and must report
+        /// `ReplayMatchStatus::NotProvided`, never `Matched`.
+        #[test]
+        fn replay_investigation_returns_not_provided_for_lineage_only_baseline_carrier() {
+            let fx = load_fixture();
+            let base = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            let valid_lineage =
+                BranchLineageRecord::from_rows(&base.output_rows).expect("valid branch lineage");
+            let valid_lineage_json = serde_json::to_vec(&valid_lineage).expect("serialize lineage");
+
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                b"{}".to_vec(),
+                valid_lineage_json,
+                ReplayMatchStatus::NotProvided,
+                "ExpectedResult={} + matching ken.branch-lineage/v1 must return NotProvided",
+            );
+
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                b"{}".to_vec(),
+                serde_json::to_vec(&json!({
+                    "lineageRefs": fx.baseline_grouped_totals.expected_lineage_refs,
+                }))
+                .expect("serialize lineageRefs"),
+                ReplayMatchStatus::NotProvided,
+                "ExpectedResult={} + matching lineageRefs must return NotProvided",
+            );
+        }
+
+        /// Oracle: `F-1` — a baseline carrier with empty `ExpectedResult` (`{}`) and forged
+        /// `ExpectedLineage` must still detect the lineage forgery and report
+        /// `ReplayMatchStatus::Mismatch`.
+        #[test]
+        fn replay_investigation_returns_mismatch_for_forged_lineage_when_expected_result_empty() {
+            let fx = load_fixture();
+            let base = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            let valid_lineage =
+                BranchLineageRecord::from_rows(&base.output_rows).expect("valid branch lineage");
+            let forged_lineage = BranchLineageRecord {
+                version: valid_lineage.version.clone(),
+                row_count: valid_lineage.row_count,
+                rows: vec![
+                    BranchLineageRowRecord {
+                        ordinal: 0,
+                        evidence_refs: vec![
+                            "parley:forged:run-x:99@0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+                        ],
+                    },
+                    valid_lineage.rows[1].clone(),
+                ],
+            };
+
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                b"{}".to_vec(),
+                serde_json::to_vec(&forged_lineage).expect("serialize forged lineage"),
+                ReplayMatchStatus::Mismatch,
+                "ExpectedResult={} + forged ken.branch-lineage/v1 must return Mismatch",
+            );
+
+            assert_baseline_commitment_match(
+                &fx.baseline_grouped_totals,
+                b"{}".to_vec(),
+                serde_json::to_vec(&json!({
+                    "lineageRefs": [
+                        "parley:forged:run-x:99@0000000000000000000000000000000000000000000000000000000000000000"
+                    ],
+                }))
+                .expect("serialize forged lineageRefs"),
+                ReplayMatchStatus::Mismatch,
+                "ExpectedResult={} + forged lineageRefs must return Mismatch",
+            );
+        }
+
+        fn build_binary64_1e16_inputs() -> (BaselineCarrierInputs, Vec<u8>) {
+            let namespace = "pr147-f2-binary64-1e16";
+            let relation = "items";
+            let files = vec![FixtureFile {
+                logical_name: "history/b64_1e16.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"fact_id":"f1","run":"run-1e16","seq":1,"kind":"assert","observed_at":1000,"effective_at":1000,"payload":{"group":"g1","value":5000000000000000}}"#.to_owned(),
+                    r#"{"fact_id":"f2","run":"run-1e16","seq":2,"kind":"assert","observed_at":2000,"effective_at":2000,"payload":{"group":"g1","value":5000000000000000}}"#.to_owned(),
+                ],
+            }];
+            let (fs, capture_inputs, cut_files) = mount_synthetic_cut_files(&files);
+            let cut_manifest =
+                capture_manifest(&fs, namespace, &capture_inputs).expect("capture manifest");
+            let resolved =
+                resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve 1e16 cut");
+            let ir = build_grouped_sum_ir(
+                relation,
+                NumericProfile::Binary64FiniteV1.id(),
+                SemanticType::Binary64Finite,
+            );
+            let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
+            let catalog_pair = build_canonical_catalog_pair(relation, SemanticType::Binary64Finite);
+            let ctx = ExecContext::with_scopes([relation.to_owned()]);
+            let mut tracker = ExactTracker::new(ExactBudget::default());
+            let silver_rows = decode_silver_rows(
+                &resolved.rows,
+                &catalog_pair.branch_schema,
+                &mut tracker,
+                &ctx,
+            )
+            .expect("decode 1e16 silver rows");
+            let plan = AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: resolved.cut_id.clone(),
+                catalog_digest: catalog_pair.base_digest,
+                obligations: Vec::new(),
+            };
+            let provider = BranchCutProvider::for_baseline(&resolved.cut_id, relation, silver_rows);
+            let output_rows =
+                execute_with_budget(&plan, &ir, &provider, &ctx, ExactBudget::default())
+                    .expect("execute 1e16 baseline");
+            let digest = canonical_result_digest_hex(&output_rows).expect("1e16 result digest");
+            let wire_rows = encode_rows_to_wire(&output_rows).expect("encode 1e16 wire rows");
+            let expected_result_val = json!({
+                "version": "ken.expected-result/v1",
+                "resultDigest": digest,
+                "rowCount": wire_rows.len(),
+                "rows": wire_rows,
+            });
+            let expected_result_jcs = canonicalize_value_jcs(&expected_result_val)
+                .expect("canonicalize 1e16 expected result as RFC 8785 JCS");
+            let expected_result_str =
+                std::str::from_utf8(&expected_result_jcs).expect("UTF-8 JCS expected result");
+            assert!(
+                expected_result_str.contains(r#""total":10000000000000000"#),
+                "RFC 8785 JCS must encode 1e16 as bare positional integer 10000000000000000, got: {expected_result_str}"
+            );
+            let valid_lineage =
+                BranchLineageRecord::from_rows(&output_rows).expect("valid 1e16 lineage");
+            let profile_digest =
+                profile_digest_hex(NumericProfile::Binary64FiniteV1).expect("profile digest");
+            let inputs = BaselineCarrierInputs {
+                query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
+                base_catalog_json: catalog_pair.base_json,
+                evidence_catalog_json: catalog_pair.evidence_json,
+                numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
+                    profile: NumericProfile::Binary64FiniteV1.id().to_owned(),
+                    digest: Some(profile_digest),
+                })
+                .expect("numeric profile json"),
+                execution_profile_json: serde_json::to_vec(&CarrierExecutionProfileDoc {
+                    profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                })
+                .expect("exec profile json"),
+                resolution_profile_json: serde_json::to_vec(&CarrierResolutionProfileDoc {
+                    resolver_version: RESOLVER_VERSION.to_owned(),
+                })
+                .expect("res profile json"),
+                coverage_manifest_json: serde_json::to_vec(&json!({
+                    "format": "ken.coverage-manifest/v1",
+                    "namespace": namespace,
+                    "cutDigest": resolved.cut_id,
+                    "segments": [],
+                }))
+                .expect("coverage manifest json"),
+                cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
+                    .expect("cut manifest jcs")
+                    .into_bytes(),
+                cut_files,
+                expected_result_json: expected_result_jcs.clone(),
+                expected_lineage_json: serde_json::to_vec(&valid_lineage)
+                    .expect("serialize 1e16 lineage"),
+            };
+            (inputs, expected_result_jcs)
+        }
+
+        /// Oracle: `F-2` / `T09` `CR-8` parity — under `Binary64FiniteV1`, summing
+        /// `5000000000000000 + 5000000000000000 = 1e16` serializes via RFC 8785 JCS as bare
+        /// positional `10000000000000000`, which `ReplayInvestigation` must accept and match.
+        #[test]
+        fn replay_investigation_binary64_accepts_canonical_jcs_expected_result_above_2_to_53() {
+            let (inputs, _) = build_binary64_1e16_inputs();
+            let (_, _, b64) =
+                build_baseline_investigation_carrier_v2_base64(inputs, &WasmLimits::default())
+                    .expect("build binary64 1e16 carrier");
+            let (_, resp) = invoke_native_replay_investigation(&b64, None, false);
+            let WasmResponse::Ok { result, .. } = resp else {
+                panic!(
+                    "expected Ok + Matched for canonical Binary64FiniteV1 1e16 expectedResult, got {resp:?}"
+                );
+            };
+            let parsed: ReplayInvestigationResult =
+                serde_json::from_value(result).expect("decode result");
+            assert_eq!(parsed.numeric_profile_id, KEN_BINARY64_PROFILE_ID);
+            assert_eq!(parsed.replay_match, ReplayMatchStatus::Matched);
+            assert_eq!(parsed.rows.len(), 1);
+            assert_eq!(
+                parsed.rows[0].fields["total"].as_f64().map(f64::to_bits),
+                Some(1e16_f64.to_bits())
+            );
+        }
+
+        /// Oracle: `F-2` — lossy positional integers (`10000000000000001`, `9007199254740993`),
+        /// unsafe metadata integers (`rowCount`), and untagged unsafe integers under `ExactV1`
+        /// must still fail closed with `MalformedCarrier`.
+        #[test]
+        fn replay_investigation_binary64_rejects_lossy_and_metadata_unsafe_integers_in_expected_result()
+         {
+            // 1. Lossy integer 10000000000000001 under Binary64FiniteV1 -> MalformedCarrier.
+            let (mut lossy_inputs, valid_jcs) = build_binary64_1e16_inputs();
+            let valid_str = std::str::from_utf8(&valid_jcs).expect("UTF-8");
+            lossy_inputs.expected_result_json = valid_str
+                .replacen(
+                    r#""total":10000000000000000"#,
+                    r#""total":10000000000000001"#,
+                    1,
+                )
+                .into_bytes();
+            let (_, _, lossy_b64) = build_baseline_investigation_carrier_v2_base64(
+                lossy_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build lossy carrier");
+            let (_, lossy_resp) = invoke_native_replay_investigation(&lossy_b64, None, false);
+            assert!(
+                matches!(
+                    lossy_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "lossy integer 10000000000000001 must fail closed with MalformedCarrier, got {lossy_resp:?}"
+            );
+
+            // 2. Lossy integer 9007199254740993 (2^53 + 1) under Binary64FiniteV1 -> MalformedCarrier.
+            let (mut pow53_plus_one_inputs, _) = build_binary64_1e16_inputs();
+            pow53_plus_one_inputs.expected_result_json = valid_str
+                .replacen(
+                    r#""total":10000000000000000"#,
+                    r#""total":9007199254740993"#,
+                    1,
+                )
+                .into_bytes();
+            let (_, _, pow53_plus_one_b64) = build_baseline_investigation_carrier_v2_base64(
+                pow53_plus_one_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build 2^53+1 lossy carrier");
+            let (_, pow53_plus_one_resp) =
+                invoke_native_replay_investigation(&pow53_plus_one_b64, None, false);
+            assert!(
+                matches!(
+                    pow53_plus_one_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "lossy integer 9007199254740993 must fail closed with MalformedCarrier, got {pow53_plus_one_resp:?}"
+            );
+
+            // 3. Unsafe metadata integer in rowCount under Binary64FiniteV1 -> MalformedCarrier.
+            let (mut meta_inputs, _) = build_binary64_1e16_inputs();
+            meta_inputs.expected_result_json = valid_str
+                .replacen(r#""rowCount":1"#, r#""rowCount":10000000000000000"#, 1)
+                .into_bytes();
+            let (_, _, meta_b64) =
+                build_baseline_investigation_carrier_v2_base64(meta_inputs, &WasmLimits::default())
+                    .expect("build unsafe rowCount carrier");
+            let (_, meta_resp) = invoke_native_replay_investigation(&meta_b64, None, false);
+            assert!(
+                matches!(
+                    meta_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "unsafe metadata rowCount must fail closed with MalformedCarrier, got {meta_resp:?}"
+            );
+
+            // 4. Untagged unsafe integer 10000000000000000 under ExactV1 -> MalformedCarrier.
+            let fx = load_fixture();
+            let base = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            let mut exact_inputs = base.inputs_base;
+            exact_inputs.expected_result_json = format!(
+                r#"{{"version":"ken.expected-result/v1","resultDigest":"{}","rowCount":1,"rows":[{{"fields":{{"group":"g1","total":10000000000000000}},"evidenceRefs":[]}}]}}"#,
+                base.expected_result_digest
+            )
+            .into_bytes();
+            let (_, _, exact_b64) = build_baseline_investigation_carrier_v2_base64(
+                exact_inputs,
+                &WasmLimits::default(),
+            )
+            .expect("build exact unsafe integer carrier");
+            let (_, exact_resp) = invoke_native_replay_investigation(&exact_b64, None, false);
+            assert!(
+                matches!(
+                    exact_resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::MalformedCarrier
+                ),
+                "ExactV1 must reject untagged unsafe integer 10000000000000000 with MalformedCarrier, got {exact_resp:?}"
+            );
+        }
+
+        /// Oracle: `CR-2` — `ReplayInvestigation` must run semantic admission (`admit_query`)
+        /// against the verified relation catalog and reject `SUM` over a `NON_ADDITIVE` field
+        /// with `WasmErrorCode::AdmissionRefused` (`E042`).
+        #[test]
+        fn replay_investigation_rejects_non_additive_sum_with_admission_refused() {
+            let fx = load_fixture();
+            let mut computed = compute_baseline_artifacts(&fx.baseline_grouped_totals);
+            let mut base_catalog: JsonValue =
+                serde_json::from_slice(&computed.inputs_base.base_catalog_json)
+                    .expect("parse base catalog");
+            base_catalog["relations"][0]["fields"][1]["semanticType"]["law"] =
+                JsonValue::String("NON_ADDITIVE".to_owned());
+            base_catalog["relations"][0]["fields"][1]["semanticType"]["additiveAcross"] = json!([]);
+            let new_base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog)
+                .expect("recompute non-additive base catalog digest");
+            let mut ev_catalog: JsonValue =
+                serde_json::from_slice(&computed.inputs_base.evidence_catalog_json)
+                    .expect("parse evidence catalog");
+            ev_catalog["baseCatalogDigest"] = JsonValue::String(new_base_digest);
+
+            computed.inputs_base.base_catalog_json =
+                serde_json::to_vec(&base_catalog).expect("serialize non-additive base catalog");
+            computed.inputs_base.evidence_catalog_json =
+                serde_json::to_vec(&ev_catalog).expect("serialize re-bound evidence catalog");
+
+            let (_, _, bad_b64) = build_baseline_investigation_carrier_v2_base64(
+                computed.inputs_base,
+                &WasmLimits::default(),
+            )
+            .expect("build carrier with NON_ADDITIVE field");
+
+            let (_, resp) = invoke_native_replay_investigation(&bad_b64, None, false);
+            assert!(
+                matches!(
+                    resp,
+                    WasmResponse::Error { ref error, .. }
+                        if error.code == WasmErrorCode::AdmissionRefused
+                            && error.message.contains("E042")
+                ),
+                "SUM over NON_ADDITIVE field must fail with AdmissionRefused (E042), got {resp:?}"
             );
         }
     }

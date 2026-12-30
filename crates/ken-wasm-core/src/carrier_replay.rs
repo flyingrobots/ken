@@ -41,9 +41,9 @@ use ken_compiler::trust::{
     trust_snapshot_digest_hex,
 };
 use ken_compiler::{
-    AdmittedPlan, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_VERSION,
+    AdmissionOutcome, AdmittedPlan, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_VERSION,
     DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer, MeasureLaw, QueryIr, QueryNode,
-    RelationMeta, RelationRef, SemanticType, TemporalRole, query_ir_digest_hex,
+    RelationMeta, RelationRef, SemanticType, TemporalRole, admit_query, query_ir_digest_hex,
 };
 use ken_delta::{
     BranchAttributionRequest, BranchDeltaStrategy, BranchLineageRecord, BranchReceiptMetadata,
@@ -74,6 +74,7 @@ use serde_json::{Map, Value as JsonValue, json};
 
 use crate::adapter::CancelSignal;
 use crate::base64::{decode_base64_bounded, encode_base64};
+use crate::expected_result_json::decode_expected_result_strict_binary64;
 use crate::profiles::verify_numeric_profile_binding;
 use crate::protocol::{
     InspectCarrierResult, ReplayInvestigationRequest, ReplayInvestigationResult, ReplayMatchStatus,
@@ -1998,6 +1999,7 @@ struct LoadedInvestigationInputs {
     query_ir: QueryIr,
     query_ir_digest: String,
     base_catalog_digest: String,
+    relation_catalog: BTreeMap<String, RelationMeta>,
     branch_schema: BranchRelationSchema,
     numeric_profile: NumericProfile,
     numeric_profile_digest: String,
@@ -2063,7 +2065,7 @@ fn load_investigation_evaluator_inputs(
     let profiles = validate_carrier_profiles(bundle, files_by_path, &query_ir)?;
 
     let relation = extract_single_scan_relation(&query_ir.root)?;
-    let (base_catalog_digest, _evidence_catalog_digest, _relation_catalog, branch_schema) =
+    let (base_catalog_digest, _evidence_catalog_digest, relation_catalog, branch_schema) =
         load_verified_catalog_pair(bundle, files_by_path, profiles.numeric_profile, &relation)?;
 
     let pinned_entries: BTreeMap<&str, &[u8]> = bundle
@@ -2084,6 +2086,7 @@ fn load_investigation_evaluator_inputs(
         query_ir,
         query_ir_digest,
         base_catalog_digest,
+        relation_catalog,
         branch_schema,
         numeric_profile: profiles.numeric_profile,
         numeric_profile_digest: profiles.numeric_profile_digest,
@@ -2176,6 +2179,30 @@ fn execute_resolved_investigation(
     limits: &WasmLimits,
     cancel: &CancelSignal<'_>,
 ) -> Result<ExecutedInvestigation, WasmAdapterError> {
+    let admitted_plan = match admit_query(
+        &loaded.query_ir,
+        &loaded.relation_catalog,
+        &resolved.cut_id,
+        &loaded.base_catalog_digest,
+        &[],
+        &BTreeSet::new(),
+    ) {
+        Ok(AdmissionOutcome::Admitted(plan)) => plan,
+        Ok(AdmissionOutcome::Refused { reason, .. }) => {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::AdmissionRefused,
+                reason,
+            ));
+        }
+        Err(err) => {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::InvalidRequest,
+                format!("query admission failed: {err}"),
+            ));
+        }
+    };
+    cancel.check()?;
+
     let exec_ctx = cancel.to_exec_context([relation.to_owned()]);
 
     let mut decode_tracker = ExactTracker::new(limits.exact_budget);
@@ -2194,12 +2221,6 @@ fn execute_resolved_investigation(
     })?;
     cancel.check()?;
 
-    let admitted_plan = AdmittedPlan {
-        query_ir_digest: loaded.query_ir_digest.clone(),
-        cut_digest: resolved.cut_id.clone(),
-        catalog_digest: loaded.base_catalog_digest.clone(),
-        obligations: Vec::new(),
-    };
     let provider = BranchCutProvider::for_baseline(&resolved.cut_id, relation, silver_rows);
     let output_rows = execute_with_budget(
         &admitted_plan,
@@ -2319,7 +2340,12 @@ pub(crate) fn replay_investigation_from_carrier_with_signal(
     let executed = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
 
     // Independent post-execution comparison: expected outputs were withheld during evaluation.
-    let replay_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &executed)?;
+    let replay_match = compare_withheld_expected_commitments(
+        &bundle,
+        &files_by_path,
+        &executed,
+        loaded.numeric_profile,
+    )?;
     let scenario_status = match bundle.manifest.kind {
         BundleKindV2::Baseline => "observed-baseline".to_owned(),
         BundleKindV2::Branch => "observed-baseline-from-branch".to_owned(),
@@ -2447,8 +2473,24 @@ fn canonical_expected_rows_digest_hex(
 fn compare_expected_result_bytes(
     bytes: &[u8],
     executed: &ExecutedInvestigation,
+    numeric_profile: NumericProfile,
 ) -> Result<CommitmentComparison, WasmAdapterError> {
-    let strict_val = decode_strict_role_json_value(bytes, BundleRoleV2::ExpectedResult)?;
+    let strict_val = match numeric_profile {
+        NumericProfile::ExactV1 => {
+            decode_strict_role_json_value(bytes, BundleRoleV2::ExpectedResult)?
+        }
+        NumericProfile::Binary64FiniteV1 => {
+            decode_expected_result_strict_binary64(bytes).map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!(
+                        "strict JSON error in role {:?}: {e}",
+                        BundleRoleV2::ExpectedResult.as_str()
+                    ),
+                )
+            })?
+        }
+    };
     let Some(obj) = strict_val.as_object() else {
         return Err(WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
@@ -2587,14 +2629,15 @@ fn compare_withheld_expected_commitments(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     executed: &ExecutedInvestigation,
+    numeric_profile: NumericProfile,
 ) -> Result<ReplayMatchStatus, WasmAdapterError> {
-    let mut compared_any = false;
+    let mut compared_result = false;
     let mut mismatched = false;
 
     if let Some(receipt_bytes) =
         find_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::BaselineReceipt)?
     {
-        compared_any = true;
+        compared_result = true;
         if !compare_baseline_receipt_bytes(receipt_bytes, executed)? {
             mismatched = true;
         }
@@ -2607,11 +2650,10 @@ fn compare_withheld_expected_commitments(
         if let Some(result_bytes) =
             find_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::ExpectedResult)?
         {
-            match compare_expected_result_bytes(result_bytes, executed)? {
+            match compare_expected_result_bytes(result_bytes, executed, numeric_profile)? {
                 CommitmentComparison::NotProvided => {}
-                CommitmentComparison::Matched => compared_any = true,
+                CommitmentComparison::Matched => compared_result = true,
                 CommitmentComparison::Mismatch => {
-                    compared_any = true;
                     mismatched = true;
                 }
             }
@@ -2621,10 +2663,8 @@ fn compare_withheld_expected_commitments(
             find_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::ExpectedLineage)?
         {
             match compare_expected_lineage_bytes(lineage_bytes, executed)? {
-                CommitmentComparison::NotProvided => {}
-                CommitmentComparison::Matched => compared_any = true,
+                CommitmentComparison::NotProvided | CommitmentComparison::Matched => {}
                 CommitmentComparison::Mismatch => {
-                    compared_any = true;
                     mismatched = true;
                 }
             }
@@ -2633,7 +2673,7 @@ fn compare_withheld_expected_commitments(
 
     if mismatched {
         Ok(ReplayMatchStatus::Mismatch)
-    } else if compared_any {
+    } else if compared_result {
         Ok(ReplayMatchStatus::Matched)
     } else {
         Ok(ReplayMatchStatus::NotProvided)
