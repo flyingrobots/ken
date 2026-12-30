@@ -254,13 +254,14 @@ pub struct ResidualClassRequest {
 
 impl ResidualClassRequest {
     /// Builds a [`ResidualClassRequest`] inheriting `min_distinct_units`, `bounds`, and
-    /// `limits` from a validated `ken.release-policy/v1` [`ReleasePolicy`].
+    /// `limits` from a validated `ken.release-policy/v1` [`ReleasePolicy`] for single-field
+    /// `unitOfProtection` declarations.
     ///
     /// # Errors
     ///
     /// Returns [`ResidualClassError::RestrictedAggregateNotConfigured`] if `policy` does not
     /// configure `restrictedAggregate` or `unitOfProtection`, or if `unit_spec` disagrees with
-    /// the policy's declared `unitOfProtection`.
+    /// the policy's declared `unitOfProtection` or `identityDomains`.
     pub fn from_policy(
         policy: &ReleasePolicy,
         cut_digest: impl Into<String>,
@@ -280,11 +281,17 @@ impl ResidualClassRequest {
                 detail: "policy does not declare unitOfProtection",
             });
         };
-        let matches_unit = unit_spec.domain() == unit_name
-            || unit_spec.key_fields().iter().any(|f| f == unit_name);
-        if !matches_unit {
+        if !policy.spec().identity_domains.is_empty()
+            && !policy.spec().identity_domains.contains(unit_spec.domain())
+        {
             return Err(ResidualClassError::RestrictedAggregateNotConfigured {
-                detail: "unit_spec does not bind policy unitOfProtection",
+                detail: "unit_spec domain is not in policy identityDomains",
+            });
+        }
+        let matches_single_field = matches!(unit_spec.key_fields(), [field] if field == unit_name);
+        if !matches_single_field {
+            return Err(ResidualClassError::RestrictedAggregateNotConfigured {
+                detail: "unit_spec key tuple must match policy unitOfProtection exactly",
             });
         }
         Ok(Self {
@@ -1000,23 +1007,20 @@ impl<'a> PartitionEvaluator<'a> {
         let upper_opt =
             count_i128.and_then(|n| n.checked_mul(self.request.bounds.max_minor_units()));
 
-        let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
-            self.reasons
-                .insert(ResidualClassReason::ArithmeticOverflow {
-                    context: "class_bounds",
-                });
-            return None;
-        };
-
         if !acc.overflowed {
-            if acc.class_total <= lower {
+            if let Some(lower) = lower_opt
+                && acc.class_total <= lower
+            {
                 self.reasons.insert(ResidualClassReason::ClassAtLowerBound {
                     cell_ids: cell_ids.clone(),
                     unit_count: acc.member_count,
                     class_total_minor_units: acc.class_total,
                     lower_bound_minor_units: lower,
                 });
-            } else if acc.class_total >= upper {
+            }
+            if let Some(upper) = upper_opt
+                && acc.class_total >= upper
+            {
                 self.reasons.insert(ResidualClassReason::ClassAtUpperBound {
                     cell_ids: cell_ids.clone(),
                     unit_count: acc.member_count,
@@ -1025,6 +1029,14 @@ impl<'a> PartitionEvaluator<'a> {
                 });
             }
         }
+
+        let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
+            self.reasons
+                .insert(ResidualClassReason::ArithmeticOverflow {
+                    context: "class_bounds",
+                });
+            return None;
+        };
 
         Some(ResidualClassSummary {
             cell_ids,

@@ -20,10 +20,10 @@ mod ken_u04_contract {
         AnalysisLimits, CellResolutionRequest, CheckedCellContributions, ContributionRecord,
         ExactContributionBounds, KnownUnitDisclosure, ModeledCell, ModeledCellRole,
         PreaggregationMode, ProtectedUnitKey, ProtectionUnitSpec, PublicReleaseStatus,
-        RELEASE_BLOCKED_CODE, ReleaseVerdict, ResidualClassError, ResidualClassOutcome,
-        ResidualClassReason, ResidualClassRequest, SourceFanout, UnitKeyValue, UnitMapping,
-        UnitResolutionOutcome, evaluate_residual_classes, parse_release_policy_json,
-        resolve_cell_contributions,
+        RELEASE_BLOCKED_CODE, ReleasePolicy, ReleaseVerdict, ResidualClassError,
+        ResidualClassOutcome, ResidualClassReason, ResidualClassRequest, SourceFanout,
+        UnitKeyValue, UnitMapping, UnitResolutionOutcome, evaluate_residual_classes,
+        parse_release_policy_json, resolve_cell_contributions,
     };
     use serde::Deserialize;
 
@@ -1570,6 +1570,162 @@ mod ken_u04_contract {
                     ResidualClassReason::ArithmeticOverflow { context: "class_total" }
                 ))
             ));
+        }
+
+        #[test]
+        fn c4_from_policy_enforces_identity_domains_and_rejects_composite_key_inflation() {
+            // Oracle: Baker Street C-4 (parity with CellResolutionRequest::from_policy, RFC 12 §4).
+            let policy_raw =
+                include_str!("../../../fixtures/publisher/dc01_release_policy_v1.json");
+            let policy = parse_release_policy_json(policy_raw).expect("parse dc01 policy");
+            let cut = sample_cut();
+            let build = |pol: &ReleasePolicy, domain: &str, keys: &[&str]| {
+                let spec =
+                    ProtectionUnitSpec::new(domain, keys.iter().map(|k| (*k).to_owned()).collect())
+                        .expect("syntactically valid spec");
+                ResidualClassRequest::from_policy(
+                    pol,
+                    &cut,
+                    "payroll_total",
+                    "EVENT_TIME",
+                    spec,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+
+            // Positive: exact single-field unit in policy identityDomains succeeds.
+            assert!(
+                build(&policy, "domain.employee", &["employee_id"]).is_ok(),
+                "exact single-field unit in policy identityDomains must be accepted"
+            );
+
+            // Negative 1: domain outside non-empty policy identityDomains is rejected.
+            let unapproved = build(&policy, "domain.unapproved", &["employee_id"]);
+            assert!(
+                matches!(
+                    unapproved,
+                    Err(ResidualClassError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject domain outside identityDomains: {unapproved:?}"
+            );
+
+            // Negative 2: composite key inflation (`["employee_id", "order_id"]`) is rejected.
+            let composite = build(&policy, "domain.employee", &["employee_id", "order_id"]);
+            assert!(
+                matches!(
+                    composite,
+                    Err(ResidualClassError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject composite key inflation: {composite:?}"
+            );
+
+            // Negative 3: domain-named unitOfProtection still rejects composite keys and unverified fields.
+            let mut domain_unit_spec = policy.to_spec();
+            domain_unit_spec.unit_of_protection = Some("domain.employee".to_owned());
+            let domain_unit_policy =
+                ReleasePolicy::from_spec(domain_unit_spec).expect("valid policy");
+            let domain_composite = build(
+                &domain_unit_policy,
+                "domain.employee",
+                &["employee_id", "order_id"],
+            );
+            assert!(
+                matches!(
+                    domain_composite,
+                    Err(ResidualClassError::RestrictedAggregateNotConfigured { .. })
+                ),
+                "from_policy must reject composite key when unitOfProtection names domain: {domain_composite:?}"
+            );
+
+            // Positive 2: empty policy identityDomains allows any domain with exact single-field key.
+            let mut open_domain_spec = policy.to_spec();
+            open_domain_spec.identity_domains.clear();
+            let open_domain_policy =
+                ReleasePolicy::from_spec(open_domain_spec).expect("valid open-domain policy");
+            assert!(
+                build(&open_domain_policy, "domain.custom", &["employee_id"]).is_ok(),
+                "empty identityDomains must allow any domain with exact single-field key"
+            );
+        }
+
+        #[test]
+        fn c6_single_sided_bound_overflow_still_emits_deny_when_known_bound_is_hit() {
+            // Oracle: Baker Street C-6 (RFC 12 §4.4 — Deny must prevail over Review when the
+            // non-overflowing bound proves exact extremal disclosure).
+            let cut = sample_cut();
+            let cases: &[(&str, i128, i128, i128, bool)] = &[
+                ("cell.lower_overflow", 0, i128::MAX, 0, true),
+                ("cell.upper_overflow", i128::MIN, 0, 0, false),
+                ("cell.nonzero_lower", 1, i128::MAX, 1, true),
+                ("cell.nonzero_upper", i128::MIN, -1, -1, false),
+            ];
+
+            for &(cell_id, min, max, val, expect_lower) in cases {
+                let bounds = ExactContributionBounds::new(min, max).unwrap();
+                let cell = resolve_buyer_cell(
+                    cell_id,
+                    &cut,
+                    "amt",
+                    "EVENT_TIME",
+                    2,
+                    bounds,
+                    &[("u1", val), ("u2", val)],
+                );
+                let outcome = evaluate_residual_classes(&ResidualClassRequest {
+                    cut_digest: cut.clone(),
+                    measure_name: "amt".to_owned(),
+                    time_basis: "EVENT_TIME".to_owned(),
+                    unit_spec: buyer_spec(),
+                    min_distinct_units: 2,
+                    bounds,
+                    limits: default_limits(),
+                    cells: vec![ModeledCell::candidate(cell)],
+                    known_units: vec![],
+                })
+                .unwrap();
+
+                let expected_reason = if expect_lower {
+                    ResidualClassReason::ClassAtLowerBound {
+                        cell_ids: vec![cell_id.to_owned()],
+                        unit_count: 2,
+                        class_total_minor_units: val * 2,
+                        lower_bound_minor_units: min * 2,
+                    }
+                } else {
+                    ResidualClassReason::ClassAtUpperBound {
+                        cell_ids: vec![cell_id.to_owned()],
+                        unit_count: 2,
+                        class_total_minor_units: val * 2,
+                        upper_bound_minor_units: max * 2,
+                    }
+                };
+                let ResidualClassOutcome::Blocked {
+                    verdict,
+                    reasons,
+                    public_status,
+                } = outcome
+                else {
+                    panic!("{cell_id}: extremal class with single-sided overflow must be denied");
+                };
+                assert_eq!(verdict, ReleaseVerdict::Deny, "{cell_id}: {reasons:?}");
+                assert_eq!(
+                    public_status,
+                    PublicReleaseStatus::Blocked {
+                        code: RELEASE_BLOCKED_CODE
+                    }
+                );
+                assert!(
+                    reasons.contains(&expected_reason),
+                    "{cell_id}: expected {expected_reason:?}, got {reasons:?}"
+                );
+                assert!(
+                    reasons.contains(&ResidualClassReason::ArithmeticOverflow {
+                        context: "class_bounds",
+                    }),
+                    "{cell_id}: expected ArithmeticOverflow(class_bounds), got {reasons:?}"
+                );
+            }
         }
     }
 }
