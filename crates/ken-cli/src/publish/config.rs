@@ -91,6 +91,9 @@ pub enum ManagedPublishCliError {
     /// Operator or audit authorization failed.
     #[error("unauthorized privileged access")]
     Unauthorized,
+    /// Request was already delivered previously; requested `--out` file was not created.
+    #[error("request was already delivered; target output file was not created")]
+    AlreadyDeliveredTargetMissing,
     /// Generic I/O error without leaking file payloads.
     #[error("file i/o error")]
     Io,
@@ -184,16 +187,17 @@ pub fn parse_managed_publish_config_json(
                 detail: "authorizedSubmitters keys and secrets must be non-empty".to_owned(),
             });
         }
+        if secret.trim() != secret {
+            return Err(ManagedPublishCliError::InvalidConfig {
+                detail: "authorizedSubmitters secrets must not have leading or trailing whitespace"
+                    .to_owned(),
+            });
+        }
         authorized_submitters.insert(id, SubmitterSecret::new(secret));
     }
-    let audit_access_secret = wire
-        .audit_access_secret
-        .filter(|s| !s.trim().is_empty())
-        .map(SubmitterSecret::new);
-    let operator_secret = wire
-        .operator_secret
-        .filter(|s| !s.trim().is_empty())
-        .map(SubmitterSecret::new);
+    let audit_access_secret =
+        parse_optional_config_secret(wire.audit_access_secret, "auditAccessSecret")?;
+    let operator_secret = parse_optional_config_secret(wire.operator_secret, "operatorSecret")?;
 
     Ok(ManagedPublishCliConfig {
         enabled: wire.enabled,
@@ -203,6 +207,20 @@ pub fn parse_managed_publish_config_json(
         audit_access_secret,
         operator_secret,
     })
+}
+
+fn parse_optional_config_secret(
+    raw: Option<String>,
+    field_name: &'static str,
+) -> Result<Option<SubmitterSecret>, ManagedPublishCliError> {
+    match raw {
+        None => Ok(None),
+        Some(secret) if secret.is_empty() => Ok(None),
+        Some(secret) if secret.trim() != secret => Err(ManagedPublishCliError::InvalidConfig {
+            detail: format!("{field_name} must not have leading or trailing whitespace"),
+        }),
+        Some(secret) => Ok(Some(SubmitterSecret::new(secret))),
+    }
 }
 
 /// Reads and strictly parses a `ken.managed-publish-config/v1` file using bounded
