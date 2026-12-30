@@ -3820,6 +3820,781 @@ mod ken_u07_contract {
             );
         }
 
+        #[test]
+        fn boundary_nested_html_script_bodies_and_executable_scripts_fail_closed() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let markers = all_synthetic_markers(&u07.synthetic_markers);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let mut renderer = renderer_for_ken(&u07.policy_templates);
+            renderer.allow_nested_carriers = true;
+
+            // 1a. Executable <script> inside nested HTML with marker, credential, and URL.
+            let nested_script_html = format!(
+                "<!doctype html><html><body><script>const m = \"{}\"; const t = \"Bearer {}\"; const u = \"{}\";</script></body></html>",
+                u07.synthetic_markers.nested_file,
+                u07.synthetic_markers.credential_token,
+                u07.synthetic_markers.private_url,
+            );
+            let bundle_exec_secret = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_exec_secret.html",
+                nested_script_html.into_bytes(),
+                Vec::new(),
+            );
+            let out_exec_secret = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_exec_secret,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage nested html executable script with secrets");
+            assert_eq!(out_exec_secret.verdict(), ReleaseVerdict::Deny);
+            assert!(out_exec_secret.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    surface: SurfaceCategory::NestedFile,
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                    ..
+                }
+            )));
+            assert!(out_exec_secret.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    surface: SurfaceCategory::NestedFile,
+                    violation: SurfaceViolationKind::CredentialOrAccessToken,
+                    ..
+                }
+            )));
+            assert!(out_exec_secret.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    surface: SurfaceCategory::NestedFile,
+                    violation: SurfaceViolationKind::PrivateOrExternalUrl,
+                    ..
+                }
+            )));
+            assert!(
+                out_exec_secret
+                    .deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::UnusedBlob { .. }))
+            );
+
+            // 1b. Even a benign executable <script> in nested HTML is forbidden (Deny).
+            let benign_exec_html =
+                b"<!doctype html><html><body><script>const ok = 1;</script></body></html>".to_vec();
+            let bundle_benign_exec = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_benign_exec.html",
+                benign_exec_html,
+                Vec::new(),
+            );
+            let out_benign_exec = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_benign_exec,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage nested html benign executable script");
+            assert_eq!(out_benign_exec.verdict(), ReleaseVerdict::Deny);
+
+            // 1c. Non-executable <script type="application/json"> body in nested HTML is still scanned.
+            let inert_json_script_html = format!(
+                "<!doctype html><html><body><script type=\"application/json\">{{\"leak\":\"{}\"}}</script></body></html>",
+                u07.synthetic_markers.nested_file
+            );
+            let bundle_inert_script = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_inert_script.html",
+                inert_json_script_html.into_bytes(),
+                Vec::new(),
+            );
+            let out_inert_script = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_inert_script,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage nested html inert script with marker");
+            assert_eq!(out_inert_script.verdict(), ReleaseVerdict::Deny);
+            assert!(out_inert_script.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    surface: SurfaceCategory::NestedFile,
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                    ..
+                }
+            )));
+
+            // 1d. Malformed #ken-investigation-payload fails closed and still scans its body.
+            let malformed_payload_html = format!(
+                "<!doctype html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">not-base64-{}</script></body></html>",
+                u07.synthetic_markers.nested_file
+            );
+            let bundle_malformed_payload = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_malformed_payload.html",
+                malformed_payload_html.into_bytes(),
+                Vec::new(),
+            );
+            let out_malformed = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_malformed_payload,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage nested html malformed payload");
+            assert_eq!(out_malformed.verdict(), ReleaseVerdict::Deny);
+            assert!(
+                out_malformed
+                    .deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::MalformedStagedCarrier { .. }))
+            );
+            assert!(out_malformed.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    surface: SurfaceCategory::NestedFile,
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                    ..
+                }
+            )));
+            // 1e. Clean valid inert nested HTML carrier still stages when allow_nested_carriers == true.
+            let clean_inner_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/clean_inner.json",
+                br#"{"ok":true}"#.to_vec(),
+                Vec::new(),
+            );
+            let clean_inner_html = render_html_carrier_v2(
+                &clean_inner_bundle,
+                HtmlCarrierProfile::V1,
+                &inert_shell_from_fixture(&u07),
+                HtmlCarrierLimits::default(),
+            )
+            .expect("render clean inner html");
+            let bundle_clean_nested_html = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_clean.html",
+                clean_inner_html.html_bytes,
+                Vec::new(),
+            );
+            let out_clean_nested_html = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_clean_nested_html,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage clean nested html");
+            assert_eq!(out_clean_nested_html.verdict(), ReleaseVerdict::Allow);
+            let clean_cand = out_clean_nested_html
+                .staged()
+                .expect("clean nested html staged");
+            assert_complete_contiguous_byte_accounting(clean_cand);
+            assert!(
+                clean_cand
+                    .inventory()
+                    .entries()
+                    .iter()
+                    .any(|e| e.nesting_depth == 1),
+                "recursively reparsed nested HTML carrier must populate depth-1 inventory entries"
+            );
+        }
+
+        #[test]
+        fn boundary_nested_html_entity_obfuscated_marker_fails_closed() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let markers = all_synthetic_markers(&u07.synthetic_markers);
+            let nested_marker = &u07.synthetic_markers.nested_file;
+            let obfuscated = format!("&#x53;{}", &nested_marker[1..]);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let mut renderer = renderer_for_ken(&u07.policy_templates);
+            renderer.allow_nested_carriers = true;
+
+            let entity_html =
+                format!("<!doctype html><html><body><p>{obfuscated}</p></body></html>");
+            let bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_entity.html",
+                entity_html.into_bytes(),
+                Vec::new(),
+            );
+            let out = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage nested html entity marker");
+            assert_eq!(out.verdict(), ReleaseVerdict::Deny);
+            assert!(out.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    surface: SurfaceCategory::NestedFile,
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                    ..
+                }
+            )));
+        }
+
+        #[test]
+        fn boundary_oversized_nested_html_payload_enforces_remaining_decoded_budget() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let mut renderer = renderer_for_ken(&u07.policy_templates);
+            renderer.allow_nested_carriers = true;
+
+            // Build a valid nested HTML carrier whose inner decoded .ken is ~4 KiB.
+            let inner_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/inner_pad.json",
+                format!("{{\"pad\":\"{}\"}}", "p".repeat(3000)).into_bytes(),
+                Vec::new(),
+            );
+            let inner_html = render_html_carrier_v2(
+                &inner_bundle,
+                HtmlCarrierProfile::V1,
+                &inert_shell_from_fixture(&u07),
+                HtmlCarrierLimits::default(),
+            )
+            .expect("render nested html");
+            let outer_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_oversized.html",
+                inner_html.html_bytes.clone(),
+                Vec::new(),
+            );
+            let outer_ken =
+                encode_carrier_v2(&outer_bundle, BundleLimitsV2::default()).expect("outer ken");
+
+            // Allow outer .ken + raw nested HTML bytes, leaving less than inner decoded .ken size.
+            let tight_budget = outer_ken.len() + inner_html.html_bytes.len() + 256;
+            assert!(
+                inner_html.carrier_bytes.len() > 256,
+                "inner decoded .ken must exceed remaining decoded budget"
+            );
+            let limits = StagingLimits {
+                max_total_decoded_bytes: tight_budget,
+                ..StagingLimits::default()
+            };
+            let out = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits,
+            })
+            .expect("stage oversized nested html");
+            assert_eq!(out.verdict(), ReleaseVerdict::Review);
+            assert!(
+                out.review_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::DecodedSizeLimitExceeded { .. }))
+            );
+            assert_eq!(out.deny_reasons(), []);
+
+            // Pre-allocation proof: nested HTML carrying an oversized non-.ken base64 payload
+            // must fail with Review(DecodedSizeLimitExceeded) BEFORE allocation/carrier decode
+            // (instead of allocating, failing .ken verification, and returning Allow or Malformed).
+            let huge_non_ken_b64 = "AAAA".repeat(1024);
+            let oversized_non_ken_html = format!(
+                "<!doctype html><html><body><script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">{huge_non_ken_b64}</script></body></html>"
+            );
+            let outer_non_ken_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/nested_oversized_non_ken.html",
+                oversized_non_ken_html.as_bytes().to_vec(),
+                Vec::new(),
+            );
+            let outer_non_ken_bytes =
+                encode_carrier_v2(&outer_non_ken_bundle, BundleLimitsV2::default())
+                    .expect("outer non-ken");
+            let pre_alloc_limits = StagingLimits {
+                max_total_decoded_bytes: outer_non_ken_bytes.len()
+                    + oversized_non_ken_html.len()
+                    + 256,
+                ..StagingLimits::default()
+            };
+            let out_pre_alloc = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_non_ken_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: pre_alloc_limits,
+            })
+            .expect("stage oversized non-ken nested html");
+            assert_eq!(out_pre_alloc.verdict(), ReleaseVerdict::Review);
+            assert!(
+                out_pre_alloc
+                    .review_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::DecodedSizeLimitExceeded { .. }))
+            );
+            assert_eq!(out_pre_alloc.deny_reasons(), []);
+
+            // Also verify nested HTML exceeding html.max_encoded_payload_bytes yields Review
+            // instead of silently ignoring decode_html_carrier_v2's LimitExceeded error.
+            let mut tight_encoded_limits = StagingLimits::default();
+            tight_encoded_limits.html.max_encoded_payload_bytes = 256;
+            let out_encoded = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_bundle,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: tight_encoded_limits,
+            })
+            .expect("stage nested html exceeding max_encoded_payload_bytes");
+            assert_eq!(out_encoded.verdict(), ReleaseVerdict::Review);
+            assert!(out_encoded.review_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::DecodedSizeLimitExceeded {
+                    limit_kind: "encoded_payload_bytes",
+                    ..
+                }
+            )));
+        }
+
+        #[test]
+        fn boundary_non_utf8_embedded_entry_and_invalid_utf8_json_fail_closed() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let markers = all_synthetic_markers(&u07.synthetic_markers);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let renderer = renderer_for_ken(&u07.policy_templates);
+
+            // 1. Non-UTF-8 raw embedded entry with synthetic marker and Bearer credential.
+            let mut raw_non_utf8 = vec![0xff];
+            raw_non_utf8.extend_from_slice(
+                format!(
+                    "{} Bearer {}",
+                    u07.synthetic_markers.fallback, u07.synthetic_markers.credential_token
+                )
+                .as_bytes(),
+            );
+            let bundle_raw = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/raw_non_utf8.bin",
+                raw_non_utf8,
+                Vec::new(),
+            );
+            let out_raw = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_raw,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers.clone(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage non-utf8 raw entry");
+            assert_eq!(out_raw.verdict(), ReleaseVerdict::Deny);
+            assert!(out_raw.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                    ..
+                }
+            )));
+            assert!(out_raw.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    violation: SurfaceViolationKind::CredentialOrAccessToken,
+                    ..
+                }
+            )));
+
+            // 2. Invalid-UTF-8 JSON entry starting with `{` containing synthetic marker.
+            let mut json_non_utf8 = vec![b'{', 0xff];
+            json_non_utf8.extend_from_slice(
+                format!("\"x\":\"{}\"}}", u07.synthetic_markers.fallback).as_bytes(),
+            );
+            let bundle_json = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/invalid_utf8.json",
+                json_non_utf8,
+                Vec::new(),
+            );
+            let out_json = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &bundle_json,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: markers,
+                limits: StagingLimits::default(),
+            })
+            .expect("stage non-utf8 json entry");
+            assert_eq!(out_json.verdict(), ReleaseVerdict::Deny);
+            assert!(out_json.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::ProtectedMarkerDetected {
+                    violation: SurfaceViolationKind::SyntheticProtectedMarker,
+                    ..
+                }
+            )));
+        }
+
+        #[test]
+        fn boundary_reordered_html_script_attributes_enforce_pre_allocation_decoded_limit() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.inert_html_output_shape,
+                &u07.policy_templates.inert_html_template,
+            );
+            let bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/small.json",
+                br#"{"ok":true}"#.to_vec(),
+                Vec::new(),
+            );
+            let shell = inert_shell_from_fixture(&u07);
+            let doc = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                HtmlCarrierLimits::default(),
+            )
+            .expect("render inert html");
+            let orig_html = String::from_utf8(doc.html_bytes).expect("utf8 html");
+
+            // Reorder attributes (`type` before `id`) and inject an oversized non-.ken base64
+            // payload (4096 bytes encoded -> 3072 bytes decoded) so unclamped decoding would
+            // allocate and fail with MalformedStagedCarrier instead of LimitExceeded.
+            let canonical_open = "<script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\"";
+            let reordered_open = "<script type=\"application/vnd.ken.carrier+base64\" id=\"ken-investigation-payload\"";
+            assert!(
+                orig_html.contains(canonical_open),
+                "expected canonical inert script opening tag"
+            );
+            let tag_start = orig_html.find(canonical_open).expect("find script tag");
+            let body_start = tag_start + orig_html[tag_start..].find('>').expect("find >") + 1;
+            let body_end = body_start
+                + orig_html[body_start..]
+                    .find("</script>")
+                    .expect("find </script>");
+            let oversized_b64 = "AAAA".repeat(1024);
+            let reordered_html = format!(
+                "{}{}{}",
+                orig_html[..body_start].replace(canonical_open, reordered_open),
+                oversized_b64,
+                &orig_html[body_end..]
+            );
+            let reordered_bytes = reordered_html.into_bytes();
+
+            // Budget admits the HTML document bytes themselves, leaving only 256 bytes for decode.
+            let tight_limits = StagingLimits {
+                max_total_decoded_bytes: reordered_bytes.len() + 256,
+                ..StagingLimits::default()
+            };
+            let out = verify_and_stage_candidate_bytes(
+                &reordered_bytes,
+                &StagingRequest {
+                    policy: &policy,
+                    disclosure_decision: &dec,
+                    staged_projection: None,
+                    bundle: &bundle,
+                    renderer: &renderer_for_inert_html(&u07.policy_templates),
+                    target: &StagingTarget::HtmlInertV1 {
+                        profile: HtmlCarrierProfile::V1,
+                        shell,
+                    },
+                    protected_markers: BTreeSet::new(),
+                    limits: tight_limits,
+                },
+            )
+            .expect("verify reordered html with tight decoded limit");
+
+            assert!(out.staged().is_none());
+            assert!(
+                out.review_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::DecodedSizeLimitExceeded { .. })),
+                "reordered <script> attributes must trigger pre-allocation DecodedSizeLimitExceeded; review={:?} deny={:?}",
+                out.review_reasons(),
+                out.deny_reasons()
+            );
+            assert!(
+                !out.deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::MalformedStagedCarrier { .. })),
+                "pre-allocation limit must fire before base64/carrier decode produces MalformedStagedCarrier; deny={:?}",
+                out.deny_reasons()
+            );
+        }
+
+        #[test]
+        fn boundary_base64_wrapped_ken_in_json_enforces_depth_roles_and_size_limits() {
+            let u07 = load_u07_fixture();
+            let catalog_pair = synthetic_payroll_catalog_pair();
+            let policy = build_staging_policy(&catalog_pair, &u07.policy_templates);
+            let query = payroll_query_ir();
+            let dec = evaluate_disclosure(
+                &policy,
+                &catalog_pair,
+                &query,
+                ReleaseMode::RestrictedAggregate,
+                AUDIENCE_RESTRICTED,
+                &u07.policy_templates.ken_binary_output_shape,
+                &u07.policy_templates.ken_binary_template,
+            );
+            let mut renderer = renderer_for_ken(&u07.policy_templates);
+            renderer.allow_nested_carriers = true;
+
+            // 1. Depth-2 base64-wrapped .ken carrier exceeds max_nesting_depth = 1 -> Review.
+            let leaf_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/leaf.json",
+                br#"{"leaf":true}"#.to_vec(),
+                Vec::new(),
+            );
+            let leaf_ken =
+                encode_carrier_v2(&leaf_bundle, BundleLimitsV2::default()).expect("leaf ken");
+            let mid_bundle = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/mid_b64.json",
+                format!("{{\"nested\":\"{}\"}}", encode_std_base64(&leaf_ken)).into_bytes(),
+                Vec::new(),
+            );
+            let mid_ken =
+                encode_carrier_v2(&mid_bundle, BundleLimitsV2::default()).expect("mid ken");
+            let outer_depth2 = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/outer_b64.json",
+                format!("{{\"nested\":\"{}\"}}", encode_std_base64(&mid_ken)).into_bytes(),
+                Vec::new(),
+            );
+            let depth1_limits = StagingLimits {
+                max_nesting_depth: 1,
+                ..StagingLimits::default()
+            };
+            let out_depth2 = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_depth2,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: depth1_limits,
+            })
+            .expect("stage depth-2 base64 ken");
+            assert_eq!(out_depth2.verdict(), ReleaseVerdict::Review);
+            assert!(out_depth2.review_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::NestingDepthExceeded {
+                    limit_kind: "carrier_nesting_depth",
+                    ..
+                }
+            )));
+
+            // 2. Disallowed inner role inside base64-wrapped .ken carrier in JSON -> Deny.
+            let disallowed_inner = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/inner.json",
+                br#"{"ok":true}"#.to_vec(),
+                vec![embedded_entry(
+                    BundleRoleV2::ExpectedExplanation,
+                    "expected/explanation.json",
+                    br#"{"explain":"not approved"}"#.to_vec(),
+                )],
+            );
+            let disallowed_inner_ken =
+                encode_carrier_v2(&disallowed_inner, BundleLimitsV2::default())
+                    .expect("disallowed inner ken");
+            let outer_disallowed_role = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/wrapped_role.json",
+                format!(
+                    "{{\"nested\":\"{}\"}}",
+                    encode_std_base64(&disallowed_inner_ken)
+                )
+                .into_bytes(),
+                Vec::new(),
+            );
+            let out_role = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_disallowed_role,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage base64 ken with disallowed inner role");
+            assert_eq!(out_role.verdict(), ReleaseVerdict::Deny);
+            assert!(out_role.deny_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::DisallowedBundleRole { role, .. }
+                    if role == "expectedExplanation"
+            )));
+
+            // 3. Oversized base64 .ken string in JSON exceeding html.max_encoded_payload_bytes -> Review.
+            let outer_oversized_b64 = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/oversized_b64.json",
+                format!("{{\"nested\":\"{}\"}}", encode_std_base64(&leaf_ken)).into_bytes(),
+                Vec::new(),
+            );
+            let mut tight_b64_limits = StagingLimits::default();
+            tight_b64_limits.html.max_encoded_payload_bytes = 256;
+            let out_oversized = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_oversized_b64,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: tight_b64_limits,
+            })
+            .expect("stage oversized base64 ken string");
+            assert_eq!(out_oversized.verdict(), ReleaseVerdict::Review);
+            assert!(out_oversized.review_reasons().iter().any(|r| matches!(
+                r,
+                StagingBlockReason::DecodedSizeLimitExceeded {
+                    limit_kind: "encoded_payload_bytes",
+                    ..
+                }
+            )));
+
+            // 4. Malformed base64 string starting with KEN magic prefix -> Deny(MalformedStagedCarrier).
+            let outer_malformed_b64 = build_standalone_baseline_bundle(
+                serde_json::to_vec(&query).expect("query"),
+                "cut/malformed_b64.json",
+                br#"{"nested":"S0VOQlVORA!!!invalid-base64"}"#.to_vec(),
+                Vec::new(),
+            );
+            let out_malformed = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_malformed_b64,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage malformed base64 ken string");
+            assert_eq!(out_malformed.verdict(), ReleaseVerdict::Deny);
+            assert!(
+                out_malformed
+                    .deny_reasons()
+                    .iter()
+                    .any(|r| matches!(r, StagingBlockReason::MalformedStagedCarrier { .. }))
+            );
+
+            // 5. Clean depth-1 base64-wrapped .ken carrier stages and records depth-1 inventory entries.
+            let out_clean_b64 = stage_publication(&StagingRequest {
+                policy: &policy,
+                disclosure_decision: &dec,
+                staged_projection: None,
+                bundle: &outer_oversized_b64,
+                renderer: &renderer,
+                target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                limits: StagingLimits::default(),
+            })
+            .expect("stage clean base64 ken");
+            assert_eq!(out_clean_b64.verdict(), ReleaseVerdict::Allow);
+            let clean_b64_cand = out_clean_b64.staged().expect("clean b64 staged");
+            assert_complete_contiguous_byte_accounting(clean_b64_cand);
+            assert!(
+                clean_b64_cand
+                    .inventory()
+                    .entries()
+                    .iter()
+                    .any(|e| e.nesting_depth == 1),
+                "base64-wrapped .ken carrier must be recursively reparsed into depth-1 inventory entries"
+            );
+        }
+
         fn encode_std_base64(input: &[u8]) -> String {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

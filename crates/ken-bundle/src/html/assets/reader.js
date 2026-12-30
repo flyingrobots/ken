@@ -103,7 +103,10 @@
 
   function setHypotheticalPresentation(isCounterfactual, label, operationLabel) {
     if (isCounterfactual) {
-      document.title = "[HYPOTHETICAL] " + baseTitle + " — " + (operationLabel || "Counterfactual");
+      const prefix = "[HYPOTHETICAL]";
+      const titled =
+        baseTitle.indexOf(prefix) === 0 ? baseTitle : prefix + " " + baseTitle;
+      document.title = titled + " — " + (operationLabel || "Counterfactual");
       if (hypotheticalBannerEl) {
         hypotheticalBannerEl.setAttribute("data-ken-visible", "true");
         hypotheticalBannerEl.textContent =
@@ -281,7 +284,10 @@
       const fields = rows[r] && rows[r].fields ? rows[r].fields : {};
       for (let c = 0; c < cols.length; c += 1) {
         const td = document.createElement("td");
-        td.textContent = formatExactWireValue(fields[cols[c]]);
+        const rawValue = Object.prototype.hasOwnProperty.call(fields, cols[c])
+          ? fields[cols[c]]
+          : null;
+        td.textContent = formatExactWireValue(rawValue);
         tr.appendChild(td);
       }
       const linTd = document.createElement("td");
@@ -292,7 +298,7 @@
     }
   }
 
-  function renderDeltaList(deltas) {
+  function renderDeltaList(deltas, operationKind) {
     if (!deltaListEl) {
       return;
     }
@@ -301,12 +307,20 @@
       deltaListEl.setAttribute("data-ken-visible", "false");
       return;
     }
+    const absentReason =
+      operationKind === "retractSourceAssertion" ? "retracted" : "filtered";
     for (let i = 0; i < deltas.length; i += 1) {
       const d = deltas[i];
       const li = document.createElement("li");
       if (d.status === "absent") {
         li.textContent =
-          "group " + String(d.group) + ": " + String(d.baseline) + " -> absent (filtered)";
+          "group " +
+          String(d.group) +
+          ": " +
+          String(d.baseline) +
+          " -> absent (" +
+          absentReason +
+          ")";
       } else if (d.delta !== null && d.delta !== undefined) {
         li.textContent =
           "group " +
@@ -558,9 +572,20 @@
     }
 
     if (res.isCounterfactual) {
+      if (res.replayMatch === "mismatch") {
+        lastResult = null;
+        setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
+        setStatus(
+          "mismatch",
+          "Replay mismatch detected",
+          "Recomputed canonical counterfactual result disagreed with embedded expected commitment.",
+          false
+        );
+        return;
+      }
       setHypotheticalPresentation(true, res.hypotheticalLabel, res.operationLabel);
       renderRecomputedRows(res.rows);
-      renderDeltaList(res.deltaSummary);
+      renderDeltaList(res.deltaSummary, res.operationKind);
       setStatus(
         "hypothetical",
         String(res.hypotheticalLabel || ("Hypothetical · " + res.operationLabel)),
@@ -738,15 +763,22 @@
             terminateWorkerHandle(worker, blobUrl);
             return;
           }
-          worker.postMessage(
-            {
-              runId: myRunId,
-              wasmModule: wasmModule,
-              requestUtf8Bytes: reqUtf8Copy,
-              cancelBeforeExec: Boolean(opts.cancelBeforeExec)
-            },
-            [reqUtf8Copy.buffer]
-          );
+          try {
+            worker.postMessage(
+              {
+                runId: myRunId,
+                wasmModule: wasmModule,
+                requestUtf8Bytes: reqUtf8Copy,
+                cancelBeforeExec: Boolean(opts.cancelBeforeExec)
+              },
+              [reqUtf8Copy.buffer]
+            );
+          } catch (postErr) {
+            enterUnavailable(
+              "failed to dispatch WASM module to worker: " +
+                (postErr && postErr.message ? postErr.message : String(postErr))
+            );
+          }
         },
         function onCompileError(compileErr) {
           if (myRunId !== activeRunId) {

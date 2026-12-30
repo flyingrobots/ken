@@ -39,7 +39,10 @@ use ken_compiler::{
     QueryIr, QueryNode, RelationRef, SemanticType, parse_sql_to_ir_with_params,
     query_ir_digest_hex, typecheck_query_ir,
 };
-use ken_delta::{ScenarioIdentity, compute_scenario_digest};
+use ken_delta::{
+    BranchLineageRecord, ScenarioIdentity, compute_branch_lineage_digest_hex,
+    compute_scenario_digest, decode_branch_receipt_json,
+};
 use ken_exec::{
     BranchCutProvider, BranchExecError, CounterfactualOverlay, ExecutionMetadata,
     RESULT_FILTER_OPERATION_LABEL, Row, Value, canonical_result_digest_hex, compute_overlay_digest,
@@ -49,7 +52,7 @@ use ken_history::{
     AssertionOverlay, AssertionOverlayTarget, AuthoritativeInventory, OverlayBinding,
     PARLEY_PROVIDER_KIND, RETRACT_SOURCE_ASSERTION_LABEL, ResolvedCut, ScenarioResolutionOutcome,
     ScenarioResolutionRequest, build_source_history_inventory_from_cut,
-    compute_assertion_overlay_digest, compute_inventory_scope_digest,
+    compute_assertion_overlay_digest, compute_inventory_scope_digest, parse_assertion_overlay_json,
     resolve_parley_scenario_cancellable, verify_cut_against_inventory,
 };
 use ken_numeric::ExactTracker;
@@ -58,10 +61,11 @@ use serde_json::json;
 
 use crate::adapter::CancelSignal;
 use crate::carrier_replay::{
-    CARRIER_CUT_INVENTORY_PATH, CARRIER_SOURCE_HISTORY_PATH, ExecutedInvestigation,
-    IN_MEMORY_CUT_ROOT, LoadedInvestigationInputs, compare_withheld_expected_commitments,
-    decode_base64_carrier_v2, execute_resolved_investigation, load_investigation_evaluator_inputs,
-    parse_pinned_inventory, parse_singleton_role_json, resolve_investigation_cut_cancellable,
+    CARRIER_SOURCE_HISTORY_PATH, CommitmentComparison, ExecutedInvestigation, IN_MEMORY_CUT_ROOT,
+    LoadedInvestigationInputs, compare_expected_lineage_bytes, compare_expected_result_bytes,
+    compare_withheld_expected_commitments, decode_base64_carrier_v2,
+    execute_resolved_investigation, load_investigation_evaluator_inputs, parse_pinned_inventory,
+    parse_singleton_role_json, resolve_investigation_cut_cancellable,
 };
 use crate::protocol::{
     EvaluateReaderOperationRequest, EvaluateReaderOperationResult, OFFLINE_QUESTION_DOMAIN,
@@ -106,17 +110,48 @@ const SAFE_MSG_QUESTION_PREVIEW_ONLY: &str =
 /// full RFC 10 manifests and compact offline investigation manifests.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ReaderCoverageManifestSubjectView {
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    native_cut_digest: Option<String>,
+    #[serde(default)]
+    catalog_digest: Option<String>,
+    #[serde(default)]
+    numeric_profile_id: Option<String>,
+    #[serde(default)]
+    numeric_profile_digest: Option<String>,
+    #[serde(default)]
+    execution_profile: Option<String>,
+    #[serde(default)]
+    resolver_version: Option<String>,
+    #[serde(default)]
+    scope_digest: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReaderCoverageManifestView {
     #[serde(default)]
     namespace: Option<String>,
     #[serde(default)]
     cut_digest: Option<String>,
     #[serde(default)]
-    subject: Option<EvidenceSubject>,
+    subject: Option<ReaderCoverageManifestSubjectView>,
     #[serde(default)]
     segments: Vec<SegmentDescriptor>,
     #[serde(default)]
     coverage_claims: Vec<CoverageClaim>,
+}
+
+/// Embedded child-branch scenario payload and withheld commitments retained strictly for
+/// post-evaluation comparison on [`BundleKindV2::Branch`] carriers (`T11`, `PR04`).
+struct EmbeddedBranchCarrierData {
+    parent_artifact_digest: Option<String>,
+    overlay_bytes: Vec<u8>,
+    withheld_expected_result: Option<Vec<u8>>,
+    withheld_expected_lineage: Option<Vec<u8>>,
+    withheld_branch_receipt: Option<Vec<u8>>,
 }
 
 /// Verified in-memory context shared across all offline reader operations on a carrier.
@@ -132,6 +167,7 @@ struct ReaderCarrierContext {
     segments: Vec<SegmentDescriptor>,
     unestablished_segment_ids: BTreeSet<String>,
     coverage_manifest_valid: bool,
+    coverage_manifest_scope_digest: Option<String>,
     inventory: Option<AuthoritativeInventory>,
     source_history: Option<SourceHistoryInventory>,
     has_complete_bronze_history: bool,
@@ -141,6 +177,7 @@ struct ReaderCarrierContext {
     available_operations: Vec<ReaderOperationCapability>,
     filterable_groups: Vec<String>,
     retractable_targets: Vec<ReaderVisibleTarget>,
+    embedded_branch: Option<EmbeddedBranchCarrierData>,
 }
 
 /// Evaluates an operation-specific offline reader request strictly in memory (`T10`, `PR01`).
@@ -184,7 +221,7 @@ pub(crate) fn evaluate_reader_operation_from_carrier_with_signal(
     cancel.check()?;
 
     match &request.request {
-        ReaderActionRequest::Baseline => evaluate_baseline_action(&ctx),
+        ReaderActionRequest::Baseline => evaluate_baseline_action(&ctx, limits, cancel),
         ReaderActionRequest::FilterResultRows {
             scenario_id,
             exclude_field_equals,
@@ -258,26 +295,35 @@ fn load_reader_carrier_context(
     let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
     cancel.check()?;
     let baseline = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
-    let baseline_match = compare_withheld_expected_commitments(&bundle, &files_by_path, &baseline)?;
+    let baseline_match = compare_withheld_expected_commitments(
+        &bundle,
+        &files_by_path,
+        &baseline,
+        loaded.numeric_profile,
+    )?;
 
     let manifest_view = parse_coverage_manifest_view(&bundle, &files_by_path);
-    let (segments, unestablished_segment_ids, coverage_manifest_valid, manifest_scope_override) =
-        validate_reader_coverage_manifest(manifest_view.as_ref(), &loaded, &resolved.cut_id);
+    let (
+        segments,
+        unestablished_segment_ids,
+        coverage_manifest_valid,
+        coverage_manifest_scope_digest,
+    ) = validate_reader_coverage_manifest(manifest_view.as_ref(), &loaded, &resolved.cut_id);
     let pinned_entries = collect_pinned_entries(&bundle, &files_by_path);
     let (inventory, source_history, has_complete_bronze_history) =
         inspect_bronze_history_coverage(&loaded, &relation, &segments, &pinned_entries);
 
-    let scope_digest = match manifest_scope_override {
-        Some(scope) => scope,
-        None => derive_reader_scope_digest(inventory.as_ref(), &resolved.cut_id)?,
-    };
+    let scope_digest = derive_reader_scope_digest(inventory.as_ref(), &resolved.cut_id)?;
+    let subject_scope = coverage_manifest_scope_digest
+        .as_deref()
+        .unwrap_or(&scope_digest);
     let field_types: BTreeMap<(String, String), SemanticType> = loaded
         .branch_schema
         .fields
         .iter()
         .map(|f| ((relation.clone(), f.field_id.clone()), f.semantic_type))
         .collect();
-    let subject = build_reader_subject(&loaded, &resolved.cut_id, &scope_digest);
+    let subject = build_reader_subject(&loaded, &resolved.cut_id, subject_scope);
     let available_operations = build_operation_capabilities(has_complete_bronze_history);
     let filterable_groups = extract_filterable_groups(&baseline.rows);
     let retractable_targets = if has_complete_bronze_history {
@@ -285,6 +331,7 @@ fn load_reader_carrier_context(
     } else {
         Vec::new()
     };
+    let embedded_branch = extract_embedded_branch_data(&bundle, &files_by_path);
 
     Ok(ReaderCarrierContext {
         artifact_digest: bundle.manifest.artifact_digest,
@@ -298,6 +345,7 @@ fn load_reader_carrier_context(
         segments,
         unestablished_segment_ids,
         coverage_manifest_valid,
+        coverage_manifest_scope_digest,
         inventory,
         source_history,
         has_complete_bronze_history,
@@ -307,6 +355,34 @@ fn load_reader_carrier_context(
         available_operations,
         filterable_groups,
         retractable_targets,
+        embedded_branch,
+    })
+}
+
+fn extract_embedded_branch_data(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+) -> Option<EmbeddedBranchCarrierData> {
+    if bundle.manifest.kind != BundleKindV2::Branch {
+        return None;
+    }
+    let find_bytes = |role: BundleRoleV2| -> Option<Vec<u8>> {
+        let entry = bundle.manifest.entries.iter().find(|e| e.role == role)?;
+        files_by_path
+            .get(entry.path.as_str())
+            .map(|b| (*b).to_vec())
+    };
+    let overlay_bytes = find_bytes(BundleRoleV2::AssertionOverlay)?;
+    Some(EmbeddedBranchCarrierData {
+        parent_artifact_digest: bundle
+            .manifest
+            .parent
+            .as_ref()
+            .map(|p| p.parent_artifact_digest.clone()),
+        overlay_bytes,
+        withheld_expected_result: find_bytes(BundleRoleV2::ExpectedResult),
+        withheld_expected_lineage: find_bytes(BundleRoleV2::ExpectedLineage),
+        withheld_branch_receipt: find_bytes(BundleRoleV2::BranchReceipt),
     })
 }
 
@@ -364,17 +440,38 @@ fn validate_reader_coverage_manifest(
     }
     let mut scope_override = None;
     if let Some(subj) = &view.subject {
-        let matches = subj.namespace == loaded.cut_manifest.namespace
-            && subj.native_cut_digest == cut_id
-            && subj.catalog_digest == loaded.base_catalog_digest
-            && subj.numeric_profile_id == loaded.numeric_profile.id()
-            && subj.numeric_profile_digest == loaded.numeric_profile_digest
-            && subj.execution_profile == DEFAULT_EXECUTION_PROFILE
-            && subj.resolver_version == loaded.resolver_version;
+        let matches = subj
+            .namespace
+            .as_deref()
+            .is_none_or(|v| v == loaded.cut_manifest.namespace)
+            && subj
+                .native_cut_digest
+                .as_deref()
+                .is_none_or(|v| v == cut_id)
+            && subj
+                .catalog_digest
+                .as_deref()
+                .is_none_or(|v| v == loaded.base_catalog_digest)
+            && subj
+                .numeric_profile_id
+                .as_deref()
+                .is_none_or(|v| v == loaded.numeric_profile.id())
+            && subj
+                .numeric_profile_digest
+                .as_deref()
+                .is_none_or(|v| v == loaded.numeric_profile_digest)
+            && subj
+                .execution_profile
+                .as_deref()
+                .is_none_or(|v| v == DEFAULT_EXECUTION_PROFILE)
+            && subj
+                .resolver_version
+                .as_deref()
+                .is_none_or(|v| v == loaded.resolver_version);
         if !matches {
             return (Vec::new(), BTreeSet::new(), false, None);
         }
-        scope_override = Some(subj.scope_digest.clone());
+        scope_override.clone_from(&subj.scope_digest);
     }
 
     let mut unestablished = BTreeSet::new();
@@ -384,8 +481,7 @@ fn validate_reader_coverage_manifest(
             if matches!(
                 claim.establishment_kind,
                 EstablishmentKind::Reconstructed | EstablishmentKind::Attested
-            ) && claim.witness_digest.is_some()
-            {
+            ) {
                 established_segments.insert(claim.segment_id.clone());
             }
         }
@@ -442,7 +538,7 @@ fn inspect_bronze_history_coverage(
         }
     }
 
-    if !has_bronze_segment || !pinned_entries.contains_key(CARRIER_CUT_INVENTORY_PATH) {
+    if !has_bronze_segment {
         return (None, embedded_history, false);
     }
 
@@ -630,7 +726,14 @@ fn derive_value_footprint_digest(
 
 fn evaluate_baseline_action(
     ctx: &ReaderCarrierContext,
+    limits: &WasmLimits,
+    cancel: &CancelSignal<'_>,
 ) -> Result<EvaluateReaderOperationResult, WasmAdapterError> {
+    if ctx.bundle_kind == BundleKindV2::Branch
+        && let Some(branch_data) = ctx.embedded_branch.as_ref()
+    {
+        return evaluate_embedded_child_branch_action(ctx, branch_data, limits, cancel);
+    }
     let footprint_digest = derive_value_footprint_digest(ctx, &ctx.loaded.query_ir)?;
     let coverage_summary = if ctx.has_complete_bronze_history {
         "Published total · replayed from complete history"
@@ -678,6 +781,371 @@ fn evaluate_baseline_action(
         scenario_digest: None,
         baseline_preserved: true,
     })
+}
+
+struct PreparedEmbeddedBranch {
+    embedded_overlay: AssertionOverlay,
+    embedded_overlay_digest: String,
+    local_overlay: AssertionOverlay,
+    footprint_digest: String,
+}
+
+enum EmbeddedBranchPrep {
+    Ready(Box<PreparedEmbeddedBranch>),
+    Refused(Box<EvaluateReaderOperationResult>),
+}
+
+fn derive_rehearsal_footprint_digest(
+    ctx: &ReaderCarrierContext,
+    overlay: &AssertionOverlay,
+    overlay_digest: &str,
+) -> Result<String, WasmAdapterError> {
+    let competing_fact_ids: Vec<String> = ctx
+        .resolved
+        .rows
+        .iter()
+        .map(|r| r.fact_id.clone())
+        .collect();
+    let variant = OperationFootprintVariant::SourceRehearsal {
+        spec: SourceRehearsalSpec {
+            baseline_subject: ctx.subject.clone(),
+            scenario_id: overlay.scenario_id().to_owned(),
+            scenario_digest: overlay_digest.to_owned(),
+            explanation_version: DEFAULT_SOURCE_REHEARSAL_VERSION.to_owned(),
+            targets: overlay
+                .targets()
+                .iter()
+                .map(|t| SourceRetractionTarget {
+                    fact_id: t.fact_id().to_owned(),
+                    run: t.run().to_owned(),
+                    seq: t.seq(),
+                })
+                .collect(),
+            competing_fact_ids,
+        },
+    };
+    let footprint = derive_operation_footprint(
+        &ctx.loaded.query_ir,
+        &variant,
+        &ctx.loaded.relation_catalog,
+        &ctx.field_types,
+        FootprintLimits::DEFAULT,
+        DomainBudget::DEFAULT,
+    )
+    .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    Ok(footprint.operation_binding_digest)
+}
+
+fn prepare_embedded_branch_resolution(
+    ctx: &ReaderCarrierContext,
+    branch_data: &EmbeddedBranchCarrierData,
+) -> Result<EmbeddedBranchPrep, WasmAdapterError> {
+    let overlay_str = std::str::from_utf8(&branch_data.overlay_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "child branch assertionOverlay is not valid UTF-8",
+        )
+    })?;
+    let embedded_overlay = parse_assertion_overlay_json(overlay_str).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("invalid child branch assertionOverlay: {e}"),
+        )
+    })?;
+    let embedded_overlay_digest = compute_assertion_overlay_digest(&embedded_overlay)
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::ExecutionError, e.to_string()))?;
+
+    if !ctx.has_complete_bronze_history || ctx.inventory.is_none() || ctx.source_history.is_none() {
+        let fp = build_retract_refusal_footprint(ctx, embedded_overlay.scenario_id());
+        return Ok(EmbeddedBranchPrep::Refused(Box::new(build_refusal_result(
+            ctx,
+            "retractSourceAssertion",
+            RETRACT_SOURCE_ASSERTION_LABEL,
+            ReaderCoverageStatus::RequiresEvidence,
+            SAFE_MSG_HISTORY_REQUIRED,
+            fp,
+        ))));
+    }
+
+    let scope_matches_manifest = ctx
+        .coverage_manifest_scope_digest
+        .as_deref()
+        .is_some_and(|d| d == embedded_overlay.scope_digest());
+    let scope_matches_offline = embedded_overlay.scope_digest() == ctx.scope_digest;
+    if embedded_overlay.base_cut_digest() != ctx.resolved.cut_id
+        || embedded_overlay.provider() != PARLEY_PROVIDER_KIND
+        || embedded_overlay.namespace() != ctx.loaded.cut_manifest.namespace
+        || embedded_overlay.relation() != ctx.relation
+        || (!scope_matches_manifest && !scope_matches_offline)
+    {
+        let fp = build_retract_refusal_footprint(ctx, embedded_overlay.scenario_id());
+        return Ok(EmbeddedBranchPrep::Refused(Box::new(build_refusal_result(
+            ctx,
+            "retractSourceAssertion",
+            RETRACT_SOURCE_ASSERTION_LABEL,
+            ReaderCoverageStatus::Rejected,
+            SAFE_MSG_RETRACTION_REJECTED,
+            fp,
+        ))));
+    }
+
+    let local_overlay = if scope_matches_offline {
+        embedded_overlay.clone()
+    } else {
+        AssertionOverlay::new(
+            embedded_overlay.scenario_id().to_owned(),
+            OverlayBinding {
+                base_cut_digest: ctx.resolved.cut_id.clone(),
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: ctx.loaded.cut_manifest.namespace.clone(),
+                relation: ctx.relation.clone(),
+                scope_digest: ctx.scope_digest.clone(),
+            },
+            embedded_overlay.targets().to_vec(),
+        )
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?
+    };
+
+    let footprint_digest =
+        derive_rehearsal_footprint_digest(ctx, &embedded_overlay, &embedded_overlay_digest)?;
+
+    Ok(EmbeddedBranchPrep::Ready(Box::new(
+        PreparedEmbeddedBranch {
+            embedded_overlay,
+            embedded_overlay_digest,
+            local_overlay,
+            footprint_digest,
+        },
+    )))
+}
+
+fn evaluate_embedded_child_branch_action(
+    ctx: &ReaderCarrierContext,
+    branch_data: &EmbeddedBranchCarrierData,
+    limits: &WasmLimits,
+    cancel: &CancelSignal<'_>,
+) -> Result<EvaluateReaderOperationResult, WasmAdapterError> {
+    let PreparedEmbeddedBranch {
+        embedded_overlay,
+        embedded_overlay_digest,
+        local_overlay,
+        footprint_digest,
+    } = match prepare_embedded_branch_resolution(ctx, branch_data)? {
+        EmbeddedBranchPrep::Ready(prep) => *prep,
+        EmbeddedBranchPrep::Refused(refusal) => return Ok(*refusal),
+    };
+
+    let (Some(inventory), Some(source_history)) =
+        (ctx.inventory.as_ref(), ctx.source_history.as_ref())
+    else {
+        return Ok(build_refusal_result(
+            ctx,
+            "retractSourceAssertion",
+            RETRACT_SOURCE_ASSERTION_LABEL,
+            ReaderCoverageStatus::RequiresEvidence,
+            SAFE_MSG_HISTORY_REQUIRED,
+            Some(footprint_digest),
+        ));
+    };
+
+    let scenario_req = ScenarioResolutionRequest {
+        inventory,
+        manifest: &ctx.loaded.cut_manifest,
+        overlay: &local_overlay,
+        relation: &ctx.relation,
+        authorization_scope: OFFLINE_SCOPE_LABEL,
+        source_history: Some(source_history),
+        admission_token: None,
+        disclosure_policy: DiagnosticDisclosurePolicy::RedactedGeneric,
+        budget: limits.scenario_budget,
+    };
+    let outcome = resolve_parley_scenario_cancellable(
+        &ctx.loaded.fs,
+        IN_MEMORY_CUT_ROOT,
+        &scenario_req,
+        || cancel.is_cancelled(),
+    )
+    .map_err(|_| WasmAdapterError::new(WasmErrorCode::Cancelled, "execution cancelled"))?;
+    let resolved_scenario = match outcome {
+        ScenarioResolutionOutcome::Resolved(r) => *r,
+        ScenarioResolutionOutcome::RequiresEvidence { .. } => {
+            return Ok(build_refusal_result(
+                ctx,
+                "retractSourceAssertion",
+                RETRACT_SOURCE_ASSERTION_LABEL,
+                ReaderCoverageStatus::RequiresEvidence,
+                SAFE_MSG_HISTORY_REQUIRED,
+                Some(footprint_digest),
+            ));
+        }
+        ScenarioResolutionOutcome::Rejected { .. } => {
+            return Ok(build_refusal_result(
+                ctx,
+                "retractSourceAssertion",
+                RETRACT_SOURCE_ASSERTION_LABEL,
+                ReaderCoverageStatus::Rejected,
+                SAFE_MSG_RETRACTION_REJECTED,
+                Some(footprint_digest),
+            ));
+        }
+    };
+    cancel.check()?;
+
+    let mut result = execute_retracted_branch(
+        ctx,
+        embedded_overlay.scenario_id(),
+        &embedded_overlay_digest,
+        footprint_digest,
+        &resolved_scenario.branch_rows,
+        limits,
+        cancel,
+    )?;
+
+    let replayed_branch_rows = reexecute_branch_rows_for_compare(
+        ctx,
+        embedded_overlay.scenario_id(),
+        &embedded_overlay_digest,
+        &resolved_scenario.branch_rows,
+        limits,
+        cancel,
+    )?;
+    let branch_replay_match = compare_child_branch_withheld_commitments(
+        ctx,
+        branch_data,
+        &embedded_overlay,
+        &embedded_overlay_digest,
+        result.scenario_digest.as_deref().unwrap_or_default(),
+        &replayed_branch_rows,
+    )?;
+
+    result.replay_match = branch_replay_match;
+    "hypothetical-child-branch".clone_into(&mut result.scenario_status);
+    result.hypothetical_label = Some(format!(
+        "Hypothetical child branch · {RETRACT_SOURCE_ASSERTION_LABEL} ({})",
+        embedded_overlay.scenario_id()
+    ));
+    Ok(result)
+}
+
+fn reexecute_branch_rows_for_compare(
+    ctx: &ReaderCarrierContext,
+    scenario_id: &str,
+    overlay_digest: &str,
+    branch_silver: &[ken_history::SilverRow],
+    limits: &WasmLimits,
+    cancel: &CancelSignal<'_>,
+) -> Result<ExecutedInvestigation, WasmAdapterError> {
+    let exec_ctx = cancel.to_exec_context([ctx.relation.clone()]);
+    let mut decode_tracker = ExactTracker::new(limits.exact_budget);
+    let branch_silver_rows = decode_silver_rows(
+        branch_silver,
+        &ctx.loaded.branch_schema,
+        &mut decode_tracker,
+        &exec_ctx,
+    )
+    .map_err(|e| WasmAdapterError::new(WasmErrorCode::ExecutionError, e.to_string()))?;
+    let admitted_plan = AdmittedPlan {
+        query_ir_digest: ctx.loaded.query_ir_digest.clone(),
+        cut_digest: ctx.resolved.cut_id.clone(),
+        catalog_digest: ctx.loaded.base_catalog_digest.clone(),
+        obligations: Vec::new(),
+    };
+    let branch_provider = BranchCutProvider::for_counterfactual_branch(
+        &ctx.resolved.cut_id,
+        scenario_id,
+        overlay_digest,
+        &ctx.relation,
+        branch_silver_rows,
+    );
+    let branch_rows = execute_with_budget(
+        &admitted_plan,
+        &ctx.loaded.query_ir,
+        &branch_provider,
+        &exec_ctx,
+        limits.exact_budget,
+    )
+    .map_err(WasmAdapterError::from_exec)?;
+    let result_digest =
+        canonical_result_digest_hex(&branch_rows).map_err(WasmAdapterError::from_exec)?;
+    let lineage_refs: Vec<String> = branch_rows
+        .iter()
+        .flat_map(|r| r.evidence_refs.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(ExecutedInvestigation {
+        rows: branch_rows,
+        result_digest,
+        lineage_refs,
+        receipt: ctx.baseline.receipt.clone(),
+    })
+}
+
+fn compare_child_branch_withheld_commitments(
+    ctx: &ReaderCarrierContext,
+    branch_data: &EmbeddedBranchCarrierData,
+    embedded_overlay: &AssertionOverlay,
+    embedded_overlay_digest: &str,
+    recomputed_scenario_digest: &str,
+    branch_exec: &ExecutedInvestigation,
+) -> Result<ReplayMatchStatus, WasmAdapterError> {
+    let mut compared_result = ctx.baseline_match == ReplayMatchStatus::Matched;
+    let mut mismatched = ctx.baseline_match == ReplayMatchStatus::Mismatch;
+
+    if let Some(res_bytes) = branch_data.withheld_expected_result.as_deref() {
+        match compare_expected_result_bytes(res_bytes, branch_exec, ctx.loaded.numeric_profile)? {
+            CommitmentComparison::NotProvided => {}
+            CommitmentComparison::Matched => compared_result = true,
+            CommitmentComparison::Mismatch => {
+                mismatched = true;
+            }
+        }
+    }
+
+    if let Some(lin_bytes) = branch_data.withheld_expected_lineage.as_deref() {
+        match compare_expected_lineage_bytes(lin_bytes, branch_exec)? {
+            CommitmentComparison::NotProvided | CommitmentComparison::Matched => {}
+            CommitmentComparison::Mismatch => {
+                mismatched = true;
+            }
+        }
+    }
+
+    if let Some(rcpt_bytes) = branch_data.withheld_branch_receipt.as_deref() {
+        compared_result = true;
+        let Ok(rcpt) = decode_branch_receipt_json(rcpt_bytes) else {
+            return Ok(ReplayMatchStatus::Mismatch);
+        };
+        let branch_lineage = BranchLineageRecord::from_rows(&branch_exec.rows)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::ExecutionError, e.to_string()))?;
+        let branch_lineage_digest = compute_branch_lineage_digest_hex(&branch_lineage)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::ExecutionError, e.to_string()))?;
+        let parent_ok = branch_data
+            .parent_artifact_digest
+            .as_deref()
+            .is_none_or(|p| rcpt.parent_artifact_digest == p);
+        let receipt_ok = rcpt.is_counterfactual
+            && parent_ok
+            && rcpt.scenario_id == embedded_overlay.scenario_id()
+            && rcpt.scenario_digest == recomputed_scenario_digest
+            && rcpt.overlay_digest == embedded_overlay_digest
+            && rcpt.base_cut_digest == ctx.resolved.cut_id
+            && rcpt.baseline_derivation_digest == ctx.baseline.receipt.derivation_digest
+            && rcpt.baseline_result_digest == ctx.baseline.result_digest
+            && rcpt.result_digest == branch_exec.result_digest
+            && rcpt.lineage_digest == branch_lineage_digest;
+        if !receipt_ok {
+            mismatched = true;
+        }
+    }
+
+    if mismatched {
+        Ok(ReplayMatchStatus::Mismatch)
+    } else if compared_result {
+        Ok(ReplayMatchStatus::Matched)
+    } else {
+        Ok(ReplayMatchStatus::NotProvided)
+    }
 }
 
 fn evaluate_filter_action(

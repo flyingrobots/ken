@@ -23,6 +23,8 @@ ken-wasm-core = { path = "../ken-wasm-core" }
 [dev-dependencies]
 ken-bundle = { path = "../ken-bundle" }
 ken-canon = { path = "../ken-canon" }
+ken-catalog = { path = "../ken-catalog" }
+ken-cli = { path = "../ken-cli" }
 ken-compiler = { path = "../ken-compiler" }
 ken-delta = { path = "../ken-delta" }
 ken-exec = { path = "../ken-exec" }

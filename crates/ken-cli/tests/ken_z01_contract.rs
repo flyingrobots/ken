@@ -194,14 +194,18 @@ mod ken_z01_contract {
             .is_ok_and(|o| o.status.success())
     }
 
+    fn require_browser_runtime() -> bool {
+        matches!(
+            std::env::var("KEN_REQUIRE_BROWSER_RUNTIME").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    }
+
     fn require_wasm_runtime() -> bool {
         matches!(
             std::env::var("KEN_REQUIRE_WASM_RUNTIME").as_deref(),
             Ok("1" | "true" | "TRUE")
-        ) || matches!(
-            std::env::var("KEN_REQUIRE_BROWSER_RUNTIME").as_deref(),
-            Ok("1" | "true" | "TRUE")
-        )
+        ) || require_browser_runtime()
     }
 
     fn find_chrome_binary() -> Option<&'static PathBuf> {
@@ -230,22 +234,23 @@ mod ken_z01_contract {
             .as_ref()
     }
 
-    fn find_wasm_toolchain_bin() -> Option<PathBuf> {
-        let has_wasm_std = |rustc_bin: &Path| -> bool {
-            let Ok(out) = Command::new(rustc_bin)
-                .args(["--print", "sysroot"])
-                .output()
-            else {
-                return false;
-            };
-            if !out.status.success() {
-                return false;
-            }
-            let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            Path::new(&sysroot)
-                .join("lib/rustlib/wasm32-unknown-unknown/lib")
-                .is_dir()
+    fn has_wasm_std(rustc_bin: &Path) -> bool {
+        let Ok(out) = Command::new(rustc_bin)
+            .args(["--print", "sysroot"])
+            .output()
+        else {
+            return false;
         };
+        if !out.status.success() {
+            return false;
+        }
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Path::new(&sysroot)
+            .join("lib/rustlib/wasm32-unknown-unknown/lib")
+            .is_dir()
+    }
+
+    fn find_wasm_toolchain_bin() -> Option<PathBuf> {
         if let Ok(out) = Command::new("rustup").args(["which", "rustc"]).output()
             && out.status.success()
         {
@@ -264,11 +269,19 @@ mod ken_z01_contract {
                 if !node_available() {
                     assert!(
                         !require_wasm_runtime(),
-                        "KEN_REQUIRE_WASM_RUNTIME=1 set but `node` is unavailable"
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
                     );
                     return None;
                 }
                 let toolchain_bin = find_wasm_toolchain_bin();
+                let default_has_wasm = toolchain_bin.is_none() && has_wasm_std(Path::new("rustc"));
+                if toolchain_bin.is_none() && !default_has_wasm {
+                    assert!(
+                        !require_wasm_runtime(),
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but `wasm32-unknown-unknown` target is not installed"
+                    );
+                    return None;
+                }
                 let wasm_target_dir = root.join("target/z01-wasm-contract");
                 let mut cmd = Command::new(
                     toolchain_bin
@@ -999,13 +1012,19 @@ mod ken_z01_contract {
             assert_eq!(session.parent_carrier_bytes(), original_bytes.as_slice());
             assert_eq!(session.parent_artifact_digest(), carrier.artifact_digest);
 
-            if let (Some(wasm_file), Some(chrome_bin)) = (wasm_path, find_chrome_binary()) {
+            let chrome_bin = find_chrome_binary();
+            if let (Some(wasm_file), Some(chrome_bin)) = (wasm_path, chrome_bin) {
                 run_offline_browser_z01_check(
                     &fixture,
                     &carrier,
                     wasm_file,
                     chrome_bin,
                     &native_param_2,
+                );
+            } else {
+                assert!(
+                    !require_browser_runtime(),
+                    "KEN_REQUIRE_BROWSER_RUNTIME=1 set but compiled WASM or Chrome binary is unavailable"
                 );
             }
         }
