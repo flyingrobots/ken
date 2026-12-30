@@ -227,7 +227,10 @@ dependencies = [
  "ken-canon",
  "ken-compiler",
  "ken-exec",
+ "ken-history",
  "ken-numeric",
+ "parley-vous-core",
+ "serde",
  "serde_json",
  "thiserror",
 ]

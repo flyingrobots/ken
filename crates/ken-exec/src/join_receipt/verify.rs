@@ -17,6 +17,7 @@ use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, pro
 
 use crate::anti_join::AntiJoinOutcome;
 use crate::forward_join::{ForwardJoinResult, GrainKey, GrainScalar};
+use crate::join_branch::JOIN_BRANCH_ID_PREFIX;
 use crate::join_receipt::codec::{
     canonical_join_lineage_digest_hex, canonical_join_result_digest_hex, check_safe_u64,
     compute_join_receipt_digest_hex, decode_join_receipt_json, validate_output_rows_wire,
@@ -260,8 +261,49 @@ pub fn verify_join_receipt_against_forward_result(
     match_witness: &JoinMatchWitness,
     result: &ForwardJoinResult,
 ) -> Result<(), JoinReceiptError> {
+    verify_join_receipt_against_forward_result_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        result,
+        &JoinReceiptSubjectKind::Observed,
+    )
+}
+
+pub(crate) fn verify_hypothetical_join_receipt_against_forward_result(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    result: &ForwardJoinResult,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
+    if !matches!(
+        expected_subject_kind,
+        JoinReceiptSubjectKind::Hypothetical { .. }
+    ) {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "subjectKind".to_owned(),
+            reason: "hypothetical join verifier requires Hypothetical subjectKind".to_owned(),
+        });
+    }
+    verify_join_receipt_against_forward_result_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        result,
+        expected_subject_kind,
+    )
+}
+
+fn verify_join_receipt_against_forward_result_with_subject(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    result: &ForwardJoinResult,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
     let normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
-    verify_receipt_against_checked_context(receipt, checked)?;
+    verify_receipt_against_checked_context(receipt, checked, expected_subject_kind)?;
     check_eq(
         "queryIrDigest",
         &receipt.query_ir_digest,
@@ -306,8 +348,49 @@ pub fn verify_join_receipt_against_anti_outcome(
     match_witness: &JoinMatchWitness,
     outcome: &AntiJoinOutcome,
 ) -> Result<(), JoinReceiptError> {
+    verify_join_receipt_against_anti_outcome_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        outcome,
+        &JoinReceiptSubjectKind::Observed,
+    )
+}
+
+pub(crate) fn verify_hypothetical_join_receipt_against_anti_outcome(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    outcome: &AntiJoinOutcome,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
+    if !matches!(
+        expected_subject_kind,
+        JoinReceiptSubjectKind::Hypothetical { .. }
+    ) {
+        return Err(JoinReceiptError::EvidenceMismatch {
+            field: "subjectKind".to_owned(),
+            reason: "hypothetical join verifier requires Hypothetical subjectKind".to_owned(),
+        });
+    }
+    verify_join_receipt_against_anti_outcome_with_subject(
+        receipt,
+        checked,
+        match_witness,
+        outcome,
+        expected_subject_kind,
+    )
+}
+
+fn verify_join_receipt_against_anti_outcome_with_subject(
+    receipt: &JoinReceipt,
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    outcome: &AntiJoinOutcome,
+    expected_subject_kind: &JoinReceiptSubjectKind,
+) -> Result<(), JoinReceiptError> {
     let normalized = verify_and_normalize_match_witness(receipt, match_witness)?;
-    verify_receipt_against_checked_context(receipt, checked)?;
+    verify_receipt_against_checked_context(receipt, checked, expected_subject_kind)?;
     check_eq("joinKind", &receipt.join_kind, &JoinKind::Anti)?;
     check_eq(
         "queryIrDigest",
@@ -337,11 +420,12 @@ pub fn verify_join_receipt_against_anti_outcome(
 fn verify_receipt_against_checked_context(
     receipt: &JoinReceipt,
     checked: &CheckedJoinExecutionContext,
+    expected_subject_kind: &JoinReceiptSubjectKind,
 ) -> Result<(), JoinReceiptError> {
-    if receipt.subject_kind != JoinReceiptSubjectKind::Observed {
+    if receipt.subject_kind != *expected_subject_kind {
         return Err(JoinReceiptError::EvidenceMismatch {
             field: "subjectKind".to_owned(),
-            reason: "verified observed join execution requires Observed subjectKind".to_owned(),
+            reason: "join receipt subjectKind did not match expected execution subject".to_owned(),
         });
     }
     check_eq(
@@ -562,6 +646,42 @@ fn validate_ordered_subjects(receipt: &JoinReceipt) -> Result<(), JoinReceiptErr
             field: "orderedSubjects".to_owned(),
             reason: "left and right subjects must share the same branchId".to_owned(),
         });
+    }
+    match &receipt.subject_kind {
+        JoinReceiptSubjectKind::Observed => {
+            for (label, subj) in [("orderedSubjects[0]", left), ("orderedSubjects[1]", right)] {
+                if subj.branch_id.starts_with(JOIN_BRANCH_ID_PREFIX) {
+                    return Err(JoinReceiptError::StructuralViolation {
+                        field: format!("{label}.branchId"),
+                        reason: format!(
+                            "observed join receipt must not use hypothetical branchId prefix {JOIN_BRANCH_ID_PREFIX:?}"
+                        ),
+                    });
+                }
+            }
+        }
+        JoinReceiptSubjectKind::Hypothetical {
+            scenario_digest, ..
+        } => {
+            let expected_branch_id = format!("{JOIN_BRANCH_ID_PREFIX}{scenario_digest}");
+            for (label, subj) in [("orderedSubjects[0]", left), ("orderedSubjects[1]", right)] {
+                if subj.branch_id != expected_branch_id {
+                    return Err(JoinReceiptError::StructuralViolation {
+                        field: format!("{label}.branchId"),
+                        reason: format!(
+                            "hypothetical join receipt branchId must equal {expected_branch_id:?}, found {:?}",
+                            subj.branch_id
+                        ),
+                    });
+                }
+            }
+            if scenario_digest == &left.native_cut_digest {
+                return Err(JoinReceiptError::StructuralViolation {
+                    field: "subjectKind.scenarioDigest".to_owned(),
+                    reason: "hypothetical scenarioDigest must not equal nativeCutDigest".to_owned(),
+                });
+            }
+        }
     }
     Ok(())
 }

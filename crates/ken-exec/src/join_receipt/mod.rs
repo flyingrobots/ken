@@ -43,6 +43,7 @@ use crate::exec::{ExecContext, Value};
 use crate::forward_join::{
     ForwardJoinResult, GrainKey, GrainScalar, JoinMatchState, JoinUnmatchedReason,
 };
+use crate::join_branch::JOIN_BRANCH_ID_PREFIX;
 use crate::receipt::ExecutionMetadata;
 
 pub use codec::{
@@ -342,6 +343,18 @@ pub struct JoinReceiptComparison {
     pub right_receipt_digest: String,
 }
 
+/// Explicit hypothetical scenario binding paired with the immutable observed baseline
+/// join receipt (`RFC-11` §J07; `V07`).
+#[derive(Debug, Clone, Copy)]
+pub struct HypotheticalJoinReceiptBinding<'a> {
+    /// Non-blank, NUL-free scenario identifier from `ken.assertion-overlay/v1`.
+    pub scenario_id: &'a str,
+    /// Lowercase 64-hex SHA-256 `ken.scenario/v1` scenario identity digest.
+    pub scenario_digest: &'a str,
+    /// Immutable observed baseline `ken.join-receipt/v1` receipt this branch derives from.
+    pub baseline_receipt: &'a JoinReceipt,
+}
+
 /// Emits a verified observed [`JoinReceipt`] (`ken.join-receipt/v1`) for a completed
 /// bounded forward `Inner` or `Left` join execution (`V04` + `V06`).
 ///
@@ -357,35 +370,51 @@ pub fn emit_forward_join_receipt(
     result: &ForwardJoinResult,
     metadata: ExecutionMetadata,
 ) -> Result<JoinReceipt, JoinReceiptError> {
-    let validated = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
-    if !matches!(result.kind, JoinKind::Inner | JoinKind::Left)
-        || result.direction != JoinDirection::Forward
-    {
-        return Err(JoinReceiptError::EmissionMismatch {
-            detail: format!(
-                "forward join receipt requires Forward Inner or Left join, found {:?} {:?}",
-                result.direction, result.kind
-            ),
-        });
-    }
-    if result.query_ir_digest != checked.query_ir_digest()
-        || result.context_binding_digest != checked.binding_digest()
-        || result.left_witness_digest != checked.left_witness_digest()
-        || result.match_witness_digest != checked.match_witness_digest()
-        || result.relationship != checked.typed_plan().relationship()
-        || result.kind != checked.typed_plan().kind()
-        || result.direction != checked.typed_plan().direction()
-    {
-        return Err(JoinReceiptError::EmissionMismatch {
-            detail: "ForwardJoinResult bindings disagreed with CheckedJoinExecutionContext"
-                .to_owned(),
-        });
-    }
-
+    let validated = validate_forward_emission_inputs(checked, match_witness, ir, exec_ctx, result)?;
     let built = build_forward_receipt_rows(result, &validated.normalized_witness)?;
-    seal_observed_join_receipt(
+    seal_join_receipt(
         checked,
         &validated.normalized_witness,
+        JoinReceiptSubjectKind::Observed,
+        validated.numeric_profile_id,
+        validated.numeric_profile_digest,
+        built,
+        metadata,
+    )
+}
+
+/// Emits a verified hypothetical [`JoinReceipt`] (`ken.join-receipt/v1`) for a completed
+/// bounded forward `Inner` or `Left` join scenario branch (`RFC-11` §J07; `V07`).
+///
+/// Binds [`JoinReceiptSubjectKind::Hypothetical`] to the scenario identity and immutable
+/// observed baseline receipt while verifying that the baseline is observed, matches all
+/// static/cut/catalog/scope contracts, and carries a distinct `branch_id`.
+///
+/// # Errors
+///
+/// Returns [`JoinReceiptError`] if admission context, match witness, query IR, scopes,
+/// baseline receipt, hypothetical scenario binding, or forward join rows fail checks.
+pub fn emit_hypothetical_forward_join_receipt(
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    ir: &QueryIrV2,
+    exec_ctx: &ExecContext,
+    result: &ForwardJoinResult,
+    binding: HypotheticalJoinReceiptBinding<'_>,
+    metadata: ExecutionMetadata,
+) -> Result<JoinReceipt, JoinReceiptError> {
+    let validated = validate_forward_emission_inputs(checked, match_witness, ir, exec_ctx, result)?;
+    let subject_kind = validate_hypothetical_binding(
+        checked,
+        &validated.numeric_profile_id,
+        &validated.numeric_profile_digest,
+        binding,
+    )?;
+    let built = build_forward_receipt_rows(result, &validated.normalized_witness)?;
+    seal_join_receipt(
+        checked,
+        &validated.normalized_witness,
+        subject_kind,
         validated.numeric_profile_id,
         validated.numeric_profile_digest,
         built,
@@ -408,31 +437,51 @@ pub fn emit_anti_join_receipt(
     outcome: &AntiJoinOutcome,
     metadata: ExecutionMetadata,
 ) -> Result<JoinReceipt, JoinReceiptError> {
-    let validated = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
-    if checked.typed_plan().kind() != JoinKind::Anti {
-        return Err(JoinReceiptError::EmissionMismatch {
-            detail: format!(
-                "anti-join receipt requires JoinKind::Anti, found {:?}",
-                checked.typed_plan().kind()
-            ),
-        });
-    }
-    if outcome.query_ir_digest != checked.query_ir_digest()
-        || outcome.context_binding_digest != checked.binding_digest()
-        || outcome.match_witness_digest != checked.match_witness_digest()
-        || outcome.relationship != checked.typed_plan().relationship()
-        || outcome.direction != checked.typed_plan().direction()
-    {
-        return Err(JoinReceiptError::EmissionMismatch {
-            detail: "AntiJoinOutcome bindings disagreed with CheckedJoinExecutionContext"
-                .to_owned(),
-        });
-    }
-
+    let validated = validate_anti_emission_inputs(checked, match_witness, ir, exec_ctx, outcome)?;
     let built = build_anti_receipt_rows(checked, outcome, &validated.normalized_witness)?;
-    seal_observed_join_receipt(
+    seal_join_receipt(
         checked,
         &validated.normalized_witness,
+        JoinReceiptSubjectKind::Observed,
+        validated.numeric_profile_id,
+        validated.numeric_profile_digest,
+        built,
+        metadata,
+    )
+}
+
+/// Emits a verified hypothetical [`JoinReceipt`] (`ken.join-receipt/v1`) for a completed
+/// bounded `Anti` join scenario branch (`RFC-11` §J07; `V07`).
+///
+/// Binds [`JoinReceiptSubjectKind::Hypothetical`] to the scenario identity and immutable
+/// observed baseline receipt while verifying that the baseline is observed, matches all
+/// static/cut/catalog/scope contracts, and carries a distinct `branch_id`.
+///
+/// # Errors
+///
+/// Returns [`JoinReceiptError`] if admission context, match witness, query IR, scopes,
+/// baseline receipt, hypothetical scenario binding, or anti-join rows fail checks.
+pub fn emit_hypothetical_anti_join_receipt(
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    ir: &QueryIrV2,
+    exec_ctx: &ExecContext,
+    outcome: &AntiJoinOutcome,
+    binding: HypotheticalJoinReceiptBinding<'_>,
+    metadata: ExecutionMetadata,
+) -> Result<JoinReceipt, JoinReceiptError> {
+    let validated = validate_anti_emission_inputs(checked, match_witness, ir, exec_ctx, outcome)?;
+    let subject_kind = validate_hypothetical_binding(
+        checked,
+        &validated.numeric_profile_id,
+        &validated.numeric_profile_digest,
+        binding,
+    )?;
+    let built = build_anti_receipt_rows(checked, outcome, &validated.normalized_witness)?;
+    seal_join_receipt(
+        checked,
+        &validated.normalized_witness,
+        subject_kind,
         validated.numeric_profile_id,
         validated.numeric_profile_digest,
         built,
@@ -553,15 +602,182 @@ fn validate_common_emission_inputs(
     })
 }
 
+fn validate_forward_emission_inputs(
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    ir: &QueryIrV2,
+    exec_ctx: &ExecContext,
+    result: &ForwardJoinResult,
+) -> Result<ValidatedEmissionInputs, JoinReceiptError> {
+    let validated = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
+    if !matches!(result.kind, JoinKind::Inner | JoinKind::Left)
+        || result.direction != JoinDirection::Forward
+    {
+        return Err(JoinReceiptError::EmissionMismatch {
+            detail: format!(
+                "forward join receipt requires Forward Inner or Left join, found {:?} {:?}",
+                result.direction, result.kind
+            ),
+        });
+    }
+    if result.query_ir_digest != checked.query_ir_digest()
+        || result.context_binding_digest != checked.binding_digest()
+        || result.left_witness_digest != checked.left_witness_digest()
+        || result.match_witness_digest != checked.match_witness_digest()
+        || result.relationship != checked.typed_plan().relationship()
+        || result.kind != checked.typed_plan().kind()
+        || result.direction != checked.typed_plan().direction()
+    {
+        return Err(JoinReceiptError::EmissionMismatch {
+            detail: "ForwardJoinResult bindings disagreed with CheckedJoinExecutionContext"
+                .to_owned(),
+        });
+    }
+    Ok(validated)
+}
+
+fn validate_anti_emission_inputs(
+    checked: &CheckedJoinExecutionContext,
+    match_witness: &JoinMatchWitness,
+    ir: &QueryIrV2,
+    exec_ctx: &ExecContext,
+    outcome: &AntiJoinOutcome,
+) -> Result<ValidatedEmissionInputs, JoinReceiptError> {
+    let validated = validate_common_emission_inputs(checked, match_witness, ir, exec_ctx)?;
+    if checked.typed_plan().kind() != JoinKind::Anti {
+        return Err(JoinReceiptError::EmissionMismatch {
+            detail: format!(
+                "anti-join receipt requires JoinKind::Anti, found {:?}",
+                checked.typed_plan().kind()
+            ),
+        });
+    }
+    if outcome.query_ir_digest != checked.query_ir_digest()
+        || outcome.context_binding_digest != checked.binding_digest()
+        || outcome.match_witness_digest != checked.match_witness_digest()
+        || outcome.relationship != checked.typed_plan().relationship()
+        || outcome.direction != checked.typed_plan().direction()
+    {
+        return Err(JoinReceiptError::EmissionMismatch {
+            detail: "AntiJoinOutcome bindings disagreed with CheckedJoinExecutionContext"
+                .to_owned(),
+        });
+    }
+    Ok(validated)
+}
+
+fn validate_hypothetical_binding(
+    checked: &CheckedJoinExecutionContext,
+    numeric_profile_id: &str,
+    numeric_profile_digest: &str,
+    binding: HypotheticalJoinReceiptBinding<'_>,
+) -> Result<JoinReceiptSubjectKind, JoinReceiptError> {
+    verify_join_receipt(binding.baseline_receipt)?;
+    if binding.baseline_receipt.subject_kind != JoinReceiptSubjectKind::Observed {
+        return Err(JoinReceiptError::EmissionMismatch {
+            detail: "hypothetical join branch must derive from an observed baseline JoinReceipt"
+                .to_owned(),
+        });
+    }
+    if binding.scenario_id.trim().is_empty() || binding.scenario_id.contains('\0') {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: "subjectKind.scenarioId".to_owned(),
+            reason: "scenarioId must be non-blank and NUL-free".to_owned(),
+        });
+    }
+    if binding.scenario_digest.len() != 64
+        || !binding
+            .scenario_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(JoinReceiptError::StructuralViolation {
+            field: "subjectKind.scenarioDigest".to_owned(),
+            reason: "scenarioDigest must be lowercase 64-hex SHA-256".to_owned(),
+        });
+    }
+
+    let base = binding.baseline_receipt;
+    let expected_authorized_scope: Vec<String> =
+        checked.authorized_relations().iter().cloned().collect();
+    if base.query_ir_digest != checked.query_ir_digest()
+        || base.base_catalog_digest != checked.catalog_pair().base_catalog_digest()
+        || base.evidence_catalog_digest != checked.catalog_pair().evidence_catalog_digest()
+        || base.numeric_profile_id != numeric_profile_id
+        || base.numeric_profile_digest != numeric_profile_digest
+        || base.execution_profile != JOIN_EXECUTION_PROFILE_V2
+        || base.relationship != checked.typed_plan().relationship()
+        || base.join_kind != checked.typed_plan().kind()
+        || base.direction != checked.typed_plan().direction()
+        || base.audience != checked.audience()
+        || base.population_scope != checked.population_scope()
+        || base.scope_digest != checked.scope_digest()
+        || base.authorized_scope != expected_authorized_scope
+    {
+        return Err(JoinReceiptError::EmissionMismatch {
+            detail: "baseline JoinReceipt contract headers disagreed with branch context"
+                .to_owned(),
+        });
+    }
+
+    let expected_branch_id = format!("{JOIN_BRANCH_ID_PREFIX}{}", binding.scenario_digest);
+    for (base_subj, branch_subj) in [
+        (&base.ordered_subjects[0], checked.left_subject()),
+        (&base.ordered_subjects[1], checked.right_subject()),
+    ] {
+        if base_subj.relation != branch_subj.relation
+            || base_subj.layer != branch_subj.layer
+            || base_subj.provider_kind != branch_subj.provider_kind
+            || base_subj.namespace != branch_subj.namespace
+            || base_subj.native_cut_digest != branch_subj.native_cut_digest
+            || base_subj.cut_timestamp != branch_subj.cut_timestamp
+            || base_subj.resolver_version != branch_subj.resolver_version
+        {
+            return Err(JoinReceiptError::EmissionMismatch {
+                detail: "baseline JoinReceipt ordered subjects disagreed with branch cut binding"
+                    .to_owned(),
+            });
+        }
+        if base_subj.branch_id == branch_subj.branch_id {
+            return Err(JoinReceiptError::EmissionMismatch {
+                detail:
+                    "hypothetical join branch must carry a distinct branchId from observed baseline"
+                        .to_owned(),
+            });
+        }
+        if branch_subj.branch_id != expected_branch_id {
+            return Err(JoinReceiptError::EmissionMismatch {
+                detail: format!(
+                    "hypothetical join branchId {:?} must equal {expected_branch_id:?}",
+                    branch_subj.branch_id
+                ),
+            });
+        }
+        if binding.scenario_digest == branch_subj.native_cut_digest {
+            return Err(JoinReceiptError::StructuralViolation {
+                field: "subjectKind.scenarioDigest".to_owned(),
+                reason: "hypothetical scenarioDigest must not equal nativeCutDigest".to_owned(),
+            });
+        }
+    }
+
+    Ok(JoinReceiptSubjectKind::Hypothetical {
+        scenario_id: binding.scenario_id.to_owned(),
+        scenario_digest: binding.scenario_digest.to_owned(),
+        baseline_receipt_digest: base.receipt_digest.clone(),
+    })
+}
+
 pub(crate) struct BuiltReceiptRows {
     pub(crate) rows: Vec<JoinReceiptOutputRow>,
     pub(crate) row_lineages: Vec<JoinReceiptRowLineage>,
     pub(crate) lineage_refs: Vec<String>,
 }
 
-fn seal_observed_join_receipt(
+fn seal_join_receipt(
     checked: &CheckedJoinExecutionContext,
     match_witness: &JoinMatchWitness,
+    subject_kind: JoinReceiptSubjectKind,
     numeric_profile_id: String,
     numeric_profile_digest: String,
     built: BuiltReceiptRows,
@@ -607,7 +823,7 @@ fn seal_observed_join_receipt(
         receipt_digest: String::new(),
         result_digest,
         lineage_digest,
-        subject_kind: JoinReceiptSubjectKind::Observed,
+        subject_kind,
         query_ir_digest: checked.query_ir_digest().to_owned(),
         ordered_subjects: [
             checked.left_subject().clone(),

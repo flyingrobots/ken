@@ -54,6 +54,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod additive;
+pub mod branch_receipt;
 pub mod coverage_adapter;
 pub mod cross_policy;
 pub mod diff;
@@ -62,6 +63,30 @@ pub mod nonlinear;
 pub use additive::{
     AdditiveDeltaReport, Contribution, ContributionKind, ContributionReason, GroupReconciliation,
     reconcile_additive_count, reconcile_additive_sum,
+};
+pub use branch_receipt::{
+    BRANCH_DELTA_DOMAIN, BRANCH_DELTA_VERSION, BRANCH_LINEAGE_DOMAIN, BRANCH_LINEAGE_VERSION,
+    BRANCH_RECEIPT_DOMAIN, BRANCH_RECEIPT_VERSION, BRANCH_TRACE_DOMAIN, BRANCH_TRACE_VERSION,
+    BranchAttribution, BranchAttributionRequest, BranchDeltaExplanation, BranchDeltaStatus,
+    BranchDeltaStrategy, BranchExpectedBindings, BranchLineageRecord, BranchLineageRowRecord,
+    BranchMeasureAttribution, BranchReceipt, BranchReceiptDigest, BranchReceiptError,
+    BranchReceiptMetadata, BranchSilverTransition, BranchTraceAssertionRef, BranchTraceDisposition,
+    BranchTraceFactRecord, BranchTraceRecord, BranchTransitionKind, BranchUnsupportedDecomposition,
+    BranchVerificationInputs, CanonicalAdditiveDelta, CanonicalAvgDelta, CanonicalContribution,
+    CanonicalContributionKind, CanonicalContributionReason, CanonicalGroupReconciliation,
+    CanonicalOrderStatDelta, CanonicalOrderStatKind, CanonicalRankBoundaryDelta,
+    RESOLUTION_PROFILE_DOMAIN, SCENARIO_DOMAIN, SCENARIO_VERSION, ScenarioDigest, ScenarioIdentity,
+    TaggedExactInt, TaggedExactRational, attribute_executed_branch, canonical_branch_delta_jcs,
+    canonical_branch_lineage_jcs, canonical_branch_receipt_jcs, canonical_branch_trace_jcs,
+    canonical_resolution_profile_digest_hex, canonical_scenario_jcs,
+    compute_branch_delta_digest_hex, compute_branch_lineage_digest_hex,
+    compute_branch_receipt_digest, compute_branch_receipt_digest_hex,
+    compute_branch_trace_digest_hex, compute_scenario_digest, decode_branch_delta_json,
+    decode_branch_lineage_json, decode_branch_receipt_json, decode_branch_trace_json,
+    decode_scenario_json, verify_branch_attribution, verify_branch_delta_explanation,
+    verify_branch_lineage, verify_branch_receipt, verify_branch_receipt_against_artifacts,
+    verify_branch_receipt_json, verify_branch_receipt_with_expected_digest, verify_branch_trace,
+    verify_scenario_identity,
 };
 pub use coverage_adapter::{
     CheckedDeltaError, CheckedDeltaReport, DeltaCoverageRequest, admit_explain_delta,

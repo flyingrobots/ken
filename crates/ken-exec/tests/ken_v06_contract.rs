@@ -49,14 +49,16 @@ mod ken_v06_contract {
     use ken_exec::{
         AntiJoinBudget, AntiJoinDispatchRequest, AntiJoinOutcome, DERIVATION_RECEIPT_VERSION,
         ExecContext, ExecutionMetadata, ForwardJoinBudget, ForwardJoinDispatchRequest,
-        ForwardJoinResult, GrainKey, GrainScalar, InMemoryCutProvider, JOIN_RECEIPT_VERSION,
-        JoinReceipt, JoinReceiptComparisonKind, JoinReceiptError, JoinReceiptEvidenceState,
+        ForwardJoinResult, GrainKey, GrainScalar, HypotheticalJoinReceiptBinding,
+        InMemoryCutProvider, JOIN_BRANCH_ID_PREFIX, JOIN_RECEIPT_VERSION, JoinReceipt,
+        JoinReceiptComparisonKind, JoinReceiptError, JoinReceiptEvidenceState,
         JoinReceiptObligation, JoinReceiptObligationStatus, JoinReceiptOutputRow,
         JoinReceiptRowLineage, JoinReceiptSubjectKind, Row, Value,
         canonical_join_lineage_digest_hex, canonical_join_receipt_payload_bytes,
         canonical_join_result_digest_hex, compare_join_receipts, compute_join_receipt_digest_hex,
         decode_join_receipt_json, emit_anti_join_receipt, emit_derivation_receipt,
-        emit_forward_join_receipt, encode_join_receipt_json, execute_anti_join,
+        emit_forward_join_receipt, emit_hypothetical_anti_join_receipt,
+        emit_hypothetical_forward_join_receipt, encode_join_receipt_json, execute_anti_join,
         execute_forward_join, execute_linear, verify_derivation_receipt, verify_join_receipt,
         verify_join_receipt_against_anti_outcome, verify_join_receipt_against_forward_result,
         verify_join_receipt_against_match_witness, verify_join_receipt_json,
@@ -76,6 +78,8 @@ mod ken_v06_contract {
     const CUT_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     const SCENARIO_DIGEST_A: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SCENARIO_DIGEST_B: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const ADMISSION_POLICY_DIGEST: &str =
         "6666666666666666666666666666666666666666666666666666666666666666";
 
@@ -142,7 +146,7 @@ mod ken_v06_contract {
             .expect("valid pinned catalog pair")
     }
 
-    fn subject_binding(relation: &str, cut: &str) -> JoinSubjectBinding {
+    fn subject_binding_on_branch(relation: &str, cut: &str, branch_id: &str) -> JoinSubjectBinding {
         JoinSubjectBinding {
             relation: relation.to_owned(),
             layer: Layer::Silver,
@@ -151,7 +155,7 @@ mod ken_v06_contract {
             native_cut_digest: cut.to_owned(),
             cut_timestamp: ts(CUT_TIME),
             resolver_version: RESOLVER_VERSION.to_owned(),
-            branch_id: BRANCH_MAIN.to_owned(),
+            branch_id: branch_id.to_owned(),
         }
     }
 
@@ -471,11 +475,14 @@ mod ken_v06_contract {
         right_subj: JoinSubjectBinding,
     }
 
-    fn admit_join_fixture(
+    #[allow(clippy::too_many_arguments)]
+    fn admit_join_fixture_on_branch(
         ir: &QueryIrV2,
         left_rel: &str,
         right_rel: &str,
         cut: &str,
+        branch_id: &str,
+        extra_authorized_relations: &[&str],
         orders_seg: Vec<SegmentRow>,
         customers_seg: Vec<SegmentRow>,
         desired_mode: JoinMatchCoverageMode,
@@ -483,9 +490,12 @@ mod ken_v06_contract {
         let pair = load_catalog_pair();
         let pinned = pinned_catalog_pair(&pair);
         let (snapshot, trust_digest, verifier) = build_trust_and_verifier();
-        let auth = build_auth();
-        let left_subj = subject_binding(left_rel, cut);
-        let right_subj = subject_binding(right_rel, cut);
+        let mut auth = build_auth();
+        for extra in extra_authorized_relations {
+            auth.authorized_relations.insert((*extra).to_owned());
+        }
+        let left_subj = subject_binding_on_branch(left_rel, cut, branch_id);
+        let right_subj = subject_binding_on_branch(right_rel, cut, branch_id);
         let join = ir.join_node();
         let join_auth =
             JoinAuthorizationPolicy::allow(&join.relationship, join.kind, join.direction);
@@ -496,7 +506,7 @@ mod ken_v06_contract {
             cut,
             ts(CUT_TIME),
             RESOLVER_VERSION,
-            BRANCH_MAIN,
+            branch_id,
         )
         .expect("cut bound provider");
         store
@@ -588,11 +598,38 @@ mod ken_v06_contract {
         customers_seg: Vec<SegmentRow>,
         desired_mode: JoinMatchCoverageMode,
     ) -> ExecutedForwardBundle {
-        let adm = admit_join_fixture(
+        run_forward_join_on_branch(
+            ir,
+            cut,
+            BRANCH_MAIN,
+            &[],
+            orders_exec,
+            orders_seg,
+            customers_exec,
+            customers_seg,
+            desired_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_forward_join_on_branch(
+        ir: QueryIrV2,
+        cut: &str,
+        branch_id: &str,
+        extra_authorized_relations: &[&str],
+        orders_exec: Vec<Row>,
+        orders_seg: Vec<SegmentRow>,
+        customers_exec: Vec<Row>,
+        customers_seg: Vec<SegmentRow>,
+        desired_mode: JoinMatchCoverageMode,
+    ) -> ExecutedForwardBundle {
+        let adm = admit_join_fixture_on_branch(
             &ir,
             "Order",
             "Customer",
             cut,
+            branch_id,
+            extra_authorized_relations,
             orders_seg,
             customers_seg,
             desired_mode,
@@ -600,7 +637,9 @@ mod ken_v06_contract {
         let mut provider = InMemoryCutProvider::new();
         provider.insert(cut, "Order", orders_exec);
         provider.insert(cut, "Customer", customers_exec);
-        let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+        let mut scopes: Vec<String> = vec!["Customer".to_owned(), "Order".to_owned()];
+        scopes.extend(extra_authorized_relations.iter().map(|s| (*s).to_owned()));
+        let exec_ctx = ExecContext::with_scopes(scopes);
         let contracts = CheckedJoinDispatchContracts {
             left_subject: &adm.left_subj,
             right_subject: &adm.right_subj,
@@ -652,15 +691,42 @@ mod ken_v06_contract {
         customers_exec: Vec<Row>,
         customers_seg: Vec<SegmentRow>,
     ) -> ExecutedAntiBundle {
+        run_anti_join_on_branch(
+            ir,
+            direction,
+            cut,
+            BRANCH_MAIN,
+            &[],
+            orders_exec,
+            orders_seg,
+            customers_exec,
+            customers_seg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_anti_join_on_branch(
+        ir: QueryIrV2,
+        direction: JoinDirection,
+        cut: &str,
+        branch_id: &str,
+        extra_authorized_relations: &[&str],
+        orders_exec: Vec<Row>,
+        orders_seg: Vec<SegmentRow>,
+        customers_exec: Vec<Row>,
+        customers_seg: Vec<SegmentRow>,
+    ) -> ExecutedAntiBundle {
         let (left_rel, right_rel) = match direction {
             JoinDirection::Forward => ("Order", "Customer"),
             JoinDirection::Reverse => ("Customer", "Order"),
         };
-        let adm = admit_join_fixture(
+        let adm = admit_join_fixture_on_branch(
             &ir,
             left_rel,
             right_rel,
             cut,
+            branch_id,
+            extra_authorized_relations,
             orders_seg,
             customers_seg,
             JoinMatchCoverageMode::FullRightRelation,
@@ -668,7 +734,9 @@ mod ken_v06_contract {
         let mut provider = InMemoryCutProvider::new();
         provider.insert(cut, "Order", orders_exec);
         provider.insert(cut, "Customer", customers_exec);
-        let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+        let mut scopes: Vec<String> = vec!["Customer".to_owned(), "Order".to_owned()];
+        scopes.extend(extra_authorized_relations.iter().map(|s| (*s).to_owned()));
+        let exec_ctx = ExecContext::with_scopes(scopes);
         let contracts = CheckedJoinDispatchContracts {
             left_subject: &adm.left_subj,
             right_subject: &adm.right_subj,
@@ -996,6 +1064,9 @@ mod ken_v06_contract {
             assert_eq!(observed.subject_kind, JoinReceiptSubjectKind::Observed);
 
             let mut hypothetical = observed.clone();
+            let hyp_branch = format!("{JOIN_BRANCH_ID_PREFIX}{SCENARIO_DIGEST_A}");
+            hypothetical.ordered_subjects[0].branch_id = hyp_branch.clone();
+            hypothetical.ordered_subjects[1].branch_id = hyp_branch;
             hypothetical.subject_kind = JoinReceiptSubjectKind::Hypothetical {
                 scenario_id: "scenario:retract-order-2-buyer".to_owned(),
                 scenario_digest: SCENARIO_DIGEST_A.to_owned(),
@@ -2383,15 +2454,17 @@ mod ken_v06_contract {
         }
 
         #[test]
+        #[allow(clippy::too_many_lines)]
         fn hypothetical_receipt_rejected_by_observed_forward_and_anti_verifiers() {
             // H-7: verify_join_receipt_against_forward_result and _anti_outcome must require Observed.
             let pair = load_catalog_pair();
             let (cust_exec, cust_seg) = customer_rows("");
             let (ord_exec, ord_seg) = order_rows_base("");
+            let hyp_branch = format!("{JOIN_BRANCH_ID_PREFIX}{SCENARIO_DIGEST_A}");
 
             let fwd_ir = forward_detail_ir(JoinKind::Inner, &pair);
             let b_fwd = run_forward_join(
-                fwd_ir,
+                fwd_ir.clone(),
                 CUT_A,
                 ord_exec.clone(),
                 ord_seg.clone(),
@@ -2407,20 +2480,38 @@ mod ken_v06_contract {
                 default_metadata(),
             )
             .expect("emit observed forward receipt");
-            let mut fwd_hyp = fwd_obs.clone();
-            fwd_hyp.subject_kind = JoinReceiptSubjectKind::Hypothetical {
-                scenario_id: "scenario:h7-forward".to_owned(),
-                scenario_digest: SCENARIO_DIGEST_A.to_owned(),
-                baseline_receipt_digest: fwd_obs.receipt_digest.clone(),
-            };
-            let fwd_hyp = resign_receipt(fwd_hyp);
+            let b_fwd_hyp = run_forward_join_on_branch(
+                fwd_ir,
+                CUT_A,
+                &hyp_branch,
+                &[],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let fwd_hyp = emit_hypothetical_forward_join_receipt(
+                &b_fwd_hyp.checked,
+                &b_fwd_hyp.produced.match_witness,
+                &b_fwd_hyp.ir,
+                &b_fwd_hyp.exec_ctx,
+                &b_fwd_hyp.result,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:h7-forward",
+                    scenario_digest: SCENARIO_DIGEST_A,
+                    baseline_receipt: &fwd_obs,
+                },
+                default_metadata(),
+            )
+            .expect("emit hypothetical forward receipt");
             verify_join_receipt(&fwd_hyp).expect("self-consistent hypothetical receipt is valid");
 
             let err = verify_join_receipt_against_forward_result(
                 &fwd_hyp,
-                &b_fwd.checked,
-                &b_fwd.produced.match_witness,
-                &b_fwd.result,
+                &b_fwd_hyp.checked,
+                &b_fwd_hyp.produced.match_witness,
+                &b_fwd_hyp.result,
             )
             .expect_err("Hypothetical receipt must fail observed forward verifier");
             assert!(
@@ -2434,13 +2525,13 @@ mod ken_v06_contract {
 
             let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
             let b_anti = run_anti_join(
-                anti_ir,
+                anti_ir.clone(),
                 JoinDirection::Reverse,
                 CUT_A,
-                ord_exec,
-                ord_seg,
-                cust_exec,
-                cust_seg,
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
             );
             let anti_obs = emit_anti_join_receipt(
                 &b_anti.checked,
@@ -2451,21 +2542,39 @@ mod ken_v06_contract {
                 default_metadata(),
             )
             .expect("emit observed anti receipt");
-            let mut anti_hyp = anti_obs.clone();
-            anti_hyp.subject_kind = JoinReceiptSubjectKind::Hypothetical {
-                scenario_id: "scenario:h7-anti".to_owned(),
-                scenario_digest: SCENARIO_DIGEST_A.to_owned(),
-                baseline_receipt_digest: anti_obs.receipt_digest.clone(),
-            };
-            let anti_hyp = resign_receipt(anti_hyp);
+            let b_anti_hyp = run_anti_join_on_branch(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                &hyp_branch,
+                &[],
+                ord_exec,
+                ord_seg,
+                cust_exec,
+                cust_seg,
+            );
+            let anti_hyp = emit_hypothetical_anti_join_receipt(
+                &b_anti_hyp.checked,
+                &b_anti_hyp.produced.match_witness,
+                &b_anti_hyp.ir,
+                &b_anti_hyp.exec_ctx,
+                &b_anti_hyp.outcome,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:h7-anti",
+                    scenario_digest: SCENARIO_DIGEST_A,
+                    baseline_receipt: &anti_obs,
+                },
+                default_metadata(),
+            )
+            .expect("emit hypothetical anti receipt");
             verify_join_receipt(&anti_hyp)
                 .expect("self-consistent hypothetical anti receipt is valid");
 
             let err = verify_join_receipt_against_anti_outcome(
                 &anti_hyp,
-                &b_anti.checked,
-                &b_anti.produced.match_witness,
-                &b_anti.outcome,
+                &b_anti_hyp.checked,
+                &b_anti_hyp.produced.match_witness,
+                &b_anti_hyp.outcome,
             )
             .expect_err("Hypothetical receipt must fail observed anti verifier");
             assert!(
@@ -2669,6 +2778,388 @@ mod ken_v06_contract {
                     err.error_code(),
                     "STRUCTURAL_VIOLATION",
                     "expected STRUCTURAL_VIOLATION for {label}, got {err:?}"
+                );
+            }
+        }
+        #[test]
+        fn observed_receipt_rejects_hypothetical_branch_id_prefix_on_emit_and_verify() {
+            // I-6: Observed JoinReceipts must NEVER carry branch:scenario:* subjects on emit or verify.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let hyp_branch = format!("{JOIN_BRANCH_ID_PREFIX}{SCENARIO_DIGEST_A}");
+
+            let fwd_ir = forward_detail_ir(JoinKind::Inner, &pair);
+            let b_fwd_hyp = run_forward_join_on_branch(
+                fwd_ir.clone(),
+                CUT_A,
+                &hyp_branch,
+                &[],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let err = emit_forward_join_receipt(
+                &b_fwd_hyp.checked,
+                &b_fwd_hyp.produced.match_witness,
+                &b_fwd_hyp.ir,
+                &b_fwd_hyp.exec_ctx,
+                &b_fwd_hyp.result,
+                default_metadata(),
+            )
+            .expect_err("emit_forward_join_receipt must reject branch:scenario:* subjects");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "orderedSubjects[0].branchId"
+                ),
+                "expected StructuralViolation on orderedSubjects[0].branchId, got {err:?}"
+            );
+
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let b_anti_hyp = run_anti_join_on_branch(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                &hyp_branch,
+                &[],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let err = emit_anti_join_receipt(
+                &b_anti_hyp.checked,
+                &b_anti_hyp.produced.match_witness,
+                &b_anti_hyp.ir,
+                &b_anti_hyp.exec_ctx,
+                &b_anti_hyp.outcome,
+                default_metadata(),
+            )
+            .expect_err("emit_anti_join_receipt must reject branch:scenario:* subjects");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "orderedSubjects[0].branchId"
+                ),
+                "expected StructuralViolation on orderedSubjects[0].branchId, got {err:?}"
+            );
+
+            // Forged self-signed Observed receipt with branch:scenario:* must fail verify & JSON verify.
+            let b_obs = run_forward_join(fwd_ir, CUT_A, ord_exec, ord_seg, cust_exec, cust_seg);
+            let mut forged_obs = emit_forward_join_receipt(
+                &b_obs.checked,
+                &b_obs.produced.match_witness,
+                &b_obs.ir,
+                &b_obs.exec_ctx,
+                &b_obs.result,
+                default_metadata(),
+            )
+            .expect("emit observed baseline");
+            forged_obs.ordered_subjects[0].branch_id = hyp_branch.clone();
+            forged_obs.ordered_subjects[1].branch_id = hyp_branch;
+            let forged_obs = resign_receipt(forged_obs);
+
+            let err = verify_join_receipt(&forged_obs).expect_err(
+                "verify_join_receipt must reject Observed receipt with branch:scenario:*",
+            );
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "orderedSubjects[0].branchId"
+                ),
+                "expected StructuralViolation on orderedSubjects[0].branchId, got {err:?}"
+            );
+
+            let forged_json = encode_join_receipt_json(&forged_obs).expect("encode forged JSON");
+            let err = verify_join_receipt_json(&forged_json).expect_err(
+                "verify_join_receipt_json must reject Observed receipt with branch:scenario:*",
+            );
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "orderedSubjects[0].branchId"
+                ),
+                "expected StructuralViolation on orderedSubjects[0].branchId, got {err:?}"
+            );
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn hypothetical_receipt_enforces_branch_id_scenario_binding_and_authorized_scope() {
+            // I-7: Enforce exact branch:scenario:<scenarioDigest> match, scenarioDigest != nativeCutDigest,
+            // and baseline.authorizedScope == checked.authorized_relations() across emit & verify.
+            let pair = load_catalog_pair();
+            let (cust_exec, cust_seg) = customer_rows("");
+            let (ord_exec, ord_seg) = order_rows_base("");
+            let branch_a = format!("{JOIN_BRANCH_ID_PREFIX}{SCENARIO_DIGEST_A}");
+            let branch_b = format!("{JOIN_BRANCH_ID_PREFIX}{SCENARIO_DIGEST_B}");
+            let branch_cut_a = format!("{JOIN_BRANCH_ID_PREFIX}{CUT_A}");
+
+            let fwd_ir = forward_detail_ir(JoinKind::Inner, &pair);
+            let b_obs = run_forward_join(
+                fwd_ir.clone(),
+                CUT_A,
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let obs_receipt = emit_forward_join_receipt(
+                &b_obs.checked,
+                &b_obs.produced.match_witness,
+                &b_obs.ir,
+                &b_obs.exec_ctx,
+                &b_obs.result,
+                default_metadata(),
+            )
+            .expect("emit observed baseline");
+
+            // 1. Cross-scenario substitution on emit_hypothetical_forward_join_receipt (branch_a vs SCENARIO_DIGEST_B).
+            let b_hyp_a = run_forward_join_on_branch(
+                fwd_ir.clone(),
+                CUT_A,
+                &branch_a,
+                &[],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let err = emit_hypothetical_forward_join_receipt(
+                &b_hyp_a.checked,
+                &b_hyp_a.produced.match_witness,
+                &b_hyp_a.ir,
+                &b_hyp_a.exec_ctx,
+                &b_hyp_a.result,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:cross-sub",
+                    scenario_digest: SCENARIO_DIGEST_B,
+                    baseline_receipt: &obs_receipt,
+                },
+                default_metadata(),
+            )
+            .expect_err("cross-scenario digest substitution must fail emit_hypothetical_forward_join_receipt");
+            assert!(
+                matches!(err, JoinReceiptError::EmissionMismatch { .. }),
+                "expected EmissionMismatch, got {err:?}"
+            );
+
+            // 2. scenarioDigest == nativeCutDigest on emit_hypothetical_forward_join_receipt.
+            let b_hyp_cut = run_forward_join_on_branch(
+                fwd_ir.clone(),
+                CUT_A,
+                &branch_cut_a,
+                &[],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let err = emit_hypothetical_forward_join_receipt(
+                &b_hyp_cut.checked,
+                &b_hyp_cut.produced.match_witness,
+                &b_hyp_cut.ir,
+                &b_hyp_cut.exec_ctx,
+                &b_hyp_cut.result,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:collides-with-cut",
+                    scenario_digest: CUT_A,
+                    baseline_receipt: &obs_receipt,
+                },
+                default_metadata(),
+            )
+            .expect_err("scenarioDigest == nativeCutDigest must fail emit_hypothetical_forward_join_receipt");
+            assert!(
+                matches!(
+                    &err,
+                    JoinReceiptError::StructuralViolation { field, .. }
+                        if field == "subjectKind.scenarioDigest"
+                ),
+                "expected StructuralViolation on subjectKind.scenarioDigest, got {err:?}"
+            );
+
+            // 3. authorizedScope mismatch between baseline and branch CheckedJoinExecutionContext.
+            let b_hyp_extra_scope = run_forward_join_on_branch(
+                fwd_ir,
+                CUT_A,
+                &branch_a,
+                &["Invoice"],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let err = emit_hypothetical_forward_join_receipt(
+                &b_hyp_extra_scope.checked,
+                &b_hyp_extra_scope.produced.match_witness,
+                &b_hyp_extra_scope.ir,
+                &b_hyp_extra_scope.exec_ctx,
+                &b_hyp_extra_scope.result,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:scope-drift",
+                    scenario_digest: SCENARIO_DIGEST_A,
+                    baseline_receipt: &obs_receipt,
+                },
+                default_metadata(),
+            )
+            .expect_err("authorizedScope drift must fail emit_hypothetical_forward_join_receipt");
+            assert!(
+                matches!(err, JoinReceiptError::EmissionMismatch { .. }),
+                "expected EmissionMismatch on authorizedScope drift, got {err:?}"
+            );
+
+            // 4. Cross-scenario substitution and authorizedScope drift on emit_hypothetical_anti_join_receipt.
+            let anti_ir = wrap_ir_v2(reverse_anti_join_node(), &pair);
+            let b_anti_obs = run_anti_join(
+                anti_ir.clone(),
+                JoinDirection::Reverse,
+                CUT_A,
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let anti_obs = emit_anti_join_receipt(
+                &b_anti_obs.checked,
+                &b_anti_obs.produced.match_witness,
+                &b_anti_obs.ir,
+                &b_anti_obs.exec_ctx,
+                &b_anti_obs.outcome,
+                default_metadata(),
+            )
+            .expect("emit observed anti baseline");
+            let b_anti_hyp_a = run_anti_join_on_branch(
+                anti_ir.clone(),
+                JoinDirection::Reverse,
+                CUT_A,
+                &branch_a,
+                &[],
+                ord_exec.clone(),
+                ord_seg.clone(),
+                cust_exec.clone(),
+                cust_seg.clone(),
+            );
+            let err = emit_hypothetical_anti_join_receipt(
+                &b_anti_hyp_a.checked,
+                &b_anti_hyp_a.produced.match_witness,
+                &b_anti_hyp_a.ir,
+                &b_anti_hyp_a.exec_ctx,
+                &b_anti_hyp_a.outcome,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:anti-cross-sub",
+                    scenario_digest: SCENARIO_DIGEST_B,
+                    baseline_receipt: &anti_obs,
+                },
+                default_metadata(),
+            )
+            .expect_err(
+                "cross-scenario substitution must fail emit_hypothetical_anti_join_receipt",
+            );
+            assert!(matches!(err, JoinReceiptError::EmissionMismatch { .. }));
+
+            let b_anti_extra = run_anti_join_on_branch(
+                anti_ir,
+                JoinDirection::Reverse,
+                CUT_A,
+                &branch_a,
+                &["Invoice"],
+                ord_exec,
+                ord_seg,
+                cust_exec,
+                cust_seg,
+            );
+            let err = emit_hypothetical_anti_join_receipt(
+                &b_anti_extra.checked,
+                &b_anti_extra.produced.match_witness,
+                &b_anti_extra.ir,
+                &b_anti_extra.exec_ctx,
+                &b_anti_extra.outcome,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:anti-scope-drift",
+                    scenario_digest: SCENARIO_DIGEST_A,
+                    baseline_receipt: &anti_obs,
+                },
+                default_metadata(),
+            )
+            .expect_err("authorizedScope drift must fail emit_hypothetical_anti_join_receipt");
+            assert!(matches!(err, JoinReceiptError::EmissionMismatch { .. }));
+
+            // 5. verify_join_receipt & verify_join_receipt_json reject forged Hypothetical receipts with
+            //    branch:main, mismatched branch:scenario:<B>, or scenarioDigest == nativeCutDigest.
+            let valid_hyp = emit_hypothetical_forward_join_receipt(
+                &b_hyp_a.checked,
+                &b_hyp_a.produced.match_witness,
+                &b_hyp_a.ir,
+                &b_hyp_a.exec_ctx,
+                &b_hyp_a.result,
+                HypotheticalJoinReceiptBinding {
+                    scenario_id: "scenario:valid-a",
+                    scenario_digest: SCENARIO_DIGEST_A,
+                    baseline_receipt: &obs_receipt,
+                },
+                default_metadata(),
+            )
+            .expect("emit valid hypothetical receipt");
+
+            for (label, branch, scen_digest, expected_field) in [
+                (
+                    "branch:main on hypothetical",
+                    BRANCH_MAIN,
+                    SCENARIO_DIGEST_A,
+                    "orderedSubjects[0].branchId",
+                ),
+                (
+                    "cross-scenario branch_b vs digest_a",
+                    branch_b.as_str(),
+                    SCENARIO_DIGEST_A,
+                    "orderedSubjects[0].branchId",
+                ),
+                (
+                    "scenarioDigest == nativeCutDigest",
+                    branch_cut_a.as_str(),
+                    CUT_A,
+                    "subjectKind.scenarioDigest",
+                ),
+            ] {
+                let mut forged = valid_hyp.clone();
+                forged.ordered_subjects[0].branch_id = branch.to_owned();
+                forged.ordered_subjects[1].branch_id = branch.to_owned();
+                forged.subject_kind = JoinReceiptSubjectKind::Hypothetical {
+                    scenario_id: "scenario:forged".to_owned(),
+                    scenario_digest: scen_digest.to_owned(),
+                    baseline_receipt_digest: obs_receipt.receipt_digest.clone(),
+                };
+                let forged = resign_receipt(forged);
+                let err = verify_join_receipt(&forged)
+                    .expect_err(&format!("verify_join_receipt must reject {label}"));
+                assert!(
+                    matches!(
+                        &err,
+                        JoinReceiptError::StructuralViolation { field, .. }
+                            if field == expected_field
+                    ),
+                    "expected StructuralViolation on {expected_field} for {label}, got {err:?}"
+                );
+                let bytes = encode_join_receipt_json(&forged).expect("encode forged");
+                let err = verify_join_receipt_json(&bytes)
+                    .expect_err(&format!("verify_join_receipt_json must reject {label}"));
+                assert!(
+                    matches!(
+                        &err,
+                        JoinReceiptError::StructuralViolation { field, .. }
+                            if field == expected_field
+                    ),
+                    "expected StructuralViolation on {expected_field} for {label} JSON, got {err:?}"
                 );
             }
         }

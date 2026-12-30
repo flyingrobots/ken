@@ -1,0 +1,159 @@
+{
+  "format": "ken.test-fixture.v07-join-branch/v1",
+  "probe": "J07",
+  "issue": "flyingrobots/ken#126",
+  "spec": "RFC-11 §J07; RFC-13 §2-§3; ADR-0002; ADR-0004; V07",
+  "description": "Immutable Parley-vous Bronze history fixtures covering both Customer and Order under one committed cut for V07 joined scenario re-admission: earlier-buyer restoration on Order 2 (reverse anti [B, C] -> [C], left-join sum stays 600), baseline-only witness refusal when K expands from {A} to {A, B}, tombstone restoration, and sibling scenarios sharing one observed cut.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "catalogs": {
+    "base": "vectors/evidence_catalog_v1_customer_order_base.json",
+    "companion": "vectors/evidence_catalog_v1_customer_order_companion.json",
+    "baseDigest": "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a",
+    "companionDigest": "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39"
+  },
+  "datasets": {
+    "earlierBuyer": {
+      "namespace": "storeA",
+      "authorizationScope": "storeA;relations=Customer,Order;layer=silver",
+      "files": [
+        {
+          "logicalName": "history/01_customers.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-j07\",\"seq\":1,\"fact_id\":\"cust-A\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"A\",\"region\":\"us-east\"}}",
+            "{\"run\":\"run-j07\",\"seq\":2,\"fact_id\":\"cust-B\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"B\",\"region\":\"us-west\"}}",
+            "{\"run\":\"run-j07\",\"seq\":3,\"fact_id\":\"cust-C\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"C\",\"region\":\"eu-west\"}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_orders.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-j07\",\"seq\":10,\"fact_id\":\"ord-1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"1\",\"buyer\":\"A\",\"cents\":100}}",
+            "{\"run\":\"run-j07\",\"seq\":11,\"fact_id\":\"ord-2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"2\",\"buyer\":\"B\",\"cents\":200}}",
+            "{\"run\":\"run-j07\",\"seq\":13,\"fact_id\":\"ord-3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"3\",\"buyer\":null,\"cents\":300}}"
+          ]
+        },
+        {
+          "logicalName": "history/03_order_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-j07\",\"seq\":12,\"fact_id\":\"ord-2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"relation\":\"Order\",\"id\":\"2\",\"buyer\":\"A\",\"cents\":200}}"
+          ]
+        }
+      ],
+      "scenarioId": "j07-retract-order-2-buyer-a-restores-b",
+      "targetRelation": "Order",
+      "targets": [
+        { "factId": "ord-2", "run": "run-j07", "seq": 12 }
+      ],
+      "expected": {
+        "baselineForwardDemandedKeys": ["A"],
+        "branchForwardDemandedKeys": ["A", "B"],
+        "baselineLeftJoinSumCents": 600,
+        "branchLeftJoinSumCents": 600,
+        "baselineReverseAntiCustomers": ["B", "C"],
+        "branchReverseAntiCustomers": ["C"]
+      }
+    },
+    "tombstoneRestore": {
+      "namespace": "storeA",
+      "authorizationScope": "storeA;relations=Customer,Order;layer=silver",
+      "files": [
+        {
+          "logicalName": "history/01_customers.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-tomb\",\"seq\":1,\"fact_id\":\"cust-A\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"A\",\"region\":\"us-east\"}}",
+            "{\"run\":\"run-tomb\",\"seq\":2,\"fact_id\":\"cust-B\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"B\",\"region\":\"us-west\"}}",
+            "{\"run\":\"run-tomb\",\"seq\":3,\"fact_id\":\"cust-C\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"C\",\"region\":\"eu-west\"}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_orders.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-tomb\",\"seq\":10,\"fact_id\":\"ord-1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"1\",\"buyer\":\"A\",\"cents\":100}}",
+            "{\"run\":\"run-tomb\",\"seq\":11,\"fact_id\":\"ord-2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"2\",\"buyer\":\"B\",\"cents\":200}}",
+            "{\"run\":\"run-tomb\",\"seq\":13,\"fact_id\":\"ord-3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"3\",\"buyer\":null,\"cents\":300}}"
+          ]
+        },
+        {
+          "logicalName": "history/03_tombstones.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-tomb\",\"seq\":12,\"fact_id\":\"ord-2\",\"kind\":\"tombstone\",\"effective_at\":1,\"observed_at\":20}"
+          ]
+        }
+      ],
+      "scenarioId": "j07-retract-order-2-tombstone-restores-b",
+      "targetRelation": "Order",
+      "targets": [
+        { "factId": "ord-2", "run": "run-tomb", "seq": 12 }
+      ],
+      "expected": {
+        "baselineForwardDemandedKeys": ["A"],
+        "branchForwardDemandedKeys": ["A", "B"],
+        "baselineLeftJoinSumCents": 400,
+        "branchLeftJoinSumCents": 600,
+        "baselineReverseAntiCustomers": ["B", "C"],
+        "branchReverseAntiCustomers": ["C"]
+      }
+    },
+    "siblingScenarios": {
+      "namespace": "storeA",
+      "authorizationScope": "storeA;relations=Customer,Order;layer=silver",
+      "files": [
+        {
+          "logicalName": "history/01_customers.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-sib\",\"seq\":1,\"fact_id\":\"cust-A\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"A\",\"region\":\"us-east\"}}",
+            "{\"run\":\"run-sib\",\"seq\":2,\"fact_id\":\"cust-B\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"B\",\"region\":\"us-west\"}}",
+            "{\"run\":\"run-sib\",\"seq\":3,\"fact_id\":\"cust-C\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Customer\",\"id\":\"C\",\"region\":\"eu-west\"}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_orders.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-sib\",\"seq\":10,\"fact_id\":\"ord-1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"1\",\"buyer\":\"C\",\"cents\":100}}",
+            "{\"run\":\"run-sib\",\"seq\":11,\"fact_id\":\"ord-2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"2\",\"buyer\":\"B\",\"cents\":200}}",
+            "{\"run\":\"run-sib\",\"seq\":13,\"fact_id\":\"ord-3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"Order\",\"id\":\"3\",\"buyer\":null,\"cents\":300}}"
+          ]
+        },
+        {
+          "logicalName": "history/03_order_corrections.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-sib\",\"seq\":12,\"fact_id\":\"ord-2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"relation\":\"Order\",\"id\":\"2\",\"buyer\":\"A\",\"cents\":200}}",
+            "{\"run\":\"run-sib\",\"seq\":14,\"fact_id\":\"ord-1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"relation\":\"Order\",\"id\":\"1\",\"buyer\":\"A\",\"cents\":100}}"
+          ]
+        }
+      ],
+      "scenarios": [
+        {
+          "scenarioId": "j07-sibling-restore-order-2-buyer-b",
+          "targetRelation": "Order",
+          "targets": [
+            { "factId": "ord-2", "run": "run-sib", "seq": 12 }
+          ],
+          "expectedForwardDemandedKeys": ["A", "B"],
+          "expectedLeftJoinSumCents": 600,
+          "expectedReverseAntiCustomers": ["C"]
+        },
+        {
+          "scenarioId": "j07-sibling-restore-order-1-buyer-c",
+          "targetRelation": "Order",
+          "targets": [
+            { "factId": "ord-1", "run": "run-sib", "seq": 14 }
+          ],
+          "expectedForwardDemandedKeys": ["A", "C"],
+          "expectedLeftJoinSumCents": 600,
+          "expectedReverseAntiCustomers": ["B"]
+        }
+      ]
+    }
+  }
+}
