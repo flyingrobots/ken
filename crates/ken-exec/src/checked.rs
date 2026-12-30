@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_canon::domain_digest_hex;
-use ken_compiler::evidence::{ObservationKind, OperationKind};
+use ken_compiler::evidence::{ObservationKind, OperationKind, PlanStrategy};
 use ken_compiler::trust::{PinnedCatalogPair, UtcTimestamp, WindowStatus};
 use ken_compiler::{
     AccessDenialKind, AudienceGrant, CheckedAuthorization, CheckedExecutionContext,
@@ -272,7 +272,18 @@ pub fn execute_checked(
     request: &CheckedDispatchRequest<'_>,
     provider: &dyn CutProvider,
 ) -> Result<CheckedExecutionResult, CheckedExecError> {
-    revalidate_before_scan(request)?;
+    revalidate_common_before_scan(
+        request.checked,
+        request.ir,
+        request.contracts,
+        request.exec_ctx,
+    )?;
+
+    if request.checked.selected_strategy() == PlanStrategy::SufficientStatistics {
+        return Err(CheckedExecError::RuntimeDivergence {
+            detail: "PlanStrategy::SufficientStatistics must be dispatched via execute_checked_sufficient_stats, not raw row scan".to_owned(),
+        });
+    }
 
     let guarded = CheckedBoundaryProvider {
         inner: provider,
@@ -420,35 +431,41 @@ fn validate_sha256_hex(value: &str, field: &str) -> Result<(), CheckedExecError>
 // Pre-scan boundary revalidation & guarded provider
 // ---------------------------------------------------------------------------
 
-fn revalidate_before_scan(request: &CheckedDispatchRequest<'_>) -> Result<(), CheckedExecError> {
-    if request.exec_ctx.is_cancelled() {
+pub(crate) fn revalidate_common_before_scan(
+    checked: &CheckedExecutionContext,
+    ir: &QueryIr,
+    contracts: &CheckedDispatchContracts<'_>,
+    exec_ctx: &ExecContext,
+) -> Result<(), CheckedExecError> {
+    if exec_ctx.is_cancelled() {
         return Err(CheckedExecError::Cancelled);
     }
 
-    if request.checked.operation() != OperationKind::Query {
+    if checked.operation() != OperationKind::Query {
         return Err(CheckedExecError::ContractMismatch {
             field: "operation",
             expected: format!("{:?}", OperationKind::Query),
-            observed: format!("{:?}", request.checked.operation()),
+            observed: format!("{:?}", checked.operation()),
         });
     }
 
-    revalidate_authorization_and_scopes(request)?;
-    revalidate_validity_window(request)?;
-    revalidate_contracts_and_subject(request)?;
-    revalidate_query_plan(request)?;
+    revalidate_authorization_and_scopes(checked, contracts, exec_ctx)?;
+    revalidate_validity_window(checked, contracts)?;
+    revalidate_contracts_and_subject(checked, ir, contracts)?;
+    revalidate_query_plan(checked, ir)?;
 
-    if request.exec_ctx.is_cancelled() {
+    if exec_ctx.is_cancelled() {
         return Err(CheckedExecError::Cancelled);
     }
     Ok(())
 }
 
 fn revalidate_authorization_and_scopes(
-    request: &CheckedDispatchRequest<'_>,
+    checked: &CheckedExecutionContext,
+    contracts: &CheckedDispatchContracts<'_>,
+    exec_ctx: &ExecContext,
 ) -> Result<(), CheckedExecError> {
-    let checked = request.checked;
-    let auth = request.contracts.authorization;
+    let auth = contracts.authorization;
 
     if auth.grant != AudienceGrant::Entitled {
         return Err(CheckedExecError::AccessDenied {
@@ -505,7 +522,7 @@ fn revalidate_authorization_and_scopes(
         });
     }
 
-    if request.exec_ctx.authorized_scopes != *checked.authorized_relations() {
+    if exec_ctx.authorized_scopes != *checked.authorized_relations() {
         return Err(CheckedExecError::AccessDenied {
             reason: AccessDenialKind::ExecScopeMismatch,
             detail: "ExecContext authorized scopes disagreed with admitted authorized relations"
@@ -513,8 +530,7 @@ fn revalidate_authorization_and_scopes(
         });
     }
 
-    if !request
-        .exec_ctx
+    if !exec_ctx
         .authorized_scopes
         .contains(&checked.scanned_relation().name)
     {
@@ -531,12 +547,13 @@ fn revalidate_authorization_and_scopes(
 }
 
 fn revalidate_validity_window(
-    request: &CheckedDispatchRequest<'_>,
+    checked: &CheckedExecutionContext,
+    contracts: &CheckedDispatchContracts<'_>,
 ) -> Result<(), CheckedExecError> {
-    let window = request.checked.validity_window();
-    if window.status_at(request.contracts.dispatch_time) != WindowStatus::Active {
+    let window = checked.validity_window();
+    if window.status_at(contracts.dispatch_time) != WindowStatus::Active {
         return Err(CheckedExecError::StaleAdmissionToken {
-            dispatch_time: request.contracts.dispatch_time.to_canonical_string(),
+            dispatch_time: contracts.dispatch_time.to_canonical_string(),
             valid_from: window.valid_from().to_canonical_string(),
             valid_until: window.valid_until().to_canonical_string(),
         });
@@ -545,10 +562,10 @@ fn revalidate_validity_window(
 }
 
 fn revalidate_contracts_and_subject(
-    request: &CheckedDispatchRequest<'_>,
+    checked: &CheckedExecutionContext,
+    ir: &QueryIr,
+    contracts: &CheckedDispatchContracts<'_>,
 ) -> Result<(), CheckedExecError> {
-    let checked = request.checked;
-    let contracts = request.contracts;
     let subject = checked.subject();
 
     if contracts.trust_snapshot_digest != checked.trust_snapshot_digest() {
@@ -597,15 +614,15 @@ fn revalidate_contracts_and_subject(
     check_subject_field(
         "numericProfileId",
         &subject.numeric_profile_id,
-        &request.ir.numeric_profile,
+        &ir.numeric_profile,
     )?;
     check_subject_field(
         "executionProfile",
         &subject.execution_profile,
-        &request.ir.execution_profile,
+        &ir.execution_profile,
     )?;
 
-    let profile = parse_numeric_profile(&request.ir.numeric_profile)?;
+    let profile = parse_numeric_profile(&ir.numeric_profile)?;
     let computed_numeric_digest = profile_digest_hex(profile).map_err(ExecError::from)?;
     check_subject_field(
         "numericProfileDigest",
@@ -631,18 +648,21 @@ fn check_subject_field(
     Ok(())
 }
 
-fn revalidate_query_plan(request: &CheckedDispatchRequest<'_>) -> Result<(), CheckedExecError> {
-    let observed_ir_digest = query_ir_digest_hex(request.ir)?;
-    if observed_ir_digest != request.checked.query_ir_digest() {
+fn revalidate_query_plan(
+    checked: &CheckedExecutionContext,
+    ir: &QueryIr,
+) -> Result<(), CheckedExecError> {
+    let observed_ir_digest = query_ir_digest_hex(ir)?;
+    if observed_ir_digest != checked.query_ir_digest() {
         return Err(CheckedExecError::PlanMismatch {
-            expected_ir_digest: request.checked.query_ir_digest().to_owned(),
+            expected_ir_digest: checked.query_ir_digest().to_owned(),
             observed_ir_digest,
         });
     }
-    let observed_relation = extract_scan_relation(&request.ir.root);
-    if observed_relation != request.checked.scanned_relation() {
+    let observed_relation = extract_scan_relation(&ir.root);
+    if observed_relation != checked.scanned_relation() {
         return Err(CheckedExecError::PlanMismatch {
-            expected_ir_digest: request.checked.query_ir_digest().to_owned(),
+            expected_ir_digest: checked.query_ir_digest().to_owned(),
             observed_ir_digest,
         });
     }

@@ -13,6 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ken_numeric::EXACT_PROFILE_ID;
+
 use crate::containment::adapter::{
     SegmentContentAdapter, SegmentContentQuery, SegmentContentResult, SegmentRow,
 };
@@ -22,18 +24,19 @@ use crate::containment::error::{
 use crate::containment::partition::{
     AtomicCell, ParsedDomain, PartitionBudget, PartitionFailure, field_types_from_refs,
     merged_field_types, parse_population_domain, partition_requirement_domain, segment_covers_cell,
-    segment_intersects_requirement,
+    segment_intersects_requirement, segment_subset_of_requirement,
 };
 use crate::evidence::limits::{EvidenceLimits, SortWorkBudget};
 use crate::evidence::subject::{canonicalize_domain, validate_digest_hex};
 use crate::evidence::{
     AuthorityKind, COVERAGE_DECISION_DOMAIN, CompletenessKind, ContentRef, CoverageDecision,
     CoverageDecisionStatus, CoverageManifest, CoverageWitness, DecisionObligation,
-    EstablishmentKind, EvidenceFootprint, EvidenceRequirement, EvidenceSubject, PlanAlternative,
-    PlanStrategy, PopulationDomain, SegmentDescriptor, WitnessCheckResult, decision_digest_hex,
-    footprint_digest_hex, manifest_digest_hex, validate_coverage_decision,
+    EstablishmentKind, EvidenceFootprint, EvidenceRequirement, EvidenceSubject, OperationKind,
+    PlanAlternative, PlanStrategy, PopulationDomain, SegmentDescriptor, WitnessCheckResult,
+    decision_digest_hex, footprint_digest_hex, manifest_digest_hex, validate_coverage_decision,
     validate_coverage_manifest, validate_evidence_footprint,
 };
+use crate::sufficient_stats::is_values_only_observation;
 use crate::trust::{
     CheckedWitness, EvidenceVerifier, ExpectedWitnessBinding, ManifestVerificationRequest,
     PinnedCatalogPair, ScopeBinding, TrustSnapshot, UtcTimestamp, VerificationRequest,
@@ -871,15 +874,10 @@ fn evaluate_alternatives(
     let mut deferred_rejections: Vec<CoverageRejection> = Vec::new();
 
     for alt in &ctx.footprint.alternatives {
-        if alt.strategy == PlanStrategy::SufficientStatistics {
-            deferred_rejections.push(CoverageRejection {
-                requirement_id: alt.requirement_ids.first().cloned(),
-                kind: CoverageRejectionKind::UnsupportedPlanStrategy {
-                    strategy: alt.strategy,
-                },
-                detail: "sufficient-statistics rewrite belongs to F09 (EF05), not F06 containment"
-                    .to_owned(),
-            });
+        if alt.strategy == PlanStrategy::SufficientStatistics
+            && let Some(rej) = check_sufficient_stats_alternative_eligibility(ctx, subject, alt)
+        {
+            deferred_rejections.push(rej);
             continue;
         }
 
@@ -939,16 +937,19 @@ fn evaluate_alternatives(
         }
     }
 
-    // Projection stitching or unsupported-only rejections must not silently downgrade to gaps.
-    let has_stitching_or_metadata_rejection = deferred_rejections.iter().any(|r| {
+    // Projection stitching, metadata/temporal conflicts, and sufficient-statistics overlap/scope
+    // violations must not silently downgrade to missing-evidence gaps.
+    let has_substantive_rejection = deferred_rejections.iter().any(|r| {
         matches!(
             r.kind,
             CoverageRejectionKind::UnsupportedProjectionStitching { .. }
                 | CoverageRejectionKind::MixedTemporalBasis { .. }
                 | CoverageRejectionKind::IncompatibleFieldMetadata { .. }
+                | CoverageRejectionKind::OverlappingSufficientStatistics { .. }
+                | CoverageRejectionKind::SufficientStatsScopeMismatch { .. }
         )
     });
-    if has_stitching_or_metadata_rejection {
+    if has_substantive_rejection {
         return ctx.build_rejected(deferred_rejections, *usage);
     }
 
@@ -1012,6 +1013,12 @@ fn discharge_requirement(
             fatal_contradiction: true,
         };
     }
+    if !classified.sufficient_stats_rejections.is_empty() {
+        return RequirementDischarge::Rejected {
+            rejections: classified.sufficient_stats_rejections,
+            fatal_contradiction: false,
+        };
+    }
 
     let relevant_unestablished = collect_unestablished_gaps(req, unestablished_claims);
 
@@ -1062,6 +1069,7 @@ struct ClassifiedCandidates<'a> {
     partial_projections: Vec<PartialCandidate<'a>>,
     temporal_mismatches: Vec<CoverageRejection>,
     fatal_rejections: Vec<CoverageRejection>,
+    sufficient_stats_rejections: Vec<CoverageRejection>,
     saw_same_relation: bool,
     saw_wrong_layer: bool,
 }
@@ -1078,6 +1086,7 @@ fn classify_candidates_for_requirement<'a>(
         partial_projections: Vec::new(),
         temporal_mismatches: Vec::new(),
         fatal_rejections: Vec::new(),
+        sufficient_stats_rejections: Vec::new(),
         saw_same_relation: false,
         saw_wrong_layer: false,
     };
@@ -1160,10 +1169,22 @@ fn classify_single_candidate<'a>(
     }
 
     match segment_intersects_requirement(req_parsed, &seg_parsed, rel_meta, &seg_field_types) {
-        Ok(true) if all_fields_present => out.compatible.push(PreparedCandidate {
-            admissible: adm,
-            parsed: seg_parsed,
-        }),
+        Ok(true) if all_fields_present => {
+            if check_sufficient_stats_scope(
+                req,
+                seg,
+                &seg_parsed,
+                req_parsed,
+                rel_meta,
+                &seg_field_types,
+                out,
+            ) {
+                out.compatible.push(PreparedCandidate {
+                    admissible: adm,
+                    parsed: seg_parsed,
+                });
+            }
+        }
         Ok(true) => {
             out.partial_projections.push(PartialCandidate {
                 candidate: PreparedCandidate {
@@ -1181,6 +1202,48 @@ fn classify_single_candidate<'a>(
             },
             detail: format!("segment {:?} intersection failed: {err:?}", seg.segment_id),
         }),
+    }
+}
+
+fn check_sufficient_stats_scope(
+    req: &EvidenceRequirement,
+    seg: &SegmentDescriptor,
+    seg_parsed: &ParsedDomain,
+    req_parsed: &ParsedDomain,
+    rel_meta: &RelationMeta,
+    seg_field_types: &BTreeMap<String, crate::ir::SemanticType>,
+    out: &mut ClassifiedCandidates<'_>,
+) -> bool {
+    if req.kind != CompletenessKind::SufficientStatistics
+        || seg.completeness_kind != CompletenessKind::SufficientStatistics
+    {
+        return true;
+    }
+    match segment_subset_of_requirement(seg_parsed, req_parsed, rel_meta, seg_field_types) {
+        Ok(true) => true,
+        Ok(false) => {
+            out.sufficient_stats_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::SufficientStatsScopeMismatch {
+                    segment_id: seg.segment_id.clone(),
+                },
+                detail: format!(
+                    "sufficient-statistics cohort {:?} extends beyond the demanded domain and cannot be sliced",
+                    seg.segment_id
+                ),
+            });
+            false
+        }
+        Err(err) => {
+            out.fatal_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::MalformedSegmentDomain {
+                    segment_id: seg.segment_id.clone(),
+                },
+                detail: format!("segment {:?} subset check failed: {err:?}", seg.segment_id),
+            });
+            false
+        }
     }
 }
 
@@ -1498,6 +1561,21 @@ fn evaluate_cell_suppliers(
             .cmp(b.admissible.segment.segment_id.as_bytes())
     });
 
+    if req.kind == CompletenessKind::SufficientStatistics {
+        evaluate_sufficient_stats_cell_suppliers(
+            ctx,
+            subject,
+            req,
+            &suppliers,
+            cell,
+            assignments,
+            gaps,
+            hard_rejections,
+            accepted_witnesses,
+        );
+        return;
+    }
+
     let mut cell_unavailable_gap: Option<CoverageGap> = None;
     if let [only] = all_covering.as_slice() {
         if let Some(rej) =
@@ -1533,6 +1611,61 @@ fn evaluate_cell_suppliers(
         record_cell_assignment(
             primary.admissible,
             redundant,
+            cell,
+            assignments,
+            accepted_witnesses,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cell evaluation accumulator for disjoint sufficient-statistics cohorts"
+)]
+fn evaluate_sufficient_stats_cell_suppliers(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    req: &EvidenceRequirement,
+    suppliers: &[&PreparedCandidate<'_>],
+    cell: &AtomicCell,
+    assignments: &mut Vec<CellAssignment>,
+    gaps: &mut Vec<CoverageGap>,
+    hard_rejections: &mut Vec<CoverageRejection>,
+    accepted_witnesses: &mut BTreeSet<String>,
+) {
+    let Some(&primary) = suppliers.first() else {
+        gaps.push(build_uncovered_cell_gap(req, cell));
+        return;
+    };
+    if suppliers.len() >= 2 {
+        for &other in &suppliers[1..] {
+            hard_rejections.push(CoverageRejection {
+                requirement_id: Some(req.id.clone()),
+                kind: CoverageRejectionKind::OverlappingSufficientStatistics {
+                    left_segment_id: primary.admissible.segment.segment_id.clone(),
+                    right_segment_id: other.admissible.segment.segment_id.clone(),
+                    overlap_domain: cell.domain.clone(),
+                },
+                detail: format!(
+                    "sufficient-statistics cohorts {:?} and {:?} overlap on cell {}; overlapping aggregates cannot be combined",
+                    primary.admissible.segment.segment_id,
+                    other.admissible.segment.segment_id,
+                    cell.cell_index
+                ),
+            });
+        }
+        return;
+    }
+    if let Some(rej) =
+        verify_single_supplier_empty_consistency(ctx, subject, req, primary.admissible, cell)
+    {
+        hard_rejections.push(rej);
+        return;
+    }
+    if hard_rejections.is_empty() {
+        record_cell_assignment(
+            primary.admissible,
+            &[],
             cell,
             assignments,
             accepted_witnesses,
@@ -1662,9 +1795,16 @@ fn finalize_requirement_discharge(
     accepted_witnesses: BTreeSet<String>,
 ) -> RequirementDischarge {
     if !hard_rejections.is_empty() {
+        let fatal_contradiction = hard_rejections.iter().any(|r| {
+            !matches!(
+                r.kind,
+                CoverageRejectionKind::OverlappingSufficientStatistics { .. }
+                    | CoverageRejectionKind::SufficientStatsScopeMismatch { .. }
+            )
+        });
         return RequirementDischarge::Rejected {
             rejections: hard_rejections,
-            fatal_contradiction: true,
+            fatal_contradiction,
         };
     }
 
@@ -2379,6 +2519,12 @@ const fn completeness_kind_compatible(
     {
         return matches!(seg_kind, CompletenessKind::ResolutionHistory);
     }
+    if matches!(req.kind, CompletenessKind::SufficientStatistics) {
+        return matches!(
+            seg_kind,
+            CompletenessKind::SufficientStatistics | CompletenessKind::EmptyCompleteRange
+        );
+    }
     matches!(
         seg_kind,
         CompletenessKind::CompleteRange
@@ -2386,6 +2532,79 @@ const fn completeness_kind_compatible(
             | CompletenessKind::CompleteKeySet
             | CompletenessKind::EmptyCompleteRange
     )
+}
+
+fn check_sufficient_stats_alternative_eligibility(
+    ctx: &SolveContext<'_>,
+    subject: &EvidenceSubject,
+    alt: &PlanAlternative,
+) -> Option<CoverageRejection> {
+    let req_id = alt.requirement_ids.first().cloned();
+    if subject.numeric_profile_id != EXACT_PROFILE_ID {
+        return Some(CoverageRejection {
+            requirement_id: req_id,
+            kind: CoverageRejectionKind::SufficientStatsIneligible {
+                reason: format!(
+                    "numeric profile {:?} is not {}; binary64 reductions cannot be regrouped",
+                    subject.numeric_profile_id, EXACT_PROFILE_ID
+                ),
+            },
+            detail: format!(
+                "sufficient-statistics alternative {:?} refused under non-exact profile {:?}",
+                alt.alternative_id, subject.numeric_profile_id
+            ),
+        });
+    }
+    if ctx.footprint.operation != OperationKind::Query {
+        return Some(CoverageRejection {
+            requirement_id: req_id,
+            kind: CoverageRejectionKind::SufficientStatsIneligible {
+                reason: format!(
+                    "operation {:?} cannot use values-only sufficient statistics",
+                    ctx.footprint.operation
+                ),
+            },
+            detail: format!(
+                "sufficient-statistics alternative {:?} refused for operation {:?}",
+                alt.alternative_id, ctx.footprint.operation
+            ),
+        });
+    }
+    for &obs in &ctx.footprint.requested_observations {
+        if !is_values_only_observation(obs) {
+            return Some(CoverageRejection {
+                requirement_id: req_id,
+                kind: CoverageRejectionKind::SufficientStatsIneligible {
+                    reason: format!(
+                        "observation {obs:?} requires row/source evidence and cannot use values-only sufficient statistics"
+                    ),
+                },
+                detail: format!(
+                    "sufficient-statistics alternative {:?} refused for observation {obs:?}",
+                    alt.alternative_id
+                ),
+            });
+        }
+    }
+    for rid in &alt.requirement_ids {
+        if let Some(req) = ctx.footprint.requirements.iter().find(|r| &r.id == rid)
+            && (req.kind != CompletenessKind::SufficientStatistics
+                || req.qualifiers.requires_lineage
+                || req.qualifiers.requires_resolution_history)
+        {
+            return Some(CoverageRejection {
+                requirement_id: Some(rid.clone()),
+                kind: CoverageRejectionKind::SufficientStatsIneligible {
+                    reason: "sufficient-statistics alternative requires values-only SufficientStatistics requirements".to_owned(),
+                },
+                detail: format!(
+                    "requirement {:?} in alternative {:?} is not a values-only SufficientStatistics requirement",
+                    rid, alt.alternative_id
+                ),
+            });
+        }
+    }
+    None
 }
 
 fn check_segment_fields(

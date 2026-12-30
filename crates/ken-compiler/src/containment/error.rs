@@ -242,6 +242,28 @@ pub enum CoverageRejectionKind {
     },
     /// A footprint requirement declared a malformed or contradictory domain against the catalog.
     MalformedRequirementDomain,
+    /// Two sufficient-statistics cohorts overlapped (including duplicate populations);
+    /// overlapping aggregates can never be concatenated (`RFC 10 §4`, `EF05`).
+    OverlappingSufficientStatistics {
+        /// First overlapping cohort segment identifier.
+        left_segment_id: String,
+        /// Second overlapping cohort segment identifier.
+        right_segment_id: String,
+        /// Domain cell where overlap occurred.
+        overlap_domain: PopulationDomain,
+    },
+    /// A sufficient-statistics cohort extended outside the demanded population domain and
+    /// cannot be sliced without raw row inputs (`EF05`).
+    SufficientStatsScopeMismatch {
+        /// Overhanging cohort segment identifier.
+        segment_id: String,
+    },
+    /// A `SufficientStatistics` plan alternative violated exact-profile or values-only
+    /// eligibility invariants (`EF05`).
+    SufficientStatsIneligible {
+        /// Diagnostic reason the shortcut is forbidden.
+        reason: String,
+    },
 }
 
 impl CoverageRejectionKind {
@@ -266,6 +288,9 @@ impl CoverageRejectionKind {
             Self::ProofBudgetExceeded { .. } => "PROOF_BUDGET_EXCEEDED",
             Self::MalformedSegmentDomain { .. } => "MALFORMED_SEGMENT_DOMAIN",
             Self::MalformedRequirementDomain => "MALFORMED_REQUIREMENT_DOMAIN",
+            Self::OverlappingSufficientStatistics { .. } => "OVERLAPPING_SUFFICIENT_STATISTICS",
+            Self::SufficientStatsScopeMismatch { .. } => "SUFFICIENT_STATS_SCOPE_MISMATCH",
+            Self::SufficientStatsIneligible { .. } => "SUFFICIENT_STATS_INELIGIBLE",
         }
     }
 }

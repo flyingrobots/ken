@@ -1,0 +1,155 @@
+{
+  "format": "ken.test-fixture.f09-sufficient-statistics/v1",
+  "probe": "EF05",
+  "issue": "flyingrobots/ken#91",
+  "description": "Values-only exact sufficient-statistics rewrite and typed observation comparator cases (EF05): golden disjoint cohorts (1,2) and (9,10) yielding exact 5/6 vs direct row evaluation, varied evidence references keeping ken.observed-values/v1 equal while v1 derivation result digests differ, empty-vs-all-NULL group preservation, fallback to full scan when rewrite is disabled or invalid, and boundary refusals for finalized means (rejecting 7/10), missing denominators, duplicated populations, unknown overlap, lineage claims, and reordered binary64 reductions.",
+  "golden": {
+    "id": "ef05_disjoint_cohorts_yield_five_sixths",
+    "relation": "ab_trials",
+    "grain": ["cohort", "trial_id"],
+    "sql": "SELECT AVG(success) AS avg_success, SUM(success) AS total_success, COUNT(success) AS non_null_trials, COUNT(*) AS total_trials FROM ab_trials WHERE cohort IN ('c1', 'c2')",
+    "cohorts": [
+      {
+        "segmentId": "seg-cohort-1",
+        "cohortKey": "c1",
+        "partialSum": "1",
+        "nonNullCount": "2",
+        "rowCount": "2",
+        "rawRows": [
+          { "cohort": "c1", "trial_id": "t1", "success": 1, "evidenceRef": "ev-src-001" },
+          { "cohort": "c1", "trial_id": "t2", "success": 0, "evidenceRef": "ev-src-002" }
+        ],
+        "cohortEvidenceRef": "ev-cohort-summary-1"
+      },
+      {
+        "segmentId": "seg-cohort-2",
+        "cohortKey": "c2",
+        "partialSum": "9",
+        "nonNullCount": "10",
+        "rowCount": "10",
+        "rawRows": [
+          { "cohort": "c2", "trial_id": "t3", "success": 1, "evidenceRef": "ev-src-003" },
+          { "cohort": "c2", "trial_id": "t4", "success": 1, "evidenceRef": "ev-src-004" },
+          { "cohort": "c2", "trial_id": "t5", "success": 1, "evidenceRef": "ev-src-005" },
+          { "cohort": "c2", "trial_id": "t6", "success": 1, "evidenceRef": "ev-src-006" },
+          { "cohort": "c2", "trial_id": "t7", "success": 1, "evidenceRef": "ev-src-007" },
+          { "cohort": "c2", "trial_id": "t8", "success": 1, "evidenceRef": "ev-src-008" },
+          { "cohort": "c2", "trial_id": "t9", "success": 1, "evidenceRef": "ev-src-009" },
+          { "cohort": "c2", "trial_id": "t10", "success": 1, "evidenceRef": "ev-src-010" },
+          { "cohort": "c2", "trial_id": "t11", "success": 1, "evidenceRef": "ev-src-011" },
+          { "cohort": "c2", "trial_id": "t12", "success": 0, "evidenceRef": "ev-src-012" }
+        ],
+        "cohortEvidenceRef": "ev-cohort-summary-2"
+      }
+    ],
+    "expectedAvgRational": "5/6",
+    "rejectedMeanOfMeansRational": "7/10",
+    "expectedSum": "10",
+    "expectedNonNullCount": "12",
+    "expectedRowCount": "12"
+  },
+  "emptinessAndNullCases": [
+    {
+      "id": "ef05_ungrouped_empty_cohorts_yield_null_avg_zero_count",
+      "grouped": false,
+      "rowCount": 0,
+      "nonNullCount": 0,
+      "expectedOutputRows": 1,
+      "expectedAvgIsNull": true,
+      "expectedCountStar": "0",
+      "expectedCountField": "0"
+    },
+    {
+      "id": "ef05_ungrouped_all_null_rows_preserve_row_count",
+      "grouped": false,
+      "rowCount": 3,
+      "nonNullCount": 0,
+      "expectedOutputRows": 1,
+      "expectedAvgIsNull": true,
+      "expectedCountStar": "3",
+      "expectedCountField": "0"
+    },
+    {
+      "id": "ef05_grouped_empty_vs_all_null_distinguished",
+      "grouped": true,
+      "groups": [
+        { "group": "empty_grp", "rowCount": 0, "nonNullCount": 0, "expectedEmitted": false },
+        { "group": "all_null_grp", "rowCount": 2, "nonNullCount": 0, "expectedEmitted": true, "expectedAvgIsNull": true, "expectedCountStar": "2", "expectedCountField": "0" },
+        { "group": "mixed_grp", "rowCount": 4, "nonNullCount": 3, "partialSum": "5", "expectedEmitted": true, "expectedAvgRational": "5/3", "expectedCountStar": "4", "expectedCountField": "3" }
+      ]
+    }
+  ],
+  "boundaryCases": [
+    {
+      "id": "ef05_reject_finalized_mean_measure_law",
+      "kind": "finalized_mean_measure_law",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_finalized_mean_cohort_payload",
+      "kind": "finalized_mean_cohort_payload",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_missing_one_denominator",
+      "kind": "missing_denominator",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_duplicate_population_cohort",
+      "kind": "duplicate_population",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_partial_overlap_cohorts",
+      "kind": "partial_overlap",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_unknown_overlap_flag",
+      "kind": "unknown_overlap_flag",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_overhanging_cohort_scope",
+      "kind": "overhanging_cohort_scope",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_lineage_observation_claim",
+      "kind": "lineage_observation",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_resolution_history_observation_claim",
+      "kind": "resolution_history_observation",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_binary64_reordered_reduction",
+      "kind": "binary64_profile",
+      "nonAssociativeSample": [10000000000000000.0, 1.0, 1.0, -10000000000000000.0],
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_order_statistic_median",
+      "kind": "unsupported_aggregate_median",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_widened_pre_group_predicate",
+      "kind": "widened_pre_group_predicate",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_unit_mismatch_cohort",
+      "kind": "unit_mismatch",
+      "expectedAllowed": false
+    },
+    {
+      "id": "ef05_reject_projection_stitching",
+      "kind": "projection_stitching",
+      "expectedAllowed": false
+    }
+  ]
+}
