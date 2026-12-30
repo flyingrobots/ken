@@ -17,7 +17,7 @@ pub mod parley_adapter;
 pub mod port;
 pub mod session;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ken_bundle::BundleKindV2;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,10 @@ pub use config::{
 };
 pub use parley_adapter::LocalParleyProviderAdapter;
 pub use port::{ParleyLiveSnapshot, ParleySourceError, ParleySourcePort};
-pub use session::{TrustedReaderSession, export_fresh_carrier_to_path};
+pub use session::{
+    ProtectedExportInputs, TrustedReaderSession, export_fresh_carrier_to_path,
+    export_fresh_carrier_to_path_protected,
+};
 
 use crate::verify::{
     CarrierEnvelope, CarrierFormat, RecipientVerifyPolicy, VerificationReport, VerifyError,
@@ -258,6 +261,10 @@ pub enum ReaderError {
     /// Export path would overwrite or mutate the original imported carrier.
     #[error("export refused: destination would mutate the original imported carrier")]
     ExportWouldMutateOriginalCarrier,
+    /// Export path would overwrite or mutate a configured input file
+    /// (such as a policy file, provider config file, or configured source file).
+    #[error("export refused: destination would mutate a configured input file")]
+    ExportWouldMutateProtectedInput,
     /// Export failed due to I/O, unsafe path, or bundle build error.
     #[error("fresh investigation export failed: {detail}")]
     ExportFailed {
@@ -266,9 +273,83 @@ pub enum ReaderError {
     },
 }
 
+/// Options for [`read_and_compare_carrier_path_with_options`].
+#[derive(Debug, Clone)]
+pub struct ReadComparePathOptions<'a> {
+    /// Carrier container format (`Auto`, `Ken`, or `Html`).
+    pub format: CarrierFormat,
+    /// Require historical trust checks during offline verification.
+    pub require_historical_trust: bool,
+    /// Optional separate `.ken` export destination written when live source advances.
+    pub export_fresh_path: Option<&'a Path>,
+    /// Additional configured input file paths (such as `--policy` and `--provider-config`)
+    /// that `--export-fresh` must never overwrite or truncate.
+    pub protected_input_paths: Vec<PathBuf>,
+    /// Resource limits enforced across offline verification and live source reads.
+    pub limits: ConnectedReadLimits,
+}
+
+/// Opens a carrier from disk strictly as data, verifies offline, optionally compares
+/// against a locally configured Parley-vous source, and optionally exports a separate
+/// fresh-cut `.ken` carrier on advance while protecting `carrier_path`, all
+/// `options.protected_input_paths`, and all configured Parley-vous source files from
+/// being overwritten or truncated.
+///
+/// # Errors
+///
+/// Returns [`ReaderError`] on carrier verification failure, invalid local provider
+/// config, or export refusal/I/O error.
+pub fn read_and_compare_carrier_path_with_options(
+    carrier_path: &Path,
+    policy: &RecipientVerifyPolicy,
+    provider_config: Option<&LocalProviderConfig>,
+    options: &ReadComparePathOptions<'_>,
+) -> Result<ConnectedReadReport, ReaderError> {
+    let mut protected = ProtectedExportInputs::for_original_carrier(Some(carrier_path));
+    for path in &options.protected_input_paths {
+        protected.add_protected_path(path.clone());
+    }
+    if let Some(cfg) = provider_config {
+        protected.add_provider_source_files(cfg);
+    }
+
+    if let Some(dest) = options.export_fresh_path {
+        session::check_export_destination_not_protected(&protected, dest)?;
+    }
+
+    let mut reader_session = TrustedReaderSession::open_carrier_path(
+        carrier_path,
+        options.format,
+        policy,
+        options.require_historical_trust,
+        options.limits,
+    )?;
+
+    let report = match provider_config {
+        Some(cfg) => {
+            let adapter = LocalParleyProviderAdapter::from_config(cfg);
+            reader_session.compare_with_source(cfg, &adapter)?
+        }
+        None => reader_session.offline_report(),
+    };
+
+    if let (Some(dest), Some(fresh_bytes)) = (
+        options.export_fresh_path,
+        reader_session.last_fresh_carrier_bytes(),
+    ) {
+        export_fresh_carrier_to_path_protected(&protected, dest, fresh_bytes)?;
+    }
+
+    Ok(report)
+}
+
 /// Top-level convenience entry point: opens a carrier from disk strictly as data,
 /// verifies offline, optionally compares against a locally configured Parley-vous
 /// source, and optionally exports a separate fresh-cut `.ken` carrier on advance.
+///
+/// Automatically protects `carrier_path` and all explicitly configured source files
+/// in `provider_config`. Callers with additional input files on disk (such as policy
+/// or provider config JSON files) should use [`read_and_compare_carrier_path_with_options`].
 ///
 /// # Errors
 ///
@@ -283,33 +364,12 @@ pub fn read_and_compare_carrier_path(
     export_fresh_path: Option<&Path>,
     limits: ConnectedReadLimits,
 ) -> Result<ConnectedReadReport, ReaderError> {
-    if let Some(dest) = export_fresh_path
-        && session::paths_alias_original_carrier(carrier_path, dest)
-    {
-        return Err(ReaderError::ExportWouldMutateOriginalCarrier);
-    }
-
-    let mut reader_session = TrustedReaderSession::open_carrier_path(
-        carrier_path,
+    let options = ReadComparePathOptions {
         format,
-        policy,
         require_historical_trust,
+        export_fresh_path,
+        protected_input_paths: Vec::new(),
         limits,
-    )?;
-
-    let report = match provider_config {
-        Some(cfg) => {
-            let adapter = LocalParleyProviderAdapter::from_config(cfg);
-            reader_session.compare_with_source(cfg, &adapter)?
-        }
-        None => reader_session.offline_report(),
     };
-
-    if let (Some(dest), Some(fresh_bytes)) =
-        (export_fresh_path, reader_session.last_fresh_carrier_bytes())
-    {
-        export_fresh_carrier_to_path(Some(carrier_path), dest, fresh_bytes)?;
-    }
-
-    Ok(report)
+    read_and_compare_carrier_path_with_options(carrier_path, policy, provider_config, &options)
 }
