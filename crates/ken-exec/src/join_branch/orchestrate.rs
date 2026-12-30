@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
-use ken_compiler::evidence::EvidenceLimits;
+use ken_compiler::evidence::{AuthorityRef, EvidenceLimits};
 use ken_compiler::join_coverage::{
     CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
     CheckedJoinExecutionContext, JoinCoverageGapReason, JoinKeyTuple, JoinMatchCoverageMode,
@@ -19,10 +19,11 @@ use ken_compiler::join_coverage::{
     admit_join_checked, produce_join_evidence, reconstruct_left_key_demand,
 };
 use ken_compiler::operations::{
-    SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
+    OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
 };
 use ken_compiler::trust::{
-    EvidenceVerifier, PinnedCatalogPair, trust_snapshot_digest_hex, validate_trust_snapshot,
+    EvidenceVerifier, PinnedCatalogPair, UtcTimestamp, trust_snapshot_digest_hex,
+    validate_trust_snapshot,
 };
 use ken_compiler::{
     DiagnosticDisclosurePolicy, JOIN_EXECUTION_PROFILE_V2, JoinKind, JoinTypeCheckContext, Layer,
@@ -36,13 +37,15 @@ use ken_history::{
     parse_assertion, resolve_assertions, resolve_parley_scenario, scan_verified_cut,
     validate_authoritative_inventory, verify_cut_against_inventory, verify_manifest,
 };
-use ken_numeric::ExactTracker;
+use ken_numeric::{
+    EXACT_PROFILE_ID, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex,
+};
 use parley_vous_core::port::Filesystem;
 
-use crate::anti_join::{AntiJoinDispatchRequest, execute_anti_join};
+use crate::anti_join::{AntiJoinDispatchRequest, AntiJoinError, execute_anti_join};
 use crate::branch::BranchRelationSchema;
 use crate::exec::{ExecContext, Row};
-use crate::forward_join::{ForwardJoinDispatchRequest, execute_forward_join};
+use crate::forward_join::{ForwardJoinDispatchRequest, ForwardJoinError, execute_forward_join};
 use crate::join_branch::provider::{
     JoinBranchProvider, JoinBranchWitnessStore, decode_join_operand_rows,
 };
@@ -128,7 +131,7 @@ pub fn execute_parley_join_baseline(
         decoded.right_rows.clone(),
         decoded.left_segments.clone(),
         decoded.right_segments,
-    );
+    )?;
     let produced = produce_baseline_evidence(request, &left_subject, &right_subject, &provider)?;
     let checked = admit_produced_evidence(
         &request.policy,
@@ -158,6 +161,9 @@ pub fn execute_parley_join_baseline(
         OBSERVED_JOIN_BRANCH_ID,
         &typed_plan,
         checked.demanded_keys_digest(),
+        Some(checked.coverage_mode()),
+        &request.policy,
+        checked.scope_digest(),
     );
 
     Ok(ExecutedJoinBaseline {
@@ -318,14 +324,30 @@ pub fn orchestrate_parley_join_branch_with_store(
         Err(outcome) => return *outcome,
     };
 
+    let requested_coverage_mode = match request.coverage_source {
+        JoinBranchCoverageSource::Regenerate { desired_mode, .. } => {
+            if branch_demand.left_filtered_row_count == 0 {
+                Some(JoinMatchCoverageMode::EmptyLeftNoScan)
+            } else {
+                Some(desired_mode)
+            }
+        }
+        JoinBranchCoverageSource::Supplied(supplied) => match supplied.right_evidence {
+            RightMatchEvidence::Witnessed { witness, .. } => Some(witness.coverage_mode),
+            RightMatchEvidence::Missing => None,
+        },
+    };
     let lookup_key = build_witness_lookup_key(
         &prep.base_cut_id,
         &prep.branch_id,
         &prep.typed_plan,
         &branch_demand.demanded_keys_digest,
+        requested_coverage_mode,
+        &request.policy,
+        &prep.scope_digest,
     );
 
-    let branch_provider = JoinBranchProvider::for_counterfactual_branch(
+    let branch_provider = match JoinBranchProvider::for_counterfactual_branch(
         prep.left_subject.clone(),
         prep.right_subject.clone(),
         request.parley.overlay.scenario_id(),
@@ -335,7 +357,10 @@ pub fn orchestrate_parley_join_branch_with_store(
         decoded.branch_right_rows.clone(),
         decoded.branch_left_segments.clone(),
         decoded.branch_right_segments.clone(),
-    );
+    ) {
+        Ok(provider) => provider,
+        Err(err) => return failed(err, policy, counts),
+    };
 
     let (checked, match_witness) = match admit_branch_coverage(
         request,
@@ -389,6 +414,7 @@ struct PreparedBranchBindings<'a> {
     overlay_digest: String,
     scenario_digest: String,
     branch_id: String,
+    scope_digest: String,
     left_subject: JoinSubjectBinding,
     right_subject: JoinSubjectBinding,
     typed_plan: TypedJoinPlan,
@@ -517,6 +543,9 @@ fn build_witness_lookup_key(
     branch_id: &str,
     typed_plan: &TypedJoinPlan,
     demanded_keys_digest: &str,
+    coverage_mode: Option<JoinMatchCoverageMode>,
+    policy: &JoinBranchPolicyInputs<'_>,
+    scope_digest: &str,
 ) -> JoinBranchWitnessLookupKey {
     JoinBranchWitnessLookupKey {
         native_cut_digest: cut_id.to_owned(),
@@ -526,12 +555,57 @@ fn build_witness_lookup_key(
         join_kind: typed_plan.kind(),
         direction: typed_plan.direction(),
         demanded_keys_digest: demanded_keys_digest.to_owned(),
+        coverage_mode,
+        base_catalog_digest: policy.catalog_pair.base_digest().to_owned(),
+        evidence_catalog_digest: policy.catalog_pair.companion_digest().to_owned(),
+        audience: policy.checked_authorization.audience.clone(),
+        scope_digest: scope_digest.to_owned(),
+        resolver_version: policy.resolver_version.to_owned(),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Step 1: Branch pre-scan bindings, baseline receipt checks, and scenario ID
 // ---------------------------------------------------------------------------
+
+fn derive_scenario_branch_identity(
+    request: &ParleyJoinBranchRequest<'_>,
+    base_cut_id: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<(String, String, String), Box<JoinBranchOutcome>> {
+    let overlay_digest =
+        compute_assertion_overlay_digest(request.parley.overlay).map_err(|err| {
+            Box::new(rejected_empty(
+                JoinBranchRefusalReason::ScopeBindingMismatch {
+                    field: "overlay",
+                    detail: err.to_string(),
+                },
+                policy,
+                counts,
+            ))
+        })?;
+    let scenario_digest = compute_join_scenario_digest(
+        base_cut_id,
+        &overlay_digest,
+        request.policy.resolver_version,
+    )
+    .map_err(|err| Box::new(failed(err, policy, counts)))?;
+    let branch_id = branch_id_for_scenario(&scenario_digest)
+        .map_err(|err| Box::new(failed(err, policy, counts)))?;
+
+    if branch_id == request.baseline_receipt.ordered_subjects[0].branch_id {
+        return Err(Box::new(rejected_empty(
+            JoinBranchRefusalReason::InvalidBaselineReceipt {
+                detail: "hypothetical branch_id collided with observed baseline branch_id"
+                    .to_owned(),
+            },
+            policy,
+            counts,
+        )));
+    }
+    Ok((overlay_digest, scenario_digest, branch_id))
+}
 
 fn prepare_branch_bindings<'a>(
     request: &'a ParleyJoinBranchRequest<'a>,
@@ -574,35 +648,8 @@ fn prepare_branch_bindings<'a>(
     let target_is_left = overlay.relation() == left_rel;
 
     let base_cut_id = overlay.base_cut_digest().to_owned();
-    let overlay_digest = compute_assertion_overlay_digest(overlay).map_err(|err| {
-        Box::new(rejected_empty(
-            JoinBranchRefusalReason::ScopeBindingMismatch {
-                field: "overlay",
-                detail: err.to_string(),
-            },
-            policy,
-            counts,
-        ))
-    })?;
-    let scenario_digest = compute_join_scenario_digest(
-        &base_cut_id,
-        &overlay_digest,
-        request.policy.resolver_version,
-    )
-    .map_err(|err| Box::new(failed(err, policy, counts)))?;
-    let branch_id = branch_id_for_scenario(&scenario_digest)
-        .map_err(|err| Box::new(failed(err, policy, counts)))?;
-
-    if branch_id == request.baseline_receipt.ordered_subjects[0].branch_id {
-        return Err(Box::new(rejected_empty(
-            JoinBranchRefusalReason::InvalidBaselineReceipt {
-                detail: "hypothetical branch_id collided with observed baseline branch_id"
-                    .to_owned(),
-            },
-            policy,
-            counts,
-        )));
-    }
+    let (overlay_digest, scenario_digest, branch_id) =
+        derive_scenario_branch_identity(request, &base_cut_id, policy, counts)?;
 
     let left_subject = build_subject_binding(
         left_rel,
@@ -621,7 +668,20 @@ fn prepare_branch_bindings<'a>(
     let typed_plan = run_static_v2_typecheck(&request.policy, &left_subject, &right_subject)
         .map_err(|reason| Box::new(rejected_empty(reason, policy, counts)))?;
 
-    verify_baseline_receipt_contracts(request, &typed_plan, &base_cut_id, policy, counts)?;
+    let scope_digest =
+        verify_baseline_receipt_contracts(request, &typed_plan, &base_cut_id, policy, counts)?;
+
+    if let Some(token) = request.parley.admission_token {
+        validate_admission_token_bindings(
+            request,
+            token,
+            &overlay_digest,
+            &base_cut_id,
+            &scope_digest,
+            policy,
+            counts,
+        )?;
+    }
 
     Ok(PreparedBranchBindings {
         left_rel,
@@ -631,6 +691,7 @@ fn prepare_branch_bindings<'a>(
         overlay_digest,
         scenario_digest,
         branch_id,
+        scope_digest,
         left_subject,
         right_subject,
         typed_plan,
@@ -753,7 +814,7 @@ fn verify_baseline_receipt_contracts(
     base_cut_id: &str,
     policy: DiagnosticDisclosurePolicy,
     counts: JoinBranchExecutionCounts,
-) -> Result<(), Box<JoinBranchOutcome>> {
+) -> Result<String, Box<JoinBranchOutcome>> {
     let base = request.baseline_receipt;
     let ir_digest = query_ir_v2_digest_hex(request.policy.ir).map_err(|err| {
         Box::new(rejected_empty(
@@ -831,6 +892,155 @@ fn verify_baseline_receipt_contracts(
             policy,
             counts,
         )));
+    }
+    Ok(scope_binding.scope_digest().to_owned())
+}
+
+fn resolve_expected_numeric_profile_digest(
+    numeric_profile: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<String, Box<JoinBranchOutcome>> {
+    let profile = match numeric_profile {
+        EXACT_PROFILE_ID => NumericProfile::ExactV1,
+        KEN_BINARY64_PROFILE_ID => NumericProfile::Binary64FiniteV1,
+        other => {
+            return Err(Box::new(rejected_empty(
+                JoinBranchRefusalReason::ScopeBindingMismatch {
+                    field: "numericProfile",
+                    detail: format!("unsupported numeric profile `{other}`"),
+                },
+                policy,
+                counts,
+            )));
+        }
+    };
+    profile_digest_hex(profile).map_err(|err| {
+        Box::new(failed(
+            JoinBranchExecError::InvalidIdentity {
+                detail: format!("failed to compute numeric profile digest: {err}"),
+            },
+            policy,
+            counts,
+        ))
+    })
+}
+
+fn reject_scope_mismatch(
+    field: &'static str,
+    detail: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Box<JoinBranchOutcome> {
+    Box::new(rejected_empty(
+        JoinBranchRefusalReason::ScopeBindingMismatch {
+            field,
+            detail: detail.to_owned(),
+        },
+        policy,
+        counts,
+    ))
+}
+
+fn validate_admission_token_bindings(
+    request: &ParleyJoinBranchRequest<'_>,
+    token: &OperationAdmissionToken,
+    overlay_digest: &str,
+    base_cut_id: &str,
+    scope_digest: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<(), Box<JoinBranchOutcome>> {
+    let reject_token = |detail: String| {
+        Box::new(rejected_empty(
+            JoinBranchRefusalReason::ScenarioResolution(
+                ScenarioRefusalReason::OperationTokenRejected { detail },
+            ),
+            policy,
+            counts,
+        ))
+    };
+
+    if let Err(err) = token.verify_for_source_rehearsal(overlay_digest) {
+        return Err(reject_token(format!("{} ({err:?})", err.code())));
+    }
+    let [subject] = token.ordered_subjects() else {
+        return Err(reject_token(
+            "source rehearsal admission token must bind exactly one subject".to_owned(),
+        ));
+    };
+    if token.source_history_digest().is_none() || request.parley.targeted_source_history.is_none() {
+        return Err(reject_token(
+            "source rehearsal admission token requires a bound targeted source_history inventory"
+                .to_owned(),
+        ));
+    }
+
+    let expected_numeric_digest = resolve_expected_numeric_profile_digest(
+        &request.policy.ir.numeric_profile,
+        policy,
+        counts,
+    )?;
+    let (trust_digest, _) = build_dispatch_identities(&request.policy)
+        .map_err(|err| Box::new(failed(err, policy, counts)))?;
+
+    if subject.provider_kind != PARLEY_PROVIDER_KIND
+        || subject.namespace != request.parley.inventory.namespace
+        || subject.native_cut_digest != base_cut_id
+    {
+        return Err(reject_token(
+            "admission token subject disagreed with Parley-vous provider, namespace, or base cut"
+                .to_owned(),
+        ));
+    }
+    if subject.catalog_digest != request.policy.catalog_pair.base_digest() {
+        return Err(reject_scope_mismatch(
+            "admissionToken.catalogDigest",
+            "admission token base catalog digest disagreed with request catalog pair",
+            policy,
+            counts,
+        ));
+    }
+    if subject.evidence_catalog_digest.as_deref()
+        != Some(request.policy.catalog_pair.companion_digest())
+    {
+        return Err(reject_scope_mismatch(
+            "admissionToken.evidenceCatalogDigest",
+            "admission token companion catalog digest disagreed with request catalog pair",
+            policy,
+            counts,
+        ));
+    }
+    if subject.numeric_profile_id != request.policy.ir.numeric_profile
+        || subject.numeric_profile_digest != expected_numeric_digest
+    {
+        return Err(reject_scope_mismatch(
+            "admissionToken.numericProfile",
+            "admission token numeric profile disagreed with request QueryIrV2",
+            policy,
+            counts,
+        ));
+    }
+    if subject.resolver_version != request.policy.resolver_version {
+        return Err(reject_scope_mismatch(
+            "admissionToken.resolverVersion",
+            "admission token resolverVersion disagreed with request policy",
+            policy,
+            counts,
+        ));
+    }
+    if token.audience() != request.policy.checked_authorization.audience
+        || token.scope_digest() != scope_digest
+        || subject.scope_digest != scope_digest
+        || token.admission_policy_digest() != request.policy.admission_policy_digest
+        || token.trust_snapshot_digest() != trust_digest
+    {
+        return Err(reject_scope_mismatch(
+            "admissionToken.policy",
+            "admission token audience, scope, admission policy, or trust snapshot disagreed with request policy",
+            policy,
+            counts,
+        ));
     }
     Ok(())
 }
@@ -936,6 +1146,65 @@ fn resolve_verified_dual_cut(
     })
 }
 
+fn resolve_targeted_operand_for_branch(
+    fs: &impl Filesystem,
+    root: &str,
+    request: &ParleyJoinBranchRequest<'_>,
+    prep: &PreparedBranchBindings<'_>,
+    targeted_rel: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<ken_history::ResolvedScenario, Box<JoinBranchOutcome>> {
+    let scenario_req = ScenarioResolutionRequest {
+        inventory: request.parley.inventory,
+        manifest: request.parley.manifest,
+        overlay: request.parley.overlay,
+        relation: targeted_rel,
+        authorization_scope: request.parley.authorization_scope,
+        source_history: request.parley.targeted_source_history,
+        admission_token: request.parley.admission_token,
+        disclosure_policy: policy,
+        budget: request.budgets.scenario,
+    };
+
+    let resolved = match resolve_parley_scenario(fs, root, &scenario_req) {
+        ScenarioResolutionOutcome::Resolved(r) => *r,
+        ScenarioResolutionOutcome::RequiresEvidence {
+            reason,
+            disclosure_policy,
+        } => {
+            return Err(Box::new(requires_evidence_empty(
+                JoinBranchRefusalReason::ScenarioResolution(reason),
+                disclosure_policy,
+                counts,
+            )));
+        }
+        ScenarioResolutionOutcome::Rejected {
+            reason,
+            disclosure_policy,
+        } => {
+            return Err(Box::new(rejected_empty(
+                JoinBranchRefusalReason::ScenarioResolution(reason),
+                disclosure_policy,
+                counts,
+            )));
+        }
+    };
+
+    if !resolved.is_counterfactual
+        || resolved.base_cut_id != prep.base_cut_id
+        || resolved.overlay_digest != prep.overlay_digest
+    {
+        return Err(reject_scope_mismatch(
+            "resolvedScenario",
+            "resolved scenario bindings disagreed with pinned join branch",
+            policy,
+            counts,
+        ));
+    }
+    Ok(resolved)
+}
+
 fn resolve_both_operands_for_branch(
     fs: &impl Filesystem,
     root: &str,
@@ -959,55 +1228,20 @@ fn resolve_both_operands_for_branch(
         prep.left_rel
     };
 
-    let scenario_req = ScenarioResolutionRequest {
-        inventory: request.parley.inventory,
-        manifest: request.parley.manifest,
-        overlay: request.parley.overlay,
-        relation: targeted_rel,
-        authorization_scope: request.parley.authorization_scope,
-        source_history: request.parley.targeted_source_history,
-        admission_token: request.parley.admission_token,
-        disclosure_policy: policy,
-        budget: request.budgets.scenario,
-    };
-
-    let resolved_targeted = match resolve_parley_scenario(fs, root, &scenario_req) {
-        ScenarioResolutionOutcome::Resolved(r) => r,
-        ScenarioResolutionOutcome::RequiresEvidence {
-            reason,
-            disclosure_policy,
-        } => {
-            return Err(Box::new(requires_evidence_empty(
-                JoinBranchRefusalReason::ScenarioResolution(reason),
-                disclosure_policy,
-                counts,
-            )));
-        }
-        ScenarioResolutionOutcome::Rejected {
-            reason,
-            disclosure_policy,
-        } => {
-            return Err(Box::new(rejected_empty(
-                JoinBranchRefusalReason::ScenarioResolution(reason),
-                disclosure_policy,
-                counts,
-            )));
-        }
-    };
-
-    if !resolved_targeted.is_counterfactual
-        || resolved_targeted.base_cut_id != prep.base_cut_id
-        || resolved_targeted.overlay_digest != prep.overlay_digest
-    {
-        return Err(Box::new(rejected_empty(
-            JoinBranchRefusalReason::ScopeBindingMismatch {
-                field: "resolvedScenario",
-                detail: "resolved scenario bindings disagreed with pinned join branch".to_owned(),
-            },
+    // I-10: Validate sibling_source_history structural canonicalization and (relation, cut_digest)
+    // binding BEFORE resolve_parley_scenario can return RequiresEvidence on an incomplete target.
+    if let Some(sibling_hist) = request.parley.sibling_source_history {
+        let _ = validate_sibling_source_history_header(
+            sibling_hist,
+            sibling_rel,
+            &prep.base_cut_id,
             policy,
             counts,
-        )));
+        )?;
     }
+
+    let resolved_targeted =
+        resolve_targeted_operand_for_branch(fs, root, request, prep, targeted_rel, policy, counts)?;
 
     let sibling_rows = resolve_aligned_sibling_operand(
         fs,
@@ -1145,6 +1379,34 @@ fn resolve_aligned_sibling_operand(
         .collect())
 }
 
+fn validate_sibling_source_history_header(
+    supplied: &SourceHistoryInventory,
+    sibling_rel: &str,
+    cut_id: &str,
+    policy: DiagnosticDisclosurePolicy,
+    counts: JoinBranchExecutionCounts,
+) -> Result<SourceHistoryInventory, Box<JoinBranchOutcome>> {
+    let invalid_inv = |detail: String| {
+        Box::new(rejected_empty(
+            JoinBranchRefusalReason::ScenarioResolution(
+                ScenarioRefusalReason::InvalidSourceHistoryInventory { detail },
+            ),
+            policy,
+            counts,
+        ))
+    };
+    let canonical = supplied
+        .canonicalize()
+        .map_err(|err| invalid_inv(err.to_string()))?;
+    if canonical.relation != sibling_rel || canonical.cut_digest != cut_id {
+        return Err(invalid_inv(format!(
+            "sibling source history ({}, {}) disagreed with ({sibling_rel}, {cut_id})",
+            canonical.relation, canonical.cut_digest
+        )));
+    }
+    Ok(canonical)
+}
+
 fn verify_sibling_source_history(
     supplied: &SourceHistoryInventory,
     sibling_rel: &str,
@@ -1163,15 +1425,8 @@ fn verify_sibling_source_history(
         ))
     };
 
-    let canonical = supplied
-        .canonicalize()
-        .map_err(|err| invalid_inv(err.to_string()))?;
-    if canonical.relation != sibling_rel || canonical.cut_digest != cut_id {
-        return Err(invalid_inv(format!(
-            "sibling source history ({}, {}) disagreed with ({sibling_rel}, {cut_id})",
-            canonical.relation, canonical.cut_digest
-        )));
-    }
+    let canonical =
+        validate_sibling_source_history_header(supplied, sibling_rel, cut_id, policy, counts)?;
     let expected = build_source_history_inventory_from_assertions(sibling_rel, cut_id, assertions)
         .map_err(|err| {
             Box::new(rejected_empty(
@@ -1187,6 +1442,25 @@ fn verify_sibling_source_history(
     let expected_canonical = expected
         .canonicalize()
         .map_err(|err| invalid_inv(err.to_string()))?;
+
+    // I-10: Enforce Rejected-over-RequiresEvidence precedence by rejecting any extra/unexpected
+    // fact or any Complete role entry disagreeing with expected_canonical BEFORE reporting
+    // missing or redacted roles as RequiresEvidence.
+    for entry in &canonical.entries {
+        let Some(expected_entry) = expected_canonical.role_entry(&entry.fact_id, entry.role) else {
+            return Err(invalid_inv(format!(
+                "sibling source history contains unexpected entry ({}, {:?}) absent from verified Bronze cut",
+                entry.fact_id, entry.role
+            )));
+        };
+        if entry.state == SourceRoleCoverageState::Complete && entry != expected_entry {
+            return Err(invalid_inv(format!(
+                "sibling source history Complete entry ({}, {:?}) disagreed with verified Bronze cut",
+                entry.fact_id, entry.role
+            )));
+        }
+    }
+
     check_sibling_role_completeness(&canonical, &expected_canonical, sibling_rel, policy, counts)?;
     if canonical != expected_canonical {
         return Err(invalid_inv(
@@ -1468,6 +1742,7 @@ fn admit_branch_coverage(
             let produced = resolve_or_produce_branch_evidence(
                 request,
                 prep,
+                branch_demand,
                 desired_mode,
                 producer_auth,
                 lookup_key,
@@ -1547,10 +1822,97 @@ fn admit_branch_coverage(
     }
 }
 
+fn authority_ref_matches_and_active(
+    auth_ref: &AuthorityRef,
+    producer_auth: &ken_compiler::JoinEvidenceProducerAuth,
+    evaluation_time: UtcTimestamp,
+) -> bool {
+    if auth_ref.issuer_id != producer_auth.issuer_id
+        || auth_ref.verifier_profile_id != producer_auth.verifier_profile_id
+        || auth_ref.trust_snapshot_digest.as_deref()
+            != Some(producer_auth.trust_snapshot_digest.as_str())
+    {
+        return false;
+    }
+    let (Some(valid_from_raw), Some(valid_until_raw)) = (
+        auth_ref.valid_from.as_deref(),
+        auth_ref.valid_until.as_deref(),
+    ) else {
+        return false;
+    };
+    let (Ok(valid_from), Ok(valid_until)) = (
+        UtcTimestamp::parse(valid_from_raw),
+        UtcTimestamp::parse(valid_until_raw),
+    ) else {
+        return false;
+    };
+    valid_from <= evaluation_time && evaluation_time < valid_until
+}
+
+fn cached_evidence_is_compatible(
+    cached: &ProducedJoinEvidence,
+    request: &ParleyJoinBranchRequest<'_>,
+    prep: &PreparedBranchBindings<'_>,
+    branch_demand: &ReconstructedLeftDemand,
+    desired_mode: JoinMatchCoverageMode,
+    producer_auth: &ken_compiler::JoinEvidenceProducerAuth,
+    scope_digest: &str,
+) -> bool {
+    let mode_ok = if branch_demand.left_filtered_row_count == 0 {
+        cached.match_witness.coverage_mode == JoinMatchCoverageMode::EmptyLeftNoScan
+    } else {
+        cached.match_witness.coverage_mode == desired_mode
+            && (desired_mode != JoinMatchCoverageMode::FullRightRelation
+                || cached.right_full_witness.is_some())
+    };
+    if !mode_ok {
+        return false;
+    }
+    let mw = &cached.match_witness;
+    if mw.base_catalog_digest != request.policy.catalog_pair.base_digest()
+        || mw.evidence_catalog_digest != request.policy.catalog_pair.companion_digest()
+        || mw.audience != request.policy.checked_authorization.audience
+        || mw.scope_digest != scope_digest
+        || mw.ordered_subjects[0] != prep.left_subject
+        || mw.ordered_subjects[1] != prep.right_subject
+    {
+        return false;
+    }
+    let left_subj = &cached.left_witness.subject;
+    if left_subj.catalog_digest != request.policy.catalog_pair.base_digest()
+        || left_subj.evidence_catalog_digest.as_deref()
+            != Some(request.policy.catalog_pair.companion_digest())
+        || left_subj.scope_digest != scope_digest
+        || left_subj.resolver_version != request.policy.resolver_version
+        || left_subj.native_cut_digest != prep.left_subject.native_cut_digest
+    {
+        return false;
+    }
+    let eval_time = request.policy.evaluation_time;
+    if !(mw.effective_valid_from <= eval_time && eval_time < mw.effective_valid_until) {
+        return false;
+    }
+    if !authority_ref_matches_and_active(
+        &cached.left_witness.authority_ref,
+        producer_auth,
+        eval_time,
+    ) || !authority_ref_matches_and_active(&mw.authority_ref, producer_auth, eval_time)
+    {
+        return false;
+    }
+    if let Some((right_w, _)) = &cached.right_full_witness
+        && !authority_ref_matches_and_active(&right_w.authority_ref, producer_auth, eval_time)
+    {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_or_produce_branch_evidence(
     request: &ParleyJoinBranchRequest<'_>,
     prep: &PreparedBranchBindings<'_>,
+    branch_demand: &ReconstructedLeftDemand,
     desired_mode: JoinMatchCoverageMode,
     producer_auth: &ken_compiler::JoinEvidenceProducerAuth,
     lookup_key: &JoinBranchWitnessLookupKey,
@@ -1561,7 +1923,18 @@ fn resolve_or_produce_branch_evidence(
 ) -> Result<ProducedJoinEvidence, Box<JoinBranchOutcome>> {
     let cached = witness_store
         .as_deref_mut()
-        .and_then(|store| store.lookup(lookup_key).cloned());
+        .and_then(|store| store.lookup(lookup_key).cloned())
+        .filter(|ev| {
+            cached_evidence_is_compatible(
+                ev,
+                request,
+                prep,
+                branch_demand,
+                desired_mode,
+                producer_auth,
+                &lookup_key.scope_digest,
+            )
+        });
     if let Some(ev) = cached {
         return Ok(ev);
     }
@@ -1907,7 +2280,6 @@ fn dispatch_and_seal_hypothetical(
         scenario_digest: &prep.scenario_digest,
         baseline_receipt: request.baseline_receipt,
     };
-    counts.branch_join_executions = counts.branch_join_executions.saturating_add(1);
 
     match checked.typed_plan().kind() {
         JoinKind::Inner | JoinKind::Left => {
@@ -1926,7 +2298,11 @@ fn dispatch_and_seal_hypothetical(
             .inspect_err(|_| {
                 counts.branch_left_exec_scans = branch_provider.exec_left_scans();
                 counts.branch_right_exec_scans = branch_provider.exec_right_scans();
+                if counts.branch_left_exec_scans > 0 {
+                    counts.branch_join_executions = counts.branch_join_executions.saturating_add(1);
+                }
             })?;
+            counts.branch_join_executions = counts.branch_join_executions.saturating_add(1);
             counts.branch_left_exec_scans = branch_provider.exec_left_scans();
             counts.branch_right_exec_scans = branch_provider.exec_right_scans();
             counts.branch_output_rows = result.rows.len();
@@ -1967,7 +2343,11 @@ fn dispatch_and_seal_hypothetical(
             .inspect_err(|_| {
                 counts.branch_left_exec_scans = branch_provider.exec_left_scans();
                 counts.branch_right_exec_scans = branch_provider.exec_right_scans();
+                if counts.branch_left_exec_scans > 0 {
+                    counts.branch_join_executions = counts.branch_join_executions.saturating_add(1);
+                }
             })?;
+            counts.branch_join_executions = counts.branch_join_executions.saturating_add(1);
             counts.branch_left_exec_scans = branch_provider.exec_left_scans();
             counts.branch_right_exec_scans = branch_provider.exec_right_scans();
             counts.branch_output_rows = outcome.rows.len();
@@ -2038,6 +2418,19 @@ fn execute_and_seal_branch(
         &mut counts,
     ) {
         Ok(pair) => pair,
+        Err(
+            JoinBranchExecError::ForwardJoin(ForwardJoinError::Dispatch(dispatch_err))
+            | JoinBranchExecError::AntiJoin(AntiJoinError::Dispatch(dispatch_err)),
+        ) => {
+            return rejected_with_keys(
+                JoinBranchRefusalReason::DispatchRejected(dispatch_err),
+                policy,
+                baseline_demand.demanded_keys,
+                branch_demand.demanded_keys,
+                Some(lookup_key),
+                counts,
+            );
+        }
         Err(err) => return failed(err, policy, counts),
     };
 

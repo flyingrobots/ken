@@ -43,6 +43,7 @@ use crate::exec::{ExecContext, Value};
 use crate::forward_join::{
     ForwardJoinResult, GrainKey, GrainScalar, JoinMatchState, JoinUnmatchedReason,
 };
+use crate::join_branch::JOIN_BRANCH_ID_PREFIX;
 use crate::receipt::ExecutionMetadata;
 
 pub use codec::{
@@ -688,6 +689,8 @@ fn validate_hypothetical_binding(
     }
 
     let base = binding.baseline_receipt;
+    let expected_authorized_scope: Vec<String> =
+        checked.authorized_relations().iter().cloned().collect();
     if base.query_ir_digest != checked.query_ir_digest()
         || base.base_catalog_digest != checked.catalog_pair().base_catalog_digest()
         || base.evidence_catalog_digest != checked.catalog_pair().evidence_catalog_digest()
@@ -700,6 +703,7 @@ fn validate_hypothetical_binding(
         || base.audience != checked.audience()
         || base.population_scope != checked.population_scope()
         || base.scope_digest != checked.scope_digest()
+        || base.authorized_scope != expected_authorized_scope
     {
         return Err(JoinReceiptError::EmissionMismatch {
             detail: "baseline JoinReceipt contract headers disagreed with branch context"
@@ -707,6 +711,7 @@ fn validate_hypothetical_binding(
         });
     }
 
+    let expected_branch_id = format!("{JOIN_BRANCH_ID_PREFIX}{}", binding.scenario_digest);
     for (base_subj, branch_subj) in [
         (&base.ordered_subjects[0], checked.left_subject()),
         (&base.ordered_subjects[1], checked.right_subject()),
@@ -729,6 +734,20 @@ fn validate_hypothetical_binding(
                 detail:
                     "hypothetical join branch must carry a distinct branchId from observed baseline"
                         .to_owned(),
+            });
+        }
+        if branch_subj.branch_id != expected_branch_id {
+            return Err(JoinReceiptError::EmissionMismatch {
+                detail: format!(
+                    "hypothetical join branchId {:?} must equal {expected_branch_id:?}",
+                    branch_subj.branch_id
+                ),
+            });
+        }
+        if binding.scenario_digest == branch_subj.native_cut_digest {
+            return Err(JoinReceiptError::StructuralViolation {
+                field: "subjectKind.scenarioDigest".to_owned(),
+                reason: "hypothetical scenarioDigest must not equal nativeCutDigest".to_owned(),
             });
         }
     }

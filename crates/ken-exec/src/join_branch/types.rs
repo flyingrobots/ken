@@ -34,6 +34,9 @@ use crate::receipt::ExecutionMetadata;
 /// Canonical digest domain for `ken.scenario/v1` scenario identities (`RFC-13` §3).
 pub const JOIN_SCENARIO_DOMAIN: &str = "ken.scenario/v1";
 
+/// Canonical digest domain for `ken.resolution-profile/v1` resolution profile identities (`RFC-13` §3).
+pub const JOIN_RESOLUTION_PROFILE_DOMAIN: &str = "ken.resolution-profile/v1";
+
 /// Prefix used to derive canonical hypothetical `branch_id` bindings from a `ken.scenario/v1`
 /// digest, keeping every scenario branch disjoint from [`OBSERVED_JOIN_BRANCH_ID`] and from
 /// every sibling scenario sharing the same observed cut (`RFC-11` §J07).
@@ -43,14 +46,19 @@ pub const JOIN_BRANCH_ID_PREFIX: &str = "branch:scenario:";
 pub const OBSERVED_JOIN_BRANCH_ID: &str = "branch:main";
 
 /// Computes the canonical `ken.scenario/v1` SHA-256 hex identity from `(base_cut_digest,
-/// overlay_digest, resolver_version)` (`RFC-13` §3).
+/// overlay_digest, resolver_version)` matching `RFC-13` §3 and `ken-delta`'s `ScenarioIdentity`.
 ///
-/// Kept strictly distinct from observed provider cut identities.
+/// First computes `resolutionProfileDigest` under [`JOIN_RESOLUTION_PROFILE_DOMAIN`]
+/// (`{"resolverVersion": resolver_version, "version": "ken.resolution-profile/v1"}`),
+/// then digests `{"version": "ken.scenario/v1", "baseCutDigest": base_cut_digest,
+/// "overlayDigest": overlay_digest, "resolutionProfileDigest": resolution_profile_digest}`
+/// under [`JOIN_SCENARIO_DOMAIN`]. Kept strictly distinct from observed provider cut identities.
 ///
 /// # Errors
 ///
 /// Returns [`JoinBranchExecError::InvalidIdentity`] if any digest is not lowercase 64-hex,
-/// `resolver_version` is blank or contains NUL, or canonical JCS framing fails.
+/// `resolver_version` is blank or contains NUL, the computed digest collides with
+/// `base_cut_digest`, or canonical JCS framing fails.
 pub fn compute_join_scenario_digest(
     base_cut_digest: &str,
     overlay_digest: &str,
@@ -63,16 +71,33 @@ pub fn compute_join_scenario_digest(
             detail: "resolverVersion must be non-blank and NUL-free".to_owned(),
         });
     }
+    let resolution_profile_payload = json!({
+        "resolverVersion": resolver_version,
+        "version": JOIN_RESOLUTION_PROFILE_DOMAIN,
+    });
+    let resolution_profile_digest =
+        domain_digest_hex(JOIN_RESOLUTION_PROFILE_DOMAIN, &resolution_profile_payload).map_err(
+            |err| JoinBranchExecError::InvalidIdentity {
+                detail: format!("failed to digest resolution profile identity: {err}"),
+            },
+        )?;
     let payload = json!({
+        "version": JOIN_SCENARIO_DOMAIN,
         "baseCutDigest": base_cut_digest,
         "overlayDigest": overlay_digest,
-        "resolverVersion": resolver_version,
+        "resolutionProfileDigest": resolution_profile_digest,
     });
-    domain_digest_hex(JOIN_SCENARIO_DOMAIN, &payload).map_err(|err| {
+    let digest = domain_digest_hex(JOIN_SCENARIO_DOMAIN, &payload).map_err(|err| {
         JoinBranchExecError::InvalidIdentity {
             detail: format!("failed to digest scenario identity: {err}"),
         }
-    })
+    })?;
+    if digest == base_cut_digest {
+        return Err(JoinBranchExecError::InvalidIdentity {
+            detail: "scenarioDigest must remain distinct from baseCutDigest".to_owned(),
+        });
+    }
+    Ok(digest)
 }
 
 /// Derives the canonical hypothetical `branch_id` (`"branch:scenario:<scenario_digest>"`)
@@ -99,12 +124,14 @@ fn validate_sha256_hex(value: &str, field: &'static str) -> Result<(), JoinBranc
     Ok(())
 }
 
-/// Full branch- and demand-scoped lookup key for join witness stores (`RFC-11` §J07).
+/// Full branch-, policy-, and demand-scoped lookup key for join witness stores (`RFC-11` §J07).
 ///
 /// Binds `native_cut_digest`, `branch_id`, `query_ir_digest`, `relationship`, `join_kind`,
-/// `direction`, and `demanded_keys_digest` so neither baseline witnesses nor sibling
-/// scenario witnesses sharing one observed cut can ever collide or serve stale coverage.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `direction`, `demanded_keys_digest`, `coverage_mode`, `base_catalog_digest`,
+/// `evidence_catalog_digest`, `audience`, `scope_digest`, and `resolver_version` so neither
+/// baseline witnesses, sibling scenario witnesses, weaker coverage modes, nor cross-audience /
+/// cross-catalog witnesses sharing one observed cut can ever collide or poison cache lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JoinBranchWitnessLookupKey {
     /// Immutable observed Parley-vous cut digest shared across baseline and sibling branches.
     pub native_cut_digest: String,
@@ -120,6 +147,58 @@ pub struct JoinBranchWitnessLookupKey {
     pub direction: JoinDirection,
     /// Canonical `ken.join-key-demand/v1` digest of the rebuilt left key set `K`.
     pub demanded_keys_digest: String,
+    /// Requested or observed right-side coverage mode (`None` when supplied evidence is `Missing`).
+    pub coverage_mode: Option<JoinMatchCoverageMode>,
+    /// Lowercase 64-hex digest of the pinned `wesley-data-catalog/v2` base catalog.
+    pub base_catalog_digest: String,
+    /// Lowercase 64-hex digest of the pinned `ken.evidence-catalog/v1` companion catalog.
+    pub evidence_catalog_digest: String,
+    /// Entitled target audience bound at admission.
+    pub audience: String,
+    /// Canonical lowercase 64-hex `ken.evidence-scope/v1` digest.
+    pub scope_digest: String,
+    /// Pinned deterministic resolution profile version identifier.
+    pub resolver_version: String,
+}
+
+const fn coverage_mode_sort_rank(mode: Option<JoinMatchCoverageMode>) -> u8 {
+    match mode {
+        None => 0,
+        Some(JoinMatchCoverageMode::EmptyLeftNoScan) => 1,
+        Some(JoinMatchCoverageMode::KeyScopedMultiplicities) => 2,
+        Some(JoinMatchCoverageMode::FullRightRelation) => 3,
+    }
+}
+
+impl Ord for JoinBranchWitnessLookupKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.native_cut_digest
+            .cmp(&other.native_cut_digest)
+            .then_with(|| self.branch_id.cmp(&other.branch_id))
+            .then_with(|| self.query_ir_digest.cmp(&other.query_ir_digest))
+            .then_with(|| self.relationship.cmp(&other.relationship))
+            .then_with(|| self.join_kind.cmp(&other.join_kind))
+            .then_with(|| self.direction.cmp(&other.direction))
+            .then_with(|| self.demanded_keys_digest.cmp(&other.demanded_keys_digest))
+            .then_with(|| {
+                coverage_mode_sort_rank(self.coverage_mode)
+                    .cmp(&coverage_mode_sort_rank(other.coverage_mode))
+            })
+            .then_with(|| self.base_catalog_digest.cmp(&other.base_catalog_digest))
+            .then_with(|| {
+                self.evidence_catalog_digest
+                    .cmp(&other.evidence_catalog_digest)
+            })
+            .then_with(|| self.audience.cmp(&other.audience))
+            .then_with(|| self.scope_digest.cmp(&other.scope_digest))
+            .then_with(|| self.resolver_version.cmp(&other.resolver_version))
+    }
+}
+
+impl PartialOrd for JoinBranchWitnessLookupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Single observed witness lookup event recorded by [`crate::join_branch::JoinBranchWitnessStore`]
