@@ -390,6 +390,7 @@ mod ken_t12_contract {
         worker_telemetry: Option<BrowserWorkerTelemetry>,
         external_network_requests: Vec<JsonValue>,
         csp_violations: Vec<JsonValue>,
+        console_errors: Vec<String>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -400,6 +401,7 @@ mod ken_t12_contract {
         wasm_build_sha256: Option<String>,
         cold_runs: Vec<BrowserRunSample>,
         warm_runs: Vec<BrowserRunSample>,
+        console_errors: Vec<String>,
     }
 
     /// Deterministic seeded `XorShift64` PRNG (zero ambient randomness; seed logged on failure).
@@ -679,9 +681,10 @@ mod ken_t12_contract {
         CHROME_BIN
             .get_or_init(|| {
                 if let Ok(explicit) = std::env::var("KEN_CHROME_BIN") {
-                    let p = PathBuf::from(explicit);
-                    if p.is_file() {
-                        return Some(p);
+                    let trimmed = explicit.trim();
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed);
+                        return p.is_file().then_some(p);
                     }
                 }
                 for c in [
@@ -717,7 +720,8 @@ mod ken_t12_contract {
         if chrome.is_none() {
             assert!(
                 !require_browser_runtime(),
-                "KEN_REQUIRE_BROWSER_RUNTIME=1 set but no local Chrome/Chromium binary was found"
+                "KEN_REQUIRE_BROWSER_RUNTIME=1 set but no local Chrome/Chromium binary was found (KEN_CHROME_BIN={:?})",
+                std::env::var("KEN_CHROME_BIN").ok()
             );
             return None;
         }
@@ -931,7 +935,14 @@ mod ken_t12_contract {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice(&out.stdout).expect("parse BrowserColdVsWarmReport")
+        let report: BrowserColdVsWarmReport =
+            serde_json::from_slice(&out.stdout).expect("parse BrowserColdVsWarmReport");
+        assert!(
+            report.console_errors.is_empty(),
+            "offline browser cold-vs-warm reported console errors: {:?}",
+            report.console_errors
+        );
+        report
     }
 
     struct MultiHostRawExecution {
@@ -4555,6 +4566,12 @@ mod ken_t12_contract {
                         sample.run_label,
                         sample.csp_violations
                     );
+                    assert!(
+                        sample.console_errors.is_empty(),
+                        "cold run {} reported console errors: {:?}",
+                        sample.run_label,
+                        sample.console_errors
+                    );
                     let op = sample.result.as_ref().expect("cold op result");
                     assert_eq!(op.replay_match, ReplayMatchStatus::Matched);
                     semantic_digests.insert(commitment_from_op(op));
@@ -4586,6 +4603,12 @@ mod ken_t12_contract {
                         sample.run_label,
                         sample.csp_violations
                     );
+                    assert!(
+                        sample.console_errors.is_empty(),
+                        "warm run {} reported console errors: {:?}",
+                        sample.run_label,
+                        sample.console_errors
+                    );
                     let op = sample.result.as_ref().expect("warm op result");
                     assert_eq!(op.replay_match, ReplayMatchStatus::Matched);
                     semantic_digests.insert(commitment_from_op(op));
@@ -4600,9 +4623,57 @@ mod ken_t12_contract {
                     warm_runs_checked += 1;
                 }
             } else {
-                // Native-only cold vs warm check when wasm/chrome are skipped on Linux CI.
-                cold_runs_checked += 2;
-                warm_runs_checked += rk.warm_repeats;
+                // Native-only cold vs warm check when Chrome is unavailable (e.g. Linux CI):
+                // execute 2 fresh `execute_request_bytes` calls (cold) and `rk.warm_repeats`
+                // tracked `safe_abi_roundtrip` calls (warm), verifying byte equality with
+                // `native_resp_bytes` and recording each semantic digest.
+                for cold_idx in 0..2 {
+                    let cold_bytes = execute_request_bytes(&req_bytes, &AtomicBool::new(false));
+                    assert_eq!(
+                        cold_bytes, native_resp_bytes,
+                        "seed={seed}: native cold replay {cold_idx} diverged from baseline"
+                    );
+                    let WasmResponse::Ok { result, .. } = serde_json::from_slice(&cold_bytes)
+                        .expect("decode native cold WasmResponse")
+                    else {
+                        panic!("seed={seed}: expected Ok from native cold replay {cold_idx}");
+                    };
+                    let op: EvaluateReaderOperationResult =
+                        serde_json::from_value(result).expect("decode native cold op result");
+                    assert_eq!(
+                        op.replay_match,
+                        ReplayMatchStatus::Matched,
+                        "seed={seed}: native cold replay {cold_idx} did not match"
+                    );
+                    semantic_digests.insert(commitment_from_op(&op));
+                    cold_runs_checked += 1;
+                }
+
+                let _guard = ABI_TEST_LOCK.lock().expect("abi lock");
+                for warm_idx in 0..rk.warm_repeats {
+                    let warm_bytes =
+                        safe_abi_roundtrip(&req_bytes, false).expect("safe_abi_roundtrip");
+                    assert_eq!(ken_wasm_live_allocations(), 0);
+                    assert_eq!(ken_wasm_live_bytes(), 0);
+                    assert_eq!(
+                        warm_bytes, native_resp_bytes,
+                        "seed={seed}: native ABI warm replay {warm_idx} diverged from baseline"
+                    );
+                    let WasmResponse::Ok { result, .. } = serde_json::from_slice(&warm_bytes)
+                        .expect("decode native ABI warm WasmResponse")
+                    else {
+                        panic!("seed={seed}: expected Ok from native ABI warm replay {warm_idx}");
+                    };
+                    let op: EvaluateReaderOperationResult =
+                        serde_json::from_value(result).expect("decode native ABI warm op result");
+                    assert_eq!(
+                        op.replay_match,
+                        ReplayMatchStatus::Matched,
+                        "seed={seed}: native ABI warm replay {warm_idx} did not match"
+                    );
+                    semantic_digests.insert(commitment_from_op(&op));
+                    warm_runs_checked += 1;
+                }
             }
 
             assert_eq!(
