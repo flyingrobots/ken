@@ -2549,57 +2549,64 @@ mod ken_t04_contract {
                 "AVG with negative afterDenominator must fail closed"
             );
 
-            // (c) Additive sign + reason compatibility.
-            let make_single_contrib = |kind: CanonicalContributionKind,
-                                       reason: CanonicalContributionReason,
-                                       delta: &str,
-                                       before: &str,
-                                       after: &str| {
+            // (c) Additive kind/reason compatibility and count unit-delta invariants.
+            let make_single_report =
+                |kind: CanonicalContributionKind,
+                 reason: CanonicalContributionReason,
+                 delta: &str,
+                 before: &str,
+                 after: &str| CanonicalAdditiveDelta {
+                    contributions: vec![CanonicalContribution {
+                        grain_key: "group=g1".to_owned(),
+                        group_key: "g1".to_owned(),
+                        kind,
+                        reason,
+                        delta: tagged_int(delta),
+                        evidence_refs: vec!["ev-1".to_owned()],
+                    }],
+                    group_reconciliations: vec![CanonicalGroupReconciliation {
+                        group_key: "g1".to_owned(),
+                        before_total: Some(tagged_int(before)),
+                        after_total: Some(tagged_int(after)),
+                        expected_delta: tagged_int(delta),
+                        sum_of_contributions: tagged_int(delta),
+                        reconciled: true,
+                    }],
+                    all_reconciled: true,
+                };
+            let make_single_sum_contrib = |kind: CanonicalContributionKind,
+                                           reason: CanonicalContributionReason,
+                                           delta: &str,
+                                           before: &str,
+                                           after: &str| {
                 synthetic_explanation(
                     &d1,
                     &d2,
                     BranchMeasureAttribution::AdditiveSum {
                         group_field: "group".to_owned(),
                         measure_field: "value".to_owned(),
-                        report: CanonicalAdditiveDelta {
-                            contributions: vec![CanonicalContribution {
-                                grain_key: "group=g1".to_owned(),
-                                group_key: "g1".to_owned(),
-                                kind,
-                                reason,
-                                delta: tagged_int(delta),
-                                evidence_refs: vec!["ev-1".to_owned()],
-                            }],
-                            group_reconciliations: vec![CanonicalGroupReconciliation {
-                                group_key: "g1".to_owned(),
-                                before_total: Some(tagged_int(before)),
-                                after_total: Some(tagged_int(after)),
-                                expected_delta: tagged_int(delta),
-                                sum_of_contributions: tagged_int(delta),
-                                reconciled: true,
-                            }],
-                            all_reconciled: true,
-                        },
+                        report: make_single_report(kind, reason, delta, before, after),
                     },
                 )
             };
+            let make_single_count_contrib =
+                |kind: CanonicalContributionKind,
+                 reason: CanonicalContributionReason,
+                 delta: &str,
+                 before: &str,
+                 after: &str| {
+                    synthetic_explanation(
+                        &d1,
+                        &d2,
+                        BranchMeasureAttribution::AdditiveCount {
+                            group_field: "group".to_owned(),
+                            report: make_single_report(kind, reason, delta, before, after),
+                        },
+                    )
+                };
 
-            // Invalid sign/reason combinations must all fail closed.
-            let invalid_cases = [
-                (
-                    CanonicalContributionKind::Credit,
-                    CanonicalContributionReason::NewArrival,
-                    "-5",
-                    "10",
-                    "5",
-                ),
-                (
-                    CanonicalContributionKind::Credit,
-                    CanonicalContributionReason::NewArrival,
-                    "0",
-                    "10",
-                    "10",
-                ),
+            // Invalid AdditiveSum kind/reason or non-zero EvidenceOnly must fail closed.
+            let invalid_sum_cases = [
                 (
                     CanonicalContributionKind::Credit,
                     CanonicalContributionReason::Removed,
@@ -2613,20 +2620,6 @@ mod ken_t04_contract {
                     "5",
                     "10",
                     "15",
-                ),
-                (
-                    CanonicalContributionKind::Debit,
-                    CanonicalContributionReason::Removed,
-                    "5",
-                    "10",
-                    "15",
-                ),
-                (
-                    CanonicalContributionKind::Debit,
-                    CanonicalContributionReason::Removed,
-                    "0",
-                    "10",
-                    "10",
                 ),
                 (
                     CanonicalContributionKind::Debit,
@@ -2650,22 +2643,117 @@ mod ken_t04_contract {
                     "11",
                 ),
             ];
-            for (kind, reason, delta, before, after) in invalid_cases {
-                let exp = make_single_contrib(kind, reason, delta, before, after);
+            for (kind, reason, delta, before, after) in invalid_sum_cases {
+                let exp = make_single_sum_contrib(kind, reason, delta, before, after);
                 assert!(
                     verify_branch_delta_explanation(&exp).is_err(),
-                    "invalid contribution ({kind:?}, {reason:?}, delta={delta}) must fail closed"
+                    "invalid AdditiveSum contribution ({kind:?}, {reason:?}, delta={delta}) must fail closed"
                 );
             }
 
-            // All 9 valid (kind, reason, sign) pairings must pass.
-            let valid_cases = [
+            // Invalid AdditiveCount unit-delta or kind/reason combinations must fail closed.
+            let invalid_count_cases = [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "2",
+                    "10",
+                    "12",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::Removed,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "-2",
+                    "10",
+                    "8",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::NewArrival,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::NewArrival,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "1",
+                    "10",
+                    "11",
+                ),
+            ];
+            for (kind, reason, delta, before, after) in invalid_count_cases {
+                let exp = make_single_count_contrib(kind, reason, delta, before, after);
+                assert!(
+                    verify_branch_delta_explanation(&exp).is_err(),
+                    "invalid AdditiveCount contribution ({kind:?}, {reason:?}, delta={delta}) must fail closed"
+                );
+            }
+
+            // All 9 valid AdditiveSum (kind, reason) pairings plus signed/zero measures must pass.
+            let valid_sum_cases = [
                 (
                     CanonicalContributionKind::Credit,
                     CanonicalContributionReason::NewArrival,
                     "5",
                     "10",
                     "15",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "-5",
+                    "10",
+                    "5",
                 ),
                 (
                     CanonicalContributionKind::Credit,
@@ -2689,11 +2777,25 @@ mod ken_t04_contract {
                     "15",
                 ),
                 (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::ValueCorrectedCredit,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
                     CanonicalContributionKind::Debit,
                     CanonicalContributionReason::Removed,
                     "-5",
                     "10",
                     "5",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "5",
+                    "10",
+                    "15",
                 ),
                 (
                     CanonicalContributionKind::Debit,
@@ -2717,6 +2819,13 @@ mod ken_t04_contract {
                     "5",
                 ),
                 (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::ValueCorrectedDebit,
+                    "0",
+                    "10",
+                    "10",
+                ),
+                (
                     CanonicalContributionKind::EvidenceOnly,
                     CanonicalContributionReason::EvidenceChanged,
                     "0",
@@ -2724,11 +2833,72 @@ mod ken_t04_contract {
                     "10",
                 ),
             ];
-            for (kind, reason, delta, before, after) in valid_cases {
-                let exp = make_single_contrib(kind, reason, delta, before, after);
+            for (kind, reason, delta, before, after) in valid_sum_cases {
+                let exp = make_single_sum_contrib(kind, reason, delta, before, after);
                 verify_branch_delta_explanation(&exp).unwrap_or_else(|e| {
                     panic!(
-                        "valid contribution ({kind:?}, {reason:?}, delta={delta}) should pass: {e}"
+                        "valid AdditiveSum contribution ({kind:?}, {reason:?}, delta={delta}) should pass: {e}"
+                    )
+                });
+            }
+
+            // Valid AdditiveCount (+1 Credit, -1 Debit, 0 EvidenceOnly) must pass.
+            let valid_count_cases = [
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::NewArrival,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::WhereEntered,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Credit,
+                    CanonicalContributionReason::GroupMoveCredit,
+                    "1",
+                    "10",
+                    "11",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::Removed,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::WhereExited,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::Debit,
+                    CanonicalContributionReason::GroupMoveDebit,
+                    "-1",
+                    "10",
+                    "9",
+                ),
+                (
+                    CanonicalContributionKind::EvidenceOnly,
+                    CanonicalContributionReason::EvidenceChanged,
+                    "0",
+                    "10",
+                    "10",
+                ),
+            ];
+            for (kind, reason, delta, before, after) in valid_count_cases {
+                let exp = make_single_count_contrib(kind, reason, delta, before, after);
+                verify_branch_delta_explanation(&exp).unwrap_or_else(|e| {
+                    panic!(
+                        "valid AdditiveCount contribution ({kind:?}, {reason:?}, delta={delta}) should pass: {e}"
                     )
                 });
             }
@@ -3159,6 +3329,267 @@ mod ken_t04_contract {
             assert_eq!(enc_a.facts[1].native_retracted[1].seq, "10");
             assert_eq!(enc_a.facts[1].hypothetical_retracted[0].seq, "3");
             assert_eq!(enc_a.facts[1].hypothetical_retracted[1].seq, "20");
+        }
+
+        #[test]
+        fn i13_additive_sum_retraction_of_negative_refund_succeeds_and_verifies() {
+            // Oracle: Baker Street I-13 & additive.rs:217-304 — retracting a negative
+            // refund row (`value = -50`) emits `Debit` + `Removed` with `delta = +50`
+            // (`after - before = 0 - (-50) = +50`) and must pass branch attribution
+            // and receipt verification.
+            let files = vec![FixtureFile {
+                logical_name: "history/01_base.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":-50}}"#.to_owned(),
+                    r#"{"run":"run-a","seq":2,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":100}}"#.to_owned(),
+                ],
+            }];
+            let targets = vec![FixtureTarget {
+                fact_id: "r1".to_owned(),
+                run: "run-a".to_owned(),
+                seq: 1,
+            }];
+            let h = execute_pr03_dataset(
+                "/i13-neg-refund",
+                "parley-vous",
+                "parley-vous.inventory/v1",
+                "i13-neg-refund",
+                "items",
+                "scope:i13:neg-refund",
+                &files,
+                "retract-negative-refund-row",
+                &targets,
+                None,
+                10,
+            );
+            let meta = default_meta(13);
+            let attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::AdditiveSum {
+                    grain_fields: &["group"],
+                    group_field: "group",
+                    measure_field: "value",
+                    predicate: None,
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("retracting negative refund row must succeed under AdditiveSum");
+
+            assert_eq!(attr.receipt.delta_status, BranchDeltaStatus::Explained);
+            let exp = attr.explanation.as_ref().expect("explanation present");
+            match &exp.measure_attribution {
+                BranchMeasureAttribution::AdditiveSum { report, .. } => {
+                    assert!(report.all_reconciled);
+                    assert_eq!(report.contributions.len(), 1);
+                    let c = &report.contributions[0];
+                    assert_eq!(c.group_key, "g1");
+                    assert_eq!(c.kind, CanonicalContributionKind::Debit);
+                    assert_eq!(c.reason, CanonicalContributionReason::Removed);
+                    assert_eq!(c.delta.value, "50");
+
+                    let g1 = report
+                        .group_reconciliations
+                        .iter()
+                        .find(|g| g.group_key == "g1")
+                        .expect("g1 reconciliation present");
+                    assert_eq!(g1.before_total.as_ref().unwrap().value, "-50");
+                    assert!(g1.after_total.is_none());
+                    assert_eq!(g1.expected_delta.value, "50");
+                    assert_eq!(g1.sum_of_contributions.value, "50");
+                    assert!(g1.reconciled);
+                }
+                other => panic!("expected AdditiveSum, got {other:?}"),
+            }
+
+            verify_branch_attribution(&attr, &expected_bindings(&h), &h.executed)
+                .expect("negative refund attribution must verify");
+        }
+
+        #[test]
+        fn i13_additive_sum_correction_to_zero_succeeds_and_verifies() {
+            // Oracle: Baker Street I-13 & additive.rs:217-304 — correcting a row from
+            // `15` back to `0` emits `ValueCorrectedDebit (-15)` and
+            // `ValueCorrectedCredit (0)` and must pass branch attribution and verification.
+            let files = vec![
+                FixtureFile {
+                    logical_name: "history/01_base.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":0}}"#.to_owned(),
+                        r#"{"run":"run-a","seq":3,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":12}}"#.to_owned(),
+                    ],
+                },
+                FixtureFile {
+                    logical_name: "history/02_corrections.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":15}}"#.to_owned(),
+                    ],
+                },
+            ];
+            let targets = vec![FixtureTarget {
+                fact_id: "r1".to_owned(),
+                run: "run-a".to_owned(),
+                seq: 2,
+            }];
+            let h = execute_pr03_dataset(
+                "/i13-zero-corr",
+                "parley-vous",
+                "parley-vous.inventory/v1",
+                "i13-zero-corr",
+                "items",
+                "scope:i13:zero-corr",
+                &files,
+                "retract-r1-restores-zero-value",
+                &targets,
+                None,
+                10,
+            );
+            let meta = default_meta(14);
+            let attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::AdditiveSum {
+                    grain_fields: &["group"],
+                    group_field: "group",
+                    measure_field: "value",
+                    predicate: None,
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("zero-valued correction must succeed under AdditiveSum");
+
+            assert_eq!(attr.receipt.delta_status, BranchDeltaStatus::Explained);
+            let exp = attr.explanation.as_ref().expect("explanation present");
+            match &exp.measure_attribution {
+                BranchMeasureAttribution::AdditiveSum { report, .. } => {
+                    assert!(report.all_reconciled);
+                    assert_eq!(report.contributions.len(), 2);
+                    assert_eq!(
+                        report.contributions[0].kind,
+                        CanonicalContributionKind::Debit
+                    );
+                    assert_eq!(
+                        report.contributions[0].reason,
+                        CanonicalContributionReason::ValueCorrectedDebit
+                    );
+                    assert_eq!(report.contributions[0].delta.value, "-15");
+                    assert_eq!(
+                        report.contributions[1].kind,
+                        CanonicalContributionKind::Credit
+                    );
+                    assert_eq!(
+                        report.contributions[1].reason,
+                        CanonicalContributionReason::ValueCorrectedCredit
+                    );
+                    assert_eq!(report.contributions[1].delta.value, "0");
+
+                    let g1 = report
+                        .group_reconciliations
+                        .iter()
+                        .find(|g| g.group_key == "g1")
+                        .expect("g1 reconciliation present");
+                    assert_eq!(g1.before_total.as_ref().unwrap().value, "15");
+                    assert_eq!(g1.after_total.as_ref().unwrap().value, "0");
+                    assert_eq!(g1.expected_delta.value, "-15");
+                    assert_eq!(g1.sum_of_contributions.value, "-15");
+                    assert!(g1.reconciled);
+                }
+                other => panic!("expected AdditiveSum, got {other:?}"),
+            }
+
+            verify_branch_attribution(&attr, &expected_bindings(&h), &h.executed)
+                .expect("zero-valued correction attribution must verify");
+        }
+
+        #[test]
+        fn i13_additive_with_rank_boundary_correction_to_zero_succeeds_and_verifies() {
+            // Oracle: Baker Street I-13 — `AdditiveWithRankBoundary` uses `AdditiveSum`
+            // semantics (`is_count = false`), so restoring `15 -> 0` under TOP-1 ranking
+            // must succeed and verify cleanly.
+            let files = vec![
+                FixtureFile {
+                    logical_name: "history/01_base.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":1,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":0}}"#.to_owned(),
+                        r#"{"run":"run-a","seq":3,"fact_id":"r2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":12}}"#.to_owned(),
+                    ],
+                },
+                FixtureFile {
+                    logical_name: "history/02_corrections.jsonl".to_owned(),
+                    source: CutFileSource::History,
+                    lines: vec![
+                        r#"{"run":"run-a","seq":2,"fact_id":"r1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":15}}"#.to_owned(),
+                    ],
+                },
+            ];
+            let targets = vec![FixtureTarget {
+                fact_id: "r1".to_owned(),
+                run: "run-a".to_owned(),
+                seq: 2,
+            }];
+            let h = execute_pr03_dataset(
+                "/i13-rank-zero",
+                "parley-vous",
+                "parley-vous.inventory/v1",
+                "i13-rank-zero",
+                "items",
+                "scope:i13:rank-zero",
+                &files,
+                "retract-r1-restores-zero-promotes-g2",
+                &targets,
+                None,
+                1,
+            );
+            let meta = default_meta(15);
+            let attr = attribute_executed_branch(&BranchAttributionRequest {
+                executed: &h.executed,
+                overlay: &h.overlay,
+                admission_token: &h.source_token,
+                parent_artifact_digest: &h.parent_artifact_digest,
+                evidence_catalog_digest: &h.evidence_catalog_digest,
+                resolution_profile_digest: &h.resolution_profile_digest,
+                strategy: BranchDeltaStrategy::AdditiveWithRankBoundary {
+                    grain_fields: &["group"],
+                    group_field: "group",
+                    measure_field: "value",
+                    predicate: None,
+                    rank_field: "group",
+                    limit: 1,
+                },
+                budget: ExactBudget::default(),
+                metadata: &meta,
+            })
+            .expect("zero-valued correction must succeed under AdditiveWithRankBoundary");
+
+            assert_eq!(attr.receipt.delta_status, BranchDeltaStatus::Explained);
+            let exp = attr.explanation.as_ref().expect("explanation present");
+            match &exp.measure_attribution {
+                BranchMeasureAttribution::AdditiveWithRankBoundary { additive, rank, .. } => {
+                    assert!(additive.all_reconciled);
+                    assert_eq!(rank.before_ranking, vec!["g1".to_owned()]);
+                    assert_eq!(rank.after_ranking, vec!["g2".to_owned()]);
+                    assert_eq!(rank.entered, vec!["g2".to_owned()]);
+                    assert_eq!(rank.exited, vec!["g1".to_owned()]);
+                }
+                other => panic!("expected AdditiveWithRankBoundary, got {other:?}"),
+            }
+
+            verify_branch_attribution(&attr, &expected_bindings(&h), &h.executed)
+                .expect("zero-valued AdditiveWithRankBoundary attribution must verify");
         }
     }
 }

@@ -483,14 +483,14 @@ fn verify_measure_attribution(
         } => {
             validate_non_blank_no_nul(group_field, "delta.measureAttribution.groupField")?;
             validate_non_blank_no_nul(measure_field, "delta.measureAttribution.measureField")?;
-            verify_canonical_additive(report, "delta.measureAttribution.report")
+            verify_canonical_additive(report, "delta.measureAttribution.report", false)
         }
         BranchMeasureAttribution::AdditiveCount {
             group_field,
             report,
         } => {
             validate_non_blank_no_nul(group_field, "delta.measureAttribution.groupField")?;
-            verify_canonical_additive(report, "delta.measureAttribution.report")
+            verify_canonical_additive(report, "delta.measureAttribution.report", true)
         }
         BranchMeasureAttribution::Avg { measure_field, avg } => {
             validate_non_blank_no_nul(measure_field, "delta.measureAttribution.measureField")?;
@@ -512,7 +512,7 @@ fn verify_measure_attribution(
         } => {
             validate_non_blank_no_nul(group_field, "delta.measureAttribution.groupField")?;
             validate_non_blank_no_nul(measure_field, "delta.measureAttribution.measureField")?;
-            verify_canonical_additive(additive, "delta.measureAttribution.additive")?;
+            verify_canonical_additive(additive, "delta.measureAttribution.additive", false)?;
             verify_canonical_rank(rank)
         }
     }
@@ -521,6 +521,7 @@ fn verify_measure_attribution(
 fn verify_canonical_additive(
     report: &CanonicalAdditiveDelta,
     prefix: &str,
+    is_count: bool,
 ) -> Result<(), BranchReceiptError> {
     if !report.all_reconciled {
         return Err(BranchReceiptError::StructuralViolation {
@@ -531,7 +532,7 @@ fn verify_canonical_additive(
     let mut tracker = ExactTracker::new(ExactBudget::default());
     let zero = ExactBigInt::zero();
     for (idx, c) in report.contributions.iter().enumerate() {
-        verify_canonical_contribution(c, idx, prefix, &zero, &mut tracker)?;
+        verify_canonical_contribution(c, idx, prefix, is_count, &mut tracker)?;
     }
 
     let summed = aggregate_contribution_totals(&report.contributions, &mut tracker)?;
@@ -603,7 +604,7 @@ fn verify_canonical_contribution(
     c: &crate::branch_receipt::CanonicalContribution,
     idx: usize,
     prefix: &str,
-    zero: &ExactBigInt,
+    is_count: bool,
     tracker: &mut ExactTracker,
 ) -> Result<(), BranchReceiptError> {
     validate_non_blank_no_nul(
@@ -633,26 +634,33 @@ fn verify_canonical_contribution(
             ),
         });
     }
+    let zero = ExactBigInt::zero();
     match c.kind {
-        CanonicalContributionKind::Credit if delta_val <= *zero => {
-            Err(BranchReceiptError::StructuralViolation {
-                field: format!("{prefix}.contributions[{idx}].delta"),
-                reason: "credit contribution must carry a strictly positive numeric delta"
-                    .to_owned(),
-            })
-        }
-        CanonicalContributionKind::Debit if delta_val >= *zero => {
-            Err(BranchReceiptError::StructuralViolation {
-                field: format!("{prefix}.contributions[{idx}].delta"),
-                reason: "debit contribution must carry a strictly negative numeric delta"
-                    .to_owned(),
-            })
-        }
-        CanonicalContributionKind::EvidenceOnly if delta_val != *zero => {
+        CanonicalContributionKind::EvidenceOnly if delta_val != zero => {
             Err(BranchReceiptError::StructuralViolation {
                 field: format!("{prefix}.contributions[{idx}].delta"),
                 reason: "evidence_only contribution must carry zero numeric delta".to_owned(),
             })
+        }
+        CanonicalContributionKind::Credit if is_count => {
+            let plus_one = ExactBigInt::from_i128(1, tracker).map_err(DeltaError::from)?;
+            if delta_val != plus_one {
+                return Err(BranchReceiptError::StructuralViolation {
+                    field: format!("{prefix}.contributions[{idx}].delta"),
+                    reason: "additive count credit contribution must carry delta +1".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        CanonicalContributionKind::Debit if is_count => {
+            let minus_one = ExactBigInt::from_i128(-1, tracker).map_err(DeltaError::from)?;
+            if delta_val != minus_one {
+                return Err(BranchReceiptError::StructuralViolation {
+                    field: format!("{prefix}.contributions[{idx}].delta"),
+                    reason: "additive count debit contribution must carry delta -1".to_owned(),
+                });
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
