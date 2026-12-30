@@ -154,7 +154,13 @@ fn eval_post_filter(
     let mut out = Vec::new();
     for row in rows {
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
-        match eval_expr_v2(predicate, &row, exact_tracker, accounting)? {
+        let mut eval_ctx = PostEvalContext {
+            request,
+            exact_tracker,
+            accounting,
+            tracer,
+        };
+        match eval_expr_v2(predicate, &row, &mut eval_ctx)? {
             Value::Bool(true) => out.push(row),
             Value::Bool(false) | Value::Null => {}
             other => {
@@ -179,9 +185,17 @@ fn eval_post_project(
     for row in rows {
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
         let mut projected = BTreeMap::new();
-        for field in fields {
-            let val = eval_expr_v2(&field.expr, &row, exact_tracker, accounting)?;
-            projected.insert(field.alias.clone(), val);
+        {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            for field in fields {
+                let val = eval_expr_v2(&field.expr, &row, &mut eval_ctx)?;
+                projected.insert(field.alias.clone(), val);
+            }
         }
         let next_row = PipelineRow {
             left_fields: BTreeMap::new(),
@@ -218,10 +232,18 @@ fn eval_post_sort(
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
         let mut sort_vals = Vec::with_capacity(keys.len());
         let mut sort_key_bytes = 24usize;
-        for key in keys {
-            let val = eval_expr_v2(&key.expr, &row, exact_tracker, accounting)?;
-            sort_key_bytes = sort_key_bytes.saturating_add(estimate_value_bytes(&val));
-            sort_vals.push(val);
+        {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            for key in keys {
+                let val = eval_expr_v2(&key.expr, &row, &mut eval_ctx)?;
+                sort_key_bytes = sort_key_bytes.saturating_add(estimate_value_bytes(&val));
+                sort_vals.push(val);
+            }
         }
         let tie = row.canonical_tie_key();
         sort_key_bytes = sort_key_bytes.saturating_add(tie.len()).saturating_add(24);
@@ -441,11 +463,19 @@ fn partition_group_buckets(
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
         let mut key_vals = Vec::with_capacity(keys.len());
         let mut bucket_key = Vec::with_capacity(keys.len());
-        for key in keys {
-            let val = eval_expr_v2(&key.expr, &row, exact_tracker, accounting)?;
-            let (canonical_key, normalized_val) = canonicalize_group_key(val)?;
-            bucket_key.push(canonical_key);
-            key_vals.push(normalized_val);
+        {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            for key in keys {
+                let val = eval_expr_v2(&key.expr, &row, &mut eval_ctx)?;
+                let (canonical_key, normalized_val) = canonicalize_group_key(val)?;
+                bucket_key.push(canonical_key);
+                key_vals.push(normalized_val);
+            }
         }
         if !groups.contains_key(&bucket_key) {
             let next_groups = groups.len().saturating_add(1);
@@ -619,10 +649,15 @@ fn eval_measure_v2(
                 exact_tracker.charge_op().map_err(ExecError::from)?;
                 let include = match measure.expr.as_ref() {
                     None => true,
-                    Some(e) => !matches!(
-                        eval_expr_v2(e, row, exact_tracker, accounting)?,
-                        Value::Null
-                    ),
+                    Some(e) => {
+                        let mut eval_ctx = PostEvalContext {
+                            request,
+                            exact_tracker,
+                            accounting,
+                            tracer,
+                        };
+                        !matches!(eval_expr_v2(e, row, &mut eval_ctx)?, Value::Null)
+                    }
                 };
                 if include {
                     count = count.checked_add(1).ok_or_else(|| {
@@ -694,7 +729,7 @@ fn eval_measure_v2(
                 tracer,
                 true,
             )?;
-            eval_median_v2(&values, mode, exact_tracker)
+            eval_median_v2(&values, mode, request, exact_tracker, accounting, tracer)
         }
         other => {
             require_supported_statistic(other.into()).map_err(ExecError::from)?;
@@ -722,7 +757,15 @@ fn collect_non_null_v2(
     let mut out = Vec::new();
     for row in rows {
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
-        let val = eval_expr_v2(expr, row, exact_tracker, accounting)?;
+        let val = {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            eval_expr_v2(expr, row, &mut eval_ctx)?
+        };
         if !matches!(val, Value::Null) {
             if charge_retained {
                 exact_tracker.charge_retained().map_err(ExecError::from)?;
@@ -867,15 +910,52 @@ fn eval_extremum_v2(
     Ok(best.clone())
 }
 
+fn validate_median_values(
+    values: &[Value],
+    mode: NumericMode,
+    request: &ForwardJoinDispatchRequest<'_>,
+    exact_tracker: &mut ExactTracker,
+    tracer: Option<&ForwardJoinTracer>,
+) -> Result<Vec<Value>, ForwardJoinError> {
+    let mut validated = Vec::with_capacity(values.len());
+    for value in values {
+        check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
+        exact_tracker.charge_op().map_err(ExecError::from)?;
+        match (mode, value) {
+            (NumericMode::Exact, Value::ExactInt(_) | Value::ExactRational(_)) => {
+                validated.push(value.clone());
+            }
+            (NumericMode::Binary64Finite, Value::Binary64Finite(f)) => {
+                let normalized =
+                    binary64::from_f64_normalized(*f, "median_operand").map_err(ExecError::from)?;
+                validated.push(Value::Binary64Finite(normalized.to_f64()));
+            }
+            _ => {
+                return Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
+                    detail: format!("cannot compute MEDIAN for {value:?} under {mode:?}"),
+                }));
+            }
+        }
+    }
+    Ok(validated)
+}
+
 fn eval_median_v2(
     values: &[Value],
     mode: NumericMode,
-    tracker: &mut ExactTracker,
+    request: &ForwardJoinDispatchRequest<'_>,
+    exact_tracker: &mut ExactTracker,
+    accounting: &mut BudgetTracker,
+    tracer: Option<&ForwardJoinTracer>,
 ) -> Result<Value, ForwardJoinError> {
     if values.is_empty() {
         return Ok(Value::Null);
     }
-    let sorted = try_merge_sort(values.to_vec(), &mut |a, b| {
+    let validated = validate_median_values(values, mode, request, exact_tracker, tracer)?;
+    let sorted = try_merge_sort(validated, &mut |a, b| {
+        check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
+        exact_tracker.charge_op().map_err(ExecError::from)?;
+        accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
         cmp_non_null(a, b).map_err(ForwardJoinError::from)
     })?;
     let n = sorted.len();
@@ -895,20 +975,20 @@ fn eval_median_v2(
     };
     match (mode, low, high) {
         (NumericMode::Exact, Value::ExactInt(lo), Value::ExactInt(hi)) => Ok(Value::ExactRational(
-            even_median_ints(lo, hi, tracker).map_err(ExecError::from)?,
+            even_median_ints(lo, hi, exact_tracker).map_err(ExecError::from)?,
         )),
         (NumericMode::Exact, Value::ExactRational(lo), Value::ExactRational(hi)) => {
-            let sum = lo.add(hi, tracker).map_err(ExecError::from)?;
-            let two_i = ExactBigInt::from_i128(2, tracker).map_err(ExecError::from)?;
-            let one_i = ExactBigInt::from_i128(1, tracker).map_err(ExecError::from)?;
-            let two =
-                ExactBigRational::from_ints(&two_i, &one_i, tracker).map_err(ExecError::from)?;
+            let sum = lo.add(hi, exact_tracker).map_err(ExecError::from)?;
+            let two_i = ExactBigInt::from_i128(2, exact_tracker).map_err(ExecError::from)?;
+            let one_i = ExactBigInt::from_i128(1, exact_tracker).map_err(ExecError::from)?;
+            let two = ExactBigRational::from_ints(&two_i, &one_i, exact_tracker)
+                .map_err(ExecError::from)?;
             Ok(Value::ExactRational(
-                sum.div(&two, tracker).map_err(ExecError::from)?,
+                sum.div(&two, exact_tracker).map_err(ExecError::from)?,
             ))
         }
         (NumericMode::Binary64Finite, Value::Binary64Finite(lo), Value::Binary64Finite(hi)) => {
-            tracker.charge_op().map_err(ExecError::from)?;
+            exact_tracker.charge_op().map_err(ExecError::from)?;
             let a = binary64::from_f64_normalized(*lo, "median_lo").map_err(ExecError::from)?;
             let b = binary64::from_f64_normalized(*hi, "median_hi").map_err(ExecError::from)?;
             let sum = binary64::add(a, b).map_err(ExecError::from)?;
@@ -924,11 +1004,17 @@ fn eval_median_v2(
     }
 }
 
+struct PostEvalContext<'a, 'req> {
+    request: &'a ForwardJoinDispatchRequest<'req>,
+    exact_tracker: &'a mut ExactTracker,
+    accounting: &'a mut BudgetTracker,
+    tracer: Option<&'a ForwardJoinTracer>,
+}
+
 fn eval_expr_v2(
     expr: &ExprV2,
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     match expr {
         ExprV2::JoinField { side, field_id, .. } => resolve_join_field_value(*side, field_id, row),
@@ -940,22 +1026,21 @@ fn eval_expr_v2(
                 side: None,
                 field_id: alias.clone(),
             }),
-        ExprV2::Literal { value } => eval_literal_value(value, exact_tracker),
+        ExprV2::Literal { value } => eval_literal_value(value, ctx.exact_tracker),
         ExprV2::Compare { cmp, left, right } => {
-            let l = eval_expr_v2(left, row, exact_tracker, accounting)?;
-            let r = eval_expr_v2(right, row, exact_tracker, accounting)?;
-            accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+            let l = eval_expr_v2(left, row, ctx)?;
+            let r = eval_expr_v2(right, row, ctx)?;
+            ctx.accounting
+                .charge_comparison(ForwardJoinPhase::PostJoinEval)?;
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 return Ok(Value::Null);
             }
             let ord = cmp_non_null(&l, &r)?;
             Ok(Value::Bool(apply_compare_op(*cmp, ord)))
         }
-        ExprV2::Boolean { bool_op, args } => {
-            eval_boolean_v2(*bool_op, args, row, exact_tracker, accounting)
-        }
+        ExprV2::Boolean { bool_op, args } => eval_boolean_v2(*bool_op, args, row, ctx),
         ExprV2::IsNull { input, negated } => {
-            let val = eval_expr_v2(input, row, exact_tracker, accounting)?;
+            let val = eval_expr_v2(input, row, ctx)?;
             let is_null = matches!(val, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
@@ -963,21 +1048,13 @@ fn eval_expr_v2(
             input,
             values,
             negated,
-        } => eval_in_v2(input, values, *negated, row, exact_tracker, accounting),
+        } => eval_in_v2(input, values, *negated, row, ctx),
         ExprV2::Like {
             input,
             pattern,
             case_insensitive,
             negated,
-        } => eval_like_v2(
-            input,
-            pattern,
-            *case_insensitive,
-            *negated,
-            row,
-            exact_tracker,
-            accounting,
-        ),
+        } => eval_like_v2(input, pattern, *case_insensitive, *negated, row, ctx),
     }
 }
 
@@ -1022,17 +1099,17 @@ fn eval_in_v2(
     values: &[ExprV2],
     negated: bool,
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
-    let target = eval_expr_v2(input, row, exact_tracker, accounting)?;
+    let target = eval_expr_v2(input, row, ctx)?;
     if matches!(target, Value::Null) {
         return Ok(Value::Null);
     }
     let mut saw_null = false;
     for v in values {
-        let item = eval_expr_v2(v, row, exact_tracker, accounting)?;
-        accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+        let item = eval_expr_v2(v, row, ctx)?;
+        ctx.accounting
+            .charge_comparison(ForwardJoinPhase::PostJoinEval)?;
         if matches!(item, Value::Null) {
             saw_null = true;
             continue;
@@ -1054,8 +1131,7 @@ fn eval_like_v2(
     case_insensitive: bool,
     negated: bool,
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     if case_insensitive {
         return Err(ForwardJoinError::UnsupportedExpression {
@@ -1063,12 +1139,22 @@ fn eval_like_v2(
                 .to_owned(),
         });
     }
-    let val = eval_expr_v2(input, row, exact_tracker, accounting)?;
-    accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+    let val = eval_expr_v2(input, row, ctx)?;
     match val {
-        Value::Null => Ok(Value::Null),
+        Value::Null => {
+            ctx.accounting
+                .charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+            Ok(Value::Null)
+        }
         Value::String(text) => {
-            let matched = sql_like_exact(&text, pattern);
+            let matched = sql_like_exact(
+                &text,
+                pattern,
+                ctx.request,
+                ctx.accounting,
+                ForwardJoinPhase::PostJoinEval,
+                ctx.tracer,
+            )?;
             Ok(Value::Bool(if negated { !matched } else { matched }))
         }
         other => Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
@@ -1081,8 +1167,7 @@ fn eval_boolean_v2(
     op: BooleanOp,
     args: &[ExprV2],
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     match op {
         BooleanOp::Not => {
@@ -1091,7 +1176,7 @@ fn eval_boolean_v2(
                     detail: "NOT requires one operand".to_owned(),
                 });
             };
-            match eval_expr_v2(first, row, exact_tracker, accounting)? {
+            match eval_expr_v2(first, row, ctx)? {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Null => Ok(Value::Null),
                 other => Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
@@ -1102,7 +1187,7 @@ fn eval_boolean_v2(
         BooleanOp::And => {
             let mut saw_null = false;
             for arg in args {
-                match eval_expr_v2(arg, row, exact_tracker, accounting)? {
+                match eval_expr_v2(arg, row, ctx)? {
                     Value::Bool(false) => return Ok(Value::Bool(false)),
                     Value::Bool(true) => {}
                     Value::Null => saw_null = true,
@@ -1122,7 +1207,7 @@ fn eval_boolean_v2(
         BooleanOp::Or => {
             let mut saw_null = false;
             for arg in args {
-                match eval_expr_v2(arg, row, exact_tracker, accounting)? {
+                match eval_expr_v2(arg, row, ctx)? {
                     Value::Bool(true) => return Ok(Value::Bool(true)),
                     Value::Bool(false) => {}
                     Value::Null => saw_null = true,
@@ -1221,7 +1306,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::AtomicBool;
 
-    use ken_catalog::load_checked_catalog_pair_json;
+    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::containment::SegmentRow;
     use ken_compiler::evidence::{
         AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
@@ -1229,9 +1314,9 @@ mod tests {
     use ken_compiler::join_coverage::{
         CheckedJoinAdmissionOutcome, CheckedJoinAdmissionRequest, CheckedJoinDispatchContracts,
         CheckedJoinExecutionContext, CountingJoinProvider, CutBoundJoinProvider,
-        JoinCoverageBudget, JoinEvidenceProducerAuth, JoinMatchCoverageMode, JoinProducerRequest,
-        JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence, OfflineJoinWitnessVerifier,
-        RightMatchEvidence, admit_join_checked, produce_join_evidence,
+        JoinCoverageBudget, JoinEvidenceProducerAuth, JoinMatchCoverageMode, JoinMatchWitness,
+        JoinProducerRequest, JoinProducerSigningMode, JoinSubjectBinding, LeftInputEvidence,
+        OfflineJoinWitnessVerifier, RightMatchEvidence, admit_join_checked, produce_join_evidence,
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, PinnedCatalogPair,
@@ -1260,6 +1345,8 @@ mod tests {
 
     struct UnitEvalFixture {
         checked: CheckedJoinExecutionContext,
+        match_witness: JoinMatchWitness,
+        catalog_pair: CheckedCatalogPair,
         ir: QueryIrV2,
         left_subject: JoinSubjectBinding,
         right_subject: JoinSubjectBinding,
@@ -1474,6 +1561,8 @@ mod tests {
             };
             Ok(Self {
                 checked,
+                match_witness: produced.match_witness,
+                catalog_pair: pair,
                 ir,
                 left_subject,
                 right_subject,
@@ -1505,6 +1594,8 @@ mod tests {
             };
             let request = ForwardJoinDispatchRequest {
                 checked: &self.checked,
+                match_witness: &self.match_witness,
+                catalog_pair: &self.catalog_pair,
                 ir: &self.ir,
                 contracts: &contracts,
                 exec_ctx: &self.exec_ctx,
@@ -1950,6 +2041,199 @@ mod tests {
                 })
             ),
             "expected PostJoinEval Cancelled error, got {cancelled_res:?}"
+        );
+        Ok(())
+    }
+
+    fn eval_median_direct(
+        fixture: &UnitEvalFixture,
+        values: &[Value],
+        mode: NumericMode,
+        budget: ForwardJoinBudget,
+    ) -> Result<Value, ForwardJoinError> {
+        let contracts = CheckedJoinDispatchContracts {
+            left_subject: &fixture.left_subject,
+            right_subject: &fixture.right_subject,
+            catalog_pair: &fixture.pinned,
+            join_authorization: &fixture.join_auth,
+            checked_authorization: &fixture.checked_auth,
+            trust_snapshot_digest: &fixture.snapshot_digest,
+            admission_policy_digest: ADMISSION_POLICY_DIGEST,
+            dispatch_time: fixture.dispatch_time,
+            cancelled: &fixture.exec_ctx.cancelled,
+        };
+        let req = ForwardJoinDispatchRequest {
+            checked: &fixture.checked,
+            match_witness: &fixture.match_witness,
+            catalog_pair: &fixture.catalog_pair,
+            ir: &fixture.ir,
+            contracts: &contracts,
+            exec_ctx: &fixture.exec_ctx,
+            budget,
+        };
+        let mut exact_tracker = ExactTracker::new(budget.exact_budget);
+        let mut accounting = BudgetTracker::new(budget);
+        eval_median_v2(
+            values,
+            mode,
+            &req,
+            &mut exact_tracker,
+            &mut accounting,
+            None,
+        )
+    }
+
+    #[test]
+    fn gb4_eval_median_v2_enforces_comparison_and_op_budgets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = UnitEvalFixture::build()?;
+        let three_ints = vec![exact_int_val(30)?, exact_int_val(10)?, exact_int_val(20)?];
+
+        let cmp_res = eval_median_direct(
+            &fixture,
+            &three_ints,
+            NumericMode::Exact,
+            ForwardJoinBudget {
+                max_comparisons: 0,
+                ..ForwardJoinBudget::DEFAULT
+            },
+        );
+        assert!(
+            matches!(
+                cmp_res,
+                Err(ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::PostJoinEval,
+                    ..
+                })
+            ),
+            "expected PostJoinEval maxComparisons error, got {cmp_res:?}"
+        );
+
+        // 3 validation ops succeed; the first sort comparator op (4th) must exhaust max_ops=3.
+        let ops_res = eval_median_direct(
+            &fixture,
+            &three_ints,
+            NumericMode::Exact,
+            ForwardJoinBudget {
+                exact_budget: ExactBudget {
+                    max_ops: 3,
+                    ..ExactBudget::default()
+                },
+                ..ForwardJoinBudget::DEFAULT
+            },
+        );
+        assert!(
+            matches!(ops_res, Err(ForwardJoinError::Exec(ExecError::Exact(_)))),
+            "expected ExecError::Exact on comparator op budget exhaustion, got {ops_res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gb4_eval_median_v2_rejects_odd_type_mismatch_and_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = UnitEvalFixture::build()?;
+        for (mode, bad_values) in [
+            (NumericMode::Exact, vec![Value::String("x".to_owned())]),
+            (NumericMode::Exact, vec![Value::Bool(true)]),
+            (NumericMode::Exact, vec![Value::Binary64Finite(1.0)]),
+            (NumericMode::Binary64Finite, vec![exact_int_val(1)?]),
+        ] {
+            let ty_res =
+                eval_median_direct(&fixture, &bad_values, mode, ForwardJoinBudget::DEFAULT);
+            assert!(
+                matches!(
+                    ty_res,
+                    Err(ForwardJoinError::Exec(ExecError::TypeMismatch { .. }))
+                ),
+                "expected TypeMismatch for {bad_values:?} under {mode:?}, got {ty_res:?}"
+            );
+        }
+
+        let nan_res = eval_median_direct(
+            &fixture,
+            &[Value::Binary64Finite(f64::NAN)],
+            NumericMode::Binary64Finite,
+            ForwardJoinBudget::DEFAULT,
+        );
+        assert!(
+            matches!(nan_res, Err(ForwardJoinError::Exec(ExecError::Binary64(_)))),
+            "expected ExecError::Binary64 for odd NaN MEDIAN, got {nan_res:?}"
+        );
+
+        let three_ints = vec![exact_int_val(30)?, exact_int_val(10)?, exact_int_val(20)?];
+        fixture.exec_ctx.cancel();
+        let cancel_res = eval_median_direct(
+            &fixture,
+            &three_ints,
+            NumericMode::Exact,
+            ForwardJoinBudget::DEFAULT,
+        );
+        assert!(
+            matches!(
+                cancel_res,
+                Err(ForwardJoinError::Cancelled {
+                    phase: ForwardJoinPhase::PostJoinEval,
+                })
+            ),
+            "expected PostJoinEval Cancelled error, got {cancel_res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g10_group_bucket_keys_do_not_collide_on_nul_delimiter_strings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = UnitEvalFixture::build()?;
+        let mut r1 = make_joined_row("o1", exact_int_val(100)?, exact_int_val(1)?);
+        r1.left_fields
+            .insert("tag".to_owned(), Value::String("x\0b=str:y".to_owned()));
+        r1.right_fields
+            .insert("region".to_owned(), Value::String("z".to_owned()));
+        let mut r2 = make_joined_row("o2", exact_int_val(200)?, exact_int_val(1)?);
+        r2.left_fields
+            .insert("tag".to_owned(), Value::String("x".to_owned()));
+        r2.right_fields
+            .insert("region".to_owned(), Value::String("y\0b=str:z".to_owned()));
+
+        let node = QueryNodeV2::Group {
+            input: Box::new(QueryNodeV2::Join(dummy_join_node())),
+            keys: vec![
+                GroupKeyV2 {
+                    alias: "a".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "tag".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+                GroupKeyV2 {
+                    alias: "b".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Right,
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                },
+            ],
+            measures: vec![MeasureV2 {
+                alias: "total_cents".to_owned(),
+                op: AggregateOp::Sum,
+                expr: Some(ExprV2::JoinField {
+                    side: JoinSide::Left,
+                    field_id: "cents".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }),
+                semantic_type: SemanticType::ExactInt,
+            }],
+        };
+
+        let out = fixture.eval(&node, vec![r1, r2], ForwardJoinBudget::DEFAULT)?;
+        assert_eq!(
+            out.len(),
+            2,
+            "distinct (a, b) tuples with embedded NUL must not collide into one group bucket"
         );
         Ok(())
     }

@@ -2288,7 +2288,12 @@ enum UniqueKey {
 
 struct OrderKeySummary {
     unique_key: Option<UniqueKey>,
-    sort_without_unique_key: bool,
+    /// True when the current output order came from a `Sort` over rows lacking a unique key,
+    /// so tied rows have an ambiguous relative order if observed directly or truncated by `Limit`.
+    pending_sort_ambiguity: bool,
+    /// True when an ambiguous sort order was already observed by a `Limit` (which can change
+    /// downstream row/group membership and cannot be undone by an outer `Group`).
+    committed_ambiguity: bool,
 }
 
 fn check_total_order_for_lineage(
@@ -2306,7 +2311,7 @@ fn check_total_order_for_lineage(
         return Ok(());
     }
     let summary = analyze_order_keys(&ir.root, catalog);
-    if summary.sort_without_unique_key {
+    if summary.committed_ambiguity || summary.pending_sort_ambiguity {
         return Err(
             "non-total order cannot certify deterministic lineage for tied rows (grain or group key was dropped before Sort/Limit)"
                 .to_owned(),
@@ -2330,11 +2335,20 @@ fn analyze_order_keys(
             });
             OrderKeySummary {
                 unique_key,
-                sort_without_unique_key: false,
+                pending_sort_ambiguity: false,
+                committed_ambiguity: false,
             }
         }
-        QueryNode::Filter { input, .. } | QueryNode::Limit { input, .. } => {
-            analyze_order_keys(input, catalog)
+        QueryNode::Filter { input, .. } => analyze_order_keys(input, catalog),
+        QueryNode::Limit { input, count } => {
+            let mut child = analyze_order_keys(input, catalog);
+            if *count == 0 {
+                child.pending_sort_ambiguity = false;
+                child.committed_ambiguity = false;
+            } else if child.pending_sort_ambiguity {
+                child.committed_ambiguity = true;
+            }
+            child
         }
         QueryNode::Group { input, keys, .. } => {
             let child = analyze_order_keys(input, catalog);
@@ -2347,7 +2361,10 @@ fn analyze_order_keys(
             };
             OrderKeySummary {
                 unique_key,
-                sort_without_unique_key: child.sort_without_unique_key,
+                // Order-independent aggregation absorbs uncommitted intermediate sort order
+                // ambiguity, but preserves ambiguity already committed by an intervening Limit.
+                pending_sort_ambiguity: false,
+                committed_ambiguity: child.committed_ambiguity,
             }
         }
         QueryNode::Project { input, fields } => {
@@ -2372,14 +2389,13 @@ fn analyze_order_keys(
             });
             OrderKeySummary {
                 unique_key: mapped,
-                sort_without_unique_key: child.sort_without_unique_key,
+                pending_sort_ambiguity: child.pending_sort_ambiguity,
+                committed_ambiguity: child.committed_ambiguity,
             }
         }
         QueryNode::Sort { input, .. } => {
             let mut child = analyze_order_keys(input, catalog);
-            if child.unique_key.is_none() {
-                child.sort_without_unique_key = true;
-            }
+            child.pending_sort_ambiguity = child.unique_key.is_none();
             child
         }
     }
@@ -2555,5 +2571,84 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert!(check_total_order_for_lineage(&dropped, &catalog, &obs).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn sort_ambiguity_absorbed_by_group_admits_and_intervening_limit_rejects() {
+        // Oracle: CR-5 — an order-independent Group absorbs intermediate Sort ambiguity when
+        // no Limit sits between Sort and Group, while an intervening Limit can change group
+        // membership and must still refuse lineage admission.
+        let catalog = rank_catalog(vec!["repo"]);
+        let obs = [ObservationKind::Values, ObservationKind::Lineage];
+
+        let sort_node = QueryNode::Sort {
+            input: Box::new(QueryNode::Project {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: crate::ir::Layer::Silver,
+                        name: "repo_rank".to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                fields: vec![ProjectedField {
+                    alias: "views".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "views".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            }),
+            keys: vec![SortKey {
+                expr: Expr::Field {
+                    field_id: "views".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+            }],
+        };
+
+        let count_measure = vec![Measure {
+            alias: "row_count".to_owned(),
+            op: AggregateOp::Count,
+            expr: None,
+            semantic_type: SemanticType::ExactInt,
+        }];
+
+        let sort_then_group = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Group {
+                input: Box::new(sort_node.clone()),
+                keys: Vec::<GroupKey>::new(),
+                measures: count_measure.clone(),
+            },
+        };
+        assert!(
+            check_total_order_for_lineage(&sort_then_group, &catalog, &obs).is_ok(),
+            "Scan -> Project(views) -> Sort(views) -> Group(COUNT(*)) must admit lineage"
+        );
+
+        let sort_limit_group = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Group {
+                input: Box::new(QueryNode::Limit {
+                    input: Box::new(sort_node),
+                    count: 1,
+                }),
+                keys: Vec::<GroupKey>::new(),
+                measures: count_measure,
+            },
+        };
+        assert!(
+            check_total_order_for_lineage(&sort_limit_group, &catalog, &obs).is_err(),
+            "Scan -> Project(views) -> Sort(views) -> Limit(1) -> Group(COUNT(*)) must refuse lineage"
+        );
     }
 }

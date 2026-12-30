@@ -2099,5 +2099,827 @@ mod ken_t06_contract {
             }
             fs::remove_dir_all(&dir).expect("cleanup non-regular scratch dir");
         }
+
+        /// Regression (`GB-1`): Leading `=` before an attribute name and WHATWG
+        /// illegal attribute-name characters (`"`, `'`, `<`) must fail closed as
+        /// `AmbiguousHtml`, eliminating the HTML5 leading-`=` quoted-value polyglot.
+        #[test]
+        fn leading_equals_and_illegal_attr_name_chars_rejected_as_ambiguous_html() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let decoy = valid_payload_script("AAAA");
+            let payload = valid_payload_script(&b64);
+
+            let rejected_cases = [
+                (
+                    "leading_equals_single_quoted_polyglot",
+                    format!(
+                        "<!DOCTYPE html><html><body><div ='x>{decoy}<!--'--></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "leading_equals_double_quoted_polyglot",
+                    format!(
+                        "<!DOCTYPE html><html><body><div =\"x>{decoy}<!--\"--></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "leading_equals_after_quoted_attr",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a='1'='x>{decoy}<!--'--></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "leading_equals_unquoted",
+                    format!("<!DOCTYPE html><html><body><div =foo></div>{payload}</body></html>"),
+                ),
+                (
+                    "double_quote_start_attr_name",
+                    format!("<!DOCTYPE html><html><body><div \"x></div>{payload}</body></html>"),
+                ),
+                (
+                    "single_quote_start_attr_name",
+                    format!("<!DOCTYPE html><html><body><div 'x></div>{payload}</body></html>"),
+                ),
+                (
+                    "lt_start_attr_name",
+                    format!("<!DOCTYPE html><html><body><div <x></div>{payload}</body></html>"),
+                ),
+                (
+                    "double_quote_mid_attr_name",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a\"b=\"c\"></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "single_quote_mid_attr_name",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a'b=\"c\"></div>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "lt_mid_attr_name",
+                    format!(
+                        "<!DOCTYPE html><html><body><div a<b=\"c\"></div>{payload}</body></html>"
+                    ),
+                ),
+            ];
+
+            for (label, html) in rejected_cases {
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "{label} must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            // Positive control: '=' inside quoted attribute values remains valid.
+            let benign = format!(
+                "<!DOCTYPE html><html><body><div data-expr=\"a=b\" data-q='c=d'>ok</div>{payload}</body></html>"
+            );
+            let extracted =
+                extract_carrier_bytes_from_html(benign.as_bytes(), HtmlCarrierProfile::V1, limits)
+                    .expect("quoted '=' attribute values must pass");
+            assert_eq!(extracted.carrier_bytes, carrier);
+        }
+
+        /// Regression (`GB-2`): `<select>` enters a WHATWG HTML5 insertion mode that
+        /// ignores rawtext/RCDATA tags (`<xmp>`, `<style>`, `<title>`, `<iframe>`,
+        /// `<noembed>`, `<noframes>`) while inserting `<script>`; it must be rejected
+        /// as `AmbiguousHtml`.
+        #[test]
+        fn select_element_rejected_as_ambiguous_html() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let decoy = valid_payload_script("AAAA");
+            let payload = valid_payload_script(&b64);
+
+            for raw_tag in ["xmp", "style", "title", "iframe", "noembed", "noframes"] {
+                let html = format!(
+                    "<!DOCTYPE html><html><body><select><{raw_tag}>{decoy}</{raw_tag}></select>{payload}</body></html>"
+                );
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("<select><{raw_tag}> polyglot must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "<select><{raw_tag}> must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            let uppercase = format!(
+                "<!DOCTYPE html><html><body><SELECT><option>1</option></SELECT>{payload}</body></html>"
+            );
+            let err = extract_carrier_bytes_from_html(
+                uppercase.as_bytes(),
+                HtmlCarrierProfile::V1,
+                limits,
+            )
+            .expect_err("uppercase <SELECT> must fail closed");
+            assert!(
+                matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                "uppercase <SELECT> must return AmbiguousHtml, got {err:?}"
+            );
+        }
+
+        /// Regression (`GB-3`): `write_html_carrier_v2_to_path` rejects non-regular
+        /// files (directories, devices, FIFOs) without blocking and rejects symlinks
+        /// without touching their target.
+        #[test]
+        fn write_to_path_rejects_non_regular_files_without_blocking() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let shell = HtmlShellSpec::default();
+            let dir = scratch_dir("html-write-non-regular");
+
+            // 1. Directory path fails closed.
+            assert!(matches!(
+                write_html_carrier_v2_to_path(
+                    &bundle,
+                    HtmlCarrierProfile::V1,
+                    &shell,
+                    &dir,
+                    default_limits
+                ),
+                Err(HtmlCarrierError::Io(_))
+            ));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                // 2. Character device (/dev/null) fails closed.
+                let dev_null = PathBuf::from("/dev/null");
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &shell,
+                        &dev_null,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::Io(_))
+                ));
+
+                // 3. FIFO fails closed without blocking on open(O_WRONLY).
+                let fifo_path = dir.join("carrier.fifo");
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo_path)
+                    .status()
+                    .expect("spawn mkfifo");
+                assert!(status.success(), "mkfifo must succeed");
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &shell,
+                        &fifo_path,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::Io(_))
+                ));
+
+                // 4. Symlink fails closed with AmbiguousHtml and leaves target unmodified.
+                let target = dir.join("target.html");
+                let link = dir.join("link.html");
+                fs::write(&target, b"sentinel").expect("write sentinel");
+                symlink(&target, &link).expect("create symlink");
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &shell,
+                        &link,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::AmbiguousHtml { .. })
+                ));
+                assert_eq!(fs::read(&target).expect("read sentinel"), b"sentinel");
+            }
+
+            // 5. Regular file creation and overwrite both succeed and round-trip.
+            let out_path = dir.join("nested").join("carrier.html");
+            let doc1 = write_html_carrier_v2_to_path(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                &out_path,
+                default_limits,
+            )
+            .expect("write new regular file");
+            let doc2 = write_html_carrier_v2_to_path(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                &out_path,
+                default_limits,
+            )
+            .expect("overwrite existing regular file");
+            assert_eq!(doc1, doc2);
+            let reloaded =
+                read_html_carrier_v2_from_path(&out_path, HtmlCarrierProfile::V1, default_limits)
+                    .expect("read written carrier");
+            assert_eq!(reloaded.bundle, bundle);
+
+            fs::remove_dir_all(&dir).expect("cleanup write non-regular scratch dir");
+        }
+
+        /// Regression (`GB-5`): Named whitespace entities `&Tab;` and `&NewLine;` are
+        /// decoded during payload marker inspection so entity-obfuscated markers fail
+        /// closed as `AmbiguousHtml`, while benign uses on unrelated elements pass.
+        #[test]
+        fn named_tab_and_newline_entities_rejected_as_ambiguous_html() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let payload = valid_payload_script(&b64);
+
+            let obfuscated_cases = [
+                (
+                    "tab_entity_decoy_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script type=\"&Tab;{HTML_PAYLOAD_MIME_TYPE}\">AAAA</script>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "newline_entity_decoy_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script type=\"&NewLine;{HTML_PAYLOAD_MIME_TYPE}\">AAAA</script>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "tab_entity_payload_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"&Tab;{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+                (
+                    "newline_entity_payload_mime_type",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"&NewLine;{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+                (
+                    "tab_entity_profile_attr",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"&Tab;{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+                (
+                    "newline_entity_encoding_attr",
+                    format!(
+                        "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"&NewLine;{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+                    ),
+                ),
+            ];
+
+            for (label, html) in obfuscated_cases {
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "{label} must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            // Positive control: &Tab; / &NewLine; on non-marker elements still pass.
+            let benign = format!(
+                "<!DOCTYPE html><html><body><div title=\"&Tab;ok&NewLine;\">ok</div>{payload}</body></html>"
+            );
+            let extracted =
+                extract_carrier_bytes_from_html(benign.as_bytes(), HtmlCarrierProfile::V1, limits)
+                    .expect("benign &Tab;/&NewLine; on non-marker attribute must pass");
+            assert_eq!(extracted.carrier_bytes, carrier);
+        }
+
+        /// Regression (`GB-5`): `render_html_carrier_v2` enforces
+        /// `limits.max_attributes_per_tag >= 4` so any rendered document always
+        /// satisfies `decode_html_carrier_v2` under identical limits.
+        #[test]
+        fn render_enforces_max_attributes_per_tag_consistent_with_decode() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let shell = HtmlShellSpec::default();
+
+            for cap in [0usize, 1, 2, 3] {
+                let tight_limits = HtmlCarrierLimits {
+                    max_attributes_per_tag: cap,
+                    ..default_limits
+                };
+                let err =
+                    render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, tight_limits)
+                        .expect_err(&format!("max_attributes_per_tag={cap} must fail render"));
+                assert_eq!(
+                    err,
+                    HtmlCarrierError::LimitExceeded {
+                        kind: "html_tag_attributes",
+                        limit: cap,
+                        actual: 4,
+                    }
+                );
+            }
+
+            let exact_limits = HtmlCarrierLimits {
+                max_attributes_per_tag: 4,
+                ..default_limits
+            };
+            let rendered =
+                render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, exact_limits)
+                    .expect("max_attributes_per_tag=4 must render");
+            let decoded =
+                decode_html_carrier_v2(&rendered.html_bytes, HtmlCarrierProfile::V1, exact_limits)
+                    .expect("max_attributes_per_tag=4 must decode with identical limits");
+            assert_eq!(decoded.bundle, bundle);
+        }
+
+        /// Regression (`CR-1`): `render_html_carrier_v2` enforces `max_document_bytes`
+        /// using bounded pre-allocation length checks so oversized escaped shell fields
+        /// fail fast without allocating an 80+ MiB escaped string.
+        #[test]
+        fn render_enforces_document_limit_before_allocating_escaped_shell() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let tight_doc_limits = HtmlCarrierLimits {
+                max_document_bytes: 65_536,
+                ..default_limits
+            };
+
+            // 1. 16 MiB of '&' in title with 64 KiB document cap fails without 80 MiB escape.
+            let huge_title_shell = HtmlShellSpec {
+                title: "&".repeat(16 * 1024 * 1024),
+                ..HtmlShellSpec::default()
+            };
+            let err = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &huge_title_shell,
+                tight_doc_limits,
+            )
+            .expect_err("16 MiB '&' title must fail max_document_bytes");
+            match err {
+                HtmlCarrierError::LimitExceeded {
+                    kind: "html_document_bytes",
+                    limit: 65_536,
+                    actual,
+                } => {
+                    assert!(actual > 65_536);
+                    assert!(
+                        actual < 20 * 1024 * 1024,
+                        "expected pre-escape rejection without 80 MiB escape, got actual={actual}"
+                    );
+                }
+                other => panic!("unexpected error for huge title: {other:?}"),
+            }
+
+            // 2. 20 KiB of '&' in title / '<' in summary (fits raw, overflows escaped) stops at budget.
+            for (label, shell) in [
+                (
+                    "expanding_title",
+                    HtmlShellSpec {
+                        title: "&".repeat(20_000),
+                        ..HtmlShellSpec::default()
+                    },
+                ),
+                (
+                    "expanding_summary",
+                    HtmlShellSpec {
+                        static_summary: "<".repeat(20_000),
+                        ..HtmlShellSpec::default()
+                    },
+                ),
+            ] {
+                let err = render_html_carrier_v2(
+                    &bundle,
+                    HtmlCarrierProfile::V1,
+                    &shell,
+                    tight_doc_limits,
+                )
+                .expect_err(&format!("{label} must fail max_document_bytes"));
+                match err {
+                    HtmlCarrierError::LimitExceeded {
+                        kind: "html_document_bytes",
+                        limit: 65_536,
+                        actual,
+                    } => assert!(
+                        (65_537..=65_542).contains(&actual),
+                        "{label}: expected bounded early-stop escape check near 65536, got actual={actual}"
+                    ),
+                    other => panic!("{label}: unexpected error {other:?}"),
+                }
+            }
+        }
+
+        /// Regression (`CR-1`): Exact `max_document_bytes` boundary with escaped shell
+        /// characters renders and round-trips cleanly while `exact - 1` fails closed.
+        #[test]
+        fn render_exact_document_limit_with_escaped_shell_roundtrips() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let escaped_shell = HtmlShellSpec {
+                title: "A & B < C > D".to_owned(),
+                shell_version: "v1\"'&<>".to_owned(),
+                static_summary: "Summary & <details>".to_owned(),
+            };
+            let rendered = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &escaped_shell,
+                default_limits,
+            )
+            .expect("escaped shell renders under default limits");
+            let exact_doc_limits = HtmlCarrierLimits {
+                max_document_bytes: rendered.html_bytes.len(),
+                ..default_limits
+            };
+            let rendered_exact = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &escaped_shell,
+                exact_doc_limits,
+            )
+            .expect("exact max_document_bytes boundary must render");
+            assert_eq!(rendered_exact, rendered);
+            let decoded = decode_html_carrier_v2(
+                &rendered_exact.html_bytes,
+                HtmlCarrierProfile::V1,
+                exact_doc_limits,
+            )
+            .expect("exact max_document_bytes boundary must decode");
+            assert_eq!(decoded.bundle, bundle);
+
+            let too_small_by_one = HtmlCarrierLimits {
+                max_document_bytes: rendered.html_bytes.len() - 1,
+                ..default_limits
+            };
+            assert!(matches!(
+                render_html_carrier_v2(
+                    &bundle,
+                    HtmlCarrierProfile::V1,
+                    &escaped_shell,
+                    too_small_by_one
+                ),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_document_bytes",
+                    ..
+                })
+            ));
+        }
+
+        /// Regression (`CR-1`): `render_html_carrier_v2` enforces `max_tag_bytes` on
+        /// escaped `shell_version` attributes before allocating the escaped attribute string.
+        #[test]
+        fn render_enforces_tag_limit_before_allocating_escaped_shell_version() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+
+            // 5,000 '"' in shell_version (fits raw under 16 KiB max_tag_bytes, 30 KiB escaped)
+            // must stop at max_tag_bytes without escaping the full attribute.
+            let expand_version_shell = HtmlShellSpec {
+                shell_version: "\"".repeat(5_000),
+                ..HtmlShellSpec::default()
+            };
+            let err = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &expand_version_shell,
+                default_limits,
+            )
+            .expect_err("5,000 '\"' shell_version must fail max_tag_bytes when escaped");
+            match err {
+                HtmlCarrierError::LimitExceeded {
+                    kind: "html_tag_bytes",
+                    limit,
+                    actual,
+                } => {
+                    assert_eq!(limit, default_limits.max_tag_bytes);
+                    assert!(
+                        (limit + 1..=limit + 6).contains(&actual),
+                        "expected bounded early-stop tag length check near limit {limit}, got actual={actual}"
+                    );
+                }
+                other => panic!("unexpected error for expanding shell_version: {other:?}"),
+            }
+        }
+
+        /// Regression (`CR-3`): ISO-2022-JP ESC-comment polyglots and non-UTF-8
+        /// `<meta charset=...>` declarations fail closed as `AmbiguousHtml` or `DuplicateAttribute`.
+        #[test]
+        fn iso_2022_jp_and_non_utf8_meta_charset_declarations_fail_closed() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle_a = export_sample_baseline(limits.bundle);
+            let bundle_b = export_bundle_v2(
+                BundleKindV2::Baseline,
+                None,
+                baseline_entry_inputs(
+                    b"{\"factId\":\"r1\",\"run\":\"run-b\",\"seq\":1,\"val\":99}\n".to_vec(),
+                ),
+                limits.bundle,
+            )
+            .expect("export bundle B");
+            let carrier_a = encode_carrier_v2(&bundle_a, limits.bundle).expect("encode A");
+            let carrier_b = encode_carrier_v2(&bundle_b, limits.bundle).expect("encode B");
+            let payload_a = valid_payload_script(&oracle_encode_base64(&carrier_a));
+            let payload_b = valid_payload_script(&oracle_encode_base64(&carrier_b));
+
+            let rejected_ambiguous = [
+                (
+                    "iso_2022_jp_esc_comment_polyglot",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"iso-2022-jp\"></head><body>\x1b$B<!--\x1b(B{payload_a}\x1b$B-->\x1b(B\x1b$B{payload_b}\x1b(B</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_iso_2022_jp_without_esc",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"iso-2022-jp\"></head><body>{payload_a}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_shift_jis",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"shift_jis\"></head><body>{payload_a}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_windows_1252",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"windows-1252\"></head><body>{payload_a}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_empty",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"\"></head><body>{payload_a}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_after_1024_bytes",
+                    format!(
+                        "<!DOCTYPE html><html><head>{pad}<meta charset=\"iso-2022-jp\"></head><body>{payload_a}</body></html>",
+                        pad = " ".repeat(1200)
+                    ),
+                ),
+                (
+                    "meta_charset_entity_obfuscated",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"&#x69;so-2022-jp\"></head><body>{payload_a}</body></html>"
+                    ),
+                ),
+            ];
+
+            for (label, html) in rejected_ambiguous {
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "{label} must return AmbiguousHtml, got {err:?}"
+                );
+            }
+
+            let dup_charset_html = format!(
+                "<!DOCTYPE html><html><head><meta charset=\"utf-8\" charset=\"iso-2022-jp\"></head><body>{payload_a}</body></html>"
+            );
+            assert!(matches!(
+                extract_carrier_bytes_from_html(
+                    dup_charset_html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits
+                ),
+                Err(HtmlCarrierError::DuplicateAttribute { .. })
+            ));
+        }
+
+        /// Regression (`CR-3`): Non-UTF-8 `<meta http-equiv="Content-Type">` directives
+        /// and prescan-window `<meta>` tags smuggled inside `<title>`/`<script>` fail closed.
+        #[test]
+        fn meta_http_equiv_and_prescan_smuggled_non_utf8_charsets_fail_closed() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let payload = valid_payload_script(&oracle_encode_base64(&carrier));
+
+            let rejected_cases = [
+                (
+                    "meta_http_equiv_content_type_iso_2022_jp",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-2022-jp\"></head><body>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_http_equiv_content_type_quoted_charset",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta http-equiv=\"content-type\" content=\"text/html; charset='shift_jis'\"></head><body>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_http_equiv_second_non_utf8_charset",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8; charset=iso-2022-jp\"></head><body>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_http_equiv_empty_charset",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=\"></head><body>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_smuggled_in_title_prescan",
+                    format!(
+                        "<!DOCTYPE html><html><head><title><meta charset=\"iso-2022-jp\"></title></head><body>{payload}</body></html>"
+                    ),
+                ),
+                (
+                    "meta_charset_smuggled_in_script_prescan",
+                    format!(
+                        "<!DOCTYPE html><html><head><script>var s = '<meta charset=\"shift_jis\">';</script></head><body>{payload}</body></html>"
+                    ),
+                ),
+            ];
+
+            for (label, html) in rejected_cases {
+                let err = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert!(
+                    matches!(err, HtmlCarrierError::AmbiguousHtml { .. }),
+                    "{label} must return AmbiguousHtml, got {err:?}"
+                );
+            }
+        }
+
+        /// Regression (`CR-3`): Raw `0x1B` (ESC) bytes fail closed during extraction
+        /// and rendering, while explicit UTF-8 `<meta>` charset declarations and
+        /// commented-out `<meta>` declarations continue to pass.
+        #[test]
+        fn escape_bytes_rejected_while_utf8_meta_charset_declarations_pass() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let payload = valid_payload_script(&oracle_encode_base64(&carrier));
+
+            let raw_esc_html = format!("<!DOCTYPE html><html><body>\x1b(B{payload}</body></html>");
+            assert!(matches!(
+                extract_carrier_bytes_from_html(
+                    raw_esc_html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits
+                ),
+                Err(HtmlCarrierError::AmbiguousHtml { .. })
+            ));
+
+            let esc_shell = HtmlShellSpec {
+                title: "Bad \x1b$B title".to_owned(),
+                ..HtmlShellSpec::default()
+            };
+            assert!(matches!(
+                render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &esc_shell, limits),
+                Err(HtmlCarrierError::AmbiguousHtml { .. })
+            ));
+
+            let valid_cases = [
+                format!(
+                    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>{payload}</body></html>"
+                ),
+                format!(
+                    "<!DOCTYPE html><html><head><meta charset=\" UTF-8 \"></head><body>{payload}</body></html>"
+                ),
+                format!(
+                    "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\"></head><body>{payload}</body></html>"
+                ),
+                format!(
+                    "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html\"></head><body>{payload}</body></html>"
+                ),
+                format!(
+                    "<!DOCTYPE html><html><head><!-- <meta charset=\"iso-2022-jp\"> --><meta charset=\"utf-8\"></head><body>{payload}</body></html>"
+                ),
+            ];
+            for (idx, html) in valid_cases.iter().enumerate() {
+                let extracted = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .unwrap_or_else(|e| panic!("valid charset case {idx} failed: {e:?}"));
+                assert_eq!(extracted.carrier_bytes, carrier);
+            }
+        }
+
+        /// Regression (`CR-4`): Named character-reference lookup bounds its semicolon
+        /// search to the first 17 bytes so repeated `&` attributes scale linearly
+        /// (no quadratic `DoS`) and remain safe when multi-byte UTF-8 straddles byte 17.
+        #[test]
+        fn repeated_ampersands_without_semicolon_stay_linear_and_utf8_boundary_safe() {
+            use std::time::Instant;
+
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+            let payload = valid_payload_script(&b64);
+
+            // 1. Same-run linear-scaling check with identical total '&' count (200,000 '&'):
+            //    - short_html: 800 tags x    250 '&' (200,000 '&' total)
+            //    - long_html:    1 tag  x 200,000 '&' (200,000 '&' total)
+            //    Under an O(L^2) semicolon search, long_html scans 800x more bytes (~20 GB)
+            //    than short_html (~25 MB); under a 17-byte bounded search, both scan ~3.4 MB.
+            let scaling_limits = HtmlCarrierLimits {
+                max_tag_bytes: 256 * 1024,
+                ..limits
+            };
+            let short_tag = format!("<div id=\"{}\"></div>", "&".repeat(250));
+            let mut short_html = String::from("<!DOCTYPE html><html><body>");
+            for _ in 0..800 {
+                short_html.push_str(&short_tag);
+            }
+            short_html.push_str(&payload);
+            short_html.push_str("</body></html>");
+
+            let long_html = format!(
+                "<!DOCTYPE html><html><body><div id=\"{}\"></div>{payload}</body></html>",
+                "&".repeat(200_000)
+            );
+
+            let t0 = Instant::now();
+            let short_extracted = extract_carrier_bytes_from_html(
+                short_html.as_bytes(),
+                HtmlCarrierProfile::V1,
+                scaling_limits,
+            )
+            .expect("short repeated '&' attributes must extract cleanly");
+            let short_elapsed = t0.elapsed();
+            assert_eq!(short_extracted.carrier_bytes, carrier);
+
+            let t1 = Instant::now();
+            let long_extracted = extract_carrier_bytes_from_html(
+                long_html.as_bytes(),
+                HtmlCarrierProfile::V1,
+                scaling_limits,
+            )
+            .expect("long repeated '&' attributes must extract cleanly");
+            let long_elapsed = t1.elapsed();
+            assert_eq!(long_extracted.carrier_bytes, carrier);
+
+            // Allow generous 5x headroom for scheduler jitter; quadratic scan is >20x slower.
+            let ceiling = short_elapsed
+                .saturating_mul(5)
+                .max(std::time::Duration::from_millis(20));
+            assert!(
+                long_elapsed <= ceiling,
+                "1x200000 '&' ({long_elapsed:?}) exceeded 5x of 800x250 '&' ({short_elapsed:?}); quadratic named-entity search detected"
+            );
+
+            // 2. Named entity followed by multi-byte UTF-8 straddling byte 17 still decodes
+            //    and flags obfuscated payload markers cleanly without char-boundary errors.
+            let utf8_boundary_obfuscated = format!(
+                "<!DOCTYPE html><html><body><script type=\"&Tab;{HTML_PAYLOAD_MIME_TYPE}éééééééé\">AAAA</script>{payload}</body></html>"
+            );
+            assert!(matches!(
+                extract_carrier_bytes_from_html(
+                    utf8_boundary_obfuscated.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits
+                ),
+                Err(HtmlCarrierError::AmbiguousHtml { .. })
+            ));
+
+            // 3. Long leading-zero numeric entities (>17 bytes) continue to decode on the
+            //    separate numeric path and reject obfuscated markers.
+            let long_numeric = format!(
+                "<!DOCTYPE html><html><body><script id=\"&#00000000000000000000107;en-investigation-payload\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script></body></html>"
+            );
+            assert!(matches!(
+                extract_carrier_bytes_from_html(
+                    long_numeric.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits
+                ),
+                Err(HtmlCarrierError::AmbiguousHtml { .. })
+            ));
+        }
     }
 }

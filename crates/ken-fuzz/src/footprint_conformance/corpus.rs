@@ -50,15 +50,19 @@ use ken_exec::{
     execute_checked_sufficient_stats, verify_checked_execution_receipt,
     verify_checked_sufficient_stats_receipt,
 };
-use ken_history::{Assertion, AssertionId, AssertionKind, resolve_assertions};
+use ken_history::{
+    Assertion, AssertionId, AssertionKind, ResolutionDisposition, ResolvedCut, SilverRow,
+    resolve_assertions,
+};
 use ken_numeric::{EXACT_PROFILE_ID, ExactBudget, NumericProfile, profile_digest_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::footprint_conformance::oracle::{
     CompletionDeterminacyVerdict, OracleAssertion, OracleAssertionKind, OracleEvalOutcome,
-    OracleRow, OracleValue, check_completion_determinacy, compare_exec_rows_with_oracle,
-    evaluate_oracle_query, independent_oracle_row_matches_domain, resolve_oracle_history,
+    OracleResolvedHistory, OracleRow, OracleValue, check_completion_determinacy,
+    collect_oracle_relevant_base_rows, compare_exec_rows_with_oracle, evaluate_oracle_query,
+    independent_oracle_row_matches_domain, resolve_oracle_history,
 };
 use crate::footprint_conformance::trace::{
     FieldRestrictedCutProvider, TracingCutProvider, TracingSufficientStatsProvider,
@@ -547,7 +551,20 @@ pub fn run_small_world_case(case: &SmallWorldCase) -> Result<CaseRunOutcome, Str
     run_small_world_case_with_env(&env, case)
 }
 
+const DEFAULT_CORPUS_SHRINK_ITERATIONS: usize = 32;
+
 pub(crate) fn run_small_world_case_with_env(
+    env: &F10WorldEnv,
+    case: &SmallWorldCase,
+) -> Result<CaseRunOutcome, String> {
+    let mut outcome = run_small_world_case_raw(env, case)?;
+    if let Some(raw_fail) = outcome.failure.take() {
+        outcome.failure = Some(minimize_case_failure(env, case, raw_fail));
+    }
+    Ok(outcome)
+}
+
+fn run_small_world_case_raw(
     env: &F10WorldEnv,
     case: &SmallWorldCase,
 ) -> Result<CaseRunOutcome, String> {
@@ -851,10 +868,11 @@ fn verify_admitted_row_scan(
     match dispatch_res {
         Err(CheckedExecError::RuntimeDivergence { .. })
             if case.expected == ExpectedAdmission::MustRefuse
-                || matches!(
-                    determinacy,
-                    CompletionDeterminacyVerdict::NonDeterministic { .. }
-                ) =>
+                || (case.expected == ExpectedAdmission::SoundnessOnly
+                    && matches!(
+                        determinacy,
+                        CompletionDeterminacyVerdict::NonDeterministic { .. }
+                    )) =>
         {
             Ok(CaseRunOutcome {
                 case_id: case.case_id.clone(),
@@ -864,6 +882,16 @@ fn verify_admitted_row_scan(
                 failure: None,
             })
         }
+        Err(CheckedExecError::RuntimeDivergence { detail }) => Ok(CaseRunOutcome {
+            case_id: case.case_id.clone(),
+            admitted: false,
+            selected_strategy: Some(strat),
+            dependencies_checked: tracer.trace_log().dependencies.len(),
+            failure: Some(build_failure_record(
+                case,
+                format!("checked dispatch failed: runtime divergence: {detail}"),
+            )),
+        }),
         Err(err) => Ok(admitted_failure_outcome(
             case,
             strat,
@@ -1096,12 +1124,17 @@ fn verify_domain_and_trace_containment(
     }
 
     let required_fields = collect_query_base_fields(&case.ir.root);
+    let relevant_oracle_rows = collect_oracle_relevant_base_rows(&case.ir, &case.complete_history)?;
+    let relevant_exec_rows: Vec<Row> = relevant_oracle_rows
+        .iter()
+        .map(OracleRow::to_exec_row)
+        .collect::<Result<Vec<_>, _>>()?;
     let trace_report = check_row_trace_contained_in_footprint(
         footprint,
         checked.selected_alternative_id(),
         &tracer.scanned_batches(),
         &required_fields,
-        &domain_filtered_rows,
+        &relevant_exec_rows,
     );
     if !trace_report.contained {
         return Ok(admitted_failure_outcome(
@@ -1152,20 +1185,228 @@ pub fn verify_runner_up_becomes_first_after_retraction() -> Result<CaseRunOutcom
     let retracted_kh =
         resolve_assertions(CUT_AFTER, &to_ken_history_assertions(&retracted_assertions))
             .map_err(|e| e.to_string())?;
-    if baseline_kh.rows.len() != baseline_oracle.silver_rows.len()
-        || retracted_kh.rows.len() != retracted_oracle.silver_rows.len()
-    {
-        return Err("ken-history resolved row count disagreed with independent oracle".to_owned());
-    }
+    let baseline_prod_rows = verify_and_convert_resolved_cut(
+        "baseline",
+        "repo_rank",
+        &env.field_types,
+        &baseline_kh,
+        &baseline_oracle,
+    )?;
+    let retracted_prod_rows = verify_and_convert_resolved_cut(
+        "retracted",
+        "repo_rank",
+        &env.field_types,
+        &retracted_kh,
+        &retracted_oracle,
+    )?;
 
-    verify_rehearsal_admission_gate(&env, &ir, &baseline_oracle.silver_rows)?;
+    verify_rehearsal_admission_gate(&env, &ir, &baseline_prod_rows)?;
     verify_retracted_top_one_execution(
         &env,
         &ir,
         &obs,
-        baseline_oracle.silver_rows,
+        baseline_prod_rows,
+        &retracted_prod_rows,
         &retracted_oracle.silver_rows,
     )
+}
+
+fn verify_and_convert_resolved_cut(
+    label: &str,
+    relation: &str,
+    field_types: &BTreeMap<(String, String), SemanticType>,
+    kh: &ResolvedCut,
+    oracle: &OracleResolvedHistory,
+) -> Result<Vec<OracleRow>, String> {
+    if kh.rows.len() != oracle.silver_rows.len() {
+        return Err(format!(
+            "{label}: ken-history resolved row count ({}) disagreed with independent oracle ({})",
+            kh.rows.len(),
+            oracle.silver_rows.len()
+        ));
+    }
+
+    let mut prod_rows = Vec::with_capacity(kh.rows.len());
+    let mut seen_facts = BTreeSet::new();
+    for silver_row in &kh.rows {
+        if !seen_facts.insert(silver_row.fact_id.clone()) {
+            return Err(format!(
+                "{label}: ken-history emitted duplicate active fact {:?}",
+                silver_row.fact_id
+            ));
+        }
+        let Some(oracle_fact) = oracle.facts.get(&silver_row.fact_id) else {
+            return Err(format!(
+                "{label}: ken-history emitted unexpected fact {:?}",
+                silver_row.fact_id
+            ));
+        };
+        let Some(expected_row) = &oracle_fact.active_row else {
+            return Err(format!(
+                "{label}: ken-history kept inactive fact {:?}",
+                silver_row.fact_id
+            ));
+        };
+        let actual_winner = Some((silver_row.winner.run.clone(), silver_row.winner.seq));
+        if actual_winner != oracle_fact.winner {
+            return Err(format!(
+                "{label}: fact {:?} winner mismatch: ken-history={actual_winner:?}, oracle={:?}",
+                silver_row.fact_id, oracle_fact.winner
+            ));
+        }
+        let prod_row = decode_silver_row_to_oracle_row(relation, field_types, silver_row)?;
+        if prod_row.evidence_refs != expected_row.evidence_refs {
+            return Err(format!(
+                "{label}: fact {:?} evidence mismatch: ken-history={:?}, oracle={:?}",
+                silver_row.fact_id, prod_row.evidence_refs, expected_row.evidence_refs
+            ));
+        }
+        if prod_row.fields != expected_row.fields {
+            return Err(format!(
+                "{label}: fact {:?} payload mismatch: ken-history={:?}, oracle={:?}",
+                silver_row.fact_id, prod_row.fields, expected_row.fields
+            ));
+        }
+        prod_rows.push(prod_row);
+    }
+
+    verify_resolved_evidence(label, kh, oracle)?;
+    Ok(prod_rows)
+}
+
+fn verify_resolved_evidence(
+    label: &str,
+    kh: &ResolvedCut,
+    oracle: &OracleResolvedHistory,
+) -> Result<(), String> {
+    if kh.evidence.len() != oracle.facts.len() {
+        return Err(format!(
+            "{label}: ken-history evidence count ({}) disagreed with oracle facts ({})",
+            kh.evidence.len(),
+            oracle.facts.len()
+        ));
+    }
+    for ev in &kh.evidence {
+        let Some(oracle_fact) = oracle.facts.get(&ev.fact_id) else {
+            return Err(format!(
+                "{label}: ken-history evidence for unknown fact {:?}",
+                ev.fact_id
+            ));
+        };
+        let actual_winner = ev.winner.as_ref().map(|w| (w.run.clone(), w.seq));
+        if actual_winner != oracle_fact.winner {
+            return Err(format!(
+                "{label}: evidence winner mismatch for {:?}: ken-history={actual_winner:?}, oracle={:?}",
+                ev.fact_id, oracle_fact.winner
+            ));
+        }
+        let actual_considered: Vec<(String, u64)> = ev
+            .considered
+            .iter()
+            .map(|id| (id.run.clone(), id.seq))
+            .collect();
+        if actual_considered != oracle_fact.considered {
+            return Err(format!(
+                "{label}: considered assertions mismatch for {:?}: ken-history={actual_considered:?}, oracle={:?}",
+                ev.fact_id, oracle_fact.considered
+            ));
+        }
+        let actual_retracted: Vec<(String, u64)> = ev
+            .retracted
+            .iter()
+            .map(|id| (id.run.clone(), id.seq))
+            .collect();
+        if actual_retracted != oracle_fact.retracted {
+            return Err(format!(
+                "{label}: retracted assertions mismatch for {:?}: ken-history={actual_retracted:?}, oracle={:?}",
+                ev.fact_id, oracle_fact.retracted
+            ));
+        }
+        let expected_disposition = if oracle_fact.tombstoned {
+            ResolutionDisposition::Tombstoned
+        } else if oracle_fact.active_row.is_some() {
+            ResolutionDisposition::Asserted
+        } else {
+            ResolutionDisposition::Empty
+        };
+        if ev.disposition != expected_disposition {
+            return Err(format!(
+                "{label}: disposition mismatch for {:?}: ken-history={:?}, oracle={expected_disposition:?}",
+                ev.fact_id, ev.disposition
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_silver_row_to_oracle_row(
+    relation: &str,
+    field_types: &BTreeMap<(String, String), SemanticType>,
+    silver_row: &SilverRow,
+) -> Result<OracleRow, String> {
+    let Some(obj) = silver_row.payload.as_object() else {
+        return Err(format!(
+            "fact {:?} payload is not a JSON object",
+            silver_row.fact_id
+        ));
+    };
+    let mut fields = BTreeMap::new();
+    for (k, v) in obj {
+        let sem_ty = field_types.get(&(relation.to_owned(), k.clone()));
+        let decoded = decode_json_field_value(k, v, sem_ty)?;
+        fields.insert(k.clone(), decoded);
+    }
+    Ok(OracleRow {
+        fields,
+        evidence_refs: vec![silver_row.evidence_sha256.clone()],
+    })
+}
+
+fn decode_json_field_value(
+    field_name: &str,
+    value: &serde_json::Value,
+    sem_ty: Option<&SemanticType>,
+) -> Result<OracleValue, String> {
+    match value {
+        serde_json::Value::Null => Ok(OracleValue::Null),
+        serde_json::Value::Bool(b) => Ok(OracleValue::Bool { value: *b }),
+        serde_json::Value::Number(n) => {
+            if matches!(sem_ty, Some(SemanticType::ExactInt)) {
+                let i = n
+                    .as_i64()
+                    .map(i128::from)
+                    .ok_or_else(|| format!("field {field_name:?} non-integer number {n}"))?;
+                Ok(OracleValue::Int { value: i })
+            } else {
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| format!("field {field_name:?} unrepresentable number {n}"))?;
+                OracleValue::binary64(f)
+                    .ok_or_else(|| format!("field {field_name:?} non-finite float {f}"))
+            }
+        }
+        serde_json::Value::String(s) => match sem_ty {
+            Some(SemanticType::ExactInt) => {
+                let i = s
+                    .parse::<i128>()
+                    .map_err(|e| format!("field {field_name:?} invalid exact int {s:?}: {e}"))?;
+                Ok(OracleValue::Int { value: i })
+            }
+            Some(SemanticType::ExactRational) => {
+                let (ns, ds) = s
+                    .split_once('/')
+                    .ok_or_else(|| format!("field {field_name:?} invalid exact rational {s:?}"))?;
+                let n = ns.parse::<i128>().map_err(|e| e.to_string())?;
+                let d = ds.parse::<i128>().map_err(|e| e.to_string())?;
+                OracleValue::rational(n, d)
+                    .ok_or_else(|| format!("field {field_name:?} zero denominator rational {s:?}"))
+            }
+            _ => Ok(OracleValue::String { value: s.clone() }),
+        },
+        other => Err(format!(
+            "field {field_name:?} unsupported JSON payload value {other}"
+        )),
+    }
 }
 
 fn build_runner_up_retraction_assertions() -> (Vec<OracleAssertion>, Vec<OracleAssertion>) {
@@ -1323,8 +1564,9 @@ fn verify_retracted_top_one_execution(
     env: &F10WorldEnv,
     ir: &QueryIr,
     obs: &[ObservationKind],
-    baseline_rows: Vec<OracleRow>,
-    retracted_rows: &[OracleRow],
+    baseline_prod_rows: Vec<OracleRow>,
+    retracted_prod_rows: &[OracleRow],
+    retracted_oracle_rows: &[OracleRow],
 ) -> Result<CaseRunOutcome, String> {
     let silver_only_seg = vec![SmallWorldSegment {
         segment_id: "seg-silver-all".to_owned(),
@@ -1342,7 +1584,7 @@ fn verify_retracted_top_one_execution(
         ir: ir.clone(),
         requested_observations: obs.to_vec(),
         rewrite_policy: SufficientStatsRewritePolicy::Disabled,
-        complete_history: baseline_rows,
+        complete_history: baseline_prod_rows,
         segments: silver_only_seg.clone(),
         completions: Vec::new(),
         expected: ExpectedAdmission::MustAdmit,
@@ -1361,7 +1603,7 @@ fn verify_retracted_top_one_execution(
         ir: ir.clone(),
         requested_observations: obs.to_vec(),
         rewrite_policy: SufficientStatsRewritePolicy::Disabled,
-        complete_history: retracted_rows.to_vec(),
+        complete_history: retracted_prod_rows.to_vec(),
         segments: silver_only_seg,
         completions: Vec::new(),
         expected: ExpectedAdmission::MustAdmit,
@@ -1374,12 +1616,24 @@ fn verify_retracted_top_one_execution(
         ));
     }
 
-    let OracleEvalOutcome::Deterministic(winner_rows) =
-        evaluate_oracle_query(ir, retracted_rows, obs)?
+    let OracleEvalOutcome::Deterministic(prod_winner_rows) =
+        evaluate_oracle_query(ir, retracted_prod_rows, obs)?
+    else {
+        return Err(
+            "production retracted runner-up query was unexpectedly non-deterministic".to_owned(),
+        );
+    };
+    let OracleEvalOutcome::Deterministic(oracle_winner_rows) =
+        evaluate_oracle_query(ir, retracted_oracle_rows, obs)?
     else {
         return Err("retracted runner-up query was unexpectedly non-deterministic".to_owned());
     };
-    let Some(first_row) = winner_rows.first() else {
+    if prod_winner_rows != oracle_winner_rows {
+        return Err(format!(
+            "production-resolved retracted top-1 ({prod_winner_rows:?}) disagreed with independent oracle ({oracle_winner_rows:?})"
+        ));
+    }
+    let Some(first_row) = prod_winner_rows.first() else {
         return Err("retracted runner-up returned zero rows".to_owned());
     };
     if first_row.fields.get("repo")
@@ -3461,69 +3715,107 @@ fn collect_admitted_domains(
 
 pub(crate) fn collect_query_base_fields(node: &QueryNode) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    collect_node_fields_inner(node, &mut out);
+    let _ = collect_node_fields_inner(node, &mut out);
     out
 }
 
-fn collect_node_fields_inner(node: &QueryNode, out: &mut BTreeSet<String>) {
+fn collect_node_fields_inner(
+    node: &QueryNode,
+    out: &mut BTreeSet<String>,
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
     match node {
-        QueryNode::Scan { .. } => {}
+        QueryNode::Scan { .. } => None,
         QueryNode::Filter { input, predicate } => {
-            collect_node_fields_inner(input, out);
-            collect_expr_fields(predicate, out);
+            let env = collect_node_fields_inner(input, out);
+            collect_expr_fields(predicate, env.as_ref(), out);
+            env
         }
         QueryNode::Group {
             input,
             keys,
             measures,
         } => {
-            collect_node_fields_inner(input, out);
+            let child_env = collect_node_fields_inner(input, out);
+            let mut next_env = BTreeMap::new();
             for k in keys {
-                collect_expr_fields(&k.expr, out);
+                let mut deps = BTreeSet::new();
+                collect_expr_fields(&k.expr, child_env.as_ref(), &mut deps);
+                out.extend(deps.iter().cloned());
+                next_env.insert(k.alias.clone(), deps);
             }
             for m in measures {
+                let mut deps = BTreeSet::new();
                 if let Some(e) = &m.expr {
-                    collect_expr_fields(e, out);
+                    collect_expr_fields(e, child_env.as_ref(), &mut deps);
                 }
+                out.extend(deps.iter().cloned());
+                next_env.insert(m.alias.clone(), deps);
             }
+            Some(next_env)
         }
         QueryNode::Project { input, fields } => {
-            collect_node_fields_inner(input, out);
+            let child_env = collect_node_fields_inner(input, out);
+            let mut next_env = BTreeMap::new();
             for f in fields {
-                collect_expr_fields(&f.expr, out);
+                let mut deps = BTreeSet::new();
+                collect_expr_fields(&f.expr, child_env.as_ref(), &mut deps);
+                out.extend(deps.iter().cloned());
+                next_env.insert(f.alias.clone(), deps);
             }
+            Some(next_env)
         }
         QueryNode::Sort { input, keys } => {
-            collect_node_fields_inner(input, out);
+            let env = collect_node_fields_inner(input, out);
             for k in keys {
-                collect_expr_fields(&k.expr, out);
+                collect_expr_fields(&k.expr, env.as_ref(), out);
             }
+            env
         }
         QueryNode::Limit { input, .. } => collect_node_fields_inner(input, out),
     }
 }
 
-fn collect_expr_fields(expr: &Expr, out: &mut BTreeSet<String>) {
+fn collect_expr_fields(
+    expr: &Expr,
+    env: Option<&BTreeMap<String, BTreeSet<String>>>,
+    out: &mut BTreeSet<String>,
+) {
     match expr {
         Expr::Field { field_id, .. } => {
-            // Only collect non-aggregate base field references when below Group/Project.
-            out.insert(field_id.clone());
+            if let Some(alias_map) = env {
+                if let Some(base_deps) = alias_map.get(field_id) {
+                    out.extend(base_deps.iter().cloned());
+                } else {
+                    out.insert(field_id.clone());
+                }
+            } else {
+                out.insert(field_id.clone());
+            }
         }
-        Expr::Literal { .. } | Expr::AggregateRef { .. } => {}
+        Expr::AggregateRef { alias, .. } => {
+            if let Some(alias_map) = env
+                && let Some(base_deps) = alias_map.get(alias)
+            {
+                out.extend(base_deps.iter().cloned());
+            }
+        }
+        Expr::Literal { .. } => {}
         Expr::Compare { left, right, .. } => {
-            collect_expr_fields(left, out);
-            collect_expr_fields(right, out);
+            collect_expr_fields(left, env, out);
+            collect_expr_fields(right, env, out);
         }
         Expr::Boolean { args, .. } => {
             for a in args {
-                collect_expr_fields(a, out);
+                collect_expr_fields(a, env, out);
             }
         }
-        Expr::IsNull { input, .. } | Expr::Like { input, .. } => collect_expr_fields(input, out),
+        Expr::IsNull { input, .. } | Expr::Like { input, .. } => {
+            collect_expr_fields(input, env, out);
+        }
         Expr::In { input, values, .. } => {
-            collect_expr_fields(input, out);
+            collect_expr_fields(input, env, out);
             for v in values {
-                collect_expr_fields(v, out);
+                collect_expr_fields(v, env, out);
             }
         }
     }
@@ -3539,8 +3831,122 @@ fn build_failure_record(case: &SmallWorldCase, reason: String) -> F10FailureReco
         requested_observations: case.requested_observations.clone(),
         first_differing_dependency: reason,
         shrink_iterations: 0,
-        reproduced: true,
+        reproduced: false,
     }
+}
+
+fn minimize_case_failure(
+    env: &F10WorldEnv,
+    case: &SmallWorldCase,
+    raw_fail: F10FailureRecord,
+) -> F10FailureRecord {
+    let extra_completions: Vec<(String, Vec<OracleRow>)> = case
+        .completions
+        .iter()
+        .map(|(label, comp_rows)| {
+            let mut remaining_base = case.complete_history.clone();
+            let mut extras = Vec::new();
+            for row in comp_rows {
+                if let Some(pos) = remaining_base.iter().position(|b| b == row) {
+                    remaining_base.remove(pos);
+                } else {
+                    extras.push(row.clone());
+                }
+            }
+            (label.clone(), extras)
+        })
+        .collect();
+
+    let resync_cohort_flags: Vec<bool> = case
+        .segments
+        .iter()
+        .map(|seg| {
+            seg.cohort.as_ref().is_some_and(|orig| {
+                recompute_ab_trials_cohort(seg, &case.complete_history)
+                    .is_some_and(|rebuilt| rebuilt == *orig)
+            })
+        })
+        .collect();
+
+    minimize_f10_failure(
+        case.seed,
+        &case.case_id,
+        &case.complete_history,
+        &case.requested_observations,
+        DEFAULT_CORPUS_SHRINK_ITERATIONS,
+        |candidate| {
+            let mut shrunk = case.clone();
+            shrunk.complete_history = candidate.to_vec();
+            shrunk.completions = extra_completions
+                .iter()
+                .map(|(label, extras)| {
+                    let mut rows = candidate.to_vec();
+                    rows.extend(extras.iter().cloned());
+                    (label.clone(), rows)
+                })
+                .collect();
+            if candidate != case.complete_history.as_slice() {
+                for (seg, &should_sync) in shrunk.segments.iter_mut().zip(&resync_cohort_flags) {
+                    if should_sync && let Some(rebuilt) = recompute_ab_trials_cohort(seg, candidate)
+                    {
+                        seg.cohort = Some(rebuilt);
+                    }
+                }
+            }
+            run_small_world_case_raw(env, &shrunk)
+                .ok()
+                .and_then(|outcome| outcome.failure)
+                .map(|fail| fail.first_differing_dependency)
+        },
+    )
+    .unwrap_or(F10FailureRecord {
+        shrink_iterations: 1,
+        reproduced: false,
+        ..raw_fail
+    })
+}
+
+fn recompute_ab_trials_cohort(
+    seg: &SmallWorldSegment,
+    rows: &[OracleRow],
+) -> Option<SufficientStatsCohort> {
+    if seg.relation != "ab_trials" {
+        return None;
+    }
+    let orig = seg.cohort.as_ref()?;
+    let cohort_val = seg
+        .domain
+        .equalities
+        .iter()
+        .find(|e| e.field_id == "cohort")
+        .and_then(|e| match &e.value {
+            CanonicalValue::String(s) => Some(s.as_str()),
+            _ => None,
+        })?;
+    let ev = orig.cohort_evidence_refs.first().map(String::as_str)?;
+    let mut row_count = 0usize;
+    let mut non_null_count = 0usize;
+    let mut sum: i128 = 0;
+    for row in rows {
+        if !independent_oracle_row_matches_domain(row, &seg.domain) {
+            continue;
+        }
+        row_count = row_count.saturating_add(1);
+        if let Some(OracleValue::Int { value }) = row.fields.get("success") {
+            non_null_count = non_null_count.saturating_add(1);
+            sum = sum.checked_add(*value)?;
+        }
+    }
+    let partial_sum = (non_null_count > 0).then(|| sum.to_string());
+    make_cohort(
+        &seg.segment_id,
+        cohort_val,
+        partial_sum.as_deref(),
+        &non_null_count.to_string(),
+        &row_count.to_string(),
+        ev,
+    )
+    .ok()
 }
 
 fn to_ken_history_assertions(assertions: &[OracleAssertion]) -> Vec<Assertion> {
@@ -3646,4 +4052,245 @@ pub(crate) fn derive_canonical_footprint_for_control(
     req.field_types.clone_from(&env.field_types);
     let norm = solve_query_demand(ir, &req, &DomainBudget::DEFAULT).map_err(|e| e.to_string())?;
     Ok(norm.footprint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_query_base_fields_resolves_projected_and_grouped_aliases() -> Result<(), String> {
+        // Oracle: CR-19 — aliases introduced by Project/Group must resolve to their base
+        // inputs rather than being reported as missing base fields.
+        let alias_ir = parse_sql_to_ir("SELECT repo AS project FROM repo_rank ORDER BY project")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            collect_query_base_fields(&alias_ir.root),
+            BTreeSet::from(["repo".to_owned()])
+        );
+
+        let group_alias_ir = parse_sql_to_ir(
+            "SELECT repo AS r, SUM(views) AS total_views FROM daily_metrics \
+             GROUP BY repo ORDER BY total_views DESC",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            collect_query_base_fields(&group_alias_ir.root),
+            BTreeSet::from(["repo".to_owned(), "views".to_owned()])
+        );
+        Ok(())
+    }
+
+    fn build_footprint_omitting_day_2(
+        env: &F10WorldEnv,
+        ir: &QueryIr,
+        obs: &[ObservationKind],
+        selected_alt_id: &str,
+    ) -> Result<EvidenceFootprint, String> {
+        let mut bad_fp = derive_canonical_footprint_for_control(env, ir, obs)?;
+        if let Some(first_req) = bad_fp.requirements.first_mut() {
+            let mut day3_req = first_req.clone();
+            first_req.domain = ken_day_domain("flyingrobots/ken", "2026-01-01", "2026-01-02");
+            day3_req.id = format!("{}-day3", first_req.id);
+            day3_req.domain = ken_day_domain("flyingrobots/ken", "2026-01-03", "2026-01-04");
+            let day3_id = day3_req.id.clone();
+            bad_fp.requirements.push(day3_req);
+            if let Some(alt) = bad_fp
+                .alternatives
+                .iter_mut()
+                .find(|a| a.alternative_id == selected_alt_id)
+            {
+                alt.requirement_ids.push(day3_id);
+            }
+        }
+        Ok(bad_fp)
+    }
+
+    fn admit_test_case(
+        env: &F10WorldEnv,
+        case: &SmallWorldCase,
+    ) -> Result<(ken_compiler::CheckedExecutionContext, CheckedAuthorization), String> {
+        let subject = env.subject(CUT_BASE, NumericProfile::ExactV1)?;
+        let auth = F10WorldEnv::authorization(&case.relation);
+        let eval_time = UtcTimestamp::parse(EVAL_TIME).map_err(|e| e.to_string())?;
+        let (manifest, claim_inputs, row_store, _) =
+            env.build_manifest_and_stores(&subject, &case.complete_history, &case.segments)?;
+        let empty_disjoint = BTreeSet::new();
+        let req = CheckedAdmissionRequest {
+            ir: &case.ir,
+            operation: OperationKind::Query,
+            requested_observations: &case.requested_observations,
+            subject: &subject,
+            catalog: &env.catalog,
+            catalog_pair: &env.pair,
+            field_types: &env.field_types,
+            manifest: &manifest,
+            claim_inputs: &claim_inputs,
+            trust_snapshot: &env.trust_snapshot,
+            authorization: &auth,
+            evaluation_time: eval_time,
+            live_revocation_verified: false,
+            disjointness_evidence: &[],
+            required_disjointness_fields: &empty_disjoint,
+            footprint_limits: FootprintLimits::DEFAULT,
+            domain_budget: DomainBudget::DEFAULT,
+            solver_config: &env.solver_config,
+        };
+        let CheckedAdmissionOutcome::Admitted(checked) = admit_checked_query_with_rewrite(
+            &req,
+            SufficientStatsRewritePolicy::Disabled,
+            &env.verifier,
+            &row_store,
+        ) else {
+            return Err("setup case must admit".to_owned());
+        };
+        Ok((*checked, auth))
+    }
+
+    #[test]
+    fn domain_and_trace_containment_catches_omitted_zero_valued_qualifying_row()
+    -> Result<(), String> {
+        // Oracle: CR-17 — Values-only SUM over 3 days with a zero-valued middle day must
+        // fail trace containment when the footprint omits day 2, even though filtered
+        // re-execution produces the same SUM.
+        let env = F10WorldEnv::new()?;
+        let ir = parse_sql_to_ir(
+            "SELECT repo, SUM(views) AS views FROM daily_metrics \
+             WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-04' \
+             GROUP BY repo",
+        )
+        .map_err(|e| e.to_string())?;
+        let obs = vec![ObservationKind::Values];
+        let history = vec![
+            daily_row("2026-01-01", "flyingrobots/ken", 240, Some(10), "ev-d1"),
+            daily_row("2026-01-02", "flyingrobots/ken", 0, Some(0), "ev-d2-zero"),
+            daily_row("2026-01-03", "flyingrobots/ken", 70, Some(2), "ev-d3"),
+            daily_row("2026-01-02", "flyingrobots/echo", 999, Some(5), "ev-other"),
+        ];
+        let case = SmallWorldCase {
+            case_id: "test_omitted_zero_row".to_owned(),
+            seed: 0,
+            relation: "daily_metrics".to_owned(),
+            ir: ir.clone(),
+            requested_observations: obs.clone(),
+            rewrite_policy: SufficientStatsRewritePolicy::Disabled,
+            complete_history: history.clone(),
+            segments: vec![day_range_seg(
+                "seg-ken-3d",
+                "flyingrobots/ken",
+                "2026-01-01",
+                "2026-01-04",
+            )],
+            completions: Vec::new(),
+            expected: ExpectedAdmission::MustAdmit,
+        };
+        let (checked, auth) = admit_test_case(&env, &case)?;
+        let bad_fp =
+            build_footprint_omitting_day_2(&env, &ir, &obs, checked.selected_alternative_id())?;
+
+        let exec_rows: Vec<Row> = history
+            .iter()
+            .map(OracleRow::to_exec_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut mem = InMemoryCutProvider::new();
+        mem.insert(CUT_BASE, "daily_metrics", exec_rows.clone());
+        let tracer = TracingCutProvider::new(mem);
+        let dispatch_time = UtcTimestamp::parse(DISPATCH_TIME).map_err(|e| e.to_string())?;
+        let contracts = CheckedDispatchContracts {
+            provider_kind: PROVIDER_KIND,
+            namespace: NAMESPACE,
+            active_cut_digest: CUT_BASE,
+            resolver_version: RESOLVER_VERSION,
+            catalog_pair: &env.pair,
+            trust_snapshot_digest: &env.trust_digest,
+            admission_policy_digest: ADMISSION_POLICY_DIGEST,
+            authorization: &auth,
+            dispatch_time,
+        };
+        let exec_ctx = ExecContext::with_scopes(["daily_metrics"]);
+        let _ = execute_checked(
+            &CheckedDispatchRequest {
+                checked: &checked,
+                ir: &ir,
+                contracts: &contracts,
+                exec_ctx: &exec_ctx,
+                budget: ExactBudget::default(),
+                metadata: default_metadata("zero-row-scan"),
+            },
+            &tracer,
+        )
+        .map_err(|e| e.to_string())?;
+        let OracleEvalOutcome::Deterministic(oracle_rows) =
+            evaluate_oracle_query(&ir, &history, &obs)?
+        else {
+            return Err("oracle must be deterministic".to_owned());
+        };
+
+        let outcome = verify_domain_and_trace_containment(
+            &case,
+            &checked,
+            &bad_fp,
+            &contracts,
+            &exec_ctx,
+            default_metadata("zero-row-verify"),
+            &exec_rows,
+            &oracle_rows,
+            &tracer,
+        )?;
+        let fail = outcome
+            .failure
+            .ok_or("expected omitted zero-valued day-2 row to fail row-trace containment")?;
+        assert!(
+            fail.first_differing_dependency.contains("2026-01-02"),
+            "failure must identify omitted day 2026-01-02, got: {}",
+            fail.first_differing_dependency
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_and_convert_resolved_cut_rejects_stale_winner_with_same_row_count()
+    -> Result<(), String> {
+        // Oracle: CR-18 — a resolver that retains alpha=15 after retraction still returns
+        // 2 rows; full payload/winner/evidence comparison must reject it.
+        let env = F10WorldEnv::new()?;
+        let (baseline_assertions, retracted_assertions) = build_runner_up_retraction_assertions();
+        let retracted_oracle = resolve_oracle_history(&retracted_assertions)?;
+        // Simulate a buggy production resolver that still returns baseline's 2 rows (alpha=15)!
+        let stale_kh =
+            resolve_assertions(CUT_BASE, &to_ken_history_assertions(&baseline_assertions))
+                .map_err(|e| e.to_string())?;
+        assert_eq!(stale_kh.rows.len(), retracted_oracle.silver_rows.len());
+
+        let Err(err) = verify_and_convert_resolved_cut(
+            "retracted",
+            "repo_rank",
+            &env.field_types,
+            &stale_kh,
+            &retracted_oracle,
+        ) else {
+            return Err(
+                "stale resolver output retaining alpha=15 with same count must be rejected"
+                    .to_owned(),
+            );
+        };
+        assert!(
+            err.contains("fact-alpha"),
+            "mismatch diagnostic must identify fact-alpha, got: {err}"
+        );
+
+        // Positive control: real retracted resolution matches and returns production rows.
+        let real_kh =
+            resolve_assertions(CUT_AFTER, &to_ken_history_assertions(&retracted_assertions))
+                .map_err(|e| e.to_string())?;
+        let prod_rows = verify_and_convert_resolved_cut(
+            "retracted",
+            "repo_rank",
+            &env.field_types,
+            &real_kh,
+            &retracted_oracle,
+        )?;
+        assert_eq!(prod_rows, retracted_oracle.silver_rows);
+        Ok(())
+    }
 }

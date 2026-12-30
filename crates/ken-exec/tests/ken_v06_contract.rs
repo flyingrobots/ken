@@ -462,6 +462,7 @@ mod ken_v06_contract {
     struct AdmittedJoinFixture {
         checked: CheckedJoinExecutionContext,
         produced: ProducedJoinEvidence,
+        pair: CheckedCatalogPair,
         pinned: PinnedCatalogPair,
         trust_digest: String,
         auth: CheckedAuthorization,
@@ -568,6 +569,7 @@ mod ken_v06_contract {
         AdmittedJoinFixture {
             checked,
             produced,
+            pair,
             pinned,
             trust_digest,
             auth,
@@ -613,6 +615,8 @@ mod ken_v06_contract {
         let result = execute_forward_join(
             &ForwardJoinDispatchRequest {
                 checked: &adm.checked,
+                match_witness: &adm.produced.match_witness,
+                catalog_pair: &adm.pair,
                 ir: &ir,
                 contracts: &contracts,
                 exec_ctx: &exec_ctx,

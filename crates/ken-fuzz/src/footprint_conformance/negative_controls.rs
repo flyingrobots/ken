@@ -101,11 +101,21 @@ fn control_missing_middle_day(
         ),
     ];
 
-    // Deliberately incomplete accepted footprint: covers day 1 and day 3, omitting middle day 2!
+    // Deliberately incomplete accepted footprint: covers day 1 AND day 3 separately, omitting ONLY middle day 2!
     let mut bad_fp = derive_canonical_footprint_for_control(env, &ir, &obs)?;
     let d1_domain = ken_day_domain("flyingrobots/ken", "2026-01-01", "2026-01-02");
+    let d3_domain = ken_day_domain("flyingrobots/ken", "2026-01-03", "2026-01-04");
+    let mut day3_req_id = None;
     if let Some(first_req) = bad_fp.requirements.first_mut() {
+        let mut day3_req = first_req.clone();
         first_req.domain = d1_domain;
+        day3_req.id = format!("{}-day3", first_req.id);
+        day3_req.domain = d3_domain;
+        day3_req_id = Some(day3_req.id.clone());
+        bad_fp.requirements.push(day3_req);
+    }
+    if let (Some(alt), Some(req_id)) = (bad_fp.alternatives.first_mut(), day3_req_id) {
+        alt.requirement_ids.push(req_id);
     }
     let alt_id = bad_fp
         .alternatives
@@ -153,13 +163,24 @@ fn control_missing_middle_day(
         },
     );
 
+    let caught = minimized.as_ref().is_some_and(|ev| {
+        ev.reproduced
+            && ev.first_differing_dependency.contains("2026-01-02")
+            && ev.minimized_history.iter().any(|r| {
+                r.fields.get("day")
+                    == Some(&OracleValue::String {
+                        value: "2026-01-02".to_owned(),
+                    })
+            })
+    });
+
     Ok(F10NegativeControlOutcome {
         control_id: "neg_ctrl_missing_middle_day".to_owned(),
         injected_defect:
             "deliberately incomplete accepted plan omits middle day 2026-01-02 from footprint"
                 .to_owned(),
-        caught: minimized.is_some(),
-        minimized_evidence: minimized,
+        caught,
+        minimized_evidence: if caught { minimized } else { None },
     })
 }
 
@@ -602,4 +623,36 @@ fn run_checked_sufficient_stats_for_control(
     )
     .map_err(|e| e.to_string())?;
     Ok((res.rows, spy.fetched_cohorts()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_middle_day_control_retains_day_2_counterexample_with_day_1_and_3_covered()
+    -> Result<(), String> {
+        // Oracle: CR-21 — missing-middle-day negative control must cover both day 1 and day 3
+        // so only the interior gap day 2026-01-02 escapes and is retained by minimization.
+        let env = F10WorldEnv::new()?;
+        let outcome = control_missing_middle_day(&env, 20_260_101)?;
+        assert!(outcome.caught, "missing middle-day control must be caught");
+        let ev = outcome
+            .minimized_evidence
+            .ok_or("caught control must retain minimized evidence")?;
+        assert!(ev.reproduced);
+        assert!(
+            ev.first_differing_dependency.contains("2026-01-02"),
+            "first differing dependency must name interior gap 2026-01-02, got: {}",
+            ev.first_differing_dependency
+        );
+        assert_eq!(ev.minimized_history_len, 1);
+        assert_eq!(
+            ev.minimized_history[0].fields.get("day"),
+            Some(&OracleValue::String {
+                value: "2026-01-02".to_owned()
+            })
+        );
+        Ok(())
+    }
 }

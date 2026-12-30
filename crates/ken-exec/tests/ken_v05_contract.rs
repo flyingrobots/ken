@@ -2425,6 +2425,13 @@ mod ken_v05_contract {
                         ..AntiJoinBudget::DEFAULT
                     },
                 ),
+                (
+                    "maxWorkingMemoryBytes",
+                    AntiJoinBudget {
+                        max_working_memory_bytes: 64,
+                        ..AntiJoinBudget::DEFAULT
+                    },
+                ),
             ];
             for (expected_limit, budget) in tight_cases {
                 let (res, _) = h.run_anti_join(
@@ -3091,6 +3098,717 @@ mod ken_v05_contract {
             );
             let outcome = res_ok.expect("sort with sufficient comparison budget must succeed");
             assert_eq!(outcome.stats.comparisons_used, 6);
+        }
+
+        // Regression GB-7 (Oracle: RFC-11 §J03, §J06): Forward MANY_TO_ONE target key equals
+        // the right relation's declared non-null grain; SQL NULL right key must fail closed
+        // with AntiJoinError::InvalidRightGrain and emit zero output (both single & composite keys).
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "verifies forward MANY_TO_ONE NULL right target grain rejection across single, composite, and coverage modes"
+        )]
+        fn forward_many_to_one_anti_join_rejects_null_right_target_grain() {
+            let h = TestHarness::default_customer_order();
+            let ir = forward_anti_ir(&h.pair);
+            let orders = rfc11_orders();
+
+            let mut customers_with_null_id = rfc11_customers();
+            customers_with_null_id.push(Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::Null),
+                    ("region".to_owned(), Value::String("ap-south".to_owned())),
+                ]),
+                vec!["ev:customer:null".to_owned()],
+            ));
+
+            for mode in [
+                JoinMatchCoverageMode::FullRightRelation,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            ] {
+                let (produced, checked) =
+                    h.produce_and_admit(&ir, &customers_with_null_id, &orders, mode);
+                let (res, _) = h.run_anti_join(
+                    &ir,
+                    &checked,
+                    &produced.match_witness,
+                    customers_with_null_id.clone(),
+                    orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                );
+                let err = res.expect_err(
+                    "forward MANY_TO_ONE anti-join must reject SQL NULL right target grain",
+                );
+                assert!(
+                    matches!(
+                        &err,
+                        AntiJoinError::InvalidRightGrain {
+                            relation,
+                            field_id,
+                            row_index: 3,
+                            ..
+                        } if relation == "Customer" && field_id == "id"
+                    ),
+                    "mode={mode:?}: expected InvalidRightGrain for Customer.id at row 3, got {err:?}"
+                );
+                assert_eq!(err.error_code(), "INVALID_RIGHT_GRAIN");
+                let redacted = err.consumer_diagnostic(DiagnosticDisclosurePolicy::RedactedGeneric);
+                assert!(
+                    !redacted.message.contains("Customer") && !redacted.message.contains("id"),
+                    "redacted diagnostic must not leak relation/field names: {redacted:?}"
+                );
+            }
+
+            // Composite forward MANY_TO_ONE right target grain: partial and full NULL components.
+            let comp_pair = composite_key_catalog_pair();
+            let comp_h = TestHarness::from_pair(comp_pair.clone(), &["Customer", "Order"]);
+            let comp_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: comp_pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Join(JoinNode {
+                    kind: JoinKind::Anti,
+                    relationship: "purchase".to_owned(),
+                    direction: JoinDirection::Forward,
+                    left: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Order".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    right: JoinOperand::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: "Customer".to_owned(),
+                            schema_digest: None,
+                        },
+                    },
+                    equality_pairs: vec![
+                        JoinEqualityPair {
+                            left_field: "tenant".to_owned(),
+                            right_field: "tenant".to_owned(),
+                        },
+                        JoinEqualityPair {
+                            left_field: "buyer".to_owned(),
+                            right_field: "id".to_owned(),
+                        },
+                    ],
+                }),
+            };
+            let comp_orders = vec![Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("O1".to_owned())),
+                    ("tenant".to_owned(), Value::String("t1".to_owned())),
+                    ("buyer".to_owned(), Value::String("A".to_owned())),
+                    ("cents".to_owned(), int_val(100)),
+                ]),
+                vec!["ev:o:1".to_owned()],
+            )];
+            let valid_comp_customer = Row::with_evidence(
+                BTreeMap::from([
+                    ("tenant".to_owned(), Value::String("t1".to_owned())),
+                    ("id".to_owned(), Value::String("A".to_owned())),
+                ]),
+                vec!["ev:c:t1:A".to_owned()],
+            );
+
+            for (bad_customer, expected_field_id) in [
+                (
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("tenant".to_owned(), Value::String("t1".to_owned())),
+                            ("id".to_owned(), Value::Null),
+                        ]),
+                        vec!["ev:c:t1:null".to_owned()],
+                    ),
+                    "id",
+                ),
+                (
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("tenant".to_owned(), Value::Null),
+                            ("id".to_owned(), Value::Null),
+                        ]),
+                        vec!["ev:c:null:null".to_owned()],
+                    ),
+                    "tenant,id",
+                ),
+            ] {
+                let comp_customers = vec![valid_comp_customer.clone(), bad_customer];
+                let (produced, checked) = comp_h.produce_and_admit(
+                    &comp_ir,
+                    &comp_customers,
+                    &comp_orders,
+                    JoinMatchCoverageMode::KeyScopedMultiplicities,
+                );
+                let (res, _) = comp_h.run_anti_join(
+                    &comp_ir,
+                    &checked,
+                    &produced.match_witness,
+                    comp_customers,
+                    comp_orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                );
+                assert!(
+                    matches!(
+                        res,
+                        Err(AntiJoinError::InvalidRightGrain {
+                            ref relation,
+                            ref field_id,
+                            row_index: 1,
+                            ..
+                        }) if relation == "Customer" && field_id == expected_field_id
+                    ),
+                    "expected composite InvalidRightGrain for field_id={expected_field_id:?}, got {res:?}"
+                );
+            }
+        }
+
+        // Regression GB-7 (Oracle: RFC-11 §J06): Reverse anti-join preserves skipping of valid
+        // nullable FK right rows (Order.buyer = NULL) without rejecting or matching any customer.
+        #[test]
+        fn reverse_anti_join_skips_null_right_fk_rows() {
+            let h = TestHarness::default_customer_order();
+            let ir = reverse_anti_ir(&h.pair);
+            let customers = rfc11_customers();
+            let mut orders = rfc11_orders();
+            orders.push(Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("4".to_owned())),
+                    ("buyer".to_owned(), Value::Null),
+                    ("cents".to_owned(), int_val(400)),
+                ]),
+                vec!["ev:order:4".to_owned()],
+            ));
+
+            let expected = nested_loop_anti_oracle(&customers, &orders, "id", &[("id", "buyer")]);
+            assert_eq!(
+                expected,
+                vec![("B".to_owned(), false), ("C".to_owned(), false)]
+            );
+
+            for mode in [
+                JoinMatchCoverageMode::FullRightRelation,
+                JoinMatchCoverageMode::KeyScopedMultiplicities,
+            ] {
+                let (produced, checked) = h.produce_and_admit(&ir, &customers, &orders, mode);
+                let (res, _) = h.run_anti_join(
+                    &ir,
+                    &checked,
+                    &produced.match_witness,
+                    customers.clone(),
+                    orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                );
+                let outcome = res.unwrap_or_else(|e| {
+                    panic!("mode={mode:?}: reverse anti-join must cleanly skip NULL right FK rows: {e:?}")
+                });
+                assert_eq!(outcome.stats.right_rows_scanned, orders.len());
+                let actual: Vec<(String, bool)> = outcome
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        let id = match r.fields.get("id") {
+                            Some(Value::String(s)) => s.clone(),
+                            other => panic!("expected Customer.id string, got {other:?}"),
+                        };
+                        let basis = r.absence_basis().expect("expected absence basis");
+                        assert!(
+                            basis.is_witnessed_zero_match(),
+                            "nonbuyer Customer {id} must carry WitnessedZeroMatch basis"
+                        );
+                        (id, false)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+
+        // Regression CR-6 (Oracle: RFC-11 §J08 bounded working memory): wide string payloads
+        // must trip maxWorkingMemoryBytes with a typed BudgetExceeded refusal before copying.
+        #[test]
+        fn working_memory_budget_refuses_wide_string_payloads() {
+            let h = TestHarness::default_customer_order();
+            let ir = reverse_anti_ir(&h.pair);
+            let wide_payload = "x".repeat(16 * 1024);
+
+            // 1. Wide string on left scan
+            let mut wide_customers = rfc11_customers();
+            wide_customers[0]
+                .fields
+                .insert("region".to_owned(), Value::String(wide_payload.clone()));
+            let orders = rfc11_orders();
+            let (produced_left, checked_left) = h.produce_and_admit(
+                &ir,
+                &wide_customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let (res_left, _) = h.run_anti_join(
+                &ir,
+                &checked_left,
+                &produced_left.match_witness,
+                wide_customers,
+                orders,
+                AntiJoinBudget {
+                    max_working_memory_bytes: 4 * 1024,
+                    ..AntiJoinBudget::DEFAULT
+                },
+            );
+            assert!(
+                matches!(
+                    res_left,
+                    Err(AntiJoinError::BudgetExceeded {
+                        limit: "maxWorkingMemoryBytes",
+                        max,
+                        ..
+                    }) if max == 4 * 1024
+                ),
+                "wide left string must fail closed with maxWorkingMemoryBytes, got {res_left:?}"
+            );
+
+            // 2. Wide string on right scan (while left rows fit easily within 4 KiB)
+            let customers = rfc11_customers();
+            let mut wide_orders = rfc11_orders();
+            wide_orders[0]
+                .fields
+                .insert("memo".to_owned(), Value::String(wide_payload));
+            let (produced_right, checked_right) = h.produce_and_admit(
+                &ir,
+                &customers,
+                &wide_orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let (res_right, _) = h.run_anti_join(
+                &ir,
+                &checked_right,
+                &produced_right.match_witness,
+                customers,
+                wide_orders,
+                AntiJoinBudget {
+                    max_working_memory_bytes: 4 * 1024,
+                    ..AntiJoinBudget::DEFAULT
+                },
+            );
+            assert!(
+                matches!(
+                    res_right,
+                    Err(AntiJoinError::BudgetExceeded {
+                        limit: "maxWorkingMemoryBytes",
+                        max,
+                        ..
+                    }) if max == 4 * 1024
+                ),
+                "wide right string must fail closed with maxWorkingMemoryBytes, got {res_right:?}"
+            );
+        }
+
+        fn build_grouped_anti_ir(
+            h: &TestHarness,
+            with_inner_desc_sort: bool,
+            limit_one: bool,
+        ) -> QueryIrV2 {
+            let base = reverse_anti_ir(&h.pair).root;
+            let group_input = if with_inner_desc_sort {
+                QueryNodeV2::Sort {
+                    input: Box::new(base),
+                    keys: vec![SortKeyV2 {
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                }
+            } else {
+                base
+            };
+            let grouped = QueryNodeV2::Group {
+                input: Box::new(group_input),
+                keys: vec![GroupKeyV2 {
+                    alias: "region".to_owned(),
+                    expr: ExprV2::JoinField {
+                        side: JoinSide::Left,
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![MeasureV2 {
+                    alias: "cnt".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            };
+            let sorted = QueryNodeV2::Sort {
+                input: Box::new(grouped),
+                keys: vec![SortKeyV2 {
+                    expr: ExprV2::AggregateRef {
+                        alias: "cnt".to_owned(),
+                        agg: AggregateOp::Count,
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    direction: SortDirection::Desc,
+                    nulls: NullsOrder::Last,
+                }],
+            };
+            let root = if limit_one {
+                QueryNodeV2::Limit {
+                    input: Box::new(sorted),
+                    count: 1,
+                }
+            } else {
+                sorted
+            };
+            QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: h.pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root,
+            }
+        }
+
+        type GroupedSummary = (
+            BTreeMap<String, Value>,
+            Vec<String>,
+            Vec<String>,
+            Vec<JoinKeyTuple>,
+        );
+
+        fn summarize_grouped_rows(rows: &[ken_exec::AntiJoinOutputRow]) -> Vec<GroupedSummary> {
+            rows.iter()
+                .map(|row| match &row.absence {
+                    AntiJoinRowBasis::Grouped {
+                        contributing_grains,
+                        bases,
+                    } => {
+                        let grain_ids: Vec<String> = contributing_grains
+                            .iter()
+                            .map(|g| match &g[0].value {
+                                Value::String(s) => s.clone(),
+                                other => panic!("unexpected grain: {other:?}"),
+                            })
+                            .collect();
+                        let basis_keys: Vec<JoinKeyTuple> = bases
+                            .iter()
+                            .map(|b| b.as_witnessed_zero_match().unwrap().key.clone())
+                            .collect();
+                        (
+                            row.fields.clone(),
+                            row.evidence_refs.clone(),
+                            grain_ids,
+                            basis_keys,
+                        )
+                    }
+                    other @ AntiJoinRowBasis::Row { .. } => {
+                        panic!("expected Grouped basis, got {other:?}")
+                    }
+                })
+                .collect()
+        }
+
+        // Regression CR-8 (Oracle: RFC-11 §J05-§J06): End-to-end grouped anti-join canonicalizes
+        // contributing_grains and bases together so an inner Sort cannot alter Limit(1) tie-break
+        // or the canonical result digest.
+        #[test]
+        fn grouped_anti_join_canonicalizes_grains_and_bases_across_inner_sort() {
+            let h = TestHarness::default_customer_order();
+            let customers: Vec<Row> = [("A", "X"), ("B", "Y"), ("C", "Y"), ("D", "X")]
+                .into_iter()
+                .map(|(id, region)| {
+                    Row::with_evidence(
+                        BTreeMap::from([
+                            ("id".to_owned(), Value::String(id.to_owned())),
+                            ("region".to_owned(), Value::String(region.to_owned())),
+                        ]),
+                        vec![format!("ev:customer:{id}")],
+                    )
+                })
+                .collect();
+            let orders: Vec<Row> = Vec::new();
+
+            let ir_plain = build_grouped_anti_ir(&h, false, false);
+            let ir_inner_desc = build_grouped_anti_ir(&h, true, false);
+            let ir_inner_desc_limit = build_grouped_anti_ir(&h, true, true);
+
+            let (prod_plain, chk_plain) = h.produce_and_admit(
+                &ir_plain,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let out_plain = h
+                .run_anti_join(
+                    &ir_plain,
+                    &chk_plain,
+                    &prod_plain.match_witness,
+                    customers.clone(),
+                    orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                )
+                .0
+                .expect("plain grouped anti-join must succeed");
+
+            let (prod_desc, chk_desc) = h.produce_and_admit(
+                &ir_inner_desc,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let out_desc = h
+                .run_anti_join(
+                    &ir_inner_desc,
+                    &chk_desc,
+                    &prod_desc.match_witness,
+                    customers.clone(),
+                    orders.clone(),
+                    AntiJoinBudget::DEFAULT,
+                )
+                .0
+                .expect("inner-sorted grouped anti-join must succeed");
+
+            assert_eq!(
+                summarize_grouped_rows(&out_plain.rows),
+                summarize_grouped_rows(&out_desc.rows),
+                "inner Sort must not change grouped row order, contributing grains, or grain-to-basis pairing"
+            );
+
+            let (prod_lim, chk_lim) = h.produce_and_admit(
+                &ir_inner_desc_limit,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let out_lim = h
+                .run_anti_join(
+                    &ir_inner_desc_limit,
+                    &chk_lim,
+                    &prod_lim.match_witness,
+                    customers,
+                    orders,
+                    AntiJoinBudget::DEFAULT,
+                )
+                .0
+                .expect("inner-sorted grouped limit(1) anti-join must succeed");
+            assert_eq!(out_lim.rows.len(), 1);
+            assert_eq!(
+                out_lim.rows[0].fields.get("region"),
+                Some(&Value::String("X".to_owned())),
+                "canonical tie-break over [A,D] vs [B,C] must select group X"
+            );
+        }
+
+        // Regression CR-9 (Oracle: SQL 3VL NOT IN with NULL): End-to-end reverse anti-join
+        // emitting B and C followed by `id NOT IN ('A', NULL)` discards both rows.
+        #[test]
+        fn post_join_not_in_with_null_item_discards_nonbuyers() {
+            let h = TestHarness::default_customer_order();
+            let ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: h.pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Filter {
+                    input: Box::new(reverse_anti_ir(&h.pair).root),
+                    predicate: ExprV2::In {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        values: vec![
+                            ExprV2::Literal {
+                                value: LiteralValue::String("A".to_owned()),
+                            },
+                            ExprV2::Literal {
+                                value: LiteralValue::Null,
+                            },
+                        ],
+                        negated: true,
+                    },
+                },
+            };
+            let customers = rfc11_customers();
+            let orders = rfc11_orders();
+            let (produced, checked) = h.produce_and_admit(
+                &ir,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let outcome = h
+                .run_anti_join(
+                    &ir,
+                    &checked,
+                    &produced.match_witness,
+                    customers,
+                    orders,
+                    AntiJoinBudget::DEFAULT,
+                )
+                .0
+                .expect("anti-join with NOT IN ('A', NULL) must succeed");
+            assert!(
+                outcome.rows.is_empty(),
+                "id NOT IN ('A', NULL) must evaluate to SQL NULL and discard B and C, got {:?}",
+                outcome.rows
+            );
+        }
+
+        // Regression CR-10 (Oracle: SQL LIKE wildcard precedence): End-to-end post-join LIKE
+        // retains `'%abc'` as well as `'abc'` when matching `LIKE '%c'`.
+        #[test]
+        fn post_join_like_retains_percent_prefixed_rows() {
+            let h = TestHarness::default_customer_order();
+            let customers = vec![
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("%abc".to_owned())),
+                        ("region".to_owned(), Value::String("us".to_owned())),
+                    ]),
+                    vec!["ev:customer:%abc".to_owned()],
+                ),
+                Row::with_evidence(
+                    BTreeMap::from([
+                        ("id".to_owned(), Value::String("abc".to_owned())),
+                        ("region".to_owned(), Value::String("eu".to_owned())),
+                    ]),
+                    vec!["ev:customer:abc".to_owned()],
+                ),
+            ];
+            let orders: Vec<Row> = Vec::new();
+            let like_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: h.pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Filter {
+                    input: Box::new(reverse_anti_ir(&h.pair).root),
+                    predicate: ExprV2::Like {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        pattern: "%c".to_owned(),
+                        case_insensitive: false,
+                        negated: false,
+                    },
+                },
+            };
+            let (produced, checked) = h.produce_and_admit(
+                &like_ir,
+                &customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let outcome = h
+                .run_anti_join(
+                    &like_ir,
+                    &checked,
+                    &produced.match_witness,
+                    customers,
+                    orders,
+                    AntiJoinBudget::DEFAULT,
+                )
+                .0
+                .expect("LIKE '%c' must succeed");
+            let kept: Vec<&str> = outcome
+                .rows
+                .iter()
+                .map(|r| match r.fields.get("id") {
+                    Some(Value::String(s)) => s.as_str(),
+                    other => panic!("unexpected id: {other:?}"),
+                })
+                .collect();
+            assert_eq!(kept, vec!["%abc", "abc"]);
+        }
+
+        // Regression CR-7 (Oracle: RFC-11 §J08 bounded work inside LIKE): End-to-end post-join
+        // adversarial LIKE pattern fails closed under tight max_comparisons and succeeds linearly
+        // under default budget.
+        #[test]
+        fn post_join_like_bounds_adversarial_pattern_work() {
+            let h = TestHarness::default_customer_order();
+            let orders: Vec<Row> = Vec::new();
+            let adv_customers = vec![Row::with_evidence(
+                BTreeMap::from([
+                    ("id".to_owned(), Value::String("C1".to_owned())),
+                    ("region".to_owned(), Value::String("a".repeat(2 * 1_024))),
+                ]),
+                vec!["ev:customer:C1".to_owned()],
+            )];
+            let adv_ir = QueryIrV2 {
+                version: DATA_QUERY_IR_V2_VERSION.to_owned(),
+                companion_digest: h.pair.companion_digest().to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: JOIN_EXECUTION_PROFILE_V2.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNodeV2::Filter {
+                    input: Box::new(reverse_anti_ir(&h.pair).root),
+                    predicate: ExprV2::Like {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        pattern: format!("%{}b%", "a".repeat(1_024)),
+                        case_insensitive: false,
+                        negated: false,
+                    },
+                },
+            };
+            let (adv_prod, adv_chk) = h.produce_and_admit(
+                &adv_ir,
+                &adv_customers,
+                &orders,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let tight_res = h
+                .run_anti_join(
+                    &adv_ir,
+                    &adv_chk,
+                    &adv_prod.match_witness,
+                    adv_customers.clone(),
+                    orders.clone(),
+                    AntiJoinBudget {
+                        max_comparisons: 50,
+                        ..AntiJoinBudget::DEFAULT
+                    },
+                )
+                .0;
+            assert!(
+                matches!(
+                    tight_res,
+                    Err(AntiJoinError::BudgetExceeded {
+                        limit: "maxComparisons",
+                        max: 50,
+                        ..
+                    })
+                ),
+                "adversarial LIKE under tight comparison budget must fail closed, got {tight_res:?}"
+            );
+
+            let ok_outcome = h
+                .run_anti_join(
+                    &adv_ir,
+                    &adv_chk,
+                    &adv_prod.match_witness,
+                    adv_customers,
+                    orders,
+                    AntiJoinBudget::DEFAULT,
+                )
+                .0
+                .expect("adversarial LIKE under default budget must succeed linearly");
+            assert_eq!(ok_outcome.rows.len(), 0);
         }
     }
 }

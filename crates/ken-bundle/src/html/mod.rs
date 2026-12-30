@@ -15,10 +15,8 @@
 mod base64;
 mod parser;
 
-#[cfg(unix)]
-use std::fs::OpenOptions;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -332,19 +330,36 @@ pub fn compute_html_shell_digest(prefix_bytes: &[u8], suffix_bytes: &[u8]) -> St
 /// # Errors
 ///
 /// Returns [`HtmlCarrierError`] on bundle verification failure, shell NUL bytes,
-/// or tag/encoded/decoded/document limit overrun.
+/// or tag/attribute/encoded/decoded/document limit overrun.
 pub fn render_html_carrier_v2(
     bundle: &PortableBundleV2,
     profile: HtmlCarrierProfile,
     shell: &HtmlShellSpec,
     limits: HtmlCarrierLimits,
 ) -> Result<HtmlCarrierDocument, HtmlCarrierError> {
+    const PAYLOAD_SCRIPT_ATTR_COUNT: usize = 4;
+
     if shell.title.as_bytes().contains(&0)
         || shell.shell_version.as_bytes().contains(&0)
         || shell.static_summary.as_bytes().contains(&0)
     {
         return Err(HtmlCarrierError::MalformedHtml {
             detail: "html shell fields must not contain NUL bytes".to_owned(),
+        });
+    }
+    if shell.title.as_bytes().contains(&0x1B)
+        || shell.shell_version.as_bytes().contains(&0x1B)
+        || shell.static_summary.as_bytes().contains(&0x1B)
+    {
+        return Err(HtmlCarrierError::AmbiguousHtml {
+            detail: "html shell fields must not contain escape (0x1B) bytes".to_owned(),
+        });
+    }
+    if limits.max_attributes_per_tag < PAYLOAD_SCRIPT_ATTR_COUNT {
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "html_tag_attributes",
+            limit: limits.max_attributes_per_tag,
+            actual: PAYLOAD_SCRIPT_ATTR_COUNT,
         });
     }
 
@@ -358,8 +373,32 @@ pub fn render_html_carrier_v2(
         });
     }
 
+    let encoded_payload_len =
+        carrier_bytes
+            .len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or(HtmlCarrierError::LimitExceeded {
+                kind: "encoded_payload_bytes",
+                limit: limits.max_encoded_payload_bytes,
+                actual: usize::MAX,
+            })?;
+    if encoded_payload_len > limits.max_encoded_payload_bytes {
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "encoded_payload_bytes",
+            limit: limits.max_encoded_payload_bytes,
+            actual: encoded_payload_len,
+        });
+    }
+
+    let (prefix, suffix) = build_inert_shell_parts(
+        profile,
+        shell,
+        limits.max_tag_bytes,
+        encoded_payload_len,
+        limits.max_document_bytes,
+    )?;
     let encoded_payload = encode_base64_standard(&carrier_bytes, limits.max_encoded_payload_bytes)?;
-    let (prefix, suffix) = build_inert_shell_parts(profile, shell, limits.max_tag_bytes)?;
 
     let total_len = prefix
         .len()
@@ -401,10 +440,14 @@ pub fn render_html_carrier_v2(
 /// Renders a verified [`PortableBundleV2`] into an inert HTML carrier file at `path`.
 ///
 /// Fails cleanly before creating or writing any bytes if verification or limits fail.
+/// Rejects symlinks and non-regular files at `path`, opens with `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix, and re-validates regular-file status on the opened file descriptor before
+/// writing to close TOCTOU races.
 ///
 /// # Errors
 ///
-/// Returns [`HtmlCarrierError`] on verification, limit, or filesystem I/O failure.
+/// Returns [`HtmlCarrierError`] on verification, limit, symlink/non-regular rejection,
+/// or filesystem I/O failure.
 pub fn write_html_carrier_v2_to_path(
     bundle: &PortableBundleV2,
     profile: HtmlCarrierProfile,
@@ -413,19 +456,36 @@ pub fn write_html_carrier_v2_to_path(
     limits: HtmlCarrierLimits,
 ) -> Result<HtmlCarrierDocument, HtmlCarrierError> {
     let doc = render_html_carrier_v2(bundle, profile, shell, limits)?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(HtmlCarrierError::AmbiguousHtml {
-            detail: format!("html carrier path {} must not be a symlink", path.display()),
-        });
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(HtmlCarrierError::AmbiguousHtml {
+                detail: format!("html carrier path {} must not be a symlink", path.display()),
+            });
+        }
+        if !meta.file_type().is_file() {
+            return Err(HtmlCarrierError::Io(format!(
+                "html carrier path {} must be a regular file",
+                path.display()
+            )));
+        }
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
     }
-    fs::write(path, &doc.html_bytes).map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    let mut file = open_writable_regular_file_nofollow(path)?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(HtmlCarrierError::Io(format!(
+            "html carrier path {} must be a regular file",
+            path.display()
+        )));
+    }
+    file.write_all(&doc.html_bytes)
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
     Ok(doc)
 }
 
@@ -530,8 +590,8 @@ pub fn decode_html_carrier_v2_reader<R: Read>(
 
 /// Reads and verifies an HTML investigation carrier from `path` under `limits`.
 ///
-/// Rejects symlinks and non-regular files at `path`, opens with `O_NOFOLLOW` on
-/// Unix, re-validates regular-file status and byte length on the opened file
+/// Rejects symlinks and non-regular files at `path`, opens with `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix, re-validates regular-file status and byte length on the opened file
 /// descriptor to close TOCTOU races, and bounds reads to `limits.max_document_bytes`.
 ///
 /// # Errors
@@ -720,59 +780,232 @@ const UNIX_ELOOP: Option<i32> = {
     }
 };
 
-/// Opens `path` read-only with `O_NOFOLLOW` on Unix to prevent symlink TOCTOU races.
-fn open_regular_file_nofollow(path: &Path) -> Result<File, HtmlCarrierError> {
-    #[cfg(unix)]
+/// Platform `O_NONBLOCK` open flag for nonblocking file opens on Unix without `libc`.
+#[cfg(unix)]
+const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(UNIX_O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| {
-                if UNIX_ELOOP.is_some() && e.raw_os_error() == UNIX_ELOOP {
-                    HtmlCarrierError::AmbiguousHtml {
-                        detail: format!(
-                            "html carrier path {} must not be a symlink",
-                            path.display()
-                        ),
-                    }
-                } else {
-                    HtmlCarrierError::Io(e.to_string())
-                }
-            })
+        0x0004
     }
-    #[cfg(not(unix))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
     {
-        File::open(path).map_err(|e| HtmlCarrierError::Io(e.to_string()))
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        0x0080
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    {
+        0
+    }
+};
+
+/// Maps a Unix `open(2)` I/O error, converting `ELOOP` into [`HtmlCarrierError::AmbiguousHtml`].
+#[cfg(unix)]
+fn map_unix_open_error(path: &Path, err: &std::io::Error) -> HtmlCarrierError {
+    if UNIX_ELOOP.is_some() && err.raw_os_error() == UNIX_ELOOP {
+        HtmlCarrierError::AmbiguousHtml {
+            detail: format!("html carrier path {} must not be a symlink", path.display()),
+        }
+    } else {
+        HtmlCarrierError::Io(err.to_string())
     }
 }
 
+/// Validates that an already-opened descriptor refers to a regular file.
+fn verify_opened_regular_file(file: &File, path: &Path) -> Result<(), HtmlCarrierError> {
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(HtmlCarrierError::Io(format!(
+            "html carrier path {} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Opens `path` read-only with `O_NOFOLLOW | O_NONBLOCK` on Unix to prevent symlink
+/// and FIFO TOCTOU races, then verifies the opened descriptor is a regular file.
+fn open_regular_file_nofollow(path: &Path) -> Result<File, HtmlCarrierError> {
+    #[cfg(unix)]
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK)
+        .open(path)
+        .map_err(|e| map_unix_open_error(path, &e))?;
+    #[cfg(not(unix))]
+    let file = File::open(path).map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+
+    verify_opened_regular_file(&file, path)?;
+    Ok(file)
+}
+
+/// Opens `path` for writing (create/truncate) with `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// to prevent symlink and FIFO TOCTOU races, then verifies the opened descriptor is a regular file.
+fn open_writable_regular_file_nofollow(path: &Path) -> Result<File, HtmlCarrierError> {
+    #[cfg(unix)]
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK)
+        .open(path)
+        .map_err(|e| map_unix_open_error(path, &e))?;
+    #[cfg(not(unix))]
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| HtmlCarrierError::Io(e.to_string()))?;
+
+    verify_opened_regular_file(&file, path)?;
+    Ok(file)
+}
+
+/// Fixed leading boilerplate before the CSP `<meta>` tag in emitted HTML shells.
+const SHELL_PREFIX_HEAD: &str =
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n";
+/// Offline-inert Content-Security-Policy `<meta>` tag emitted in every HTML shell.
+const CSP_META_TAG: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; connect-src 'none'; script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'\">";
+/// Opening prefix of the `<meta name="ken-shell-version">` tag.
+const SHELL_VERSION_TAG_PREFIX: &str = "<meta name=\"ken-shell-version\" content=\"";
+/// Closing suffix of the `<meta name="ken-shell-version">` tag.
+const SHELL_VERSION_TAG_SUFFIX: &str = "\">";
+/// Boilerplate between `<meta name="ken-shell-version">` and `<title>` text.
+const SHELL_MID_TITLE_OPEN: &str = "\n<title>";
+/// Boilerplate between `</title>` and the static summary `<p>` text.
+const SHELL_MID_TITLE_CLOSE_TO_SUMMARY: &str = "</title>\n</head>\n<body>\n<main><p>";
+/// Boilerplate between the static summary text and the inert payload `<script>` tag.
+const SHELL_MID_SUMMARY_CLOSE: &str = "</p></main>\n";
+/// Fixed HTML suffix emitted after the inert base64 payload.
+const SHELL_SUFFIX: &str = "</script>\n</body>\n</html>\n";
+
 /// Builds the deterministic HTML prefix and suffix surrounding the inert base64 payload,
-/// enforcing `max_tag_bytes` on all emitted start tags.
+/// enforcing `max_tag_bytes` and `max_document_bytes` *before* allocating escaped shell strings.
 fn build_inert_shell_parts(
     profile: HtmlCarrierProfile,
     shell: &HtmlShellSpec,
     max_tag_bytes: usize,
-) -> Result<(String, String), HtmlCarrierError> {
-    let title = escape_html_text(&shell.title);
-    let shell_version = escape_html_attr(&shell.shell_version);
-    let summary = escape_html_text(&shell.static_summary);
+    encoded_payload_len: usize,
+    max_document_bytes: usize,
+) -> Result<(String, &'static str), HtmlCarrierError> {
     let profile_str = profile.as_str();
-
-    let csp_meta_tag = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; connect-src 'none'; script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'\">";
     let profile_meta_tag = format!("<meta name=\"ken-html-profile\" content=\"{profile_str}\">");
-    let shell_version_meta_tag =
-        format!("<meta name=\"ken-shell-version\" content=\"{shell_version}\">");
     let payload_script_tag = format!(
         "<script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{profile_str}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">"
     );
 
-    for tag in [
-        shell_version_meta_tag.as_str(),
-        csp_meta_tag,
-        profile_meta_tag.as_str(),
-        payload_script_tag.as_str(),
-    ] {
+    let escaped_shell_version_len = validate_shell_tag_bounds(
+        &shell.shell_version,
+        &profile_meta_tag,
+        &payload_script_tag,
+        max_tag_bytes,
+    )?;
+
+    let prefix_len = measure_bounded_shell_prefix_len(
+        shell,
+        &profile_meta_tag,
+        &payload_script_tag,
+        escaped_shell_version_len,
+        encoded_payload_len,
+        max_document_bytes,
+    )?;
+
+    let mut prefix = String::with_capacity(prefix_len);
+    prefix.push_str(SHELL_PREFIX_HEAD);
+    prefix.push_str(CSP_META_TAG);
+    prefix.push('\n');
+    prefix.push_str(&profile_meta_tag);
+    prefix.push('\n');
+    prefix.push_str(SHELL_VERSION_TAG_PREFIX);
+    push_escaped_html_attr(&mut prefix, &shell.shell_version);
+    prefix.push_str(SHELL_VERSION_TAG_SUFFIX);
+    prefix.push_str(SHELL_MID_TITLE_OPEN);
+    push_escaped_html_text(&mut prefix, &shell.title);
+    prefix.push_str(SHELL_MID_TITLE_CLOSE_TO_SUMMARY);
+    push_escaped_html_text(&mut prefix, &shell.static_summary);
+    prefix.push_str(SHELL_MID_SUMMARY_CLOSE);
+    prefix.push_str(&payload_script_tag);
+
+    Ok((prefix, SHELL_SUFFIX))
+}
+
+/// Validates all emitted start tags fit within `max_tag_bytes` without allocating escaped strings,
+/// returning the exact escaped byte length of `shell_version`.
+fn validate_shell_tag_bounds(
+    shell_version: &str,
+    profile_meta_tag: &str,
+    payload_script_tag: &str,
+    max_tag_bytes: usize,
+) -> Result<usize, HtmlCarrierError> {
+    let shell_version_overhead = SHELL_VERSION_TAG_PREFIX
+        .len()
+        .saturating_add(SHELL_VERSION_TAG_SUFFIX.len());
+    let Some(max_shell_version_escaped) = max_tag_bytes.checked_sub(shell_version_overhead) else {
+        return Err(HtmlCarrierError::LimitExceeded {
+            kind: "html_tag_bytes",
+            limit: max_tag_bytes,
+            actual: shell_version_overhead.saturating_add(shell_version.len()),
+        });
+    };
+    let escaped_shell_version_len =
+        bounded_escaped_attr_len(shell_version, max_shell_version_escaped).map_err(|over| {
+            HtmlCarrierError::LimitExceeded {
+                kind: "html_tag_bytes",
+                limit: max_tag_bytes,
+                actual: shell_version_overhead.saturating_add(over),
+            }
+        })?;
+
+    for tag in [CSP_META_TAG, profile_meta_tag, payload_script_tag] {
         if tag.len() > max_tag_bytes {
             return Err(HtmlCarrierError::LimitExceeded {
                 kind: "html_tag_bytes",
@@ -781,37 +1014,114 @@ fn build_inert_shell_parts(
             });
         }
     }
-
-    let prefix = format!(
-        concat!(
-            "<!DOCTYPE html>\n",
-            "<html lang=\"en\">\n",
-            "<head>\n",
-            "<meta charset=\"utf-8\">\n",
-            "{csp_meta_tag}\n",
-            "{profile_meta_tag}\n",
-            "{shell_version_meta_tag}\n",
-            "<title>{title}</title>\n",
-            "</head>\n",
-            "<body>\n",
-            "<main><p>{summary}</p></main>\n",
-            "{payload_script_tag}"
-        ),
-        csp_meta_tag = csp_meta_tag,
-        profile_meta_tag = profile_meta_tag,
-        shell_version_meta_tag = shell_version_meta_tag,
-        title = title,
-        summary = summary,
-        payload_script_tag = payload_script_tag,
-    );
-
-    let suffix = "</script>\n</body>\n</html>\n".to_owned();
-    Ok((prefix, suffix))
+    Ok(escaped_shell_version_len)
 }
 
-/// Escapes `&`, `<`, and `>` for safe insertion into HTML text nodes.
-fn escape_html_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Computes the exact emitted shell prefix byte length while enforcing `max_document_bytes`
+/// before allocating any escaped shell text.
+fn measure_bounded_shell_prefix_len(
+    shell: &HtmlShellSpec,
+    profile_meta_tag: &str,
+    payload_script_tag: &str,
+    escaped_shell_version_len: usize,
+    encoded_payload_len: usize,
+    max_document_bytes: usize,
+) -> Result<usize, HtmlCarrierError> {
+    let doc_overflow = |actual| HtmlCarrierError::LimitExceeded {
+        kind: "html_document_bytes",
+        limit: max_document_bytes,
+        actual,
+    };
+    let shell_version_overhead = SHELL_VERSION_TAG_PREFIX
+        .len()
+        .saturating_add(SHELL_VERSION_TAG_SUFFIX.len());
+
+    let fixed_prefix_len = SHELL_PREFIX_HEAD
+        .len()
+        .checked_add(CSP_META_TAG.len())
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(profile_meta_tag.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(shell_version_overhead))
+        .and_then(|n| n.checked_add(escaped_shell_version_len))
+        .and_then(|n| n.checked_add(SHELL_MID_TITLE_OPEN.len()))
+        .and_then(|n| n.checked_add(SHELL_MID_TITLE_CLOSE_TO_SUMMARY.len()))
+        .and_then(|n| n.checked_add(SHELL_MID_SUMMARY_CLOSE.len()))
+        .and_then(|n| n.checked_add(payload_script_tag.len()))
+        .ok_or_else(|| doc_overflow(usize::MAX))?;
+
+    let base_doc_len = fixed_prefix_len
+        .checked_add(encoded_payload_len)
+        .and_then(|n| n.checked_add(SHELL_SUFFIX.len()))
+        .ok_or_else(|| doc_overflow(usize::MAX))?;
+    let Some(remaining_for_title) = max_document_bytes.checked_sub(base_doc_len) else {
+        return Err(doc_overflow(base_doc_len));
+    };
+
+    let escaped_title_len = bounded_escaped_text_len(&shell.title, remaining_for_title)
+        .map_err(|over| doc_overflow(base_doc_len.saturating_add(over)))?;
+    let doc_with_title = base_doc_len
+        .checked_add(escaped_title_len)
+        .ok_or_else(|| doc_overflow(usize::MAX))?;
+    let Some(remaining_for_summary) = max_document_bytes.checked_sub(doc_with_title) else {
+        return Err(doc_overflow(doc_with_title));
+    };
+
+    let escaped_summary_len =
+        bounded_escaped_text_len(&shell.static_summary, remaining_for_summary)
+            .map_err(|over| doc_overflow(doc_with_title.saturating_add(over)))?;
+
+    fixed_prefix_len
+        .checked_add(escaped_title_len)
+        .and_then(|n| n.checked_add(escaped_summary_len))
+        .ok_or_else(|| doc_overflow(usize::MAX))
+}
+
+/// Computes the exact byte length of `input` after HTML text escaping without allocating,
+/// stopping early as soon as the byte count exceeds `max_escaped_bytes`.
+fn bounded_escaped_text_len(input: &str, max_escaped_bytes: usize) -> Result<usize, usize> {
+    if input.len() > max_escaped_bytes {
+        return Err(input.len());
+    }
+    let mut len: usize = 0;
+    for ch in input.chars() {
+        let add = match ch {
+            '&' => 5,
+            '<' | '>' => 4,
+            other => other.len_utf8(),
+        };
+        len = len.saturating_add(add);
+        if len > max_escaped_bytes {
+            return Err(len);
+        }
+    }
+    Ok(len)
+}
+
+/// Computes the exact byte length of `input` after HTML attribute escaping without allocating,
+/// stopping early as soon as the byte count exceeds `max_escaped_bytes`.
+fn bounded_escaped_attr_len(input: &str, max_escaped_bytes: usize) -> Result<usize, usize> {
+    if input.len() > max_escaped_bytes {
+        return Err(input.len());
+    }
+    let mut len: usize = 0;
+    for ch in input.chars() {
+        let add = match ch {
+            '&' | '\'' => 5,
+            '<' | '>' => 4,
+            '"' => 6,
+            other => other.len_utf8(),
+        };
+        len = len.saturating_add(add);
+        if len > max_escaped_bytes {
+            return Err(len);
+        }
+    }
+    Ok(len)
+}
+
+/// Appends `input` into `out` escaping `&`, `<`, and `>` for safe insertion into HTML text nodes.
+fn push_escaped_html_text(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -820,12 +1130,10 @@ fn escape_html_text(input: &str) -> String {
             other => out.push(other),
         }
     }
-    out
 }
 
-/// Escapes `&`, `<`, `>`, `"`, and `'` for safe insertion into quoted HTML attribute values.
-fn escape_html_attr(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Appends `input` into `out` escaping `&`, `<`, `>`, `"`, and `'` for quoted HTML attribute values.
+fn push_escaped_html_attr(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -836,7 +1144,6 @@ fn escape_html_attr(input: &str) -> String {
             other => out.push(other),
         }
     }
-    out
 }
 
 #[cfg(all(test, unix))]
@@ -844,7 +1151,9 @@ mod unix_nofollow_tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use super::{HtmlCarrierError, open_regular_file_nofollow};
+    use super::{
+        HtmlCarrierError, open_regular_file_nofollow, open_writable_regular_file_nofollow,
+    };
 
     #[test]
     fn open_regular_file_nofollow_rejects_symlink_at_open_boundary() {
@@ -867,6 +1176,143 @@ mod unix_nofollow_tests {
 
         let ok = open_regular_file_nofollow(&target);
         assert!(ok.is_ok(), "O_NOFOLLOW must open regular file, got {ok:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_writable_regular_file_nofollow_rejects_symlink_at_open_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "ken-html-write-nofollow-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let create_res = fs::create_dir_all(&dir);
+        assert!(create_res.is_ok());
+
+        let target = dir.join("target.html");
+        let link = dir.join("link.html");
+        let fresh = dir.join("fresh.html");
+        assert!(fs::write(&target, b"sentinel").is_ok());
+        assert!(symlink(&target, &link).is_ok());
+
+        let err = open_writable_regular_file_nofollow(&link);
+        assert!(
+            matches!(err, Err(HtmlCarrierError::AmbiguousHtml { .. })),
+            "write O_NOFOLLOW must reject symlink with AmbiguousHtml, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&target).ok().as_deref(),
+            Some(b"sentinel".as_slice())
+        );
+
+        let ok_existing = open_writable_regular_file_nofollow(&target);
+        assert!(
+            ok_existing.is_ok(),
+            "write O_NOFOLLOW must open existing regular file, got {ok_existing:?}"
+        );
+
+        let ok_fresh = open_writable_regular_file_nofollow(&fresh);
+        assert!(
+            ok_fresh.is_ok(),
+            "write O_NOFOLLOW must create new regular file, got {ok_fresh:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_regular_file_nofollow_rejects_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ken-html-read-fifo-nonblock-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+
+        let fifo = dir.join("replaced.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(status.is_ok_and(|s| s.success()));
+
+        let fifo_for_thread = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = open_regular_file_nofollow(&fifo_for_thread);
+            let _ = tx.send(res);
+        });
+
+        let recv = rx.recv_timeout(Duration::from_secs(2));
+        if recv.is_err() {
+            // Unblock the worker thread before failing so the test exits cleanly.
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            recv.is_ok(),
+            "open_regular_file_nofollow blocked on FIFO instead of failing nonblocking"
+        );
+        let res = recv.ok();
+        assert!(
+            matches!(res, Some(Err(HtmlCarrierError::Io(_)))),
+            "open_regular_file_nofollow must reject FIFO as Io error without blocking, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn open_writable_regular_file_nofollow_rejects_fifo_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ken-html-write-fifo-nonblock-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+
+        let fifo = dir.join("replaced.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(status.is_ok_and(|s| s.success()));
+
+        // Case 1: FIFO with no reader attached must fail fast (ENXIO), never block.
+        let fifo_for_thread = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = open_writable_regular_file_nofollow(&fifo_for_thread);
+            let _ = tx.send(res);
+        });
+
+        let recv = rx.recv_timeout(Duration::from_secs(2));
+        if recv.is_err() {
+            // Unblock the worker thread before failing so the test exits cleanly.
+            let _ = fs::OpenOptions::new().read(true).open(&fifo);
+        }
+        let _ = handle.join();
+        assert!(
+            recv.is_ok(),
+            "open_writable_regular_file_nofollow blocked on FIFO instead of failing nonblocking"
+        );
+        let res = recv.ok();
+        assert!(
+            matches!(res, Some(Err(HtmlCarrierError::Io(_)))),
+            "open_writable_regular_file_nofollow must reject FIFO without reader as Io error, got {res:?}"
+        );
+
+        // Case 2: FIFO with an active reader attached must still be rejected by fstat.
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::UNIX_O_NONBLOCK)
+            .open(&fifo);
+        let res_with_reader = open_writable_regular_file_nofollow(&fifo);
+        assert!(
+            matches!(res_with_reader, Err(HtmlCarrierError::Io(_))),
+            "open_writable_regular_file_nofollow must reject FIFO with reader as Io error, got {res_with_reader:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

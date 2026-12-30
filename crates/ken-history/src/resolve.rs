@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ken_compiler::operations::{
-    NativeAssertionRef, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
-    SourceRoleEntry,
+    MAX_SOURCE_ROLES_ENTRIES, NativeAssertionRef, OperationError, SourceHistoryInventory,
+    SourceHistoryRole, SourceRoleCoverageState, SourceRoleEntry,
 };
 use parley_vous_core::port::Filesystem;
 use serde_json::Value;
@@ -248,6 +248,10 @@ pub enum ResolveError {
     /// Cut verification or JSONL scanning failed before resolution.
     #[error(transparent)]
     Scan(#[from] ScanError),
+
+    /// Source-history inventory validation or format limit check failed (`F08`).
+    #[error(transparent)]
+    SourceHistoryInventory(#[from] OperationError),
 }
 
 /// Validated, deduplicated native Parley-vous Bronze history indexed for single-pass
@@ -374,14 +378,39 @@ pub(crate) fn resolve_validated_history_with_exclusions(
     (rows, traces)
 }
 
-/// Builds a complete F08 [`SourceHistoryInventory`] across all five [`SourceHistoryRole`]
-/// slots from a validated native Bronze history (`EF07`, `PR02`).
+/// Builds and canonicalizes a complete F08 [`SourceHistoryInventory`] across all five
+/// [`SourceHistoryRole`] slots from a validated native Bronze history (`EF07`, `PR02`).
+///
+/// Checks the destination [`MAX_SOURCE_ROLES_ENTRIES`] format bound before allocating role
+/// entries and validates all canonical format invariants before returning `Ok`.
+///
+/// # Errors
+///
+/// Returns [`OperationError`] if the resulting entry count exceeds [`MAX_SOURCE_ROLES_ENTRIES`]
+/// or any [`SourceHistoryInventory::canonicalize`] invariant fails.
 pub(crate) fn build_source_history_inventory_from_validated(
     relation: &str,
     cut_id: &str,
     history: &ValidatedNativeHistory<'_>,
     included_facts: Option<&BTreeSet<String>>,
-) -> SourceHistoryInventory {
+) -> Result<SourceHistoryInventory, OperationError> {
+    let fact_count = match included_facts {
+        Some(allowed) => history
+            .by_fact
+            .keys()
+            .filter(|fid| allowed.contains(*fid))
+            .count(),
+        None => history.by_fact.len(),
+    };
+    let entry_count = fact_count.saturating_mul(SourceHistoryRole::ALL.len());
+    if entry_count > MAX_SOURCE_ROLES_ENTRIES {
+        return Err(OperationError::LimitExceeded {
+            limit: "maxSourceRolesEntries",
+            observed: entry_count,
+            max: MAX_SOURCE_ROLES_ENTRIES,
+        });
+    }
+
     let empty_hyp = BTreeSet::new();
     let (_, traces) =
         resolve_validated_history_with_exclusions(history, &empty_hyp, included_facts);
@@ -437,11 +466,12 @@ pub(crate) fn build_source_history_inventory_from_validated(
         }
     }
 
-    SourceHistoryInventory {
+    let inventory = SourceHistoryInventory {
         relation: relation.to_owned(),
         cut_digest: cut_id.to_owned(),
         entries,
-    }
+    };
+    inventory.canonicalize()
 }
 
 /// Parses a [`ScannedRecord`] into a typed Bronze [`Assertion`].

@@ -27,7 +27,6 @@ use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, decode_exact_rational};
 use ken_catalog::RelationshipCardinality;
 use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
 use ken_compiler::evidence::CanonicalValue;
-use ken_compiler::join_coverage::eval_local_operand_filters;
 use ken_compiler::{
     AccessDenialKind, CheckedJoinDispatchContracts, CheckedJoinExecutionContext, JoinCoverageError,
     JoinDirection, JoinDispatchError, JoinKeyScalar, JoinKeyTuple, JoinKind, JoinMatchCoverageMode,
@@ -43,9 +42,13 @@ use crate::anti_join::basis::{
     AntiJoinOutputRow, AntiJoinRowBasis, NullKeyAbsence, WitnessedAbsence,
 };
 use crate::anti_join::error::AntiJoinError;
+use crate::anti_join::memory::{
+    WorkingMemoryTracker, estimate_absence_basis_bytes, estimate_fields_bytes,
+    estimate_grain_bytes, estimate_join_key_bytes, estimate_row_bytes, estimate_value_bytes,
+};
 use crate::anti_join::post_ops::{
-    CanonicalGrainKey, PostJoinEvalContext, eval_post_join_node, format_grain_display,
-    grain_canonical_key, normalize_fields,
+    CanonicalGrainKey, PostJoinEvalContext, eval_local_operand_filters_bounded,
+    eval_post_join_node, format_grain_display, grain_canonical_key, normalize_fields,
 };
 use crate::exec::{CutProvider, ExecContext, ExecError, Row, Value};
 
@@ -119,6 +122,8 @@ struct PreparedLeftRow {
     key_state: LeftRowKeyState,
     fields: BTreeMap<String, Value>,
     evidence_refs: Vec<String>,
+    retained_bytes: usize,
+    grain_key_bytes: usize,
 }
 
 /// Executes an admitted, bounded `data-query-ir/v2` anti-join against `provider`, requiring
@@ -128,13 +133,15 @@ struct PreparedLeftRow {
 /// # Errors
 ///
 /// Returns [`AntiJoinError`] on any pre-scan dispatch refusal, tampered/missing absence
-/// witness, withheld key column, forward `MANY_TO_ONE` multiplicity violation, runtime bag
-/// divergence, right-field access, cooperative cancellation, or resource budget overrun.
+/// witness, withheld key column, invalid left or forward right target grain, forward
+/// `MANY_TO_ONE` multiplicity violation, runtime bag divergence, right-field access,
+/// cooperative cancellation, or resource budget overrun.
 pub fn execute_anti_join(
     request: &AntiJoinDispatchRequest<'_>,
     provider: &dyn CutProvider,
 ) -> Result<AntiJoinOutcome, AntiJoinError> {
-    let prep = revalidate_before_scan(request)?;
+    let mut working_memory = WorkingMemoryTracker::new(request.budget.max_working_memory_bytes);
+    let prep = revalidate_before_scan(request, &mut working_memory)?;
     let plan = request.checked.typed_plan();
     let allow_right_scan = should_scan_right(request.checked);
 
@@ -149,17 +156,27 @@ pub fn execute_anti_join(
         dispatch_cancelled: request.contracts.cancelled,
     };
 
-    let (left_rows_scanned, mut surviving_left, runtime_demanded_keys) =
-        scan_and_verify_left(request, &prep, &guarded)?;
-
+    let mut tracker = ExactTracker::new(request.budget.exact_budget);
     let mut comparisons_used = 0usize;
+
+    let (left_rows_scanned, mut surviving_left, runtime_demanded_keys) = scan_and_verify_left(
+        request,
+        &prep,
+        &guarded,
+        &mut tracker,
+        &mut comparisons_used,
+        &mut working_memory,
+    )?;
+
     let right_rows_scanned = if allow_right_scan {
         scan_and_verify_right(
             request,
             &prep,
             &guarded,
             &runtime_demanded_keys,
+            &mut tracker,
             &mut comparisons_used,
+            &mut working_memory,
         )?
     } else {
         0
@@ -170,9 +187,14 @@ pub fn execute_anti_join(
     let left_rows_filtered = surviving_left.len();
 
     let (base_rows, witnessed_absence_rows, null_key_rows, matched_rows_dropped) =
-        emit_anti_join_rows(request, &prep, surviving_left, &mut comparisons_used)?;
+        emit_anti_join_rows(
+            request,
+            &prep,
+            surviving_left,
+            &mut comparisons_used,
+            &mut working_memory,
+        )?;
 
-    let mut tracker = ExactTracker::new(request.budget.exact_budget);
     let mut post_ctx = PostJoinEvalContext {
         numeric_profile: &request.ir.numeric_profile,
         tracker: &mut tracker,
@@ -180,6 +202,7 @@ pub fn execute_anti_join(
         dispatch_cancelled: request.contracts.cancelled,
         budget: &request.budget,
         comparisons_used: &mut comparisons_used,
+        working_memory: &mut working_memory,
     };
     let final_rows = eval_post_join_node(&request.ir.root, base_rows, &mut post_ctx)?;
 
@@ -231,6 +254,7 @@ fn should_scan_right(checked: &CheckedJoinExecutionContext) -> bool {
 
 fn revalidate_before_scan(
     request: &AntiJoinDispatchRequest<'_>,
+    working_memory: &mut WorkingMemoryTracker,
 ) -> Result<VerifiedAntiJoinPrep, AntiJoinError> {
     check_cancelled(request)?;
 
@@ -265,7 +289,7 @@ fn revalidate_before_scan(
         });
     }
 
-    verify_bound_match_witness(request)
+    verify_bound_match_witness(request, working_memory)
 }
 
 fn validate_exec_scopes(request: &AntiJoinDispatchRequest<'_>) -> Result<(), AntiJoinError> {
@@ -307,6 +331,7 @@ fn validate_numeric_profile(profile: &str) -> Result<(), AntiJoinError> {
 
 fn verify_bound_match_witness(
     request: &AntiJoinDispatchRequest<'_>,
+    working_memory: &mut WorkingMemoryTracker,
 ) -> Result<VerifiedAntiJoinPrep, AntiJoinError> {
     let cov_budget = request.budget.to_coverage_budget();
     let normalized =
@@ -360,6 +385,10 @@ fn verify_bound_match_witness(
                 observed_multiplicity: entry.right_match_count,
             });
         }
+        let entry_bytes = estimate_join_key_bytes(&entry.key)
+            .saturating_add(40)
+            .saturating_add(entry.right_bag_digest.len());
+        working_memory.charge(entry_bytes)?;
         witnessed_keys.insert(
             entry.key.clone(),
             VerifiedWitnessKeyEntry {
@@ -427,6 +456,9 @@ fn scan_and_verify_left(
     request: &AntiJoinDispatchRequest<'_>,
     prep: &VerifiedAntiJoinPrep,
     provider: &AntiJoinBoundaryProvider<'_>,
+    tracker: &mut ExactTracker,
+    comparisons_used: &mut usize,
+    working_memory: &mut WorkingMemoryTracker,
 ) -> Result<(usize, Vec<PreparedLeftRow>, BTreeSet<JoinKeyTuple>), AntiJoinError> {
     let plan = request.checked.typed_plan();
     let left_ref = request.ir.join_node().left.scan_relation();
@@ -448,6 +480,12 @@ fn scan_and_verify_left(
         });
     }
 
+    // Charge scanned left rows before normalizing or copying into segment rows / bags.
+    for row in &left_rows {
+        check_cancelled(request)?;
+        working_memory.charge(estimate_row_bytes(row))?;
+    }
+
     let left_filters = request.ir.join_node().left.local_filters();
     let key_specs: Vec<(&str, SemanticType)> = plan
         .resolved_key_pairs()
@@ -456,70 +494,191 @@ fn scan_and_verify_left(
         .collect();
 
     let mut seg_rows = Vec::with_capacity(left_rows.len());
+    let mut retained_seg_bytes = 0usize;
     let mut surviving = Vec::new();
     let mut seen_grains: BTreeSet<CanonicalGrainKey> = BTreeSet::new();
+    let mut seen_grains_bytes = 0usize;
     let mut demanded_keys = BTreeSet::new();
 
     for (row_index, mut row) in left_rows.into_iter().enumerate() {
         check_cancelled(request)?;
+        let row_bytes = estimate_row_bytes(&row);
         row.fields = normalize_fields(row.fields)?;
+
+        let seg_row_bytes = estimate_fields_bytes(&row.fields);
+        working_memory.charge(seg_row_bytes)?;
         let seg_row = row_to_segment_row(&row)?;
-        let passes =
-            eval_local_operand_filters(&seg_row, &left_filters, plan.left_relation(), row_index)
-                .map_err(|err| {
-                    AntiJoinError::Exec(ExecError::TypeMismatch {
-                        detail: err.to_string(),
-                    })
-                })?;
+        retained_seg_bytes = retained_seg_bytes.saturating_add(seg_row_bytes);
+
+        let passes = eval_side_local_filters(
+            request,
+            &row.fields,
+            &left_filters,
+            plan.left_relation(),
+            row_index,
+            tracker,
+            comparisons_used,
+            working_memory,
+        )?;
         seg_rows.push(seg_row);
         if !passes {
+            drop(row);
+            working_memory.release(row_bytes);
             continue;
         }
 
-        let left_grain =
-            extract_left_grain(&row, plan.left_grain(), plan.left_relation(), row_index)?;
-        let grain_key = grain_canonical_key(&left_grain)?;
-        if !seen_grains.insert(grain_key.clone()) {
-            return Err(AntiJoinError::DuplicateLeftGrain {
-                relation: plan.left_relation().to_owned(),
-                grain_key: format_grain_display(&left_grain),
-            });
-        }
-
-        let key_state = extract_row_key_state(
-            &row,
-            &key_specs,
-            JoinSide::Left,
-            plan.left_relation(),
+        let (prepared, grain_bytes) = prepare_surviving_left_row(
+            request,
+            row,
+            row_bytes,
             row_index,
+            &key_specs,
+            &mut seen_grains,
+            &mut demanded_keys,
+            working_memory,
         )?;
-        if let LeftRowKeyState::NonNull(ref key) = key_state {
-            if !demanded_keys.contains(key)
-                && demanded_keys.len() >= request.budget.max_distinct_keys
-            {
-                return Err(AntiJoinError::BudgetExceeded {
-                    limit: "maxDistinctKeys",
-                    observed: demanded_keys.len().saturating_add(1),
-                    max: request.budget.max_distinct_keys,
-                });
-            }
-            demanded_keys.insert(key.clone());
-        }
+        seen_grains_bytes = seen_grains_bytes.saturating_add(grain_bytes);
+        surviving.push(prepared);
+    }
 
-        let mut evidence_refs = row.evidence_refs;
-        evidence_refs.sort();
-        evidence_refs.dedup();
-        surviving.push(PreparedLeftRow {
+    verify_left_bag_and_demand(request, prep, &seg_rows, surviving.len(), &demanded_keys)?;
+    let scanned_count = seg_rows.len();
+    drop(seg_rows);
+    drop(seen_grains);
+    working_memory.release(retained_seg_bytes.saturating_add(seen_grains_bytes));
+    Ok((scanned_count, surviving, demanded_keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_surviving_left_row(
+    request: &AntiJoinDispatchRequest<'_>,
+    row: Row,
+    row_bytes: usize,
+    row_index: usize,
+    key_specs: &[(&str, SemanticType)],
+    seen_grains: &mut BTreeSet<CanonicalGrainKey>,
+    demanded_keys: &mut BTreeSet<JoinKeyTuple>,
+    working_memory: &mut WorkingMemoryTracker,
+) -> Result<(PreparedLeftRow, usize), AntiJoinError> {
+    let plan = request.checked.typed_plan();
+    let estimated_grain_bytes = plan.left_grain().iter().fold(24usize, |acc, field_id| {
+        let val_bytes = row.fields.get(field_id).map_or(16, estimate_value_bytes);
+        acc.saturating_add(24)
+            .saturating_add(field_id.len())
+            .saturating_add(val_bytes)
+    });
+    // Charge `left_grain` plus two copies of `grain_key` (`seen_grains` and `PreparedLeftRow`)
+    // before allocating any grain clones.
+    working_memory.charge(estimated_grain_bytes.saturating_mul(3))?;
+    let left_grain = extract_left_grain(&row, plan.left_grain(), plan.left_relation(), row_index)?;
+    let grain_bytes = estimate_grain_bytes(&left_grain);
+    if grain_bytes > estimated_grain_bytes {
+        working_memory.charge(
+            grain_bytes
+                .saturating_sub(estimated_grain_bytes)
+                .saturating_mul(3),
+        )?;
+    }
+    let grain_key = grain_canonical_key(&left_grain)?;
+    if !seen_grains.insert(grain_key.clone()) {
+        return Err(AntiJoinError::DuplicateLeftGrain {
+            relation: plan.left_relation().to_owned(),
+            grain_key: format_grain_display(&left_grain),
+        });
+    }
+
+    let key_state = extract_row_key_state(
+        &row,
+        key_specs,
+        JoinSide::Left,
+        plan.left_relation(),
+        row_index,
+    )?;
+    let key_state_bytes = charge_left_key_state(
+        &key_state,
+        demanded_keys,
+        request.budget.max_distinct_keys,
+        working_memory,
+    )?;
+
+    let mut evidence_refs = row.evidence_refs;
+    evidence_refs.sort();
+    evidence_refs.dedup();
+    let retained_bytes = row_bytes
+        .saturating_add(grain_bytes.saturating_mul(2))
+        .saturating_add(key_state_bytes);
+    Ok((
+        PreparedLeftRow {
             grain_key,
             left_grain,
             key_state,
             fields: row.fields,
             evidence_refs,
-        });
-    }
+            retained_bytes,
+            grain_key_bytes: grain_bytes,
+        },
+        grain_bytes,
+    ))
+}
 
-    verify_left_bag_and_demand(request, prep, &seg_rows, surviving.len(), &demanded_keys)?;
-    Ok((seg_rows.len(), surviving, demanded_keys))
+fn charge_left_key_state(
+    key_state: &LeftRowKeyState,
+    demanded_keys: &mut BTreeSet<JoinKeyTuple>,
+    max_distinct_keys: usize,
+    working_memory: &mut WorkingMemoryTracker,
+) -> Result<usize, AntiJoinError> {
+    match key_state {
+        LeftRowKeyState::NonNull(key) => {
+            let kb = estimate_join_key_bytes(key);
+            if demanded_keys.contains(key) {
+                working_memory.charge(kb)?;
+            } else {
+                if demanded_keys.len() >= max_distinct_keys {
+                    return Err(AntiJoinError::BudgetExceeded {
+                        limit: "maxDistinctKeys",
+                        observed: demanded_keys.len().saturating_add(1),
+                        max: max_distinct_keys,
+                    });
+                }
+                working_memory.charge(kb.saturating_mul(2))?;
+                demanded_keys.insert(key.clone());
+            }
+            Ok(kb)
+        }
+        LeftRowKeyState::NullKey { null_key_fields } => {
+            let kb = null_key_fields.iter().fold(24usize, |acc, f| {
+                acc.saturating_add(24).saturating_add(f.len())
+            });
+            working_memory.charge(kb)?;
+            Ok(kb)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_side_local_filters(
+    request: &AntiJoinDispatchRequest<'_>,
+    fields: &BTreeMap<String, Value>,
+    filters: &[&ken_compiler::Expr],
+    relation: &str,
+    row_index: usize,
+    tracker: &mut ExactTracker,
+    comparisons_used: &mut usize,
+    working_memory: &mut WorkingMemoryTracker,
+) -> Result<bool, AntiJoinError> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let mut filter_ctx = PostJoinEvalContext {
+        numeric_profile: &request.ir.numeric_profile,
+        tracker,
+        exec_ctx: request.exec_ctx,
+        dispatch_cancelled: request.contracts.cancelled,
+        budget: &request.budget,
+        comparisons_used,
+        working_memory,
+    };
+    eval_local_operand_filters_bounded(fields, filters, relation, row_index, &mut filter_ctx)
 }
 
 fn verify_left_bag_and_demand(
@@ -684,7 +843,9 @@ fn scan_and_verify_right(
     prep: &VerifiedAntiJoinPrep,
     provider: &AntiJoinBoundaryProvider<'_>,
     demanded_keys: &BTreeSet<JoinKeyTuple>,
+    tracker: &mut ExactTracker,
     comparisons_used: &mut usize,
+    working_memory: &mut WorkingMemoryTracker,
 ) -> Result<usize, AntiJoinError> {
     let plan = request.checked.typed_plan();
     let right_ref = request.ir.join_node().right.scan_relation();
@@ -706,6 +867,8 @@ fn scan_and_verify_right(
         });
     }
 
+    let (mut right_bags, mut right_retained_bytes) =
+        charge_right_scan_and_init_bags(request, &right_rows, demanded_keys, working_memory)?;
     let right_filters = request.ir.join_node().right.local_filters();
     let right_key_specs: Vec<(&str, SemanticType)> = plan
         .resolved_key_pairs()
@@ -714,63 +877,187 @@ fn scan_and_verify_right(
         .collect();
     let is_forward_many_to_one = plan.direction() == JoinDirection::Forward
         && plan.cardinality() == RelationshipCardinality::ManyToOne;
+    let keep_all_right_seg_rows =
+        request.checked.coverage_mode() == JoinMatchCoverageMode::FullRightRelation;
 
-    let mut all_right_seg_rows = Vec::with_capacity(right_rows.len());
-    let mut right_bags: BTreeMap<JoinKeyTuple, Vec<SegmentRow>> = demanded_keys
-        .iter()
-        .map(|k| (k.clone(), Vec::new()))
-        .collect();
+    let right_rows_scanned = right_rows.len();
+    let mut all_right_seg_rows = if keep_all_right_seg_rows {
+        Vec::with_capacity(right_rows_scanned)
+    } else {
+        Vec::new()
+    };
     let mut forward_seen_counts: BTreeMap<JoinKeyTuple, u64> = BTreeMap::new();
 
     for (row_index, mut row) in right_rows.into_iter().enumerate() {
         check_cancelled(request)?;
+        let row_bytes = estimate_row_bytes(&row);
         row.fields = normalize_fields(row.fields)?;
-        let seg_row = row_to_segment_row(&row)?;
-        let passes =
-            eval_local_operand_filters(&seg_row, &right_filters, plan.right_relation(), row_index)
-                .map_err(|err| {
-                    AntiJoinError::Exec(ExecError::TypeMismatch {
-                        detail: err.to_string(),
-                    })
-                })?;
-        all_right_seg_rows.push(seg_row.clone());
-        if !passes {
-            continue;
-        }
 
-        let key_state = extract_row_key_state(
-            &row,
-            &right_key_specs,
-            JoinSide::Right,
+        let seg_row_bytes = estimate_fields_bytes(&row.fields);
+        working_memory.charge(seg_row_bytes)?;
+        let seg_row = row_to_segment_row(&row)?;
+
+        let passes = eval_side_local_filters(
+            request,
+            &row.fields,
+            &right_filters,
             plan.right_relation(),
             row_index,
+            tracker,
+            comparisons_used,
+            working_memory,
         )?;
-        let LeftRowKeyState::NonNull(key) = key_state else {
-            continue;
+        let maybe_key = if passes {
+            extract_right_key(
+                &row,
+                &right_key_specs,
+                plan.right_relation(),
+                row_index,
+                is_forward_many_to_one,
+            )?
+        } else {
+            None
         };
 
-        charge_comparison(comparisons_used, request.budget.max_comparisons)?;
-        if is_forward_many_to_one {
-            let count = forward_seen_counts.entry(key.clone()).or_insert(0);
-            *count = count.saturating_add(1);
-            if *count > 1 {
-                return Err(AntiJoinError::ForwardMultiplicityViolation {
-                    key,
-                    observed_multiplicity: *count,
-                });
+        let bucket = if let Some(key) = maybe_key {
+            charge_comparison(comparisons_used, request.budget.max_comparisons)?;
+            if is_forward_many_to_one {
+                record_forward_right_multiplicity(
+                    &key,
+                    &mut forward_seen_counts,
+                    &mut right_retained_bytes,
+                    working_memory,
+                )?;
             }
-        }
-        if let Some(bucket) = right_bags.get_mut(&key) {
-            bucket.push(seg_row);
-        }
+            right_bags.get_mut(&key)
+        } else {
+            None
+        };
+        retain_right_segment_row(
+            seg_row,
+            seg_row_bytes,
+            keep_all_right_seg_rows,
+            &mut all_right_seg_rows,
+            bucket,
+            &mut right_retained_bytes,
+            working_memory,
+        )?;
+
+        drop(row);
+        working_memory.release(row_bytes);
     }
 
-    if request.checked.coverage_mode() == JoinMatchCoverageMode::FullRightRelation {
+    if keep_all_right_seg_rows {
         verify_full_right_relation_digest(plan.right_relation(), prep, &all_right_seg_rows)?;
     }
 
     verify_right_bags_against_witness(request, prep, demanded_keys, &right_bags)?;
-    Ok(all_right_seg_rows.len())
+    drop(all_right_seg_rows);
+    drop(right_bags);
+    drop(forward_seen_counts);
+    working_memory.release(right_retained_bytes);
+    Ok(right_rows_scanned)
+}
+
+fn charge_right_scan_and_init_bags(
+    request: &AntiJoinDispatchRequest<'_>,
+    right_rows: &[Row],
+    demanded_keys: &BTreeSet<JoinKeyTuple>,
+    working_memory: &mut WorkingMemoryTracker,
+) -> Result<(BTreeMap<JoinKeyTuple, Vec<SegmentRow>>, usize), AntiJoinError> {
+    // Charge scanned right rows before normalizing or copying into segment rows / bags.
+    for row in right_rows {
+        check_cancelled(request)?;
+        working_memory.charge(estimate_row_bytes(row))?;
+    }
+    let mut right_retained_bytes = 0usize;
+    let mut right_bags: BTreeMap<JoinKeyTuple, Vec<SegmentRow>> = BTreeMap::new();
+    for key in demanded_keys {
+        check_cancelled(request)?;
+        let kb = estimate_join_key_bytes(key).saturating_add(24);
+        working_memory.charge(kb)?;
+        right_retained_bytes = right_retained_bytes.saturating_add(kb);
+        right_bags.insert(key.clone(), Vec::new());
+    }
+    Ok((right_bags, right_retained_bytes))
+}
+
+fn extract_right_key(
+    row: &Row,
+    right_key_specs: &[(&str, SemanticType)],
+    relation: &str,
+    row_index: usize,
+    is_forward_many_to_one: bool,
+) -> Result<Option<JoinKeyTuple>, AntiJoinError> {
+    match extract_row_key_state(row, right_key_specs, JoinSide::Right, relation, row_index)? {
+        LeftRowKeyState::NonNull(key) => Ok(Some(key)),
+        LeftRowKeyState::NullKey { null_key_fields } => {
+            if is_forward_many_to_one {
+                return Err(AntiJoinError::InvalidRightGrain {
+                    relation: relation.to_owned(),
+                    field_id: null_key_fields.join(","),
+                    row_index,
+                    reason: "right target key/grain component must not be SQL NULL",
+                });
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn record_forward_right_multiplicity(
+    key: &JoinKeyTuple,
+    forward_seen_counts: &mut BTreeMap<JoinKeyTuple, u64>,
+    right_retained_bytes: &mut usize,
+    working_memory: &mut WorkingMemoryTracker,
+) -> Result<(), AntiJoinError> {
+    if !forward_seen_counts.contains_key(key) {
+        let kb = estimate_join_key_bytes(key).saturating_add(16);
+        working_memory.charge(kb)?;
+        *right_retained_bytes = right_retained_bytes.saturating_add(kb);
+    }
+    let count = forward_seen_counts.entry(key.clone()).or_insert(0);
+    *count = count.saturating_add(1);
+    if *count > 1 {
+        return Err(AntiJoinError::ForwardMultiplicityViolation {
+            key: key.clone(),
+            observed_multiplicity: *count,
+        });
+    }
+    Ok(())
+}
+
+fn retain_right_segment_row(
+    seg_row: SegmentRow,
+    seg_row_bytes: usize,
+    keep_all_right_seg_rows: bool,
+    all_right_seg_rows: &mut Vec<SegmentRow>,
+    bucket: Option<&mut Vec<SegmentRow>>,
+    right_retained_bytes: &mut usize,
+    working_memory: &mut WorkingMemoryTracker,
+) -> Result<(), AntiJoinError> {
+    match (keep_all_right_seg_rows, bucket) {
+        (true, Some(bag)) => {
+            working_memory.charge(seg_row_bytes)?;
+            all_right_seg_rows.push(seg_row.clone());
+            bag.push(seg_row);
+            *right_retained_bytes =
+                right_retained_bytes.saturating_add(seg_row_bytes.saturating_mul(2));
+        }
+        (true, None) => {
+            all_right_seg_rows.push(seg_row);
+            *right_retained_bytes = right_retained_bytes.saturating_add(seg_row_bytes);
+        }
+        (false, Some(bag)) => {
+            bag.push(seg_row);
+            *right_retained_bytes = right_retained_bytes.saturating_add(seg_row_bytes);
+        }
+        (false, None) => {
+            drop(seg_row);
+            working_memory.release(seg_row_bytes);
+        }
+    }
+    Ok(())
 }
 
 fn verify_full_right_relation_digest(
@@ -860,6 +1147,7 @@ fn emit_anti_join_rows(
     prep: &VerifiedAntiJoinPrep,
     surviving_left: Vec<PreparedLeftRow>,
     comparisons_used: &mut usize,
+    working_memory: &mut WorkingMemoryTracker,
 ) -> Result<(Vec<AntiJoinOutputRow>, usize, usize, usize), AntiJoinError> {
     let plan = request.checked.typed_plan();
     let direction = plan.direction();
@@ -912,6 +1200,7 @@ fn emit_anti_join_rows(
                     }
                     1 => {
                         matched_rows_dropped = matched_rows_dropped.saturating_add(1);
+                        working_memory.release(row.retained_bytes);
                         continue;
                     }
                     n if is_forward_many_to_one => {
@@ -922,6 +1211,7 @@ fn emit_anti_join_rows(
                     }
                     _ => {
                         matched_rows_dropped = matched_rows_dropped.saturating_add(1);
+                        working_memory.release(row.retained_bytes);
                         continue;
                     }
                 }
@@ -935,6 +1225,8 @@ fn emit_anti_join_rows(
                 max: request.budget.max_emitted_rows,
             });
         }
+        working_memory.release(row.grain_key_bytes);
+        working_memory.charge(estimate_absence_basis_bytes(&basis))?;
         emitted.push(AntiJoinOutputRow {
             fields: row.fields,
             evidence_refs: row.evidence_refs,

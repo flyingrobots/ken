@@ -57,6 +57,7 @@ pub mod checked;
 pub mod exec;
 pub mod forward_join;
 pub mod join_receipt;
+mod like;
 pub mod observed_values;
 pub mod receipt;
 pub mod rehearsal;
