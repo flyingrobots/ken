@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use ken_canon::{EXACT_RATIONAL_TAG, ExactInt, decode_exact_rational};
 use ken_compiler::containment::{SegmentRow, canonical_segment_rows_digest_hex};
@@ -13,12 +14,13 @@ use ken_compiler::{BooleanOp, CompareOp, Expr, JoinKind, JoinSide, LiteralValue,
 use ken_numeric::{ExactBigInt, ExactBigRational, ExactTracker};
 use serde_json::{Map, Value as JsonValue};
 
-use crate::exec::{ExecError, Row, Value, cmp_non_null, value_debug_key};
+use crate::exec::{ExecContext, ExecError, Row, Value, cmp_non_null, value_debug_key};
 use crate::forward_join::{
     ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError, ForwardJoinOutputRow,
     ForwardJoinPhase, ForwardJoinTracer, GrainKey, GrainScalar, JoinMatchState, JoinRowLineage,
-    JoinUnmatchedReason, VerifiedWitnessCommitments, check_cancelled,
+    JoinUnmatchedReason, VerifiedWitnessCommitments, check_cancelled, check_cancelled_flags,
 };
+use crate::like::{LikeWorkHooks, eval_sql_like_bounded};
 
 /// Mutable resource accounting tracker enforced across filtering, indexing, probing,
 /// and post-join operators.
@@ -296,14 +298,14 @@ impl<'a> LeftScanAccumulator<'a> {
         let current_idx = self.row_idx;
         self.row_idx = self.row_idx.saturating_add(1);
 
-        if !eval_local_filters(
-            &row,
-            &self.left_filters,
-            JoinSide::Left,
+        let mut filter_ctx = LocalEvalContext {
+            request,
             exact_tracker,
             accounting,
-            ForwardJoinPhase::LeftLocalFilter,
-        )? {
+            tracer,
+            phase: ForwardJoinPhase::LeftLocalFilter,
+        };
+        if !eval_local_filters(&row, &self.left_filters, JoinSide::Left, &mut filter_ctx)? {
             let seg_row = row_to_segment_row(&row)?;
             self.raw_seg_rows.push(seg_row);
             self.discarded_bytes = self.discarded_bytes.saturating_add(row_bytes);
@@ -458,14 +460,14 @@ impl<'a> RightIndexBuilder<'a> {
         tracer: Option<&ForwardJoinTracer>,
     ) -> Result<(), ForwardJoinError> {
         check_cancelled(request, ForwardJoinPhase::RightLocalFilter, tracer)?;
-        if !eval_local_filters(
-            &row,
-            &self.right_filters,
-            JoinSide::Right,
+        let mut filter_ctx = LocalEvalContext {
+            request,
             exact_tracker,
             accounting,
-            ForwardJoinPhase::RightLocalFilter,
-        )? {
+            tracer,
+            phase: ForwardJoinPhase::RightLocalFilter,
+        };
+        if !eval_local_filters(&row, &self.right_filters, JoinSide::Right, &mut filter_ctx)? {
             if self.is_full_right {
                 let seg_row = row_to_segment_row(&row)?;
                 self.all_right_seg_rows.push(seg_row);
@@ -994,16 +996,22 @@ fn extract_join_key(
     Ok(KeyExtraction::NonNull(tuple))
 }
 
+struct LocalEvalContext<'a, 'req> {
+    request: &'a ForwardJoinDispatchRequest<'req>,
+    exact_tracker: &'a mut ExactTracker,
+    accounting: &'a mut BudgetTracker,
+    tracer: Option<&'a ForwardJoinTracer>,
+    phase: ForwardJoinPhase,
+}
+
 fn eval_local_filters(
     row: &Row,
     filters: &[&Expr],
     side: JoinSide,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
-    phase: ForwardJoinPhase,
+    ctx: &mut LocalEvalContext<'_, '_>,
 ) -> Result<bool, ForwardJoinError> {
     for expr in filters {
-        match eval_local_expr(expr, row, side, exact_tracker, accounting, phase)? {
+        match eval_local_expr(expr, row, side, ctx)? {
             Value::Bool(true) => {}
             Value::Bool(false) | Value::Null => return Ok(false),
             other => {
@@ -1020,9 +1028,7 @@ fn eval_local_expr(
     expr: &Expr,
     row: &Row,
     side: JoinSide,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
-    phase: ForwardJoinPhase,
+    ctx: &mut LocalEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     match expr {
         Expr::Field { field_id, .. } => {
@@ -1034,22 +1040,20 @@ fn eval_local_expr(
                     field_id: field_id.clone(),
                 })
         }
-        Expr::Literal { value } => eval_literal_value(value, exact_tracker),
+        Expr::Literal { value } => eval_literal_value(value, ctx.exact_tracker),
         Expr::Compare { cmp, left, right } => {
-            let l = eval_local_expr(left, row, side, exact_tracker, accounting, phase)?;
-            let r = eval_local_expr(right, row, side, exact_tracker, accounting, phase)?;
-            accounting.charge_comparison(phase)?;
+            let l = eval_local_expr(left, row, side, ctx)?;
+            let r = eval_local_expr(right, row, side, ctx)?;
+            ctx.accounting.charge_comparison(ctx.phase)?;
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 return Ok(Value::Null);
             }
             let ord = cmp_non_null(&l, &r)?;
             Ok(Value::Bool(apply_compare_op(*cmp, ord)))
         }
-        Expr::Boolean { bool_op, args } => {
-            eval_local_boolean(*bool_op, args, row, side, exact_tracker, accounting, phase)
-        }
+        Expr::Boolean { bool_op, args } => eval_local_boolean(*bool_op, args, row, side, ctx),
         Expr::IsNull { input, negated } => {
-            let val = eval_local_expr(input, row, side, exact_tracker, accounting, phase)?;
+            let val = eval_local_expr(input, row, side, ctx)?;
             let is_null = matches!(val, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
@@ -1058,14 +1062,14 @@ fn eval_local_expr(
             values,
             negated,
         } => {
-            let target = eval_local_expr(input, row, side, exact_tracker, accounting, phase)?;
+            let target = eval_local_expr(input, row, side, ctx)?;
             if matches!(target, Value::Null) {
                 return Ok(Value::Null);
             }
             let mut saw_null = false;
             for v in values {
-                let item = eval_local_expr(v, row, side, exact_tracker, accounting, phase)?;
-                accounting.charge_comparison(phase)?;
+                let item = eval_local_expr(v, row, side, ctx)?;
+                ctx.accounting.charge_comparison(ctx.phase)?;
                 if matches!(item, Value::Null) {
                     saw_null = true;
                     continue;
@@ -1093,12 +1097,21 @@ fn eval_local_expr(
                             .to_owned(),
                 });
             }
-            let val = eval_local_expr(input, row, side, exact_tracker, accounting, phase)?;
-            accounting.charge_comparison(phase)?;
+            let val = eval_local_expr(input, row, side, ctx)?;
             match val {
-                Value::Null => Ok(Value::Null),
+                Value::Null => {
+                    ctx.accounting.charge_comparison(ctx.phase)?;
+                    Ok(Value::Null)
+                }
                 Value::String(text) => {
-                    let matched = sql_like_exact(&text, pattern);
+                    let matched = sql_like_exact(
+                        &text,
+                        pattern,
+                        ctx.request,
+                        ctx.accounting,
+                        ctx.phase,
+                        ctx.tracer,
+                    )?;
                     Ok(Value::Bool(if *negated { !matched } else { matched }))
                 }
                 other => Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
@@ -1117,9 +1130,7 @@ fn eval_local_boolean(
     args: &[Expr],
     row: &Row,
     side: JoinSide,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
-    phase: ForwardJoinPhase,
+    ctx: &mut LocalEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     match op {
         BooleanOp::Not => {
@@ -1128,7 +1139,7 @@ fn eval_local_boolean(
                     detail: "NOT requires one operand".to_owned(),
                 });
             };
-            match eval_local_expr(first, row, side, exact_tracker, accounting, phase)? {
+            match eval_local_expr(first, row, side, ctx)? {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Null => Ok(Value::Null),
                 other => Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
@@ -1139,7 +1150,7 @@ fn eval_local_boolean(
         BooleanOp::And => {
             let mut saw_null = false;
             for arg in args {
-                match eval_local_expr(arg, row, side, exact_tracker, accounting, phase)? {
+                match eval_local_expr(arg, row, side, ctx)? {
                     Value::Bool(false) => return Ok(Value::Bool(false)),
                     Value::Bool(true) => {}
                     Value::Null => saw_null = true,
@@ -1159,7 +1170,7 @@ fn eval_local_boolean(
         BooleanOp::Or => {
             let mut saw_null = false;
             for arg in args {
-                match eval_local_expr(arg, row, side, exact_tracker, accounting, phase)? {
+                match eval_local_expr(arg, row, side, ctx)? {
                     Value::Bool(true) => return Ok(Value::Bool(true)),
                     Value::Bool(false) => {}
                     Value::Null => saw_null = true,
@@ -1223,31 +1234,77 @@ pub(crate) const fn apply_compare_op(cmp: CompareOp, ord: Ordering) -> bool {
     }
 }
 
-pub(crate) fn sql_like_exact(text: &str, pattern: &str) -> bool {
-    let tb: Vec<char> = text.chars().collect();
-    let pb: Vec<char> = pattern.chars().collect();
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut match_ti) = (None, 0usize);
-    while ti < tb.len() {
-        if pb.get(pi) == Some(&'%') {
-            star_pi = Some(pi);
-            match_ti = ti;
-            pi = pi.saturating_add(1);
-        } else if pi < pb.len() && (pb.get(pi) == Some(&'_') || pb.get(pi) == tb.get(ti)) {
-            ti = ti.saturating_add(1);
-            pi = pi.saturating_add(1);
-        } else if let Some(sp) = star_pi {
-            pi = sp.saturating_add(1);
-            match_ti = match_ti.saturating_add(1);
-            ti = match_ti;
-        } else {
-            return false;
-        }
+struct ForwardLikeHooks<'a> {
+    exec_ctx: &'a ExecContext,
+    dispatch_cancelled: &'a AtomicBool,
+    accounting: &'a mut BudgetTracker,
+    phase: ForwardJoinPhase,
+    tracer: Option<&'a ForwardJoinTracer>,
+}
+
+impl LikeWorkHooks for ForwardLikeHooks<'_> {
+    type Error = ForwardJoinError;
+
+    fn check_cancelled(&self) -> Result<(), Self::Error> {
+        check_cancelled_flags(
+            self.exec_ctx,
+            self.dispatch_cancelled,
+            self.phase,
+            self.tracer,
+        )
     }
-    while pb.get(pi) == Some(&'%') {
-        pi = pi.saturating_add(1);
+
+    fn charge_comparison(&mut self) -> Result<(), Self::Error> {
+        self.accounting.charge_comparison(self.phase)
     }
-    pi == pb.len()
+
+    fn charge_memory(&mut self, bytes: usize) -> Result<(), Self::Error> {
+        self.accounting.charge_memory(bytes, self.phase)
+    }
+
+    fn release_memory(&mut self, bytes: usize) {
+        self.accounting.release_memory(bytes);
+    }
+}
+
+/// Evaluates case-sensitive SQL `LIKE` (`%` = 0+ chars, `_` = 1 char) with bounded KMP
+/// matching, comparison and working-memory accounting, and cooperative cancellation.
+pub(crate) fn sql_like_exact(
+    text: &str,
+    pattern: &str,
+    request: &ForwardJoinDispatchRequest<'_>,
+    accounting: &mut BudgetTracker,
+    phase: ForwardJoinPhase,
+    tracer: Option<&ForwardJoinTracer>,
+) -> Result<bool, ForwardJoinError> {
+    sql_like_exact_with_flags(
+        text,
+        pattern,
+        request.exec_ctx,
+        request.contracts.cancelled,
+        accounting,
+        phase,
+        tracer,
+    )
+}
+
+fn sql_like_exact_with_flags(
+    text: &str,
+    pattern: &str,
+    exec_ctx: &ExecContext,
+    dispatch_cancelled: &AtomicBool,
+    accounting: &mut BudgetTracker,
+    phase: ForwardJoinPhase,
+    tracer: Option<&ForwardJoinTracer>,
+) -> Result<bool, ForwardJoinError> {
+    let mut hooks = ForwardLikeHooks {
+        exec_ctx,
+        dispatch_cancelled,
+        accounting,
+        phase,
+        tracer,
+    };
+    eval_sql_like_bounded(text, pattern, &mut hooks)
 }
 
 fn row_to_segment_row(row: &Row) -> Result<SegmentRow, ForwardJoinError> {
@@ -1370,20 +1427,123 @@ pub(crate) fn estimate_pipeline_row_bytes(row: &PipelineRow) -> usize {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests fail loudly"
+)]
 mod tests {
-    use super::sql_like_exact;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{BudgetTracker, sql_like_exact_with_flags};
+    use crate::exec::ExecContext;
+    use crate::forward_join::{ForwardJoinBudget, ForwardJoinError, ForwardJoinPhase};
+
+    fn eval_default(text: &str, pattern: &str) -> bool {
+        let exec_ctx = ExecContext::with_scopes(["Order"]);
+        let cancelled = AtomicBool::new(false);
+        let mut accounting = BudgetTracker::new(ForwardJoinBudget::DEFAULT);
+        sql_like_exact_with_flags(
+            text,
+            pattern,
+            &exec_ctx,
+            &cancelled,
+            &mut accounting,
+            ForwardJoinPhase::LeftLocalFilter,
+            None,
+        )
+        .expect("default budget LIKE must succeed")
+    }
 
     #[test]
     fn cr14_sql_like_exact_handles_percent_wildcard_before_literal_equality() {
-        assert!(sql_like_exact("%abc", "%"));
-        assert!(sql_like_exact("%", "%"));
-        assert!(sql_like_exact("%%", "%"));
-        assert!(sql_like_exact("%xa", "%a"));
-        assert!(sql_like_exact("%abc", "%b%"));
-        assert!(!sql_like_exact("%abc", "%d"));
-        assert!(sql_like_exact("abc", "%"));
-        assert!(sql_like_exact("", "%"));
-        assert!(sql_like_exact("_", "_"));
-        assert!(!sql_like_exact("%a", "_"));
+        assert!(eval_default("%abc", "%"));
+        assert!(eval_default("%", "%"));
+        assert!(eval_default("%%", "%"));
+        assert!(eval_default("%", "%_"));
+        assert!(!eval_default("", "%_"));
+        assert!(eval_default("%abc", "%c"));
+        assert!(eval_default("%xa", "%a"));
+        assert!(eval_default("%abc", "%b%"));
+        assert!(!eval_default("%abc", "%d"));
+        assert!(eval_default("abc", "%"));
+        assert!(eval_default("", "%"));
+        assert!(eval_default("_", "_"));
+        assert!(!eval_default("%a", "_"));
+    }
+
+    #[test]
+    fn cr16_sql_like_exact_enforces_budget_memory_and_cancellation() {
+        let exec_ctx = ExecContext::with_scopes(["Order"]);
+        let cancelled = AtomicBool::new(false);
+        let text = "a".repeat(2_000);
+        let mid_pat = format!("%{}b%", "a".repeat(1_000));
+
+        // 1. Tight comparison budget fails closed during internal KMP steps.
+        let mut tight_cmp = BudgetTracker::new(ForwardJoinBudget {
+            max_comparisons: 50,
+            ..ForwardJoinBudget::DEFAULT
+        });
+        let cmp_err = sql_like_exact_with_flags(
+            &text,
+            &mid_pat,
+            &exec_ctx,
+            &cancelled,
+            &mut tight_cmp,
+            ForwardJoinPhase::LeftLocalFilter,
+            None,
+        );
+        assert!(matches!(
+            cmp_err,
+            Err(ForwardJoinError::BudgetExceeded {
+                limit: "maxComparisons",
+                phase: ForwardJoinPhase::LeftLocalFilter,
+                max: 50,
+                ..
+            })
+        ));
+
+        // 2. Tight working memory fails closed on KMP LPS allocation.
+        let mut tight_mem = BudgetTracker::new(ForwardJoinBudget {
+            max_working_memory_bytes: 64,
+            ..ForwardJoinBudget::DEFAULT
+        });
+        let mem_err = sql_like_exact_with_flags(
+            &text,
+            &mid_pat,
+            &exec_ctx,
+            &cancelled,
+            &mut tight_mem,
+            ForwardJoinPhase::PostJoinEval,
+            None,
+        );
+        assert!(matches!(
+            mem_err,
+            Err(ForwardJoinError::BudgetExceeded {
+                limit: "maxWorkingMemoryBytes",
+                phase: ForwardJoinPhase::PostJoinEval,
+                max: 64,
+                ..
+            })
+        ));
+
+        // 3. Cooperative cancellation flag interrupts immediately.
+        let cancel_flag = AtomicBool::new(true);
+        let mut cancel_acc = BudgetTracker::new(ForwardJoinBudget::DEFAULT);
+        let cancel_err = sql_like_exact_with_flags(
+            &text,
+            &mid_pat,
+            &exec_ctx,
+            &cancel_flag,
+            &mut cancel_acc,
+            ForwardJoinPhase::PostJoinEval,
+            None,
+        );
+        assert!(matches!(
+            cancel_err,
+            Err(ForwardJoinError::Cancelled {
+                phase: ForwardJoinPhase::PostJoinEval,
+            })
+        ));
     }
 }

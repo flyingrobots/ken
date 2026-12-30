@@ -29,7 +29,7 @@ mod index;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ken_catalog::CheckedCatalogPair;
 use ken_compiler::containment::canonical_segment_rows_digest_hex;
@@ -1371,18 +1371,27 @@ fn map_cov_err(err: JoinCoverageError) -> ForwardJoinError {
     }
 }
 
-pub(crate) fn check_cancelled(
-    request: &ForwardJoinDispatchRequest<'_>,
+pub(crate) fn check_cancelled_flags(
+    exec_ctx: &ExecContext,
+    dispatch_cancelled: &AtomicBool,
     phase: ForwardJoinPhase,
     tracer: Option<&ForwardJoinTracer>,
 ) -> Result<(), ForwardJoinError> {
-    if request.exec_ctx.is_cancelled() || request.contracts.cancelled.load(Ordering::SeqCst) {
+    if exec_ctx.is_cancelled() || dispatch_cancelled.load(Ordering::SeqCst) {
         if let Some(t) = tracer {
             t.record(phase, "cooperative cancellation observed", true);
         }
         return Err(ForwardJoinError::Cancelled { phase });
     }
     Ok(())
+}
+
+pub(crate) fn check_cancelled(
+    request: &ForwardJoinDispatchRequest<'_>,
+    phase: ForwardJoinPhase,
+    tracer: Option<&ForwardJoinTracer>,
+) -> Result<(), ForwardJoinError> {
+    check_cancelled_flags(request.exec_ctx, request.contracts.cancelled, phase, tracer)
 }
 
 fn scan_checked_side(

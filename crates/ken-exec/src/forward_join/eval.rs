@@ -154,7 +154,13 @@ fn eval_post_filter(
     let mut out = Vec::new();
     for row in rows {
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
-        match eval_expr_v2(predicate, &row, exact_tracker, accounting)? {
+        let mut eval_ctx = PostEvalContext {
+            request,
+            exact_tracker,
+            accounting,
+            tracer,
+        };
+        match eval_expr_v2(predicate, &row, &mut eval_ctx)? {
             Value::Bool(true) => out.push(row),
             Value::Bool(false) | Value::Null => {}
             other => {
@@ -179,9 +185,17 @@ fn eval_post_project(
     for row in rows {
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
         let mut projected = BTreeMap::new();
-        for field in fields {
-            let val = eval_expr_v2(&field.expr, &row, exact_tracker, accounting)?;
-            projected.insert(field.alias.clone(), val);
+        {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            for field in fields {
+                let val = eval_expr_v2(&field.expr, &row, &mut eval_ctx)?;
+                projected.insert(field.alias.clone(), val);
+            }
         }
         let next_row = PipelineRow {
             left_fields: BTreeMap::new(),
@@ -218,10 +232,18 @@ fn eval_post_sort(
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
         let mut sort_vals = Vec::with_capacity(keys.len());
         let mut sort_key_bytes = 24usize;
-        for key in keys {
-            let val = eval_expr_v2(&key.expr, &row, exact_tracker, accounting)?;
-            sort_key_bytes = sort_key_bytes.saturating_add(estimate_value_bytes(&val));
-            sort_vals.push(val);
+        {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            for key in keys {
+                let val = eval_expr_v2(&key.expr, &row, &mut eval_ctx)?;
+                sort_key_bytes = sort_key_bytes.saturating_add(estimate_value_bytes(&val));
+                sort_vals.push(val);
+            }
         }
         let tie = row.canonical_tie_key();
         sort_key_bytes = sort_key_bytes.saturating_add(tie.len()).saturating_add(24);
@@ -441,11 +463,19 @@ fn partition_group_buckets(
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
         let mut key_vals = Vec::with_capacity(keys.len());
         let mut bucket_key = Vec::with_capacity(keys.len());
-        for key in keys {
-            let val = eval_expr_v2(&key.expr, &row, exact_tracker, accounting)?;
-            let (canonical_key, normalized_val) = canonicalize_group_key(val)?;
-            bucket_key.push(canonical_key);
-            key_vals.push(normalized_val);
+        {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            for key in keys {
+                let val = eval_expr_v2(&key.expr, &row, &mut eval_ctx)?;
+                let (canonical_key, normalized_val) = canonicalize_group_key(val)?;
+                bucket_key.push(canonical_key);
+                key_vals.push(normalized_val);
+            }
         }
         if !groups.contains_key(&bucket_key) {
             let next_groups = groups.len().saturating_add(1);
@@ -619,10 +649,15 @@ fn eval_measure_v2(
                 exact_tracker.charge_op().map_err(ExecError::from)?;
                 let include = match measure.expr.as_ref() {
                     None => true,
-                    Some(e) => !matches!(
-                        eval_expr_v2(e, row, exact_tracker, accounting)?,
-                        Value::Null
-                    ),
+                    Some(e) => {
+                        let mut eval_ctx = PostEvalContext {
+                            request,
+                            exact_tracker,
+                            accounting,
+                            tracer,
+                        };
+                        !matches!(eval_expr_v2(e, row, &mut eval_ctx)?, Value::Null)
+                    }
                 };
                 if include {
                     count = count.checked_add(1).ok_or_else(|| {
@@ -722,7 +757,15 @@ fn collect_non_null_v2(
     let mut out = Vec::new();
     for row in rows {
         check_cancelled(request, ForwardJoinPhase::PostJoinEval, tracer)?;
-        let val = eval_expr_v2(expr, row, exact_tracker, accounting)?;
+        let val = {
+            let mut eval_ctx = PostEvalContext {
+                request,
+                exact_tracker,
+                accounting,
+                tracer,
+            };
+            eval_expr_v2(expr, row, &mut eval_ctx)?
+        };
         if !matches!(val, Value::Null) {
             if charge_retained {
                 exact_tracker.charge_retained().map_err(ExecError::from)?;
@@ -961,11 +1004,17 @@ fn eval_median_v2(
     }
 }
 
+struct PostEvalContext<'a, 'req> {
+    request: &'a ForwardJoinDispatchRequest<'req>,
+    exact_tracker: &'a mut ExactTracker,
+    accounting: &'a mut BudgetTracker,
+    tracer: Option<&'a ForwardJoinTracer>,
+}
+
 fn eval_expr_v2(
     expr: &ExprV2,
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     match expr {
         ExprV2::JoinField { side, field_id, .. } => resolve_join_field_value(*side, field_id, row),
@@ -977,22 +1026,21 @@ fn eval_expr_v2(
                 side: None,
                 field_id: alias.clone(),
             }),
-        ExprV2::Literal { value } => eval_literal_value(value, exact_tracker),
+        ExprV2::Literal { value } => eval_literal_value(value, ctx.exact_tracker),
         ExprV2::Compare { cmp, left, right } => {
-            let l = eval_expr_v2(left, row, exact_tracker, accounting)?;
-            let r = eval_expr_v2(right, row, exact_tracker, accounting)?;
-            accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+            let l = eval_expr_v2(left, row, ctx)?;
+            let r = eval_expr_v2(right, row, ctx)?;
+            ctx.accounting
+                .charge_comparison(ForwardJoinPhase::PostJoinEval)?;
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 return Ok(Value::Null);
             }
             let ord = cmp_non_null(&l, &r)?;
             Ok(Value::Bool(apply_compare_op(*cmp, ord)))
         }
-        ExprV2::Boolean { bool_op, args } => {
-            eval_boolean_v2(*bool_op, args, row, exact_tracker, accounting)
-        }
+        ExprV2::Boolean { bool_op, args } => eval_boolean_v2(*bool_op, args, row, ctx),
         ExprV2::IsNull { input, negated } => {
-            let val = eval_expr_v2(input, row, exact_tracker, accounting)?;
+            let val = eval_expr_v2(input, row, ctx)?;
             let is_null = matches!(val, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
@@ -1000,21 +1048,13 @@ fn eval_expr_v2(
             input,
             values,
             negated,
-        } => eval_in_v2(input, values, *negated, row, exact_tracker, accounting),
+        } => eval_in_v2(input, values, *negated, row, ctx),
         ExprV2::Like {
             input,
             pattern,
             case_insensitive,
             negated,
-        } => eval_like_v2(
-            input,
-            pattern,
-            *case_insensitive,
-            *negated,
-            row,
-            exact_tracker,
-            accounting,
-        ),
+        } => eval_like_v2(input, pattern, *case_insensitive, *negated, row, ctx),
     }
 }
 
@@ -1059,17 +1099,17 @@ fn eval_in_v2(
     values: &[ExprV2],
     negated: bool,
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
-    let target = eval_expr_v2(input, row, exact_tracker, accounting)?;
+    let target = eval_expr_v2(input, row, ctx)?;
     if matches!(target, Value::Null) {
         return Ok(Value::Null);
     }
     let mut saw_null = false;
     for v in values {
-        let item = eval_expr_v2(v, row, exact_tracker, accounting)?;
-        accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+        let item = eval_expr_v2(v, row, ctx)?;
+        ctx.accounting
+            .charge_comparison(ForwardJoinPhase::PostJoinEval)?;
         if matches!(item, Value::Null) {
             saw_null = true;
             continue;
@@ -1091,8 +1131,7 @@ fn eval_like_v2(
     case_insensitive: bool,
     negated: bool,
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     if case_insensitive {
         return Err(ForwardJoinError::UnsupportedExpression {
@@ -1100,12 +1139,22 @@ fn eval_like_v2(
                 .to_owned(),
         });
     }
-    let val = eval_expr_v2(input, row, exact_tracker, accounting)?;
-    accounting.charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+    let val = eval_expr_v2(input, row, ctx)?;
     match val {
-        Value::Null => Ok(Value::Null),
+        Value::Null => {
+            ctx.accounting
+                .charge_comparison(ForwardJoinPhase::PostJoinEval)?;
+            Ok(Value::Null)
+        }
         Value::String(text) => {
-            let matched = sql_like_exact(&text, pattern);
+            let matched = sql_like_exact(
+                &text,
+                pattern,
+                ctx.request,
+                ctx.accounting,
+                ForwardJoinPhase::PostJoinEval,
+                ctx.tracer,
+            )?;
             Ok(Value::Bool(if negated { !matched } else { matched }))
         }
         other => Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
@@ -1118,8 +1167,7 @@ fn eval_boolean_v2(
     op: BooleanOp,
     args: &[ExprV2],
     row: &PipelineRow,
-    exact_tracker: &mut ExactTracker,
-    accounting: &mut BudgetTracker,
+    ctx: &mut PostEvalContext<'_, '_>,
 ) -> Result<Value, ForwardJoinError> {
     match op {
         BooleanOp::Not => {
@@ -1128,7 +1176,7 @@ fn eval_boolean_v2(
                     detail: "NOT requires one operand".to_owned(),
                 });
             };
-            match eval_expr_v2(first, row, exact_tracker, accounting)? {
+            match eval_expr_v2(first, row, ctx)? {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Null => Ok(Value::Null),
                 other => Err(ForwardJoinError::Exec(ExecError::TypeMismatch {
@@ -1139,7 +1187,7 @@ fn eval_boolean_v2(
         BooleanOp::And => {
             let mut saw_null = false;
             for arg in args {
-                match eval_expr_v2(arg, row, exact_tracker, accounting)? {
+                match eval_expr_v2(arg, row, ctx)? {
                     Value::Bool(false) => return Ok(Value::Bool(false)),
                     Value::Bool(true) => {}
                     Value::Null => saw_null = true,
@@ -1159,7 +1207,7 @@ fn eval_boolean_v2(
         BooleanOp::Or => {
             let mut saw_null = false;
             for arg in args {
-                match eval_expr_v2(arg, row, exact_tracker, accounting)? {
+                match eval_expr_v2(arg, row, ctx)? {
                     Value::Bool(true) => return Ok(Value::Bool(true)),
                     Value::Bool(false) => {}
                     Value::Null => saw_null = true,

@@ -4048,5 +4048,592 @@ mod ken_v04_contract {
             assert_eq!(bounded_res.rows, mat_res.rows);
             assert_eq!(bounded_res.usage, mat_res.usage);
         }
+
+        fn left_tag_like_ir(companion_digest: &str, pattern: String) -> QueryIrV2 {
+            let mut join = base_forward_join_node(JoinKind::Inner);
+            join.left = JoinOperand::Filter {
+                input: Box::new(join.left),
+                predicate: Expr::Like {
+                    input: Box::new(Expr::Field {
+                        field_id: "tag".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    pattern,
+                    case_insensitive: false,
+                    negated: false,
+                },
+            };
+            wrap_ir(companion_digest, QueryNodeV2::Join(join))
+        }
+
+        fn post_left_tag_like_ir(companion_digest: &str, pattern: String) -> QueryIrV2 {
+            wrap_ir(
+                companion_digest,
+                QueryNodeV2::Filter {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    predicate: ExprV2::Like {
+                        input: Box::new(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "tag".to_owned(),
+                            semantic_type: SemanticType::String,
+                        }),
+                        pattern,
+                        case_insensitive: false,
+                        negated: false,
+                    },
+                },
+            )
+        }
+
+        #[test]
+        fn cr16_local_left_filter_like_bounds_long_pattern_against_max_comparisons() {
+            // Oracle: RFC-11 §J08 (bounded LIKE matching charges internal KMP/matching steps
+            // against max_comparisons and fails closed under tight budgets in left local filters).
+            let harness = V04Harness::with_order_tag_and_score();
+            let long_text = "a".repeat(2_000);
+            let order = tagged_order_row("o1", "A", 100, &long_text, 0.0, "ev:o:1");
+            let order_seg = tagged_order_seg("o1", "A", 100, &long_text, 0.0);
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(vec![order], customers);
+
+            // 1. KMP middle-segment pattern "%aaa...ab%" charges linear internal steps.
+            let left_mid_ir = left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%{}b%", "a".repeat(1_000)),
+            );
+            let admitted_mid = harness.admit_forward(
+                &left_mid_ir,
+                vec![order_seg.clone()],
+                customers_seg.clone(),
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let tight_err = harness
+                .execute_forward(
+                    &admitted_mid,
+                    &left_mid_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_comparisons: 50,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("long LIKE local filter must exceed tight max_comparisons budget");
+            assert!(matches!(
+                tight_err,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::LeftLocalFilter,
+                    max: 50,
+                    ..
+                }
+            ));
+
+            let ok_mid = harness
+                .execute_forward(
+                    &admitted_mid,
+                    &left_mid_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("long LIKE local filter must succeed linearly under default budget");
+            assert_eq!(ok_mid.rows.len(), 0);
+            assert!(ok_mid.usage.comparisons > 1_000 && ok_mid.usage.comparisons < 20_000);
+
+            // 2. Exact suffix reproducer "%aaa...ab" rejects linearly without quadratic blowup.
+            let suffix_repro_ir = left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%{}b", "a".repeat(1_000)),
+            );
+            let admitted_repro = harness.admit_forward(
+                &suffix_repro_ir,
+                vec![order_seg.clone()],
+                customers_seg.clone(),
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let ok_repro = harness
+                .execute_forward(
+                    &admitted_repro,
+                    &suffix_repro_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("adversarial suffix LIKE must succeed linearly");
+            assert_eq!(ok_repro.rows.len(), 0);
+            assert!(ok_repro.usage.comparisons <= 10);
+
+            // 3. Suffix "%baaa...a" charges 1000+ suffix steps and fails closed under tight budget.
+            let suffix_scan_ir = left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%b{}", "a".repeat(1_000)),
+            );
+            let admitted_scan = harness.admit_forward(
+                &suffix_scan_ir,
+                vec![order_seg],
+                customers_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let tight_suffix_err = harness
+                .execute_forward(
+                    &admitted_scan,
+                    &suffix_scan_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_comparisons: 50,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("long suffix LIKE local filter must fail closed under tight budget");
+            assert!(matches!(
+                tight_suffix_err,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::LeftLocalFilter,
+                    max: 50,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn cr16_local_right_filter_like_bounds_long_pattern_against_max_comparisons() {
+            // Oracle: RFC-11 §J08 (right local filter LIKE charges RightLocalFilter comparison budget).
+            let harness = V04Harness::with_order_tag_and_score();
+            let long_text = "a".repeat(2_000);
+            let small_order = tagged_order_row("o2", "A", 100, "ok", 0.0, "ev:o:2");
+            let small_order_seg = tagged_order_seg("o2", "A", 100, "ok", 0.0);
+            let long_customer = customer_row("A", Some(&long_text), "ev:c:A");
+            let long_customer_seg = customer_seg("A", Some(&long_text));
+            let right_provider = make_provider(vec![small_order], vec![long_customer]);
+            let mut right_like_join = base_forward_join_node(JoinKind::Left);
+            right_like_join.right = JoinOperand::Filter {
+                input: Box::new(right_like_join.right),
+                predicate: Expr::Like {
+                    input: Box::new(Expr::Field {
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    pattern: format!("%{}b%", "a".repeat(1_000)),
+                    case_insensitive: false,
+                    negated: false,
+                },
+            };
+            let right_like_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(right_like_join),
+            );
+            let admitted_right = harness.admit_forward(
+                &right_like_ir,
+                vec![small_order_seg],
+                vec![long_customer_seg],
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let tight_right_err = harness
+                .execute_forward(
+                    &admitted_right,
+                    &right_like_ir,
+                    &right_provider,
+                    ForwardJoinBudget {
+                        max_comparisons: 50,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("long LIKE right local filter must fail closed under tight budget");
+            assert!(matches!(
+                tight_right_err,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::RightLocalFilter,
+                    max: 50,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn cr16_post_join_like_bounds_long_pattern_against_max_comparisons() {
+            // Oracle: RFC-11 §J08 (bounded post-join LIKE charges internal KMP/matching steps
+            // against max_comparisons and fails closed under tight budgets).
+            let harness = V04Harness::with_order_tag_and_score();
+            let long_text = "a".repeat(2_000);
+            let order = tagged_order_row("o1", "A", 100, &long_text, 0.0, "ev:o:1");
+            let order_seg = tagged_order_seg("o1", "A", 100, &long_text, 0.0);
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(vec![order], customers);
+
+            // 1. KMP middle-segment pattern "%aaa...ab%" fails closed under tight budget.
+            let post_mid_ir = post_left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%{}b%", "a".repeat(1_000)),
+            );
+            let admitted_mid = harness.admit_forward(
+                &post_mid_ir,
+                vec![order_seg.clone()],
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let tight_err = harness
+                .execute_forward(
+                    &admitted_mid,
+                    &post_mid_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_comparisons: 50,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("long post-join LIKE must fail closed under tight comparison budget");
+            assert!(matches!(
+                tight_err,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::PostJoinEval,
+                    max: 50,
+                    ..
+                }
+            ));
+
+            let ok_mid = harness
+                .execute_forward(
+                    &admitted_mid,
+                    &post_mid_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("long post-join LIKE must succeed linearly under default budget");
+            assert_eq!(ok_mid.rows.len(), 0);
+            assert!(ok_mid.usage.comparisons > 1_000 && ok_mid.usage.comparisons < 20_000);
+
+            // 2. Exact suffix reproducer "%aaa...ab" rejects linearly without quadratic blowup.
+            let post_repro_ir = post_left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%{}b", "a".repeat(1_000)),
+            );
+            let admitted_repro = harness.admit_forward(
+                &post_repro_ir,
+                vec![order_seg.clone()],
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let ok_repro = harness
+                .execute_forward(
+                    &admitted_repro,
+                    &post_repro_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("post-join adversarial suffix LIKE must finish linearly");
+            assert_eq!(ok_repro.rows.len(), 0);
+            assert!(ok_repro.usage.comparisons <= 20);
+
+            // 3. Suffix "%baaa...a" charges 1000+ suffix steps and fails closed under tight budget.
+            let post_scan_ir = post_left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%b{}", "a".repeat(1_000)),
+            );
+            let admitted_scan = harness.admit_forward(
+                &post_scan_ir,
+                vec![order_seg],
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let tight_suffix_err = harness
+                .execute_forward(
+                    &admitted_scan,
+                    &post_scan_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_comparisons: 50,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("long suffix post-join LIKE must fail closed under tight budget");
+            assert!(matches!(
+                tight_suffix_err,
+                ForwardJoinError::BudgetExceeded {
+                    limit: "maxComparisons",
+                    phase: ForwardJoinPhase::PostJoinEval,
+                    max: 50,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn cr16_like_cooperative_cancellation_interrupts_cleanly() {
+            // Oracle: RFC-11 §J08 (cooperative cancellation halts LIKE execution without emitting
+            // partial or complete results).
+            let harness = V04Harness::with_order_tag_and_score();
+            let long_text = "a".repeat(2_000);
+            let order = tagged_order_row("o1", "A", 100, &long_text, 0.0, "ev:o:1");
+            let order_seg = tagged_order_seg("o1", "A", 100, &long_text, 0.0);
+            let (customers, customers_seg) = canonical_customers();
+            let provider = make_provider(vec![order], customers);
+
+            let post_ir = post_left_tag_like_ir(
+                harness.pair.companion_digest(),
+                format!("%{}b%", "a".repeat(1_000)),
+            );
+            let admitted = harness.admit_forward(
+                &post_ir,
+                vec![order_seg],
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            let left_sub = subject_binding("Order", CUT_A);
+            let right_sub = subject_binding("Customer", CUT_A);
+            let pinned = harness.pinned_pair();
+            let join_auth =
+                JoinAuthorizationPolicy::allow("purchase", JoinKind::Inner, JoinDirection::Forward);
+            let exec_ctx = ExecContext::with_scopes(["Customer", "Order"]);
+            let contracts = CheckedJoinDispatchContracts {
+                left_subject: &left_sub,
+                right_subject: &right_sub,
+                catalog_pair: &pinned,
+                join_authorization: &join_auth,
+                checked_authorization: &harness.auth,
+                trust_snapshot_digest: &harness.snapshot_digest,
+                admission_policy_digest: ADMISSION_POLICY_DIGEST,
+                dispatch_time: ts(DISPATCH_TIME),
+                cancelled: &exec_ctx.cancelled,
+            };
+            let tracer = ForwardJoinTracer::with_fault(ForwardJoinTraceFault::CancelBeforePostJoin);
+            let err = execute_forward_join_traced(
+                &ForwardJoinDispatchRequest {
+                    checked: &admitted.checked,
+                    match_witness: &admitted.match_witness,
+                    catalog_pair: &harness.pair,
+                    ir: &post_ir,
+                    contracts: &contracts,
+                    exec_ctx: &exec_ctx,
+                    budget: ForwardJoinBudget::DEFAULT,
+                },
+                &provider,
+                &tracer,
+            )
+            .expect_err("cancelled post-join LIKE must fail closed");
+            assert!(matches!(
+                err,
+                ForwardJoinError::Cancelled {
+                    phase: ForwardJoinPhase::PostJoinEval,
+                }
+            ));
+        }
+
+        #[test]
+        fn cr16_like_edge_cases_percent_and_underscore_wildcards() {
+            // Oracle: SQL LIKE exact semantics (% = 0+ chars, _ = 1 char, ASCII + UTF-8).
+            let harness = V04Harness::with_order_tag_and_score();
+            let (customers, customers_seg) = canonical_customers();
+            let pairs = [
+                ("o1", "%"),
+                ("o2", ""),
+                ("o3", "%abc"),
+                ("o4", "abc"),
+                ("o5", "a_c"),
+                ("o6", "ac"),
+                ("o7", "éabcü"),
+            ];
+            let orders: Vec<Row> = pairs
+                .iter()
+                .map(|(id, tag)| {
+                    tagged_order_row(id, "A", 100, tag, 0.0, &format!("ev:order:{id}"))
+                })
+                .collect();
+            let orders_seg: Vec<SegmentRow> = pairs
+                .iter()
+                .map(|(id, tag)| tagged_order_seg(id, "A", 100, tag, 0.0))
+                .collect();
+            let provider = make_provider(orders, customers);
+
+            let run_post_ids = |pattern: &str| -> Vec<String> {
+                let ir = post_left_tag_like_ir(harness.pair.companion_digest(), pattern.to_owned());
+                let admitted = harness.admit_forward(
+                    &ir,
+                    orders_seg.clone(),
+                    customers_seg.clone(),
+                    JoinMatchCoverageMode::FullRightRelation,
+                );
+                let res = harness
+                    .execute_forward(&admitted, &ir, &provider, ForwardJoinBudget::DEFAULT)
+                    .expect("post-join LIKE edge case must succeed");
+                res.rows
+                    .iter()
+                    .filter_map(|r| match r.fields.get("left.id") {
+                        Some(Value::String(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+            // "%" LIKE "%_" matches non-empty strings (including "%") and excludes "".
+            assert_eq!(run_post_ids("%_"), vec!["o1", "o3", "o4", "o5", "o6", "o7"]);
+            // "%abc" LIKE "%c" matches "%abc", "abc", "a_c", "ac".
+            assert_eq!(run_post_ids("%c"), vec!["o3", "o4", "o5", "o6"]);
+            // UTF-8 LIKE "é_%ü" matches "éabcü" only.
+            assert_eq!(run_post_ids("é_%ü"), vec!["o7"]);
+
+            // Single-char wildcard `_` in local filter: "a_c" matches "abc" and "a_c", not "ac".
+            let local_ir = left_tag_like_ir(harness.pair.companion_digest(), "a_c".to_owned());
+            let admitted_local = harness.admit_forward(
+                &local_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_local = harness
+                .execute_forward(
+                    &admitted_local,
+                    &local_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("local LIKE 'a_c' must succeed");
+            let kept_local: Vec<&str> = res_local
+                .rows
+                .iter()
+                .filter_map(|r| match r.fields.get("left.id") {
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(kept_local, vec!["o4", "o5"]);
+        }
+
+        #[test]
+        fn cr16_like_null_operand_in_local_filter_evaluates_to_sql_null() {
+            // Oracle: SQL three-valued logic (NULL LIKE pat => NULL -> filtered out).
+            let null_harness = V04Harness::with_nullable_customer_region();
+            let null_orders_seg = vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("2", Some("B"), 200),
+            ];
+            let null_customers_seg =
+                vec![customer_seg("A", Some("us-east")), customer_seg("B", None)];
+            let null_provider = make_provider(
+                vec![
+                    order_row("1", Some("A"), 100, "ev:order:1"),
+                    order_row("2", Some("B"), 200, "ev:order:2"),
+                ],
+                vec![
+                    customer_row("A", Some("us-east"), "ev:customer:A"),
+                    customer_row("B", None, "ev:customer:B"),
+                ],
+            );
+
+            let mut local_null_join = base_forward_join_node(JoinKind::Inner);
+            local_null_join.right = JoinOperand::Filter {
+                input: Box::new(local_null_join.right),
+                predicate: Expr::Like {
+                    input: Box::new(Expr::Field {
+                        field_id: "region".to_owned(),
+                        semantic_type: SemanticType::String,
+                    }),
+                    pattern: "%".to_owned(),
+                    case_insensitive: false,
+                    negated: false,
+                },
+            };
+            let local_null_ir = wrap_ir(
+                null_harness.pair.companion_digest(),
+                QueryNodeV2::Join(local_null_join),
+            );
+            let admitted_local_null = null_harness.admit_forward(
+                &local_null_ir,
+                null_orders_seg,
+                null_customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_local_null = null_harness
+                .execute_forward(
+                    &admitted_local_null,
+                    &local_null_ir,
+                    &null_provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("local LIKE with NULL operand must succeed");
+            assert_eq!(res_local_null.rows.len(), 1);
+            assert_eq!(
+                res_local_null.rows[0].fields.get("left.id"),
+                Some(&Value::String("1".to_owned()))
+            );
+        }
+
+        #[test]
+        fn cr16_like_null_operand_in_post_join_evaluates_to_sql_null() {
+            // Oracle: SQL three-valued logic (NULL NOT LIKE pat => NULL).
+            let null_harness = V04Harness::with_nullable_customer_region();
+            let null_orders_seg = vec![
+                order_seg("1", Some("A"), 100),
+                order_seg("2", Some("B"), 200),
+            ];
+            let null_customers_seg =
+                vec![customer_seg("A", Some("us-east")), customer_seg("B", None)];
+            let null_provider = make_provider(
+                vec![
+                    order_row("1", Some("A"), 100, "ev:order:1"),
+                    order_row("2", Some("B"), 200, "ev:order:2"),
+                ],
+                vec![
+                    customer_row("A", Some("us-east"), "ev:customer:A"),
+                    customer_row("B", None, "ev:customer:B"),
+                ],
+            );
+
+            let post_null_ir = wrap_ir(
+                null_harness.pair.companion_digest(),
+                QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    fields: vec![
+                        ProjectedFieldV2 {
+                            alias: "oid".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "id".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedFieldV2 {
+                            alias: "not_like_pct".to_owned(),
+                            expr: ExprV2::Like {
+                                input: Box::new(ExprV2::JoinField {
+                                    side: JoinSide::Right,
+                                    field_id: "region".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                }),
+                                pattern: "%".to_owned(),
+                                case_insensitive: false,
+                                negated: true,
+                            },
+                            semantic_type: SemanticType::Bool,
+                        },
+                    ],
+                },
+            );
+            let admitted_post_null = null_harness.admit_forward(
+                &post_null_ir,
+                null_orders_seg,
+                null_customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res_post_null = null_harness
+                .execute_forward(
+                    &admitted_post_null,
+                    &post_null_ir,
+                    &null_provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("post-join NOT LIKE with NULL operand must succeed");
+            assert_eq!(res_post_null.rows.len(), 2);
+            assert_eq!(
+                res_post_null.rows[0].fields.get("not_like_pct"),
+                Some(&Value::Bool(false))
+            );
+            assert_eq!(
+                res_post_null.rows[1].fields.get("not_like_pct"),
+                Some(&Value::Null)
+            );
+        }
     }
 }
