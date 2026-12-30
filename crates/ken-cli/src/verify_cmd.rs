@@ -5,9 +5,10 @@ use std::path::Path;
 
 use ken_canon::canonicalize_value_jcs;
 use ken_cli::verify::{
-    CarrierFormat, VERIFICATION_REPORT_VERSION, VERIFY_POLICY_VERSION, VerifyLimits,
-    load_verify_policy_path, verify_carrier_path,
+    CarrierFormat, REDACTED_FAILURE_DETAIL, VERIFICATION_REPORT_VERSION, VERIFY_POLICY_VERSION,
+    VerifyLimits, load_verify_policy_path, verify_carrier_path,
 };
+use ken_compiler::DiagnosticDisclosurePolicy;
 use serde_json::json;
 
 /// Outcome of executing `ken verify`.
@@ -47,7 +48,13 @@ pub fn run_verify(args: &[String]) -> Result<VerifyCliOutcome, (&'static str, St
     let policy = load_verify_policy_path(Path::new(&opts.policy_path), limits)
         .map_err(|e| ("POLICY_ERROR", e.to_string()))?;
     let report = verify_carrier_path(Path::new(&opts.carrier_path), opts.format, &policy, limits)
-        .map_err(|e| ("VERIFY_ERROR", e.to_string()))?;
+        .map_err(|e| {
+        let detail = match policy.disclosure_policy {
+            DiagnosticDisclosurePolicy::RedactedGeneric => REDACTED_FAILURE_DETAIL.to_owned(),
+            DiagnosticDisclosurePolicy::FullInternal => e.to_string(),
+        };
+        ("VERIFY_ERROR", detail)
+    })?;
 
     let success = report.passed(opts.require_historical_trust);
     let payload = serde_json::to_value(&report).map_err(|e| ("CANON_ERROR", e.to_string()))?;

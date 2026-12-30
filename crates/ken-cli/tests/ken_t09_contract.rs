@@ -1509,6 +1509,10 @@ mod ken_t09_contract {
             HistoricalTrustMode::Deny => "deny",
             HistoricalTrustMode::AllowPinned => "allowPinned",
         };
+        let disclosure = match policy.disclosure_policy {
+            DiagnosticDisclosurePolicy::RedactedGeneric => "redactedGeneric",
+            DiagnosticDisclosurePolicy::FullInternal => "fullInternal",
+        };
         let payload = json!({
             "version": VERIFY_POLICY_VERSION,
             "audience": policy.audience,
@@ -1527,7 +1531,7 @@ mod ken_t09_contract {
                 "evaluationTime": policy.historical_trust.evaluation_time.to_canonical_string(),
                 "pinnedKeys": policy.historical_trust.pinned_keys,
             },
-            "disclosurePolicy": "fullInternal",
+            "disclosurePolicy": disclosure,
         });
         serde_json::to_vec(&payload).expect("serialize policy")
     }
@@ -7137,6 +7141,1958 @@ mod ken_t09_contract {
                     report_b.facts.replay.failures
                 );
             }
+        }
+
+        /// Oracle: PR #146 CR-2 — Under `DiagnosticDisclosurePolicy::RedactedGeneric`,
+        /// verification failure details (such as `decode_silver_rows` type mismatch on
+        /// `fact_id = "employee-private-17"`) MUST be redacted so private fact IDs never
+        /// appear anywhere in the serialized `VerificationReport` or `ken verify` CLI output,
+        /// while `FullInternal` preserves detailed diagnostics.
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn cr2_redacted_generic_never_leaks_private_fact_id_in_report_or_cli_output() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.ranked151210;
+            let limits = VerifyLimits::default();
+            let secret_fact_id = "employee-private-17";
+
+            let root = "/cut";
+            let mut fs_mem = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+            let line = format!(
+                r#"{{"run":"run-1","seq":1,"fact_id":"{secret_fact_id}","kind":"assert","effective_at":1,"observed_at":10,"payload":{{"group":"g1","value":"not-an-int"}}}}"#
+            );
+            let bronze_bytes = format!("{line}\n").into_bytes();
+            let logical_name = "history/01_base.jsonl".to_owned();
+            let full_path = format!("{root}/{logical_name}");
+            fs_mem
+                .create_dir_all(&format!("{root}/history"), Access::Default)
+                .expect("create dir");
+            fs_mem
+                .create_new(&full_path, &bronze_bytes, Access::Default)
+                .expect("write bronze");
+            let capture_inputs = vec![CaptureInput {
+                logical_name: logical_name.clone(),
+                path: full_path,
+                source: CutFileSource::History,
+            }];
+            let inventory = pin_authoritative_inventory(
+                &fs_mem,
+                &ds.namespace,
+                &fixture.authority_id,
+                &capture_inputs,
+            )
+            .expect("pin inventory");
+            let cut_manifest = capture_manifest(&fs_mem, &ds.namespace, &capture_inputs)
+                .expect("capture manifest");
+            let scanned = scan_verified_cut(&fs_mem, root, &cut_manifest).expect("scan cut");
+
+            let (base_catalog, evidence_catalog, base_cat_digest, ev_cat_digest) =
+                build_catalog_pair(&ds.relation);
+            let ir = ranked_top_k_query_ir(&ds.relation, 1);
+            let schema = build_schema(&ds.relation);
+            let scope_binding =
+                ScopeBinding::new(&fixture.audience, &ds.authorization_scope).expect("scope");
+            let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("num digest");
+            let (hist_snap, _hist_snap_digest) = build_trust_snapshot(
+                "snap-cr2",
+                &fixture.issuer_id,
+                &fixture.verifier_profile_id,
+                &ds.namespace,
+                &ds.relation,
+                &fixture.audience,
+                &fixture.historical_key,
+                None,
+            );
+            let subject = EvidenceSubject {
+                provider_kind: fixture.provider.clone(),
+                namespace: ds.namespace.clone(),
+                native_cut_digest: scanned.cut_id,
+                resolver_version: fixture.resolver_version.clone(),
+                catalog_digest: base_cat_digest,
+                evidence_catalog_digest: Some(ev_cat_digest),
+                numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                numeric_profile_digest: num_digest.clone(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                scope_digest: scope_binding.scope_digest().to_owned(),
+            };
+            let cov_manifest = CoverageManifest {
+                format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
+                subject,
+                segments: vec![SegmentDescriptor {
+                    segment_id: "seg-silver".to_owned(),
+                    layer: Layer::Silver,
+                    relation: ds.relation.clone(),
+                    grain: vec!["group".to_owned()],
+                    fields: schema.fields,
+                    domain: PopulationDomain {
+                        equalities: vec![],
+                        key_sets: vec![],
+                        intervals: vec![],
+                        null_constraints: vec![],
+                        temporal_role: None,
+                        unrestricted: true,
+                    },
+                    temporal_axis: None,
+                    completeness_kind: CompletenessKind::CompleteRelation,
+                    content_ref: ContentRef::Local {
+                        content_digest: "0".repeat(64),
+                        byte_length: 1,
+                    },
+                }],
+                coverage_claims: vec![],
+                issuer_id: fixture.issuer_id.clone(),
+                verifier_profile_id: fixture.verifier_profile_id.clone(),
+                manifest_digest: None,
+                signatures: vec![],
+                metadata: None,
+            };
+
+            let entries = vec![
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::Query,
+                    path: "query/query.ir.json".to_owned(),
+                    bytes: serde_json::to_vec(&ir).expect("ir"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::BaseCatalog,
+                    path: "catalog/base.catalog.json".to_owned(),
+                    bytes: serde_json::to_vec(&base_catalog).expect("base cat"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::EvidenceCatalog,
+                    path: "catalog/evidence.catalog.json".to_owned(),
+                    bytes: serde_json::to_vec(&evidence_catalog).expect("ev cat"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::NumericProfile,
+                    path: "profiles/numeric.json".to_owned(),
+                    bytes: serde_json::to_vec(&NumericProfileEntry {
+                        profile: EXACT_PROFILE_ID.to_owned(),
+                        profile_digest: Some(num_digest),
+                    })
+                    .expect("num prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExecutionProfile,
+                    path: "profiles/execution.json".to_owned(),
+                    bytes: serde_json::to_vec(&ExecutionProfileEntry {
+                        profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    })
+                    .expect("exec prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ResolutionProfile,
+                    path: "profiles/resolution.json".to_owned(),
+                    bytes: serde_json::to_vec(&ResolutionProfileEntry {
+                        version: Some("ken.resolution-profile/v1".to_owned()),
+                        resolver_version: fixture.resolver_version.clone(),
+                    })
+                    .expect("res prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::CoverageManifest,
+                    path: "evidence/coverage.manifest.json".to_owned(),
+                    bytes: serde_json::to_vec(&cov_manifest).expect("cov manifest"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: "inputs/cut.metadata.json".to_owned(),
+                    bytes: serde_json::to_vec(&PinnedParleyCutEntry {
+                        format: PINNED_PARLEY_CUT_FORMAT.to_owned(),
+                        inventory,
+                        manifest: cut_manifest,
+                    })
+                    .expect("cut meta"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: format!("inputs/bronze/{logical_name}"),
+                    bytes: bronze_bytes,
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedResult,
+                    path: "expected/baseline.result.json".to_owned(),
+                    bytes: serde_json::to_vec(
+                        &encode_rows_to_expected_result(&[]).expect("empty res"),
+                    )
+                    .expect("ser res"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedLineage,
+                    path: "expected/baseline.lineage.json".to_owned(),
+                    bytes: canonical_branch_lineage_jcs(
+                        &BranchLineageRecord::from_rows(&[]).expect("empty lin"),
+                    )
+                    .expect("lin jcs")
+                    .into_bytes(),
+                },
+            ];
+            let bundle =
+                export_bundle_v2(BundleKindV2::Baseline, None, entries, limits.bundle).expect("b");
+            let ken_bytes = encode_carrier_v2(&bundle, limits.bundle).expect("encode ken");
+
+            let eval_time = UtcTimestamp::parse(&fixture.historical_evaluation_time).expect("time");
+            let key_mat = PinnedKeyMaterial {
+                key_id: fixture.historical_key.key_id.clone(),
+                algorithm: fixture.historical_key.algorithm.clone(),
+                secret_hex: fixture.historical_key.secret_hex.clone(),
+            };
+            let mut redacted_policy = RecipientVerifyPolicy {
+                audience: fixture.audience.clone(),
+                authorization_scope: ds.authorization_scope.clone(),
+                allowed_relations: BTreeSet::from([ds.relation.clone()]),
+                allowed_observations: BTreeSet::from([
+                    ObservationKind::Values,
+                    ObservationKind::RowMultiplicity,
+                    ObservationKind::RowOrder,
+                    ObservationKind::Lineage,
+                ]),
+                evaluation_time: eval_time,
+                current_trust_snapshot: hist_snap,
+                admission_policy_digest: DEFAULT_VERIFY_ADMISSION_POLICY_DIGEST.to_owned(),
+                pinned_keys: vec![key_mat.clone()],
+                authorized_inventory_digests: BTreeSet::new(),
+                local_reconstructor: None,
+                historical_trust: HistoricalTrustPolicy {
+                    mode: HistoricalTrustMode::Deny,
+                    authorized_snapshot_digests: BTreeSet::new(),
+                    evaluation_time: eval_time,
+                    pinned_keys: vec![key_mat],
+                },
+                disclosure_policy: DiagnosticDisclosurePolicy::RedactedGeneric,
+                exact_budget: ExactBudget::default(),
+                scenario_budget: ScenarioResolutionBudget::default(),
+            };
+
+            // (1) RedactedGeneric: API report MUST fail with SILVER_DECODE_FAILED and MUST NOT
+            // contain `employee-private-17` anywhere in the serialized JSON report.
+            let report_redacted =
+                verify_carrier_bytes(&ken_bytes, CarrierFormat::Ken, &redacted_policy, limits)
+                    .expect("verify redacted");
+            assert_eq!(report_redacted.facts.coverage.status, SectionStatus::Failed);
+            assert!(
+                report_redacted
+                    .facts
+                    .coverage
+                    .failures
+                    .iter()
+                    .any(|f| f.code == "SILVER_DECODE_FAILED"),
+                "expected SILVER_DECODE_FAILED, got {:?}",
+                report_redacted.facts.coverage.failures
+            );
+            let serialized_redacted =
+                serde_json::to_string(&report_redacted).expect("serialize report");
+            assert!(
+                !serialized_redacted.contains(secret_fact_id),
+                "CR-2: RedactedGeneric report MUST NOT leak private fact_id {secret_fact_id:?}; got {serialized_redacted}"
+            );
+
+            // (2) RedactedGeneric: CLI `ken verify` stdout & stderr MUST NOT leak private fact_id.
+            let dir = scratch_dir("cr2-redacted");
+            let ken_path = dir.join("private-bad-type.ken");
+            let policy_path = dir.join("policy-redacted.json");
+            fs::write(&ken_path, &ken_bytes).expect("write ken");
+            fs::write(&policy_path, policy_to_cli_json(&redacted_policy)).expect("write policy");
+            let cli_out = Command::new(env!("CARGO_BIN_EXE_ken"))
+                .args([
+                    "verify",
+                    "--carrier",
+                    ken_path.to_str().expect("utf8"),
+                    "--policy",
+                    policy_path.to_str().expect("utf8"),
+                ])
+                .output()
+                .expect("run ken verify");
+            assert!(!cli_out.status.success(), "CLI must exit non-zero");
+            let stdout_text = String::from_utf8_lossy(&cli_out.stdout);
+            let stderr_text = String::from_utf8_lossy(&cli_out.stderr);
+            assert!(
+                !stdout_text.contains(secret_fact_id),
+                "CR-2: CLI stdout leaked {secret_fact_id:?}: {stdout_text}"
+            );
+            assert!(
+                !stderr_text.contains(secret_fact_id),
+                "CR-2: CLI stderr leaked {secret_fact_id:?}: {stderr_text}"
+            );
+
+            // (3) FullInternal: detailed diagnostic containing `employee-private-17` IS preserved.
+            redacted_policy.disclosure_policy = DiagnosticDisclosurePolicy::FullInternal;
+            let report_full =
+                verify_carrier_bytes(&ken_bytes, CarrierFormat::Ken, &redacted_policy, limits)
+                    .expect("verify full");
+            let serialized_full = serde_json::to_string(&report_full).expect("serialize full");
+            assert!(
+                serialized_full.contains(secret_fact_id),
+                "CR-2: FullInternal MUST preserve detailed failure context containing {secret_fact_id:?}; got {serialized_full}"
+            );
+
+            // (4) RedactedGeneric MUST ALSO redact replay/comparison and historical-trust failures.
+            let built = build_full_fixture(&fixture, ds);
+            let secret_replay = "secret-comparison-token-99";
+            let secret_hist = "secret-history-token-42";
+            let mut entries_with_bad_replay_and_hist = replace_role_bytes(
+                &built.baseline_entries,
+                BundleRoleV2::ExpectedResult,
+                format!(
+                    r#"{{"version":"{secret_replay}","resultDigest":"00","rowCount":0,"rows":[]}}"#
+                )
+                .as_bytes(),
+            );
+            entries_with_bad_replay_and_hist = replace_role_bytes(
+                &entries_with_bad_replay_and_hist,
+                BundleRoleV2::TrustSnapshot,
+                format!(r#"{{"format":"{secret_hist}"}}"#).as_bytes(),
+            );
+            let bad_bundle = export_bundle_v2(
+                BundleKindV2::Baseline,
+                None,
+                entries_with_bad_replay_and_hist,
+                limits.bundle,
+            )
+            .expect("export bad replay/hist");
+            let bad_ken = encode_carrier_v2(&bad_bundle, limits.bundle).expect("encode bad ken");
+            let mut policy_redacted_2 = built.same_trust_policy.clone();
+            policy_redacted_2.disclosure_policy = DiagnosticDisclosurePolicy::RedactedGeneric;
+            let report_2 =
+                verify_carrier_bytes(&bad_ken, CarrierFormat::Ken, &policy_redacted_2, limits)
+                    .expect("verify bad replay/hist");
+            assert_eq!(report_2.facts.replay.status, SectionStatus::Failed);
+            assert_eq!(
+                report_2.facts.historical_trust.status,
+                HistoricalTrustStatus::Failed
+            );
+            let serialized_2 = serde_json::to_string(&report_2).expect("serialize report 2");
+            assert!(
+                !serialized_2.contains(secret_replay),
+                "CR-2: replay/comparison failure MUST NOT leak {secret_replay:?}; got {serialized_2}"
+            );
+            assert!(
+                !serialized_2.contains(secret_hist),
+                "CR-2: historical-trust failure MUST NOT leak {secret_hist:?}; got {serialized_2}"
+            );
+        }
+
+        /// Oracle: PR #146 CR-4 — `build_verified_segment_store` MUST bound cumulative cloned
+        /// rows (`limits.max_rows`) and retained bytes (`limits.bundle.max_carrier_bytes`)
+        /// across all manifest segments BEFORE cloning into `CutBoundSegmentStore`, failing
+        /// closed with `SEGMENT_STORAGE_BUDGET_EXCEEDED`.
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn cr4_aggregate_segment_storage_budget_fails_closed_before_cloning() {
+            let fixture = load_fixture();
+            let built = build_full_fixture(&fixture, &fixture.datasets.ranked151210);
+            let default_limits = VerifyLimits::default();
+
+            let cov_bytes = built
+                .baseline_entries
+                .iter()
+                .find_map(|e| match e {
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::CoverageManifest,
+                        bytes,
+                        ..
+                    } => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .expect("coverage manifest entry");
+            let mut cov: CoverageManifest =
+                serde_json::from_slice(cov_bytes).expect("decode coverage manifest");
+            let template_seg = cov.segments[0].clone();
+            // Repeat 300 distinct Silver segments (well below MAX_SEGMENTS=1024).
+            for idx in 0..300usize {
+                let mut seg = template_seg.clone();
+                seg.segment_id = format!("seg-amplified-{idx:04}");
+                cov.segments.push(seg);
+            }
+            cov.manifest_digest = None;
+            cov.manifest_digest =
+                Some(manifest_digest_hex(&cov).expect("recompute manifest digest"));
+            let amplified_cov_bytes = serde_json::to_vec(&cov).expect("serialize amplified cov");
+
+            let mutated_entries = replace_role_bytes(
+                &built.baseline_entries,
+                BundleRoleV2::CoverageManifest,
+                &amplified_cov_bytes,
+            );
+            let bundle = export_bundle_v2(
+                BundleKindV2::Baseline,
+                None,
+                mutated_entries,
+                default_limits.bundle,
+            )
+            .expect("export amplified bundle");
+            let ken_bytes = encode_carrier_v2(&bundle, default_limits.bundle).expect("encode ken");
+
+            // (a) Row-count budget: 302 retained segments * 3 rows = 906 > max_rows (500).
+            let mut tight_row_limits = default_limits;
+            tight_row_limits.max_rows = 500;
+            let report_rows = verify_carrier_bytes(
+                &ken_bytes,
+                CarrierFormat::Ken,
+                &built.same_trust_policy,
+                tight_row_limits,
+            )
+            .expect("verify report (row budget)");
+            assert_eq!(report_rows.facts.coverage.status, SectionStatus::Failed);
+            assert!(
+                report_rows
+                    .facts
+                    .coverage
+                    .failures
+                    .iter()
+                    .any(|f| f.code == "SEGMENT_STORAGE_BUDGET_EXCEEDED"),
+                "CR-4(a): expected SEGMENT_STORAGE_BUDGET_EXCEEDED on max_rows, got {:?}",
+                report_rows.facts.coverage.failures
+            );
+
+            // (b) Retained-byte budget (with default max_rows=100_000): 4 rows with a 2 KiB
+            // group string (~8 KiB/segment) * 300 segments (~2.4 MiB) exceeds max_carrier_bytes
+            // (~250 KiB) even though the carrier itself decodes cleanly.
+            let ds = &fixture.datasets.ranked151210;
+            let root = "/cut";
+            let mut fs_mem = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+            let long_group = "g".repeat(2048);
+            let bronze_lines: String = (1..=4u64)
+                .map(|seq| {
+                    format!(
+                        r#"{{"run":"run-1","seq":{seq},"fact_id":"fat-{seq}","kind":"assert","effective_at":1,"observed_at":10,"payload":{{"group":"{long_group}-{seq}","value":10}}}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let bronze_bytes = bronze_lines.into_bytes();
+            let logical_name = "history/01_base.jsonl".to_owned();
+            let full_path = format!("{root}/{logical_name}");
+            fs_mem
+                .create_dir_all(&format!("{root}/history"), Access::Default)
+                .expect("create dir");
+            fs_mem
+                .create_new(&full_path, &bronze_bytes, Access::Default)
+                .expect("write bronze");
+            let capture_inputs = vec![CaptureInput {
+                logical_name: logical_name.clone(),
+                path: full_path,
+                source: CutFileSource::History,
+            }];
+            let inventory = pin_authoritative_inventory(
+                &fs_mem,
+                &ds.namespace,
+                &fixture.authority_id,
+                &capture_inputs,
+            )
+            .expect("pin inventory");
+            let cut_manifest = capture_manifest(&fs_mem, &ds.namespace, &capture_inputs)
+                .expect("capture manifest");
+            let scanned = scan_verified_cut(&fs_mem, root, &cut_manifest).expect("scan cut");
+            let (base_catalog, evidence_catalog, base_cat_digest, ev_cat_digest) =
+                build_catalog_pair(&ds.relation);
+            let ir = ranked_top_k_query_ir(&ds.relation, 1);
+            let schema = build_schema(&ds.relation);
+            let scope_binding =
+                ScopeBinding::new(&fixture.audience, &ds.authorization_scope).expect("scope");
+            let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("num digest");
+            let subject = EvidenceSubject {
+                provider_kind: fixture.provider.clone(),
+                namespace: ds.namespace.clone(),
+                native_cut_digest: scanned.cut_id,
+                resolver_version: fixture.resolver_version.clone(),
+                catalog_digest: base_cat_digest,
+                evidence_catalog_digest: Some(ev_cat_digest),
+                numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                numeric_profile_digest: num_digest.clone(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                scope_digest: scope_binding.scope_digest().to_owned(),
+            };
+            let segments: Vec<SegmentDescriptor> = (0..300usize)
+                .map(|idx| SegmentDescriptor {
+                    segment_id: format!("seg-fat-{idx:04}"),
+                    layer: Layer::Silver,
+                    relation: ds.relation.clone(),
+                    grain: vec!["group".to_owned()],
+                    fields: schema.fields.clone(),
+                    domain: PopulationDomain {
+                        equalities: vec![],
+                        key_sets: vec![],
+                        intervals: vec![],
+                        null_constraints: vec![],
+                        temporal_role: None,
+                        unrestricted: true,
+                    },
+                    temporal_axis: None,
+                    completeness_kind: CompletenessKind::CompleteRelation,
+                    content_ref: ContentRef::Local {
+                        content_digest: "0".repeat(64),
+                        byte_length: 1,
+                    },
+                })
+                .collect();
+            let mut fat_cov = CoverageManifest {
+                format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
+                subject,
+                segments,
+                coverage_claims: vec![],
+                issuer_id: fixture.issuer_id.clone(),
+                verifier_profile_id: fixture.verifier_profile_id.clone(),
+                manifest_digest: None,
+                signatures: vec![],
+                metadata: None,
+            };
+            fat_cov.manifest_digest =
+                Some(manifest_digest_hex(&fat_cov).expect("fat manifest dig"));
+            let fat_entries = vec![
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::Query,
+                    path: "query/query.ir.json".to_owned(),
+                    bytes: serde_json::to_vec(&ir).expect("ir"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::BaseCatalog,
+                    path: "catalog/base.catalog.json".to_owned(),
+                    bytes: serde_json::to_vec(&base_catalog).expect("base cat"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::EvidenceCatalog,
+                    path: "catalog/evidence.catalog.json".to_owned(),
+                    bytes: serde_json::to_vec(&evidence_catalog).expect("ev cat"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::NumericProfile,
+                    path: "profiles/numeric.json".to_owned(),
+                    bytes: serde_json::to_vec(&NumericProfileEntry {
+                        profile: EXACT_PROFILE_ID.to_owned(),
+                        profile_digest: Some(num_digest),
+                    })
+                    .expect("num prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExecutionProfile,
+                    path: "profiles/execution.json".to_owned(),
+                    bytes: serde_json::to_vec(&ExecutionProfileEntry {
+                        profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    })
+                    .expect("exec prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ResolutionProfile,
+                    path: "profiles/resolution.json".to_owned(),
+                    bytes: serde_json::to_vec(&ResolutionProfileEntry {
+                        version: Some("ken.resolution-profile/v1".to_owned()),
+                        resolver_version: fixture.resolver_version.clone(),
+                    })
+                    .expect("res prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::CoverageManifest,
+                    path: "evidence/coverage.manifest.json".to_owned(),
+                    bytes: serde_json::to_vec(&fat_cov).expect("fat cov"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: "inputs/cut.metadata.json".to_owned(),
+                    bytes: serde_json::to_vec(&PinnedParleyCutEntry {
+                        format: PINNED_PARLEY_CUT_FORMAT.to_owned(),
+                        inventory,
+                        manifest: cut_manifest,
+                    })
+                    .expect("cut meta"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: format!("inputs/bronze/{logical_name}"),
+                    bytes: bronze_bytes,
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedResult,
+                    path: "expected/baseline.result.json".to_owned(),
+                    bytes: serde_json::to_vec(
+                        &encode_rows_to_expected_result(&[]).expect("empty res"),
+                    )
+                    .expect("ser res"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedLineage,
+                    path: "expected/baseline.lineage.json".to_owned(),
+                    bytes: canonical_branch_lineage_jcs(
+                        &BranchLineageRecord::from_rows(&[]).expect("empty lin"),
+                    )
+                    .expect("lin jcs")
+                    .into_bytes(),
+                },
+            ];
+            let fat_bundle = export_bundle_v2(
+                BundleKindV2::Baseline,
+                None,
+                fat_entries,
+                default_limits.bundle,
+            )
+            .expect("export fat bundle");
+            let fat_ken = encode_carrier_v2(&fat_bundle, default_limits.bundle).expect("fat ken");
+            let mut tight_byte_limits = default_limits;
+            tight_byte_limits.bundle.max_carrier_bytes = fat_ken.len() + 2048;
+            tight_byte_limits.html.bundle.max_carrier_bytes =
+                tight_byte_limits.bundle.max_carrier_bytes;
+
+            let report_bytes = verify_carrier_bytes(
+                &fat_ken,
+                CarrierFormat::Ken,
+                &built.same_trust_policy,
+                tight_byte_limits,
+            )
+            .expect("verify report (byte budget)");
+            assert_eq!(report_bytes.facts.coverage.status, SectionStatus::Failed);
+            assert!(
+                report_bytes
+                    .facts
+                    .coverage
+                    .failures
+                    .iter()
+                    .any(|f| f.code == "SEGMENT_STORAGE_BUDGET_EXCEEDED"),
+                "CR-4(b): expected SEGMENT_STORAGE_BUDGET_EXCEEDED on retained bytes, got {:?}",
+                report_bytes.facts.coverage.failures
+            );
+        }
+
+        /// Oracle: PR #146 CR-6 — Tightening ONLY `limits.bundle.max_carrier_bytes` (or
+        /// `limits.bundle.max_entries`) MUST reject BOTH `.ken` and `.html` carriers identically.
+        #[test]
+        fn cr6_tightened_bundle_limits_reject_both_ken_and_html_identically() {
+            let fixture = load_fixture();
+            let built = build_full_fixture(&fixture, &fixture.datasets.ranked151210);
+            let default_limits = VerifyLimits::default();
+
+            let ken_bytes = encode_carrier_v2(&built.baseline_bundle, default_limits.bundle)
+                .expect("encode ken");
+            let html_doc = render_html_carrier_v2(
+                &built.baseline_bundle,
+                HtmlCarrierProfile::V1,
+                &HtmlShellSpec::default(),
+                default_limits.html,
+            )
+            .expect("render html");
+
+            // (a) Tighten ONLY `limits.bundle.max_carrier_bytes` (leave `limits.html` at default).
+            let mut tight_size = default_limits;
+            tight_size.bundle.max_carrier_bytes = ken_bytes.len().saturating_sub(1);
+
+            let ken_res = verify_carrier_bytes(
+                &ken_bytes,
+                CarrierFormat::Ken,
+                &built.same_trust_policy,
+                tight_size,
+            );
+            let html_res = verify_carrier_bytes(
+                &html_doc.html_bytes,
+                CarrierFormat::Html,
+                &built.same_trust_policy,
+                tight_size,
+            );
+            assert!(
+                ken_res.is_err(),
+                "CR-6: tightened limits.bundle.max_carrier_bytes MUST reject .ken"
+            );
+            assert!(
+                html_res.is_err(),
+                "CR-6: tightened limits.bundle.max_carrier_bytes MUST ALSO reject .html (not bypass via limits.html.bundle)"
+            );
+
+            // (b) Tighten ONLY `limits.bundle.max_entries` (leave `limits.html` at default).
+            let mut tight_entries = default_limits;
+            tight_entries.bundle.max_entries = 1;
+
+            let ken_entries_res = verify_carrier_bytes(
+                &ken_bytes,
+                CarrierFormat::Ken,
+                &built.same_trust_policy,
+                tight_entries,
+            );
+            let html_entries_res = verify_carrier_bytes(
+                &html_doc.html_bytes,
+                CarrierFormat::Html,
+                &built.same_trust_policy,
+                tight_entries,
+            );
+            assert!(ken_entries_res.is_err());
+            assert!(
+                html_entries_res.is_err(),
+                "CR-6: tightened limits.bundle.max_entries MUST ALSO reject .html"
+            );
+        }
+
+        /// Oracle: PR #146 CR-7 — Additive / AVG / `OrderStat` explanations MUST NOT silently
+        /// ignore `QueryNode::Limit` (neither an inner `Limit` below `Group` nor an outer
+        /// `Limit` above `Group` on a plain `AdditiveSum` claim).
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn cr7_inner_limit_below_group_and_outer_limit_on_plain_additive_sum_fail_closed() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.ranked151210;
+            let limits = VerifyLimits::default();
+
+            let build_and_verify = |ir: QueryIr| {
+                let root = "/cut";
+                let mut fs_mem = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+                let mut capture_inputs = Vec::new();
+                let mut raw_bronze_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+                for f in &ds.files {
+                    let full_path = format!("{root}/{}", f.logical_name);
+                    if let Some((parent, _)) = full_path.rsplit_once('/')
+                        && !parent.is_empty()
+                    {
+                        fs_mem
+                            .create_dir_all(parent, Access::Default)
+                            .expect("mkdir");
+                    }
+                    let mut bytes = Vec::new();
+                    for line in &f.lines {
+                        bytes.extend_from_slice(line.as_bytes());
+                        bytes.push(b'\n');
+                    }
+                    fs_mem
+                        .create_new(&full_path, &bytes, Access::Default)
+                        .expect("write");
+                    capture_inputs.push(CaptureInput {
+                        logical_name: f.logical_name.clone(),
+                        path: full_path,
+                        source: f.source,
+                    });
+                    raw_bronze_blobs.push((format!("inputs/bronze/{}", f.logical_name), bytes));
+                }
+
+                let inventory = pin_authoritative_inventory(
+                    &fs_mem,
+                    &ds.namespace,
+                    &fixture.authority_id,
+                    &capture_inputs,
+                )
+                .expect("inv");
+                let cut_manifest =
+                    capture_manifest(&fs_mem, &ds.namespace, &capture_inputs).expect("manifest");
+                let scanned = scan_verified_cut(&fs_mem, root, &cut_manifest).expect("scan");
+                let source_history = build_source_history_inventory_from_cut(
+                    &fs_mem,
+                    root,
+                    &inventory,
+                    &cut_manifest,
+                    &ds.relation,
+                )
+                .expect("hist");
+
+                let (base_catalog, evidence_catalog, base_cat_digest, ev_cat_digest) =
+                    build_catalog_pair(&ds.relation);
+                let schema = build_schema(&ds.relation);
+                let catalog_meta = relation_meta_from_name(&ds.relation);
+                let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
+                let scope_binding =
+                    ScopeBinding::new(&fixture.audience, &ds.authorization_scope).expect("scope");
+                let num_digest = profile_digest_hex(NumericProfile::ExactV1).expect("num");
+                let res_profile_digest =
+                    canonical_resolution_profile_digest_hex(&fixture.resolver_version)
+                        .expect("res");
+                let (hist_snap, hist_snap_digest) = build_trust_snapshot(
+                    "snap-cr7",
+                    &fixture.issuer_id,
+                    &fixture.verifier_profile_id,
+                    &ds.namespace,
+                    &ds.relation,
+                    &fixture.audience,
+                    &fixture.historical_key,
+                    None,
+                );
+                let subject = EvidenceSubject {
+                    provider_kind: fixture.provider.clone(),
+                    namespace: ds.namespace.clone(),
+                    native_cut_digest: scanned.cut_id.clone(),
+                    resolver_version: fixture.resolver_version.clone(),
+                    catalog_digest: base_cat_digest.clone(),
+                    evidence_catalog_digest: Some(ev_cat_digest.clone()),
+                    numeric_profile_id: EXACT_PROFILE_ID.to_owned(),
+                    numeric_profile_digest: num_digest.clone(),
+                    execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    scope_digest: scope_binding.scope_digest().to_owned(),
+                };
+
+                let baseline_silver =
+                    resolve_verified_cut(&fs_mem, root, &cut_manifest).expect("res");
+                let exec_ctx = ExecContext::with_scopes([ds.relation.as_str()]);
+                let mut tracker = ExactTracker::new(ExactBudget::default());
+                let baseline_silver_rows =
+                    decode_silver_rows(&baseline_silver.rows, &schema, &mut tracker, &exec_ctx)
+                        .expect("decode");
+                let mut store =
+                    CutBoundSegmentStore::new(&fixture.provider, &ds.namespace, &scanned.cut_id)
+                        .expect("store");
+                let seg_rows = silver_rows_to_segment_rows(&baseline_silver_rows);
+                let (silver_digest, silver_len) = store
+                    .register_segment_rows("seg-silver", seg_rows.clone())
+                    .expect("silver");
+                let bronze_digest = source_history.canonical_digest_hex().expect("bronze");
+                store
+                    .register_verified_segment("seg-bronze", &bronze_digest, seg_rows)
+                    .expect("bronze");
+                let unrestricted = PopulationDomain {
+                    equalities: vec![],
+                    key_sets: vec![],
+                    intervals: vec![],
+                    null_constraints: vec![],
+                    temporal_role: None,
+                    unrestricted: true,
+                };
+                let make_claim_proof =
+                    |claim_id: &str,
+                     wid: &str,
+                     layer: Layer,
+                     claim_kind: CompletenessKind,
+                     content_digest: &str| {
+                        let mut w = CoverageWitness {
+                            format: COVERAGE_WITNESS_DOMAIN.to_owned(),
+                            witness_id: wid.to_owned(),
+                            subject: subject.clone(),
+                            layer,
+                            relation: ds.relation.clone(),
+                            claim_kind,
+                            domain: unrestricted.clone(),
+                            check_result: WitnessCheckResult::Verified,
+                            covered_content_digests: vec![content_digest.to_owned()],
+                            check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                            authority_ref: AuthorityRef {
+                                authority_kind: AuthorityKind::Attested,
+                                issuer_id: fixture.issuer_id.clone(),
+                                verifier_profile_id: fixture.verifier_profile_id.clone(),
+                                trust_snapshot_digest: Some(hist_snap_digest.clone()),
+                                valid_from: Some("2026-01-01T00:00:00Z".to_owned()),
+                                valid_until: Some("2027-12-31T23:59:59Z".to_owned()),
+                            },
+                            instantiated_requirement_digest: None,
+                            derivation_digest: None,
+                            witness_digest: None,
+                            signatures: vec![],
+                            metadata: None,
+                        };
+                        let wd = witness_digest_hex(&w).expect("wd");
+                        w.witness_digest = Some(wd.clone());
+                        let att = OfflineTrustVerifier::sign_attestation(
+                            &w,
+                            &hist_snap_digest,
+                            &fixture.audience,
+                            &fixture.historical_key.key_id,
+                            &fixture.historical_key.algorithm,
+                            &fixture.historical_key.secret_hex,
+                        )
+                        .expect("att");
+                        let proof = WitnessProof::Attestation(att);
+                        (
+                            wd,
+                            ClaimVerificationInput {
+                                witness: w.clone(),
+                                proof: proof.clone(),
+                            },
+                            CoverageClaimProofEntry {
+                                claim_id: claim_id.to_owned(),
+                                witness: w,
+                                proof: WireWitnessProof::from(&proof),
+                            },
+                        )
+                    };
+                let (silver_wd, silver_ci, silver_wire) = make_claim_proof(
+                    "claim-silver",
+                    "wit-silver",
+                    Layer::Silver,
+                    CompletenessKind::CompleteRelation,
+                    &silver_digest,
+                );
+                let (bronze_wd, bronze_ci, bronze_wire) = make_claim_proof(
+                    "claim-bronze",
+                    "wit-bronze",
+                    Layer::Bronze,
+                    CompletenessKind::ResolutionHistory,
+                    &bronze_digest,
+                );
+                let mut cov_manifest = CoverageManifest {
+                    format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
+                    subject: subject.clone(),
+                    segments: vec![
+                        SegmentDescriptor {
+                            segment_id: "seg-silver".to_owned(),
+                            layer: Layer::Silver,
+                            relation: ds.relation.clone(),
+                            grain: vec!["group".to_owned()],
+                            fields: schema.fields.clone(),
+                            domain: unrestricted.clone(),
+                            temporal_axis: None,
+                            completeness_kind: CompletenessKind::CompleteRelation,
+                            content_ref: ContentRef::Local {
+                                content_digest: silver_digest,
+                                byte_length: silver_len,
+                            },
+                        },
+                        SegmentDescriptor {
+                            segment_id: "seg-bronze".to_owned(),
+                            layer: Layer::Bronze,
+                            relation: ds.relation.clone(),
+                            grain: vec!["group".to_owned()],
+                            fields: schema.fields.clone(),
+                            domain: unrestricted,
+                            temporal_axis: None,
+                            completeness_kind: CompletenessKind::ResolutionHistory,
+                            content_ref: ContentRef::Local {
+                                content_digest: bronze_digest,
+                                byte_length: 1,
+                            },
+                        },
+                    ],
+                    coverage_claims: vec![
+                        CoverageClaim {
+                            claim_id: "claim-silver".to_owned(),
+                            segment_id: "seg-silver".to_owned(),
+                            witness_digest: Some(silver_wd),
+                            establishment_kind: EstablishmentKind::Attested,
+                        },
+                        CoverageClaim {
+                            claim_id: "claim-bronze".to_owned(),
+                            segment_id: "seg-bronze".to_owned(),
+                            witness_digest: Some(bronze_wd),
+                            establishment_kind: EstablishmentKind::Attested,
+                        },
+                    ],
+                    issuer_id: fixture.issuer_id.clone(),
+                    verifier_profile_id: fixture.verifier_profile_id.clone(),
+                    manifest_digest: None,
+                    signatures: vec![],
+                    metadata: None,
+                };
+                cov_manifest.manifest_digest =
+                    Some(manifest_digest_hex(&cov_manifest).expect("manifest digest"));
+
+                let claim_inputs = BTreeMap::from([
+                    ("claim-silver".to_owned(), silver_ci),
+                    ("claim-bronze".to_owned(), bronze_ci),
+                ]);
+                let catalog_pair =
+                    PinnedCatalogPair::new(&base_cat_digest, &ev_cat_digest).expect("pair");
+                let field_types: BTreeMap<(String, String), SemanticType> = schema
+                    .fields
+                    .iter()
+                    .map(|f| ((ds.relation.clone(), f.field_id.clone()), f.semantic_type))
+                    .collect();
+                let hist_time =
+                    UtcTimestamp::parse(&fixture.historical_evaluation_time).expect("time");
+                let mut hist_verifier = OfflineTrustVerifier::new();
+                hist_verifier
+                    .register_key(
+                        &fixture.historical_key.key_id,
+                        &fixture.historical_key.algorithm,
+                        &fixture.historical_key.secret_hex,
+                    )
+                    .expect("key");
+                let solver_config = CoverageSolverConfig {
+                    admission_policy_digest: DEFAULT_VERIFY_ADMISSION_POLICY_DIGEST.to_owned(),
+                    trust_profile_digest: hist_snap_digest,
+                    proof_budget: ProofBudget::DEFAULT,
+                    evidence_limits: EvidenceLimits::DEFAULT,
+                };
+                let auth = CheckedAuthorization {
+                    audience: fixture.audience.clone(),
+                    grant: AudienceGrant::Entitled,
+                    population_scope: ds.authorization_scope.clone(),
+                    authorized_relations: BTreeSet::from([ds.relation.clone()]),
+                    permitted_observations: BTreeSet::from([
+                        ObservationKind::Values,
+                        ObservationKind::RowMultiplicity,
+                        ObservationKind::RowOrder,
+                        ObservationKind::Lineage,
+                        ObservationKind::ResolutionHistory,
+                    ]),
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                };
+                let overlay_targets: Vec<AssertionOverlayTarget> = ds
+                    .targets
+                    .iter()
+                    .map(|t| AssertionOverlayTarget::new(&t.fact_id, &t.run, t.seq).expect("t"))
+                    .collect();
+                let overlay = AssertionOverlay::new(
+                    &ds.scenario_id,
+                    OverlayBinding {
+                        base_cut_digest: scanned.cut_id.clone(),
+                        provider: fixture.provider.clone(),
+                        namespace: ds.namespace.clone(),
+                        relation: ds.relation.clone(),
+                        scope_digest: scope_binding.scope_digest().to_owned(),
+                    },
+                    overlay_targets,
+                )
+                .expect("overlay");
+                let overlay_digest =
+                    ken_history::compute_assertion_overlay_digest(&overlay).expect("ov dig");
+                let competing_fact_ids: Vec<String> = baseline_silver
+                    .rows
+                    .iter()
+                    .map(|r| r.fact_id.clone())
+                    .collect();
+                let branch_variant = OperationFootprintVariant::SourceRehearsal {
+                    spec: SourceRehearsalSpec {
+                        baseline_subject: subject,
+                        scenario_id: overlay.scenario_id().to_owned(),
+                        scenario_digest: overlay_digest,
+                        explanation_version: DEFAULT_SOURCE_REHEARSAL_VERSION.to_owned(),
+                        targets: overlay
+                            .targets()
+                            .iter()
+                            .map(|t| SourceRetractionTarget {
+                                fact_id: t.fact_id().to_owned(),
+                                run: t.run().to_owned(),
+                                seq: t.seq(),
+                            })
+                            .collect(),
+                        competing_fact_ids,
+                    },
+                };
+                let branch_token = match admit_operation(
+                    &OperationAdmissionRequest {
+                        ir: &ir,
+                        variant: &branch_variant,
+                        catalog: &catalog_meta,
+                        catalog_pair: &catalog_pair,
+                        field_types: &field_types,
+                        evidence: OperationEvidenceBundle::SingleSubject {
+                            manifest: &cov_manifest,
+                            claim_inputs: &claim_inputs,
+                            content_adapter: &store,
+                            source_history: Some(&source_history),
+                        },
+                        trust_snapshot: &hist_snap,
+                        authorization: &auth,
+                        evaluation_time: hist_time,
+                        live_revocation_verified: false,
+                        disjointness_evidence: &[],
+                        required_disjointness_fields: &BTreeSet::new(),
+                        footprint_limits: FootprintLimits::DEFAULT,
+                        domain_budget: DomainBudget::DEFAULT,
+                        solver_config: &solver_config,
+                    },
+                    &hist_verifier,
+                ) {
+                    OperationAdmissionOutcome::Admitted(tok) => *tok,
+                    other => panic!("expected admitted branch, got {other:?}"),
+                };
+
+                let plan = AdmittedPlan {
+                    query_ir_digest: ir_digest,
+                    cut_digest: scanned.cut_id.clone(),
+                    catalog_digest: base_cat_digest,
+                    obligations: vec![],
+                };
+                let baseline_provider = BranchCutProvider::for_baseline(
+                    &scanned.cut_id,
+                    &ds.relation,
+                    baseline_silver_rows,
+                );
+                let baseline_rows = execute_with_budget(
+                    &plan,
+                    &ir,
+                    &baseline_provider,
+                    &exec_ctx,
+                    ExactBudget::default(),
+                )
+                .expect("exec baseline");
+                let baseline_receipt = emit_derivation_receipt(
+                    &plan,
+                    &ir,
+                    &exec_ctx,
+                    &baseline_rows,
+                    ExecutionMetadata {
+                        invocation_id: "cr7-base".to_owned(),
+                        physical_plan_id: "ken-exec/v1".to_owned(),
+                        elapsed_ms: 0,
+                        cache_hit: false,
+                    },
+                )
+                .expect("base receipt");
+
+                let executed_branch = match orchestrate_parley_scenario_branch(
+                    &fs_mem,
+                    root,
+                    &ParleyBranchRequest {
+                        inventory: &inventory,
+                        manifest: &cut_manifest,
+                        relation: &ds.relation,
+                        authorization_scope: &ds.authorization_scope,
+                        overlay: &overlay,
+                        admission_token: &branch_token,
+                        source_history: Some(&source_history),
+                        plan: &plan,
+                        ir: &ir,
+                        schema: &schema,
+                        expected_baseline_receipt: &baseline_receipt,
+                        exec_ctx: &exec_ctx,
+                        exec_budget: ExactBudget::default(),
+                        scenario_budget: ScenarioResolutionBudget::default(),
+                        disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    },
+                ) {
+                    BranchExecutionOutcome::Executed(b) => b,
+                    other => panic!("expected executed branch, got {other:?}"),
+                };
+
+                let query_bytes = serde_json::to_vec(&ir).expect("ir");
+                let base_cat_bytes = serde_json::to_vec(&base_catalog).expect("cat");
+                let ev_cat_bytes = serde_json::to_vec(&evidence_catalog).expect("evcat");
+                let num_prof_bytes = serde_json::to_vec(&NumericProfileEntry {
+                    profile: EXACT_PROFILE_ID.to_owned(),
+                    profile_digest: Some(num_digest),
+                })
+                .expect("numprof");
+                let exec_prof_bytes = serde_json::to_vec(&ExecutionProfileEntry {
+                    profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                })
+                .expect("execprof");
+                let res_prof_bytes = serde_json::to_vec(&ResolutionProfileEntry {
+                    version: Some("ken.resolution-profile/v1".to_owned()),
+                    resolver_version: fixture.resolver_version.clone(),
+                })
+                .expect("resprof");
+                let cov_manifest_bytes = serde_json::to_vec(&cov_manifest).expect("cov");
+                let pinned_cut_bytes = serde_json::to_vec(&PinnedParleyCutEntry {
+                    format: PINNED_PARLEY_CUT_FORMAT.to_owned(),
+                    inventory,
+                    manifest: cut_manifest,
+                })
+                .expect("cut");
+                let claim_proofs_bytes = serde_json::to_vec(&CoverageClaimProofsEntry {
+                    format: COVERAGE_CLAIM_PROOFS_FORMAT.to_owned(),
+                    claims: vec![silver_wire, bronze_wire],
+                })
+                .expect("proofs");
+                let baseline_exp_res_bytes = serde_json::to_vec(
+                    &encode_rows_to_expected_result(&baseline_rows).expect("enc"),
+                )
+                .expect("ser");
+                let baseline_exp_lin_bytes = canonical_branch_lineage_jcs(
+                    &BranchLineageRecord::from_rows(&baseline_rows).expect("lin"),
+                )
+                .expect("lin jcs")
+                .into_bytes();
+
+                let mut base_entries = vec![
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::Query,
+                        path: "query/query.ir.json".to_owned(),
+                        bytes: query_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::BaseCatalog,
+                        path: "catalog/base.catalog.json".to_owned(),
+                        bytes: base_cat_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::EvidenceCatalog,
+                        path: "catalog/evidence.catalog.json".to_owned(),
+                        bytes: ev_cat_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::NumericProfile,
+                        path: "profiles/numeric.json".to_owned(),
+                        bytes: num_prof_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExecutionProfile,
+                        path: "profiles/execution.json".to_owned(),
+                        bytes: exec_prof_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ResolutionProfile,
+                        path: "profiles/resolution.json".to_owned(),
+                        bytes: res_prof_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::CoverageManifest,
+                        path: "evidence/coverage.manifest.json".to_owned(),
+                        bytes: cov_manifest_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path: "inputs/cut.metadata.json".to_owned(),
+                        bytes: pinned_cut_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path: "inputs/coverage.proofs.json".to_owned(),
+                        bytes: claim_proofs_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExpectedResult,
+                        path: "expected/baseline.result.json".to_owned(),
+                        bytes: baseline_exp_res_bytes.clone(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExpectedLineage,
+                        path: "expected/baseline.lineage.json".to_owned(),
+                        bytes: baseline_exp_lin_bytes.clone(),
+                    },
+                ];
+                for (p, b) in &raw_bronze_blobs {
+                    base_entries.push(BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path: p.clone(),
+                        bytes: b.clone(),
+                    });
+                }
+                let parent_bundle =
+                    export_bundle_v2(BundleKindV2::Baseline, None, base_entries, limits.bundle)
+                        .expect("parent");
+                let parent_digest = parent_bundle.artifact_digest().to_owned();
+                let parent_manifest_bytes =
+                    encode_manifest_v2_jcs(&parent_bundle.manifest).expect("parent jcs");
+
+                // Claim plain AdditiveSum (ignoring Limit!).
+                let grain = ["group"];
+                let attribution = attribute_executed_branch(&BranchAttributionRequest {
+                    executed: &executed_branch,
+                    overlay: &overlay,
+                    admission_token: &branch_token,
+                    parent_artifact_digest: &parent_digest,
+                    evidence_catalog_digest: &ev_cat_digest,
+                    resolution_profile_digest: &res_profile_digest,
+                    strategy: BranchDeltaStrategy::AdditiveSum {
+                        grain_fields: &grain,
+                        group_field: "group",
+                        measure_field: "value",
+                        predicate: None,
+                    },
+                    budget: ExactBudget::default(),
+                    metadata: &BranchReceiptMetadata {
+                        invocation_id: "cr7-branch".to_owned(),
+                        physical_plan_id: "ken-exec/v1".to_owned(),
+                        elapsed_ms: 0,
+                        cache_hit: false,
+                        viewer_build: None,
+                    },
+                })
+                .expect("attribute");
+
+                let mut branch_entries = vec![
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::Query,
+                        path: "query/query.ir.json".to_owned(),
+                        bytes: query_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::BaseCatalog,
+                        path: "catalog/base.catalog.json".to_owned(),
+                        bytes: base_cat_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::EvidenceCatalog,
+                        path: "catalog/evidence.catalog.json".to_owned(),
+                        bytes: ev_cat_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::NumericProfile,
+                        path: "profiles/numeric.json".to_owned(),
+                        bytes: num_prof_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExecutionProfile,
+                        path: "profiles/execution.json".to_owned(),
+                        bytes: exec_prof_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ResolutionProfile,
+                        path: "profiles/resolution.json".to_owned(),
+                        bytes: res_prof_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::CoverageManifest,
+                        path: "evidence/coverage.manifest.json".to_owned(),
+                        bytes: cov_manifest_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path: "inputs/cut.metadata.json".to_owned(),
+                        bytes: pinned_cut_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path: "inputs/coverage.proofs.json".to_owned(),
+                        bytes: claim_proofs_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExpectedResult,
+                        path: "expected/branch.result.json".to_owned(),
+                        bytes: serde_json::to_vec(
+                            &encode_rows_to_expected_result(&executed_branch.branch_rows)
+                                .expect("enc"),
+                        )
+                        .expect("res"),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExpectedLineage,
+                        path: "expected/branch.lineage.json".to_owned(),
+                        bytes: canonical_branch_lineage_jcs(&attribution.lineage)
+                            .expect("lin jcs")
+                            .into_bytes(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ExpectedExplanation,
+                        path: "expected/branch.delta.json".to_owned(),
+                        bytes: canonical_branch_delta_jcs(
+                            attribution.explanation.as_ref().expect("expl"),
+                        )
+                        .expect("expl jcs")
+                        .into_bytes(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::AssertionOverlay,
+                        path: "branch/overlay.json".to_owned(),
+                        bytes: serialize_assertion_overlay_jcs(&overlay)
+                            .expect("ov")
+                            .into_bytes(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::BaselineReceipt,
+                        path: "branch/baseline.receipt.json".to_owned(),
+                        bytes: serde_json::to_vec(&baseline_receipt).expect("base rcpt"),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::BranchReceipt,
+                        path: "branch/branch.receipt.json".to_owned(),
+                        bytes: canonical_branch_receipt_jcs(&attribution.receipt)
+                            .expect("br rcpt")
+                            .into_bytes(),
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ParentManifest,
+                        path: "parent/manifest.v2.json".to_owned(),
+                        bytes: parent_manifest_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::Auxiliary,
+                        path: "parent/expected.result.json".to_owned(),
+                        bytes: baseline_exp_res_bytes,
+                    },
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::Auxiliary,
+                        path: "parent/expected.lineage.json".to_owned(),
+                        bytes: baseline_exp_lin_bytes,
+                    },
+                ];
+                for (p, b) in &raw_bronze_blobs {
+                    branch_entries.push(BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path: p.clone(),
+                        bytes: b.clone(),
+                    });
+                }
+
+                let branch_bundle = export_bundle_v2(
+                    BundleKindV2::Branch,
+                    Some(ParentRefV2 {
+                        parent_artifact_digest: parent_digest,
+                    }),
+                    branch_entries,
+                    limits.bundle,
+                )
+                .expect("export branch");
+                let ken_bytes = encode_carrier_v2(&branch_bundle, limits.bundle).expect("ken");
+
+                let hist_key_mat = PinnedKeyMaterial {
+                    key_id: fixture.historical_key.key_id.clone(),
+                    algorithm: fixture.historical_key.algorithm.clone(),
+                    secret_hex: fixture.historical_key.secret_hex.clone(),
+                };
+                let policy = RecipientVerifyPolicy {
+                    audience: fixture.audience.clone(),
+                    authorization_scope: ds.authorization_scope.clone(),
+                    allowed_relations: BTreeSet::from([ds.relation.clone()]),
+                    allowed_observations: BTreeSet::from([
+                        ObservationKind::Values,
+                        ObservationKind::RowMultiplicity,
+                        ObservationKind::RowOrder,
+                        ObservationKind::Lineage,
+                        ObservationKind::ResolutionHistory,
+                    ]),
+                    evaluation_time: hist_time,
+                    current_trust_snapshot: hist_snap,
+                    admission_policy_digest: DEFAULT_VERIFY_ADMISSION_POLICY_DIGEST.to_owned(),
+                    pinned_keys: vec![hist_key_mat.clone()],
+                    authorized_inventory_digests: BTreeSet::new(),
+                    local_reconstructor: None,
+                    historical_trust: HistoricalTrustPolicy {
+                        mode: HistoricalTrustMode::Deny,
+                        authorized_snapshot_digests: BTreeSet::new(),
+                        evaluation_time: hist_time,
+                        pinned_keys: vec![hist_key_mat],
+                    },
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    exact_budget: ExactBudget::default(),
+                    scenario_budget: ScenarioResolutionBudget::default(),
+                };
+                verify_carrier_bytes(&ken_bytes, CarrierFormat::Ken, &policy, limits)
+                    .expect("verify report")
+            };
+
+            // (a) Inner Limit below Group: Group(Limit(Sort(Scan))) + AdditiveSum MUST fail closed!
+            let inner_sorted_scan = QueryNode::Sort {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: ds.relation.clone(),
+                        schema_digest: None,
+                    },
+                }),
+                keys: vec![
+                    SortKey {
+                        expr: Expr::Field {
+                            field_id: "value".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    },
+                    SortKey {
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    },
+                ],
+            };
+            let inner_limited_scan = QueryNode::Limit {
+                input: Box::new(inner_sorted_scan),
+                count: 2,
+            };
+            let ir_inner_limit = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                root: QueryNode::Group {
+                    input: Box::new(inner_limited_scan),
+                    keys: vec![GroupKey {
+                        alias: "group".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![Measure {
+                        alias: "total".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(Expr::Field {
+                            field_id: "value".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+                parameters: BTreeMap::new(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            };
+            let report_inner = build_and_verify(ir_inner_limit);
+            assert_eq!(
+                report_inner.facts.coverage.status,
+                SectionStatus::Verified,
+                "CR-7(a): coverage must verify so replay comparator actually runs; coverage={:?}",
+                report_inner.facts.coverage.failures
+            );
+            assert_eq!(
+                report_inner.facts.replay.status,
+                SectionStatus::Failed,
+                "CR-7(a): inner Limit below Group MUST fail closed for AdditiveSum"
+            );
+            assert!(
+                report_inner
+                    .facts
+                    .replay
+                    .failures
+                    .iter()
+                    .any(|f| f.code == "EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT"),
+                "CR-7(a): expected EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT, got {:?}",
+                report_inner.facts.replay.failures
+            );
+
+            // (b) Outer Limit above Group: Limit(Sort(Project(Group(Scan)))) + plain AdditiveSum
+            // MUST fail closed instead of silently ignoring LIMIT!
+            let ir_outer_limit = ranked_top_k_query_ir(&ds.relation, 1);
+            let report_outer = build_and_verify(ir_outer_limit);
+            assert_eq!(
+                report_outer.facts.replay.status,
+                SectionStatus::Failed,
+                "CR-7(b): outer Limit with plain AdditiveSum MUST fail closed"
+            );
+            assert!(
+                report_outer
+                    .facts
+                    .replay
+                    .failures
+                    .iter()
+                    .any(|f| f.code == "EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT"),
+                "CR-7(b): expected EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT, got {:?}",
+                report_outer.facts.replay.failures
+            );
+        }
+
+        /// Oracle: PR #146 CR-8 — A `ken.binary64.finite/v1` query summing
+        /// `5000000000000000 + 5000000000000000 = 1e16` serializes `10000000000000000`
+        /// in RFC 8785 JCS `ExpectedResult`; `ken verify` MUST verify it cleanly while
+        /// `bunny.exact/v1` STILL rejects untagged integers outside ±(2^53 - 1).
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn cr8_binary64_expected_result_above_safe_int_verifies_end_to_end() {
+            let fixture = load_fixture();
+            let ds = &fixture.datasets.ranked151210;
+            let limits = VerifyLimits::default();
+
+            let root = "/cut";
+            let mut fs_mem = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+            let bronze_lines = concat!(
+                r#"{"run":"run-1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":5000000000000000}}"#,
+                "\n",
+                r#"{"run":"run-1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":5000000000000000}}"#,
+                "\n",
+            );
+            let bronze_bytes = bronze_lines.as_bytes().to_vec();
+            let logical_name = "history/01_base.jsonl".to_owned();
+            let full_path = format!("{root}/{logical_name}");
+            fs_mem
+                .create_dir_all(&format!("{root}/history"), Access::Default)
+                .expect("create dir");
+            fs_mem
+                .create_new(&full_path, &bronze_bytes, Access::Default)
+                .expect("write bronze");
+            let capture_inputs = vec![CaptureInput {
+                logical_name: logical_name.clone(),
+                path: full_path,
+                source: CutFileSource::History,
+            }];
+            let inventory = pin_authoritative_inventory(
+                &fs_mem,
+                &ds.namespace,
+                &fixture.authority_id,
+                &capture_inputs,
+            )
+            .expect("pin inventory");
+            let cut_manifest = capture_manifest(&fs_mem, &ds.namespace, &capture_inputs)
+                .expect("capture manifest");
+            let scanned = scan_verified_cut(&fs_mem, root, &cut_manifest).expect("scan cut");
+
+            let base_catalog = CatalogV2 {
+                format: CATALOG_V2_FORMAT.to_owned(),
+                semantic_profile: SemanticProfileId::try_from("ken.semantic/v1".to_owned())
+                    .expect("semantic profile"),
+                numeric_profiles: vec![KEN_BINARY64_PROFILE_ID.to_owned()],
+                law_ids: vec![
+                    "D01".to_owned(),
+                    "D02".to_owned(),
+                    "D03".to_owned(),
+                    "D04".to_owned(),
+                    "D05".to_owned(),
+                    "D06".to_owned(),
+                    "S01".to_owned(),
+                ],
+                relations: vec![RelationV2 {
+                    name: ds.relation.clone(),
+                    layer: RelationLayer::Silver,
+                    grain: vec!["group".to_owned()],
+                    fields: vec![
+                        FieldV2 {
+                            id: "group".to_owned(),
+                            physical_type: "String".to_owned(),
+                            semantic_type: SemanticTypeV2 {
+                                quantity_kind: "GroupId".to_owned(),
+                                unit: "dimension".to_owned(),
+                                currency: None,
+                                temporal_role: None,
+                                law: CatalogMeasureLaw::NonAdditive,
+                                additive_across: vec![],
+                                zero_denominator: None,
+                            },
+                        },
+                        FieldV2 {
+                            id: "value".to_owned(),
+                            physical_type: "Float64".to_owned(),
+                            semantic_type: SemanticTypeV2 {
+                                quantity_kind: "MetricValue".to_owned(),
+                                unit: "count".to_owned(),
+                                currency: None,
+                                temporal_role: None,
+                                law: CatalogMeasureLaw::Sum,
+                                additive_across: vec!["group".to_owned()],
+                                zero_denominator: None,
+                            },
+                        },
+                    ],
+                }],
+            };
+            let base_cat_digest = catalog_digest_hex(&base_catalog).expect("base digest");
+            let evidence_catalog = EvidenceCatalogV1 {
+                format: EVIDENCE_CATALOG_V1_FORMAT.to_owned(),
+                base_catalog_digest: base_cat_digest.clone(),
+                relations: BTreeMap::from([(
+                    ds.relation.clone(),
+                    RelationEvidenceV1 {
+                        privacy_unit: None,
+                        fields: BTreeMap::from([
+                            (
+                                "group".to_owned(),
+                                FieldEvidenceV1 {
+                                    nullable: false,
+                                    domain: None,
+                                    roles: vec![EvidenceRole::Public],
+                                },
+                            ),
+                            (
+                                "value".to_owned(),
+                                FieldEvidenceV1 {
+                                    nullable: false,
+                                    domain: None,
+                                    roles: vec![EvidenceRole::Public],
+                                },
+                            ),
+                        ]),
+                    },
+                )]),
+                relationships: BTreeMap::new(),
+            };
+            let ev_cat_digest = evidence_catalog_digest_hex(&evidence_catalog).expect("ev digest");
+
+            let ir = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                root: QueryNode::Group {
+                    input: Box::new(QueryNode::Scan {
+                        relation: RelationRef {
+                            layer: Layer::Silver,
+                            name: ds.relation.clone(),
+                            schema_digest: None,
+                        },
+                    }),
+                    keys: vec![GroupKey {
+                        alias: "group".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "group".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    }],
+                    measures: vec![Measure {
+                        alias: "total".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(Expr::Field {
+                            field_id: "value".to_owned(),
+                            semantic_type: SemanticType::Binary64Finite,
+                        }),
+                        semantic_type: SemanticType::Binary64Finite,
+                    }],
+                },
+                parameters: BTreeMap::new(),
+                numeric_profile: KEN_BINARY64_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            };
+            let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
+            let schema = BranchRelationSchema {
+                relation: ds.relation.clone(),
+                fact_id_field: None,
+                fields: vec![
+                    TypedFieldRef {
+                        field_id: "group".to_owned(),
+                        semantic_type: SemanticType::String,
+                        unit: Some("dimension".to_owned()),
+                        currency: None,
+                        temporal_role: None,
+                    },
+                    TypedFieldRef {
+                        field_id: "value".to_owned(),
+                        semantic_type: SemanticType::Binary64Finite,
+                        unit: Some("count".to_owned()),
+                        currency: None,
+                        temporal_role: None,
+                    },
+                ],
+            };
+            let scope_binding =
+                ScopeBinding::new(&fixture.audience, &ds.authorization_scope).expect("scope");
+            let num_digest =
+                profile_digest_hex(NumericProfile::Binary64FiniteV1).expect("num digest");
+            let (hist_snap, hist_snap_digest) = build_trust_snapshot(
+                "snap-cr8",
+                &fixture.issuer_id,
+                &fixture.verifier_profile_id,
+                &ds.namespace,
+                &ds.relation,
+                &fixture.audience,
+                &fixture.historical_key,
+                None,
+            );
+            let subject = EvidenceSubject {
+                provider_kind: fixture.provider.clone(),
+                namespace: ds.namespace.clone(),
+                native_cut_digest: scanned.cut_id.clone(),
+                resolver_version: fixture.resolver_version.clone(),
+                catalog_digest: base_cat_digest.clone(),
+                evidence_catalog_digest: Some(ev_cat_digest),
+                numeric_profile_id: KEN_BINARY64_PROFILE_ID.to_owned(),
+                numeric_profile_digest: num_digest.clone(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                scope_digest: scope_binding.scope_digest().to_owned(),
+            };
+
+            let baseline_silver = resolve_verified_cut(&fs_mem, root, &cut_manifest).expect("res");
+            let exec_ctx = ExecContext::with_scopes([ds.relation.as_str()]);
+            let mut tracker = ExactTracker::new(ExactBudget::default());
+            let baseline_silver_rows =
+                decode_silver_rows(&baseline_silver.rows, &schema, &mut tracker, &exec_ctx)
+                    .expect("decode silver");
+            let mut store =
+                CutBoundSegmentStore::new(&fixture.provider, &ds.namespace, &scanned.cut_id)
+                    .expect("store");
+            let seg_rows = silver_rows_to_segment_rows(&baseline_silver_rows);
+            let (silver_digest, silver_len) = store
+                .register_segment_rows("seg-silver", seg_rows)
+                .expect("reg silver");
+
+            let unrestricted = PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+                unrestricted: true,
+            };
+            let mut w = CoverageWitness {
+                format: COVERAGE_WITNESS_DOMAIN.to_owned(),
+                witness_id: "wit-silver".to_owned(),
+                subject: subject.clone(),
+                layer: Layer::Silver,
+                relation: ds.relation.clone(),
+                claim_kind: CompletenessKind::CompleteRelation,
+                domain: unrestricted.clone(),
+                check_result: WitnessCheckResult::Verified,
+                covered_content_digests: vec![silver_digest.clone()],
+                check_version: DEFAULT_COVERAGE_CHECK_VERSION.to_owned(),
+                authority_ref: AuthorityRef {
+                    authority_kind: AuthorityKind::Attested,
+                    issuer_id: fixture.issuer_id.clone(),
+                    verifier_profile_id: fixture.verifier_profile_id.clone(),
+                    trust_snapshot_digest: Some(hist_snap_digest.clone()),
+                    valid_from: Some("2026-01-01T00:00:00Z".to_owned()),
+                    valid_until: Some("2027-12-31T23:59:59Z".to_owned()),
+                },
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+                witness_digest: None,
+                signatures: vec![],
+                metadata: None,
+            };
+            let wd = witness_digest_hex(&w).expect("wd");
+            w.witness_digest = Some(wd.clone());
+            let att = OfflineTrustVerifier::sign_attestation(
+                &w,
+                &hist_snap_digest,
+                &fixture.audience,
+                &fixture.historical_key.key_id,
+                &fixture.historical_key.algorithm,
+                &fixture.historical_key.secret_hex,
+            )
+            .expect("att");
+            let proof = WitnessProof::Attestation(att);
+            let silver_wire = CoverageClaimProofEntry {
+                claim_id: "claim-silver".to_owned(),
+                witness: w,
+                proof: WireWitnessProof::from(&proof),
+            };
+            let mut cov_manifest = CoverageManifest {
+                format: COVERAGE_MANIFEST_DOMAIN.to_owned(),
+                subject,
+                segments: vec![SegmentDescriptor {
+                    segment_id: "seg-silver".to_owned(),
+                    layer: Layer::Silver,
+                    relation: ds.relation.clone(),
+                    grain: vec!["group".to_owned()],
+                    fields: schema.fields,
+                    domain: unrestricted,
+                    temporal_axis: None,
+                    completeness_kind: CompletenessKind::CompleteRelation,
+                    content_ref: ContentRef::Local {
+                        content_digest: silver_digest,
+                        byte_length: silver_len,
+                    },
+                }],
+                coverage_claims: vec![CoverageClaim {
+                    claim_id: "claim-silver".to_owned(),
+                    segment_id: "seg-silver".to_owned(),
+                    witness_digest: Some(wd),
+                    establishment_kind: EstablishmentKind::Attested,
+                }],
+                issuer_id: fixture.issuer_id.clone(),
+                verifier_profile_id: fixture.verifier_profile_id.clone(),
+                manifest_digest: None,
+                signatures: vec![],
+                metadata: None,
+            };
+            cov_manifest.manifest_digest =
+                Some(manifest_digest_hex(&cov_manifest).expect("manifest digest"));
+
+            let plan = AdmittedPlan {
+                query_ir_digest: ir_digest,
+                cut_digest: scanned.cut_id.clone(),
+                catalog_digest: base_cat_digest,
+                obligations: vec![],
+            };
+            let provider = BranchCutProvider::for_baseline(
+                &scanned.cut_id,
+                &ds.relation,
+                baseline_silver_rows,
+            );
+            let baseline_rows =
+                execute_with_budget(&plan, &ir, &provider, &exec_ctx, ExactBudget::default())
+                    .expect("execute binary64 sum");
+            assert_eq!(
+                baseline_rows[0].fields.get("total"),
+                Some(&Value::Binary64Finite(1e16)),
+                "binary64 SUM of 5e15 + 5e15 must equal 1e16"
+            );
+
+            // Serialize ExpectedResult via RFC 8785 JCS so `1e16` is emitted as positional `10000000000000000`.
+            let expected_entry = encode_rows_to_expected_result(&baseline_rows).expect("enc");
+            let expected_val = serde_json::to_value(&expected_entry).expect("to value");
+            let expected_jcs_bytes = canonicalize_value_jcs(&expected_val).expect("jcs");
+            let expected_jcs_str = std::str::from_utf8(&expected_jcs_bytes).expect("utf8");
+            assert!(
+                expected_jcs_str.contains("10000000000000000"),
+                "RFC 8785 JCS must serialize 1e16 as positional 10000000000000000, got {expected_jcs_str}"
+            );
+
+            let entries = vec![
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::Query,
+                    path: "query/query.ir.json".to_owned(),
+                    bytes: serde_json::to_vec(&ir).expect("ir"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::BaseCatalog,
+                    path: "catalog/base.catalog.json".to_owned(),
+                    bytes: serde_json::to_vec(&base_catalog).expect("base cat"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::EvidenceCatalog,
+                    path: "catalog/evidence.catalog.json".to_owned(),
+                    bytes: serde_json::to_vec(&evidence_catalog).expect("ev cat"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::NumericProfile,
+                    path: "profiles/numeric.json".to_owned(),
+                    bytes: serde_json::to_vec(&NumericProfileEntry {
+                        profile: KEN_BINARY64_PROFILE_ID.to_owned(),
+                        profile_digest: Some(num_digest),
+                    })
+                    .expect("num prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExecutionProfile,
+                    path: "profiles/execution.json".to_owned(),
+                    bytes: serde_json::to_vec(&ExecutionProfileEntry {
+                        profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                    })
+                    .expect("exec prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ResolutionProfile,
+                    path: "profiles/resolution.json".to_owned(),
+                    bytes: serde_json::to_vec(&ResolutionProfileEntry {
+                        version: Some("ken.resolution-profile/v1".to_owned()),
+                        resolver_version: fixture.resolver_version.clone(),
+                    })
+                    .expect("res prof"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::CoverageManifest,
+                    path: "evidence/coverage.manifest.json".to_owned(),
+                    bytes: serde_json::to_vec(&cov_manifest).expect("cov"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: "inputs/cut.metadata.json".to_owned(),
+                    bytes: serde_json::to_vec(&PinnedParleyCutEntry {
+                        format: PINNED_PARLEY_CUT_FORMAT.to_owned(),
+                        inventory,
+                        manifest: cut_manifest,
+                    })
+                    .expect("cut"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: "inputs/coverage.proofs.json".to_owned(),
+                    bytes: serde_json::to_vec(&CoverageClaimProofsEntry {
+                        format: COVERAGE_CLAIM_PROOFS_FORMAT.to_owned(),
+                        claims: vec![silver_wire],
+                    })
+                    .expect("proofs"),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path: format!("inputs/bronze/{logical_name}"),
+                    bytes: bronze_bytes,
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedResult,
+                    path: "expected/baseline.result.json".to_owned(),
+                    bytes: expected_jcs_bytes,
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::ExpectedLineage,
+                    path: "expected/baseline.lineage.json".to_owned(),
+                    bytes: canonical_branch_lineage_jcs(
+                        &BranchLineageRecord::from_rows(&baseline_rows).expect("lin"),
+                    )
+                    .expect("lin jcs")
+                    .into_bytes(),
+                },
+            ];
+            let bundle =
+                export_bundle_v2(BundleKindV2::Baseline, None, entries, limits.bundle).expect("b");
+            let ken_bytes = encode_carrier_v2(&bundle, limits.bundle).expect("encode ken");
+
+            let eval_time = UtcTimestamp::parse(&fixture.historical_evaluation_time).expect("time");
+            let key_mat = PinnedKeyMaterial {
+                key_id: fixture.historical_key.key_id.clone(),
+                algorithm: fixture.historical_key.algorithm.clone(),
+                secret_hex: fixture.historical_key.secret_hex.clone(),
+            };
+            let policy = RecipientVerifyPolicy {
+                audience: fixture.audience.clone(),
+                authorization_scope: ds.authorization_scope.clone(),
+                allowed_relations: BTreeSet::from([ds.relation.clone()]),
+                allowed_observations: BTreeSet::from([
+                    ObservationKind::Values,
+                    ObservationKind::RowMultiplicity,
+                    ObservationKind::RowOrder,
+                    ObservationKind::Lineage,
+                ]),
+                evaluation_time: eval_time,
+                current_trust_snapshot: hist_snap,
+                admission_policy_digest: DEFAULT_VERIFY_ADMISSION_POLICY_DIGEST.to_owned(),
+                pinned_keys: vec![key_mat.clone()],
+                authorized_inventory_digests: BTreeSet::new(),
+                local_reconstructor: None,
+                historical_trust: HistoricalTrustPolicy {
+                    mode: HistoricalTrustMode::Deny,
+                    authorized_snapshot_digests: BTreeSet::new(),
+                    evaluation_time: eval_time,
+                    pinned_keys: vec![key_mat],
+                },
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                exact_budget: ExactBudget::default(),
+                scenario_budget: ScenarioResolutionBudget::default(),
+            };
+
+            let report = verify_carrier_bytes(&ken_bytes, CarrierFormat::Ken, &policy, limits)
+                .expect("verify binary64");
+            assert_eq!(
+                report.facts.replay.status,
+                SectionStatus::Verified,
+                "CR-8: binary64 5e15 + 5e15 = 1e16 JCS ExpectedResult MUST verify cleanly; failures={:?}",
+                report.facts.replay.failures
+            );
+            assert!(report.passed(false));
         }
     }
 }

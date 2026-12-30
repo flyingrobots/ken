@@ -36,6 +36,7 @@ use ken_delta::{
     verify_branch_receipt_against_artifacts,
 };
 use ken_exec::{DerivationReceipt, Row, verify_replayed_baseline};
+use ken_numeric::{KEN_BINARY64_PROFILE_ID, NumericProfile};
 
 use crate::verify::evaluator::{
     EvaluatedBranchOutput, EvaluatedInputs, IsolatedEvaluationOutput, authorized_inventory_records,
@@ -45,10 +46,10 @@ use crate::verify::evaluator::{
 use crate::verify::predicate::{
     eval_silver_predicates, extract_silver_where_predicates, validate_and_check_silver_predicates,
 };
-use crate::verify::wire::decode_expected_result_json;
+use crate::verify::wire::decode_expected_result_json_for_profile;
 use crate::verify::{
     HistoricalTrustFacts, HistoricalTrustMode, HistoricalTrustStatus, RecipientVerifyPolicy,
-    ReplayFacts, SectionStatus, VerificationFailure,
+    ReplayFacts, SectionStatus, VerificationFailure, redact_failures_for_policy,
 };
 
 /// Decoded state of an optional embedded `BundleRoleV2::CoverageDecision` entry.
@@ -126,6 +127,19 @@ pub fn compare_and_verify_historical(
     policy: &RecipientVerifyPolicy,
     bundle_limits: BundleLimitsV2,
 ) -> (ReplayFacts, HistoricalTrustFacts) {
+    let (mut replay, mut historical) =
+        compare_and_verify_historical_inner(bundle, eval, policy, bundle_limits);
+    redact_failures_for_policy(policy.disclosure_policy, &mut replay.failures);
+    redact_failures_for_policy(policy.disclosure_policy, &mut historical.failures);
+    (replay, historical)
+}
+
+fn compare_and_verify_historical_inner(
+    bundle: &PortableBundleV2,
+    eval: &IsolatedEvaluationOutput,
+    policy: &RecipientVerifyPolicy,
+    bundle_limits: BundleLimitsV2,
+) -> (ReplayFacts, HistoricalTrustFacts) {
     let embedded_decision = inspect_embedded_coverage_decision(bundle);
     let historical = verify_historical_trust(bundle, eval, &embedded_decision, policy);
 
@@ -163,7 +177,7 @@ pub fn compare_and_verify_historical(
     };
 
     let replay = match bundle.manifest.kind {
-        BundleKindV2::Baseline => compare_baseline_commitments(bundle, eval, policy),
+        BundleKindV2::Baseline => compare_baseline_commitments(bundle, eval, inputs, policy),
         BundleKindV2::Branch => compare_branch_commitments(
             bundle,
             eval,
@@ -207,17 +221,20 @@ fn embedded_singleton_bytes(bundle: &PortableBundleV2, role: BundleRoleV2) -> Op
 fn compare_baseline_commitments(
     bundle: &PortableBundleV2,
     eval: &IsolatedEvaluationOutput,
+    inputs: &EvaluatedInputs,
     policy: &RecipientVerifyPolicy,
 ) -> ReplayFacts {
     let mut failures = Vec::new();
     let replayed_rows = &eval.replayed_baseline_rows;
     let replayed_result_digest = eval.replayed_baseline_result_digest.clone();
     let replayed_lineage_digest = eval.replayed_baseline_lineage_digest.clone();
+    let numeric_profile = numeric_profile_for_ir(&inputs.ir.numeric_profile);
 
     let claimed_result_digest = compare_expected_result(
         bundle,
         replayed_rows,
         replayed_result_digest.as_deref(),
+        numeric_profile,
         policy,
         &mut failures,
     );
@@ -295,10 +312,12 @@ fn compare_branch_commitments(
     let replayed_result_digest = Some(branch_out.result_digest.clone());
     let replayed_lineage_digest = Some(branch_out.lineage_digest.clone());
 
+    let numeric_profile = numeric_profile_for_ir(&inputs.ir.numeric_profile);
     let claimed_result_digest = compare_expected_result(
         bundle,
         replayed_rows,
         Some(&branch_out.result_digest),
+        numeric_profile,
         policy,
         &mut failures,
     );
@@ -405,10 +424,19 @@ fn compare_branch_commitments(
     }
 }
 
+fn numeric_profile_for_ir(profile_id: &str) -> NumericProfile {
+    if profile_id == KEN_BINARY64_PROFILE_ID {
+        NumericProfile::Binary64FiniteV1
+    } else {
+        NumericProfile::ExactV1
+    }
+}
+
 fn compare_expected_result(
     bundle: &PortableBundleV2,
     replayed_rows: &[Row],
     replayed_digest: Option<&str>,
+    numeric_profile: NumericProfile,
     policy: &RecipientVerifyPolicy,
     failures: &mut Vec<VerificationFailure>,
 ) -> Option<String> {
@@ -421,7 +449,7 @@ fn compare_expected_result(
         return None;
     };
     let (claimed, claimed_rows, recomputed_claimed_digest) =
-        match decode_expected_result_json(bytes, policy.exact_budget) {
+        match decode_expected_result_json_for_profile(bytes, numeric_profile, policy.exact_budget) {
             Ok(v) => v,
             Err(detail) => {
                 failures.push(VerificationFailure {
@@ -655,11 +683,11 @@ fn compare_expected_explanation(
                 }
                 preds
             }
-            Err(detail) => {
+            Err(err) => {
                 failures.push(VerificationFailure {
                     section: "replay".to_owned(),
-                    code: "EXPECTED_EXPLANATION_UNSUPPORTED_PREDICATE".to_owned(),
-                    detail,
+                    code: err.code().to_owned(),
+                    detail: err.into_detail(),
                 });
                 return (Some(claimed), Some(claimed_digest));
             }
@@ -667,6 +695,24 @@ fn compare_expected_explanation(
     } else {
         Vec::new()
     };
+
+    // Plain additive / AVG / order-stat strategies do not model `QueryNode::Limit`
+    // (rank-boundary cutoffs require `RankBoundary` or `AdditiveWithRankBoundary`).
+    if matches!(
+        claimed.measure_attribution,
+        BranchMeasureAttribution::AdditiveSum { .. }
+            | BranchMeasureAttribution::AdditiveCount { .. }
+            | BranchMeasureAttribution::Avg { .. }
+            | BranchMeasureAttribution::OrderStat { .. }
+    ) && tree_contains_any_limit(&inputs.ir.root)
+    {
+        failures.push(VerificationFailure {
+            section: "replay".to_owned(),
+            code: "EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT".to_owned(),
+            detail: "plain additive/avg/order-stat explanation cannot ignore QueryNode::Limit; use a rank-boundary explanation strategy".to_owned(),
+        });
+        return (Some(claimed), Some(claimed_digest));
+    }
 
     let row_predicate_closure = |row: &Row| -> bool {
         eval_silver_predicates(&where_predicates, row, policy.exact_budget).unwrap_or(false)
@@ -1348,7 +1394,15 @@ fn check_rank_boundary_limit(
     claimed_limit: usize,
     failures: &mut Vec<VerificationFailure>,
 ) {
-    match infer_limit_count(root) {
+    if has_pre_group_or_nested_limit(root) {
+        failures.push(VerificationFailure {
+            section: "replay".to_owned(),
+            code: "EXPECTED_EXPLANATION_UNSUPPORTED_LIMIT".to_owned(),
+            detail: "rank boundary explanation does not support pre-group or nested QueryNode::Limit nodes".to_owned(),
+        });
+        return;
+    }
+    match infer_outer_limit_count(root) {
         Some(query_limit) if claimed_limit == query_limit => {}
         Some(query_limit) => {
             failures.push(VerificationFailure {
@@ -1364,11 +1418,41 @@ fn check_rank_boundary_limit(
                 section: "replay".to_owned(),
                 code: "EXPECTED_EXPLANATION_MISSING_LIMIT".to_owned(),
                 detail: format!(
-                    "claimed rank boundary with limit {claimed_limit} requires a Limit node in query IR"
+                    "claimed rank boundary with limit {claimed_limit} requires an outer Limit node in query IR"
                 ),
             });
         }
     }
+}
+
+fn tree_contains_any_limit(node: &ken_compiler::QueryNode) -> bool {
+    match node {
+        ken_compiler::QueryNode::Limit { .. } => true,
+        ken_compiler::QueryNode::Scan { .. } => false,
+        ken_compiler::QueryNode::Sort { input, .. }
+        | ken_compiler::QueryNode::Project { input, .. }
+        | ken_compiler::QueryNode::Group { input, .. }
+        | ken_compiler::QueryNode::Filter { input, .. } => tree_contains_any_limit(input),
+    }
+}
+
+fn has_pre_group_or_nested_limit(root: &ken_compiler::QueryNode) -> bool {
+    fn walk(node: &ken_compiler::QueryNode, below_group: bool, limit_seen: bool) -> bool {
+        match node {
+            ken_compiler::QueryNode::Scan { .. } => false,
+            ken_compiler::QueryNode::Group { input, .. } => walk(input, true, limit_seen),
+            ken_compiler::QueryNode::Limit { input, .. } => {
+                if below_group || limit_seen {
+                    return true;
+                }
+                walk(input, below_group, true)
+            }
+            ken_compiler::QueryNode::Sort { input, .. }
+            | ken_compiler::QueryNode::Project { input, .. }
+            | ken_compiler::QueryNode::Filter { input, .. } => walk(input, below_group, limit_seen),
+        }
+    }
+    walk(root, false, false)
 }
 
 /// Maps a source/group field name bottom-up through any `Group` and `Project` aliases in `node`.
@@ -1440,13 +1524,12 @@ fn infer_group_key_field(node: &ken_compiler::QueryNode) -> Option<String> {
     }
 }
 
-fn infer_limit_count(node: &ken_compiler::QueryNode) -> Option<usize> {
+fn infer_outer_limit_count(node: &ken_compiler::QueryNode) -> Option<usize> {
     match node {
         ken_compiler::QueryNode::Limit { count, .. } => usize::try_from(*count).ok(),
         ken_compiler::QueryNode::Sort { input, .. }
         | ken_compiler::QueryNode::Project { input, .. }
-        | ken_compiler::QueryNode::Group { input, .. }
-        | ken_compiler::QueryNode::Filter { input, .. } => infer_limit_count(input),
-        ken_compiler::QueryNode::Scan { .. } => None,
+        | ken_compiler::QueryNode::Filter { input, .. } => infer_outer_limit_count(input),
+        ken_compiler::QueryNode::Group { .. } | ken_compiler::QueryNode::Scan { .. } => None,
     }
 }

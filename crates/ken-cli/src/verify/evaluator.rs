@@ -72,7 +72,8 @@ use crate::verify::wire::{
 };
 use crate::verify::{
     CoverageFacts, LocalReconstructorPolicy, RecipientVerifyPolicy, SectionStatus,
-    VerificationFailure, VerifyError,
+    VerificationFailure, VerifyError, VerifyLimits, intersect_bundle_limits,
+    redact_failures_for_policy,
 };
 
 /// In-memory virtual root used to mount verified Bronze JSONL blobs strictly offline.
@@ -184,12 +185,31 @@ pub struct EvaluatedBranchOutput {
 /// # Errors
 ///
 /// Propagates [`VerifyError`] only on structural isolation violations or invalid policy.
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_isolated(
     reader: &mut InstrumentedInputReader<'_>,
     kind: BundleKindV2,
     policy: &RecipientVerifyPolicy,
     offline_complete: bool,
+    limits: VerifyLimits,
+) -> Result<IsolatedEvaluationOutput, VerifyError> {
+    let mut output = evaluate_isolated_inner(reader, kind, policy, offline_complete, limits)?;
+    redact_failures_for_policy(
+        policy.disclosure_policy,
+        &mut output.coverage_facts.failures,
+    );
+    if let Some(failure) = output.replay_failure.as_mut() {
+        redact_failures_for_policy(policy.disclosure_policy, std::slice::from_mut(failure));
+    }
+    Ok(output)
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_isolated_inner(
+    reader: &mut InstrumentedInputReader<'_>,
+    kind: BundleKindV2,
+    policy: &RecipientVerifyPolicy,
+    offline_complete: bool,
+    limits: VerifyLimits,
 ) -> Result<IsolatedEvaluationOutput, VerifyError> {
     validate_trust_snapshot(&policy.current_trust_snapshot, &EvidenceLimits::DEFAULT).map_err(
         |e| VerifyError::InvalidPolicy {
@@ -216,7 +236,7 @@ pub fn evaluate_isolated(
         ));
     }
 
-    let loaded = match load_and_verify_inputs(reader, kind, policy) {
+    let loaded = match load_and_verify_inputs(reader, kind, policy, limits) {
         Ok(v) => v,
         Err(LoadFailure::Fatal(err)) => return Err(err),
         Err(LoadFailure::Denied { code, detail }) => {
@@ -686,6 +706,7 @@ fn load_and_verify_inputs(
     reader: &mut InstrumentedInputReader<'_>,
     kind: BundleKindV2,
     policy: &RecipientVerifyPolicy,
+    limits: VerifyLimits,
 ) -> Result<(EvaluatedInputs, MemoryFilesystem, Vec<Row>), LoadFailure> {
     let query_entry = read_req_singleton(reader, BundleRoleV2::Query)?;
     let base_cat_entry = read_req_singleton(reader, BundleRoleV2::BaseCatalog)?;
@@ -847,6 +868,7 @@ fn load_and_verify_inputs(
         &baseline_silver_rows,
         &source_history,
         &bundle_coverage_manifest,
+        limits,
     )?;
 
     let (overlay, overlay_digest) = match overlay_entry {
@@ -1292,6 +1314,7 @@ fn verify_overlay_bindings(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_verified_segment_store(
     inventory: &AuthoritativeInventory,
     cut_manifest: &CutManifest,
@@ -1300,6 +1323,7 @@ fn build_verified_segment_store(
     baseline_silver_rows: &[Row],
     source_history: &SourceHistoryInventory,
     cov_manifest: &CoverageManifest,
+    limits: VerifyLimits,
 ) -> Result<(CutBoundSegmentStore, Vec<AuthoritativeInventoryRecord>), LoadFailure> {
     let mut store = CutBoundSegmentStore::new(PARLEY_PROVIDER_KIND, &inventory.namespace, cut_id)
         .map_err(|e| LoadFailure::Denied {
@@ -1311,6 +1335,8 @@ fn build_verified_segment_store(
             code: "SEGMENT_ENCODE_ERROR",
             detail,
         })?;
+    check_aggregate_segment_storage_budget(&seg_rows, &cov_manifest.segments, limits)?;
+
     let bronze_digest = source_history
         .canonical_digest_hex()
         .map_err(|e| LoadFailure::Denied {
@@ -1326,17 +1352,29 @@ fn build_verified_segment_store(
         .into_iter()
         .collect();
 
+    let mut cached_silver_digest: Option<String> = None;
     let mut records = Vec::new();
     for seg in &cov_manifest.segments {
         let verified_digest = match seg.layer {
             Layer::Silver => {
-                let (d, _) = store
-                    .register_segment_rows(&seg.segment_id, seg_rows.clone())
-                    .map_err(|e| LoadFailure::Denied {
-                        code: "SEGMENT_STORE_ERROR",
-                        detail: e.to_string(),
-                    })?;
-                Some(d)
+                if let Some(ref silver_digest) = cached_silver_digest {
+                    store
+                        .register_verified_segment(&seg.segment_id, silver_digest, seg_rows.clone())
+                        .map_err(|e| LoadFailure::Denied {
+                            code: "SEGMENT_STORE_ERROR",
+                            detail: e.to_string(),
+                        })?;
+                    Some(silver_digest.clone())
+                } else {
+                    let (d, _) = store
+                        .register_segment_rows(&seg.segment_id, seg_rows.clone())
+                        .map_err(|e| LoadFailure::Denied {
+                            code: "SEGMENT_STORE_ERROR",
+                            detail: e.to_string(),
+                        })?;
+                    cached_silver_digest = Some(d.clone());
+                    Some(d)
+                }
             }
             Layer::Bronze => {
                 store
@@ -1373,6 +1411,64 @@ fn build_verified_segment_store(
     }
 
     Ok((store, records))
+}
+
+/// Bounds cumulative cloned rows and retained heap bytes across all `Silver`/`Bronze`
+/// segments in `segments` BEFORE cloning `seg_rows` into [`CutBoundSegmentStore`].
+fn check_aggregate_segment_storage_budget(
+    seg_rows: &[SegmentRow],
+    segments: &[ken_compiler::evidence::SegmentDescriptor],
+    limits: VerifyLimits,
+) -> Result<(), LoadFailure> {
+    let retained_segments = segments
+        .iter()
+        .filter(|seg| matches!(seg.layer, Layer::Silver | Layer::Bronze))
+        .count();
+    let rows_per_segment = seg_rows.len();
+    let bytes_per_segment =
+        estimate_segment_rows_bytes(seg_rows).ok_or_else(|| LoadFailure::Denied {
+            code: "SEGMENT_STORAGE_BUDGET_EXCEEDED",
+            detail: "segment row byte footprint overflowed usize".to_owned(),
+        })?;
+    let max_retained_bytes =
+        intersect_bundle_limits(limits.bundle, limits.html.bundle).max_carrier_bytes;
+
+    let total_rows = rows_per_segment.checked_mul(retained_segments);
+    let total_bytes = bytes_per_segment.checked_mul(retained_segments);
+    if total_rows.is_none_or(|rows| rows > limits.max_rows)
+        || total_bytes.is_none_or(|bytes| bytes > max_retained_bytes)
+    {
+        return Err(LoadFailure::Denied {
+            code: "SEGMENT_STORAGE_BUDGET_EXCEEDED",
+            detail: format!(
+                "aggregate segment storage budget exceeded ({retained_segments} retained segment(s), {rows_per_segment} row(s)/segment, {bytes_per_segment} byte(s)/segment; max_rows={}, max_bytes={max_retained_bytes})",
+                limits.max_rows,
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Estimates the in-memory footprint of a `SegmentRow` slice using checked arithmetic.
+fn estimate_segment_rows_bytes(rows: &[SegmentRow]) -> Option<usize> {
+    let mut total: usize = 0;
+    for row in rows {
+        total = total.checked_add(std::mem::size_of::<SegmentRow>())?;
+        for (field_name, value) in &row.values {
+            let entry_overhead =
+                std::mem::size_of::<(String, CanonicalValue)>().checked_add(field_name.len())?;
+            let val_bytes = match value {
+                CanonicalValue::Null
+                | CanonicalValue::Bool(_)
+                | CanonicalValue::Binary64Finite(_) => 16,
+                CanonicalValue::String(s) => s.len(),
+                CanonicalValue::ExactInt(i) => i.as_str().len(),
+                CanonicalValue::ExactRational(r) => r.num().len().checked_add(r.den().len())?,
+            };
+            total = total.checked_add(entry_overhead)?.checked_add(val_bytes)?;
+        }
+    }
+    Some(total)
 }
 
 #[allow(clippy::too_many_arguments)]
