@@ -427,19 +427,112 @@ struct OracleEvalFlags {
     numeric_mode: OracleNumericMode,
     checks_lineage: bool,
     checks_order: bool,
-    under_limit: bool,
 }
 
 impl OracleEvalFlags {
-    const fn with_under_limit(self, under_limit: bool) -> Self {
-        Self {
-            under_limit,
-            ..self
-        }
-    }
-
     const fn is_binary64(self) -> bool {
         matches!(self.numeric_mode, OracleNumericMode::Binary64Finite)
+    }
+}
+
+struct TieAmbiguity {
+    tied_fields: String,
+    left_evidence: Vec<String>,
+    right_evidence: Vec<String>,
+}
+
+struct TrackedOracleRow {
+    row: OracleRow,
+    /// Contiguous equivalence class assigned by the most recent `Sort` for rows sharing
+    /// identical sort keys and visible fields; `None` when unordered (`Scan` / `Group`).
+    sort_tie_group: Option<usize>,
+}
+
+enum NodeEvalOutcome {
+    Rows(Vec<TrackedOracleRow>),
+    UnorderedLimit,
+}
+
+struct NodeEval {
+    outcome: NodeEvalOutcome,
+    has_deterministic_order: bool,
+    /// Set when a `Limit` truncates inside an ambiguous `sort_tie_group` with distinct
+    /// evidence references, locking in membership ambiguity even across an outer `Group`.
+    committed_tie_ambiguity: Option<TieAmbiguity>,
+}
+
+/// Independently selects the base input rows from `complete_history` that logically qualify
+/// for `ir` (evaluating pre-`Group` `Filter` and `Project` operators directly via the
+/// independent oracle, without consulting any footprint or admitted domain).
+///
+/// # Errors
+///
+/// Returns a diagnostic string on unsupported expression or predicate failure.
+pub fn collect_oracle_relevant_base_rows(
+    ir: &QueryIr,
+    complete_history: &[OracleRow],
+) -> Result<Vec<OracleRow>, String> {
+    let (surviving, _) = collect_relevant_base_indices(&ir.root, complete_history)?;
+    let mut out = Vec::with_capacity(surviving.len());
+    for (idx, _) in surviving {
+        if let Some(base_row) = complete_history.get(idx) {
+            out.push(base_row.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn collect_relevant_base_indices(
+    node: &QueryNode,
+    complete_history: &[OracleRow],
+) -> Result<(Vec<(usize, OracleRow)>, bool), String> {
+    match node {
+        QueryNode::Scan { .. } => Ok((
+            complete_history.iter().cloned().enumerate().collect(),
+            false,
+        )),
+        QueryNode::Filter { input, predicate } => {
+            let (rows, past_group) = collect_relevant_base_indices(input, complete_history)?;
+            if past_group {
+                return Ok((rows, true));
+            }
+            let mut kept = Vec::with_capacity(rows.len());
+            for (idx, row) in rows {
+                if eval_oracle_predicate(predicate, &row)? {
+                    kept.push((idx, row));
+                }
+            }
+            Ok((kept, false))
+        }
+        QueryNode::Project { input, fields } => {
+            let (rows, past_group) = collect_relevant_base_indices(input, complete_history)?;
+            if past_group {
+                return Ok((rows, true));
+            }
+            let mut projected = Vec::with_capacity(rows.len());
+            for (idx, row) in rows {
+                let mut proj_fields = BTreeMap::new();
+                for f in fields {
+                    let v = eval_oracle_expr(&f.expr, &row)?;
+                    proj_fields.insert(f.alias.clone(), v);
+                }
+                projected.push((
+                    idx,
+                    OracleRow {
+                        fields: proj_fields,
+                        evidence_refs: row.evidence_refs,
+                    },
+                ));
+            }
+            Ok((projected, false))
+        }
+        QueryNode::Group { input, .. } => {
+            let (rows, _) = collect_relevant_base_indices(input, complete_history)?;
+            Ok((rows, true))
+        }
+        QueryNode::Sort { input, .. } | QueryNode::Limit { input, .. } => {
+            collect_relevant_base_indices(input, complete_history)
+        }
     }
 }
 
@@ -469,15 +562,70 @@ pub fn evaluate_oracle_query(
             )
         }),
         checks_order: requested_observations.contains(&ObservationKind::RowOrder),
-        under_limit: false,
     };
     let eval = eval_oracle_node(&ir.root, rows, flags)?;
-    Ok(eval.outcome)
+    let NodeEvalOutcome::Rows(tracked) = eval.outcome else {
+        return Ok(OracleEvalOutcome::UnorderedLimit);
+    };
+    if flags.checks_lineage {
+        if let Some(tie) = eval.committed_tie_ambiguity {
+            return Ok(OracleEvalOutcome::AmbiguousLineageTie {
+                tied_fields: tie.tied_fields,
+                left_evidence: tie.left_evidence,
+                right_evidence: tie.right_evidence,
+            });
+        }
+        if flags.checks_order
+            && let Some(tie) = find_any_surviving_oracle_tie(&tracked)
+        {
+            return Ok(OracleEvalOutcome::AmbiguousLineageTie {
+                tied_fields: tie.tied_fields,
+                left_evidence: tie.left_evidence,
+                right_evidence: tie.right_evidence,
+            });
+        }
+    }
+    Ok(OracleEvalOutcome::Deterministic(
+        tracked.into_iter().map(|r| r.row).collect(),
+    ))
 }
 
-struct NodeEval {
-    outcome: OracleEvalOutcome,
-    has_deterministic_order: bool,
+fn find_oracle_tie_group_ambiguity(run: &[TrackedOracleRow]) -> Option<TieAmbiguity> {
+    let first = run.first()?;
+    let ev_first = first.row.sorted_evidence_set();
+    for other in run.iter().skip(1) {
+        let ev_other = other.row.sorted_evidence_set();
+        if ev_first != ev_other {
+            return Some(TieAmbiguity {
+                tied_fields: first.row.canonical_fields_key(),
+                left_evidence: ev_first,
+                right_evidence: ev_other,
+            });
+        }
+    }
+    None
+}
+
+fn find_any_surviving_oracle_tie(rows: &[TrackedOracleRow]) -> Option<TieAmbiguity> {
+    let mut i = 0usize;
+    while i < rows.len() {
+        let Some(group_id) = rows.get(i).and_then(|r| r.sort_tie_group) else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < rows.len() && rows.get(j).and_then(|r| r.sort_tie_group) == Some(group_id) {
+            j += 1;
+        }
+        if j - i > 1
+            && let Some(run) = rows.get(i..j)
+            && let Some(tie) = find_oracle_tie_group_ambiguity(run)
+        {
+            return Some(tie);
+        }
+        i = j;
+    }
+    None
 }
 
 fn eval_oracle_node(
@@ -487,8 +635,17 @@ fn eval_oracle_node(
 ) -> Result<NodeEval, String> {
     match node {
         QueryNode::Scan { .. } => Ok(NodeEval {
-            outcome: OracleEvalOutcome::Deterministic(rows.to_vec()),
+            outcome: NodeEvalOutcome::Rows(
+                rows.iter()
+                    .cloned()
+                    .map(|row| TrackedOracleRow {
+                        row,
+                        sort_tie_group: None,
+                    })
+                    .collect(),
+            ),
             has_deterministic_order: false,
+            committed_tie_ambiguity: None,
         }),
         QueryNode::Filter { input, predicate } => eval_oracle_filter(input, predicate, rows, flags),
         QueryNode::Project { input, fields } => eval_oracle_project(input, fields, rows, flags),
@@ -497,34 +654,76 @@ fn eval_oracle_node(
             keys,
             measures,
         } => {
-            let child = eval_oracle_node(input, rows, flags.with_under_limit(false))?;
-            let OracleEvalOutcome::Deterministic(in_rows) = child.outcome else {
+            let child = eval_oracle_node(input, rows, flags)?;
+            let NodeEvalOutcome::Rows(in_rows) = child.outcome else {
                 return Ok(child);
             };
-            let grouped = eval_oracle_group(&in_rows, keys, measures, flags.is_binary64())?;
+            let plain: Vec<OracleRow> = in_rows.into_iter().map(|r| r.row).collect();
+            let grouped = eval_oracle_group(&plain, keys, measures, flags.is_binary64())?;
             Ok(NodeEval {
-                outcome: OracleEvalOutcome::Deterministic(grouped),
+                outcome: NodeEvalOutcome::Rows(
+                    grouped
+                        .into_iter()
+                        .map(|row| TrackedOracleRow {
+                            row,
+                            sort_tie_group: None,
+                        })
+                        .collect(),
+                ),
                 has_deterministic_order: true,
+                committed_tie_ambiguity: child.committed_tie_ambiguity,
             })
         }
         QueryNode::Sort { input, keys } => eval_oracle_sort(input, keys, rows, flags),
         QueryNode::Limit { input, count } => {
-            let child = eval_oracle_node(input, rows, flags.with_under_limit(true))?;
-            let OracleEvalOutcome::Deterministic(in_rows) = child.outcome else {
+            let child = eval_oracle_node(input, rows, flags)?;
+            let NodeEvalOutcome::Rows(mut in_rows) = child.outcome else {
                 return Ok(child);
             };
             if !child.has_deterministic_order {
                 return Ok(NodeEval {
-                    outcome: OracleEvalOutcome::UnorderedLimit,
+                    outcome: NodeEvalOutcome::UnorderedLimit,
                     has_deterministic_order: false,
+                    committed_tie_ambiguity: None,
                 });
             }
             let take_n = usize::try_from(*count).unwrap_or(usize::MAX);
+            if take_n == 0 {
+                return Ok(NodeEval {
+                    outcome: NodeEvalOutcome::Rows(Vec::new()),
+                    has_deterministic_order: true,
+                    committed_tie_ambiguity: None,
+                });
+            }
+            let mut committed = child.committed_tie_ambiguity;
+            if flags.checks_lineage
+                && committed.is_none()
+                && take_n < in_rows.len()
+                && let (Some(left), Some(right)) =
+                    (in_rows.get(take_n.saturating_sub(1)), in_rows.get(take_n))
+                && let Some(group_id) = left.sort_tie_group
+                && right.sort_tie_group == Some(group_id)
+            {
+                let mut lo = take_n.saturating_sub(1);
+                while lo > 0 && in_rows.get(lo - 1).and_then(|r| r.sort_tie_group) == Some(group_id)
+                {
+                    lo -= 1;
+                }
+                let mut hi = take_n + 1;
+                while hi < in_rows.len()
+                    && in_rows.get(hi).and_then(|r| r.sort_tie_group) == Some(group_id)
+                {
+                    hi += 1;
+                }
+                if let Some(run) = in_rows.get(lo..hi) {
+                    committed = find_oracle_tie_group_ambiguity(run);
+                }
+            }
+            in_rows.truncate(take_n);
             Ok(NodeEval {
-                outcome: OracleEvalOutcome::Deterministic(
-                    in_rows.into_iter().take(take_n).collect(),
-                ),
+                outcome: NodeEvalOutcome::Rows(in_rows),
                 has_deterministic_order: true,
+                committed_tie_ambiguity: committed,
             })
         }
     }
@@ -537,18 +736,19 @@ fn eval_oracle_filter(
     flags: OracleEvalFlags,
 ) -> Result<NodeEval, String> {
     let child = eval_oracle_node(input, rows, flags)?;
-    let OracleEvalOutcome::Deterministic(in_rows) = child.outcome else {
+    let NodeEvalOutcome::Rows(in_rows) = child.outcome else {
         return Ok(child);
     };
     let mut out = Vec::new();
-    for row in in_rows {
-        if eval_oracle_predicate(predicate, &row)? {
-            out.push(row);
+    for tracked in in_rows {
+        if eval_oracle_predicate(predicate, &tracked.row)? {
+            out.push(tracked);
         }
     }
     Ok(NodeEval {
-        outcome: OracleEvalOutcome::Deterministic(out),
+        outcome: NodeEvalOutcome::Rows(out),
         has_deterministic_order: child.has_deterministic_order,
+        committed_tie_ambiguity: child.committed_tie_ambiguity,
     })
 }
 
@@ -559,24 +759,28 @@ fn eval_oracle_project(
     flags: OracleEvalFlags,
 ) -> Result<NodeEval, String> {
     let child = eval_oracle_node(input, rows, flags)?;
-    let OracleEvalOutcome::Deterministic(in_rows) = child.outcome else {
+    let NodeEvalOutcome::Rows(in_rows) = child.outcome else {
         return Ok(child);
     };
     let mut out = Vec::with_capacity(in_rows.len());
-    for row in in_rows {
+    for tracked in in_rows {
         let mut proj = BTreeMap::new();
         for f in fields {
-            let v = eval_oracle_expr(&f.expr, &row)?;
+            let v = eval_oracle_expr(&f.expr, &tracked.row)?;
             proj.insert(f.alias.clone(), v);
         }
-        out.push(OracleRow {
-            fields: proj,
-            evidence_refs: row.evidence_refs,
+        out.push(TrackedOracleRow {
+            row: OracleRow {
+                fields: proj,
+                evidence_refs: tracked.row.evidence_refs,
+            },
+            sort_tie_group: tracked.sort_tie_group,
         });
     }
     Ok(NodeEval {
-        outcome: OracleEvalOutcome::Deterministic(out),
+        outcome: NodeEvalOutcome::Rows(out),
         has_deterministic_order: child.has_deterministic_order,
+        committed_tie_ambiguity: child.committed_tie_ambiguity,
     })
 }
 
@@ -586,51 +790,51 @@ fn eval_oracle_sort(
     rows: &[OracleRow],
     flags: OracleEvalFlags,
 ) -> Result<NodeEval, String> {
-    let child = eval_oracle_node(input, rows, flags.with_under_limit(false))?;
-    let OracleEvalOutcome::Deterministic(in_rows) = child.outcome else {
+    let child = eval_oracle_node(input, rows, flags)?;
+    let NodeEvalOutcome::Rows(in_rows) = child.outcome else {
         return Ok(child);
     };
-    let mut keyed: Vec<(Vec<OracleValue>, String, OracleRow)> = Vec::with_capacity(in_rows.len());
-    for row in in_rows {
+    let mut keyed: Vec<(Vec<OracleValue>, OracleRow)> = Vec::with_capacity(in_rows.len());
+    for tracked in in_rows {
         let mut sort_vals = Vec::with_capacity(keys.len());
         for k in keys {
-            sort_vals.push(eval_oracle_expr(&k.expr, &row)?);
+            sort_vals.push(eval_oracle_expr(&k.expr, &tracked.row)?);
         }
-        let tie = row.canonical_fields_key();
-        keyed.push((sort_vals, tie, row));
+        keyed.push((sort_vals, tracked.row));
     }
-    keyed.sort_by(|(av, at, _), (bv, bt, _)| {
-        compare_oracle_sort_tuples(av, bv, keys).then_with(|| at.cmp(bt))
+    keyed.sort_by(|(av, ar), (bv, br)| {
+        compare_oracle_sort_tuples(av, bv, keys).then_with(|| ar.fields.cmp(&br.fields))
     });
 
-    if flags.checks_lineage && (flags.checks_order || flags.under_limit || !keys.is_empty()) {
-        for pair in keyed.windows(2) {
-            let (av, at, ar) = &pair[0];
-            let (bv, bt, br) = &pair[1];
-            if compare_oracle_sort_tuples(av, bv, keys) == Ordering::Equal && at == bt {
-                let ev_a = ar.sorted_evidence_set();
-                let ev_b = br.sorted_evidence_set();
-                if ev_a != ev_b {
-                    return Ok(NodeEval {
-                        outcome: OracleEvalOutcome::AmbiguousLineageTie {
-                            tied_fields: at.clone(),
-                            left_evidence: ev_a,
-                            right_evidence: ev_b,
-                        },
-                        has_deterministic_order: false,
-                    });
-                }
+    let mut group_id = 0usize;
+    let mut out = Vec::with_capacity(keyed.len());
+    let mut prev_vals: Option<Vec<OracleValue>> = None;
+    let mut prev_fields: Option<BTreeMap<String, OracleValue>> = None;
+    for (sort_vals, row) in keyed {
+        let same_as_prev = match (&prev_vals, &prev_fields) {
+            (Some(pv), Some(pf)) => {
+                compare_oracle_sort_tuples(pv, &sort_vals, keys) == Ordering::Equal
+                    && *pf == row.fields
             }
+            _ => false,
+        };
+        if !same_as_prev && prev_vals.is_some() {
+            group_id = group_id.saturating_add(1);
         }
+        prev_vals = Some(sort_vals);
+        prev_fields = Some(row.fields.clone());
+        out.push(TrackedOracleRow {
+            row,
+            sort_tie_group: Some(group_id),
+        });
     }
 
     Ok(NodeEval {
-        outcome: OracleEvalOutcome::Deterministic(keyed.into_iter().map(|(_, _, r)| r).collect()),
+        outcome: NodeEvalOutcome::Rows(out),
         has_deterministic_order: true,
+        committed_tie_ambiguity: child.committed_tie_ambiguity,
     })
 }
-
-type GroupBucket<'a> = (Vec<(String, OracleValue)>, Vec<&'a OracleRow>);
 
 fn eval_oracle_group(
     rows: &[OracleRow],
@@ -653,25 +857,18 @@ fn eval_oracle_group(
         }]);
     }
 
-    let mut buckets: BTreeMap<String, GroupBucket<'_>> = BTreeMap::new();
+    let mut buckets: BTreeMap<Vec<(String, OracleValue)>, Vec<&OracleRow>> = BTreeMap::new();
     for row in rows {
         let mut key_pairs = Vec::with_capacity(keys.len());
-        let mut key_sig_parts = Vec::with_capacity(keys.len());
         for k in keys {
             let v = eval_oracle_expr(&k.expr, row)?;
-            key_sig_parts.push(format!("{}={}", k.alias, v.render()));
             key_pairs.push((k.alias.clone(), v));
         }
-        let sig = key_sig_parts.join("\0");
-        buckets
-            .entry(sig)
-            .or_insert_with(|| (key_pairs, Vec::new()))
-            .1
-            .push(row);
+        buckets.entry(key_pairs).or_default().push(row);
     }
 
     let mut out = Vec::with_capacity(buckets.len());
-    for (_, (key_pairs, group_rows)) in buckets {
+    for (key_pairs, group_rows) in buckets {
         let mut fields = BTreeMap::new();
         for (alias, val) in key_pairs {
             fields.insert(alias, val);
@@ -1116,15 +1313,18 @@ fn oracle_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
 // Independent observation snapshot & RFC 10 §1 completion determinacy oracle
 // ---------------------------------------------------------------------------
 
+/// Structured collision-free row field map used as observation, multiplicity, and lineage keys.
+pub type OracleRowTuple = BTreeMap<String, OracleValue>;
+
 /// Independent projection of all declared observations for one evaluated result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OracleObservationProjection {
     /// Values projection (ordered if `RowOrder` requested, canonical sorted bag otherwise).
-    pub value_tuples: Vec<BTreeMap<String, OracleValue>>,
+    pub value_tuples: Vec<OracleRowTuple>,
     /// Exact bag multiplicities when `RowMultiplicity` is requested.
-    pub multiplicities: Option<BTreeMap<String, usize>>,
+    pub multiplicities: Option<BTreeMap<OracleRowTuple, usize>>,
     /// Exact per-row evidence sets (ordered or sorted-by-fields) when `Lineage` is requested.
-    pub per_row_lineage: Option<Vec<(String, Vec<String>)>>,
+    pub per_row_lineage: Option<Vec<(OracleRowTuple, Vec<String>)>>,
     /// Merged sorted evidence references when `Lineage` is requested.
     pub merged_lineage: Option<Vec<String>>,
 }
@@ -1147,13 +1347,13 @@ pub fn project_oracle_observations(
     let mut value_tuples: Vec<BTreeMap<String, OracleValue>> =
         rows.iter().map(|r| r.fields.clone()).collect();
     if !ordered {
-        value_tuples.sort_by_key(fields_canonical_key);
+        value_tuples.sort();
     }
 
     let multiplicities = if with_mult {
         let mut counts = BTreeMap::new();
         for r in rows {
-            *counts.entry(r.canonical_fields_key()).or_insert(0usize) += 1;
+            *counts.entry(r.fields.clone()).or_insert(0usize) += 1;
         }
         Some(counts)
     } else {
@@ -1161,9 +1361,9 @@ pub fn project_oracle_observations(
     };
 
     let (per_row_lineage, merged_lineage) = if with_lineage {
-        let mut per_row: Vec<(String, Vec<String>)> = rows
+        let mut per_row: Vec<(BTreeMap<String, OracleValue>, Vec<String>)> = rows
             .iter()
-            .map(|r| (r.canonical_fields_key(), r.sorted_evidence_set()))
+            .map(|r| (r.fields.clone(), r.sorted_evidence_set()))
             .collect();
         if !ordered {
             per_row.sort();
@@ -1556,6 +1756,305 @@ mod tests {
         assert_eq!(
             eval_oracle_expr(&in_expr(list_a_only, true), &row_null)?,
             OracleValue::Null
+        );
+        Ok(())
+    }
+
+    fn rank_oracle_row(repo: &str, views: i128, ev: &str) -> OracleRow {
+        OracleRow {
+            fields: BTreeMap::from([
+                (
+                    "repo".to_owned(),
+                    OracleValue::String {
+                        value: repo.to_owned(),
+                    },
+                ),
+                ("views".to_owned(), OracleValue::Int { value: views }),
+            ]),
+            evidence_refs: vec![ev.to_owned()],
+        }
+    }
+
+    fn sort_views_node() -> QueryNode {
+        use ken_compiler::{Layer, ProjectedField, RelationRef};
+
+        QueryNode::Sort {
+            input: Box::new(QueryNode::Project {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "repo_rank".to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                fields: vec![ProjectedField {
+                    alias: "views".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "views".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            }),
+            keys: vec![SortKey {
+                expr: Expr::Field {
+                    field_id: "views".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                },
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+            }],
+        }
+    }
+
+    fn nul_colliding_rows() -> Vec<OracleRow> {
+        vec![
+            OracleRow {
+                fields: BTreeMap::from([
+                    (
+                        "a".to_owned(),
+                        OracleValue::String {
+                            value: "x\0b=str:y".to_owned(),
+                        },
+                    ),
+                    (
+                        "b".to_owned(),
+                        OracleValue::String {
+                            value: "z".to_owned(),
+                        },
+                    ),
+                ]),
+                evidence_refs: vec!["ev-1".to_owned()],
+            },
+            OracleRow {
+                fields: BTreeMap::from([
+                    (
+                        "a".to_owned(),
+                        OracleValue::String {
+                            value: "x".to_owned(),
+                        },
+                    ),
+                    (
+                        "b".to_owned(),
+                        OracleValue::String {
+                            value: "y\0b=str:z".to_owned(),
+                        },
+                    ),
+                ]),
+                evidence_refs: vec!["ev-2".to_owned()],
+            },
+        ]
+    }
+
+    #[test]
+    fn oracle_allows_unique_top_one_leader_despite_tied_discarded_rows() -> Result<(), String> {
+        // Oracle: CR-22 — a unique top-1 leader with tied discarded lower-ranked rows is
+        // deterministic, while a tie straddling LIMIT 2 remains AmbiguousLineageTie.
+        use ken_compiler::parse_sql_to_ir;
+
+        let rows = vec![
+            rank_oracle_row("alpha", 200, "ev-leader"),
+            rank_oracle_row("beta", 100, "ev-tie-1"),
+            rank_oracle_row("beta", 100, "ev-tie-2"),
+        ];
+        let obs = [
+            ObservationKind::Values,
+            ObservationKind::RowOrder,
+            ObservationKind::Lineage,
+        ];
+
+        let top1_ir =
+            parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 1")
+                .map_err(|e| e.to_string())?;
+        let OracleEvalOutcome::Deterministic(top1_out) =
+            evaluate_oracle_query(&top1_ir, &rows, &obs)?
+        else {
+            return Err(
+                "unique top-1 leader with tied discarded rows must be Deterministic".to_owned(),
+            );
+        };
+        assert_eq!(top1_out.len(), 1);
+        assert_eq!(top1_out[0].evidence_refs, vec!["ev-leader".to_owned()]);
+
+        let top2_ir =
+            parse_sql_to_ir("SELECT repo, views FROM repo_rank ORDER BY views DESC LIMIT 2")
+                .map_err(|e| e.to_string())?;
+        assert!(
+            matches!(
+                evaluate_oracle_query(&top2_ir, &rows, &obs)?,
+                OracleEvalOutcome::AmbiguousLineageTie { .. }
+            ),
+            "tie straddling LIMIT 2 must be AmbiguousLineageTie"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oracle_allows_sort_absorbed_by_group_and_rejects_intervening_limit() -> Result<(), String> {
+        // Oracle: CR-22 — an intermediate Sort absorbed by scalar Group(COUNT(*)) is
+        // deterministic with merged evidence, while an intervening Limit(1) remains ambiguous.
+        use ken_compiler::{DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, GroupKey, Measure};
+        use ken_numeric::EXACT_PROFILE_ID;
+
+        let tied_two = vec![
+            rank_oracle_row("alpha", 100, "ev-1"),
+            rank_oracle_row("beta", 100, "ev-2"),
+        ];
+        let count_measure = vec![Measure {
+            alias: "cnt".to_owned(),
+            op: AggregateOp::Count,
+            expr: None,
+            semantic_type: SemanticType::ExactInt,
+        }];
+        let lineage_obs = [ObservationKind::Values, ObservationKind::Lineage];
+
+        let sort_group_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Group {
+                input: Box::new(sort_views_node()),
+                keys: Vec::<GroupKey>::new(),
+                measures: count_measure.clone(),
+            },
+        };
+        let OracleEvalOutcome::Deterministic(grouped_out) =
+            evaluate_oracle_query(&sort_group_ir, &tied_two, &lineage_obs)?
+        else {
+            return Err("Sort absorbed by scalar Group(COUNT(*)) must be Deterministic".to_owned());
+        };
+        assert_eq!(grouped_out.len(), 1);
+        assert_eq!(
+            grouped_out[0].fields.get("cnt"),
+            Some(&OracleValue::Int { value: 2 })
+        );
+        assert_eq!(
+            grouped_out[0].evidence_refs,
+            vec!["ev-1".to_owned(), "ev-2".to_owned()]
+        );
+
+        let sort_limit_group_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Group {
+                input: Box::new(QueryNode::Limit {
+                    input: Box::new(sort_views_node()),
+                    count: 1,
+                }),
+                keys: Vec::<GroupKey>::new(),
+                measures: count_measure,
+            },
+        };
+        assert!(
+            matches!(
+                evaluate_oracle_query(&sort_limit_group_ir, &tied_two, &lineage_obs)?,
+                OracleEvalOutcome::AmbiguousLineageTie { .. }
+            ),
+            "intervening Limit(1) before Group over tied rows must remain AmbiguousLineageTie"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oracle_group_does_not_collide_on_nul_delimited_strings() -> Result<(), String> {
+        // Oracle: CR-23 — distinct string tuples that collide under `\0`-joined formatting
+        // must remain two distinct groups with count 1 each.
+        use ken_compiler::{
+            DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, GroupKey, Layer, Measure, RelationRef,
+        };
+        use ken_numeric::EXACT_PROFILE_ID;
+
+        let rows = nul_colliding_rows();
+        let group_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+            parameters: BTreeMap::new(),
+            root: QueryNode::Group {
+                input: Box::new(QueryNode::Scan {
+                    relation: RelationRef {
+                        layer: Layer::Silver,
+                        name: "t".to_owned(),
+                        schema_digest: None,
+                    },
+                }),
+                keys: vec![
+                    GroupKey {
+                        alias: "a".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "a".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    },
+                    GroupKey {
+                        alias: "b".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "b".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                    },
+                ],
+                measures: vec![Measure {
+                    alias: "cnt".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        };
+
+        let OracleEvalOutcome::Deterministic(grouped) =
+            evaluate_oracle_query(&group_ir, &rows, &[ObservationKind::Values])?
+        else {
+            return Err("grouped query must be deterministic".to_owned());
+        };
+        assert_eq!(
+            grouped.len(),
+            2,
+            "distinct NUL-bearing string tuples must not merge into one group"
+        );
+        for g in &grouped {
+            assert_eq!(g.fields.get("cnt"), Some(&OracleValue::Int { value: 1 }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oracle_observations_do_not_collide_on_nul_delimited_strings() -> Result<(), String> {
+        // Oracle: CR-23 — multiplicity and per-row lineage keys must remain collision-free
+        // for NUL-bearing string tuples.
+        let rows = nul_colliding_rows();
+        let proj = project_oracle_observations(
+            &rows,
+            &[
+                ObservationKind::Values,
+                ObservationKind::RowMultiplicity,
+                ObservationKind::Lineage,
+            ],
+        );
+        let mults = proj
+            .multiplicities
+            .as_ref()
+            .ok_or("multiplicities must be present")?;
+        assert_eq!(
+            mults.len(),
+            2,
+            "multiplicities must keep distinct NUL-bearing tuples separate"
+        );
+        for &c in mults.values() {
+            assert_eq!(c, 1);
+        }
+        let per_row = proj
+            .per_row_lineage
+            .as_ref()
+            .ok_or("per_row_lineage must be present")?;
+        assert_eq!(per_row.len(), 2);
+        assert_ne!(
+            per_row[0].0, per_row[1].0,
+            "per-row lineage keys must remain distinct for NUL-bearing tuples"
         );
         Ok(())
     }

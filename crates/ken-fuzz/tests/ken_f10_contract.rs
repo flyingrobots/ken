@@ -432,6 +432,23 @@ mod ken_f10_contract {
                         ev.first_differing_dependency
                     );
                 }
+                if ctrl.control_id == "neg_ctrl_missing_middle_day" {
+                    assert!(
+                        ev.first_differing_dependency.contains("2026-01-02"),
+                        "missing middle-day control must identify interior gap day 2026-01-02, got: {}",
+                        ev.first_differing_dependency
+                    );
+                    assert!(
+                        ev.minimized_history.iter().any(|r| {
+                            r.fields.get("day")
+                                == Some(&OracleValue::String {
+                                    value: "2026-01-02".to_owned(),
+                                })
+                        }),
+                        "missing middle-day minimized counterexample must retain day 2026-01-02, got: {:?}",
+                        ev.minimized_history
+                    );
+                }
                 assert!(
                     !ev.requested_observations.is_empty(),
                     "must retain requested observations"
@@ -643,6 +660,160 @@ mod ken_f10_contract {
             assert!(
                 filtered.is_empty(),
                 "x NOT IN ('a', NULL) must filter out both 'a' (FALSE) and 'b' (NULL), got {filtered:?}"
+            );
+        }
+
+        #[test]
+        fn ef06_must_admit_runtime_duplicate_bag_refusal_records_minimized_failure() {
+            // Oracle: CR-16 & CR-20 — a MustAdmit case that refuses at runtime with
+            // RuntimeDivergence must record a minimized, replay-confirmed failure rather
+            // than silently passing with failure = None.
+            let cases = hand_enumerated_cases().unwrap();
+            let mut case = cases
+                .into_iter()
+                .find(|c| c.case_id == "boundary_ef06_runtime_duplicate_bag_lineage_tie_refused")
+                .expect("runtime tie case present");
+            case.expected = ExpectedAdmission::MustAdmit;
+            // Add extra lower-ranked filler rows so minimization must visibly shrink!
+            case.complete_history.push(OracleRow {
+                fields: BTreeMap::from([
+                    (
+                        "repo".to_owned(),
+                        OracleValue::String {
+                            value: "filler-1".to_owned(),
+                        },
+                    ),
+                    ("views".to_owned(), OracleValue::Int { value: 10 }),
+                    (
+                        "tag".to_owned(),
+                        OracleValue::String {
+                            value: "core".to_owned(),
+                        },
+                    ),
+                ]),
+                evidence_refs: vec!["ev-filler-1".to_owned()],
+            });
+            case.complete_history.push(OracleRow {
+                fields: BTreeMap::from([
+                    (
+                        "repo".to_owned(),
+                        OracleValue::String {
+                            value: "filler-2".to_owned(),
+                        },
+                    ),
+                    ("views".to_owned(), OracleValue::Int { value: 5 }),
+                    (
+                        "tag".to_owned(),
+                        OracleValue::String {
+                            value: "core".to_owned(),
+                        },
+                    ),
+                ]),
+                evidence_refs: vec!["ev-filler-2".to_owned()],
+            });
+
+            let outcome = run_small_world_case(&case).unwrap();
+            assert!(!outcome.admitted);
+            let fail = outcome
+                .failure
+                .expect("MustAdmit refusal on runtime duplicate-bag tie MUST record a failure");
+            assert_eq!(fail.original_history_len, 4);
+            assert_eq!(
+                fail.minimized_history_len, 2,
+                "ddmin must shrink out unrelated filler rows from corpus failure"
+            );
+            assert!(
+                fail.shrink_iterations > 0,
+                "corpus failure minimization must record shrink iterations"
+            );
+            assert!(
+                fail.reproduced,
+                "minimized corpus failure must be replay-confirmed"
+            );
+        }
+
+        #[test]
+        fn ef09_projected_alias_in_order_by_admits_without_false_missing_field_escape() {
+            // Oracle: CR-19 — SELECT repo AS project FROM repo_rank ORDER BY project must
+            // resolve `project` back to base field `repo` during runtime trace checking.
+            use ken_compiler::Layer;
+            use ken_compiler::evidence::CompletenessKind;
+            use ken_compiler::sufficient_stats::SufficientStatsRewritePolicy;
+            use ken_fuzz::{SmallWorldCase, SmallWorldSegment};
+
+            let ir =
+                parse_sql_to_ir("SELECT repo AS project FROM repo_rank ORDER BY project").unwrap();
+            let case = SmallWorldCase {
+                case_id: "golden_projected_alias_order_by".to_owned(),
+                seed: 0,
+                relation: "repo_rank".to_owned(),
+                ir,
+                requested_observations: vec![ObservationKind::Values, ObservationKind::RowOrder],
+                rewrite_policy: SufficientStatsRewritePolicy::Disabled,
+                complete_history: vec![
+                    OracleRow {
+                        fields: BTreeMap::from([
+                            (
+                                "repo".to_owned(),
+                                OracleValue::String {
+                                    value: "beta".to_owned(),
+                                },
+                            ),
+                            ("views".to_owned(), OracleValue::Int { value: 12 }),
+                            (
+                                "tag".to_owned(),
+                                OracleValue::String {
+                                    value: "core".to_owned(),
+                                },
+                            ),
+                        ]),
+                        evidence_refs: vec!["ev-beta".to_owned()],
+                    },
+                    OracleRow {
+                        fields: BTreeMap::from([
+                            (
+                                "repo".to_owned(),
+                                OracleValue::String {
+                                    value: "alpha".to_owned(),
+                                },
+                            ),
+                            ("views".to_owned(), OracleValue::Int { value: 15 }),
+                            (
+                                "tag".to_owned(),
+                                OracleValue::String {
+                                    value: "core".to_owned(),
+                                },
+                            ),
+                        ]),
+                        evidence_refs: vec!["ev-alpha".to_owned()],
+                    },
+                ],
+                segments: vec![SmallWorldSegment {
+                    segment_id: "seg-rank-all".to_owned(),
+                    relation: "repo_rank".to_owned(),
+                    layer: Layer::Silver,
+                    kind: CompletenessKind::CompleteRelation,
+                    domain: ken_compiler::evidence::PopulationDomain {
+                        equalities: Vec::new(),
+                        key_sets: Vec::new(),
+                        intervals: Vec::new(),
+                        null_constraints: Vec::new(),
+                        temporal_role: None,
+                        unrestricted: true,
+                    },
+                    temporal_axis: None,
+                    cohort: None,
+                }],
+                completions: Vec::new(),
+                expected: ExpectedAdmission::MustAdmit,
+            };
+
+            let outcome = run_small_world_case(&case).unwrap();
+            assert!(outcome.admitted, "valid alias query must admit");
+            assert!(
+                outcome.failure.is_none(),
+                "projected alias must not trigger false missing-field escape: {:?}",
+                outcome.failure
             );
         }
     }

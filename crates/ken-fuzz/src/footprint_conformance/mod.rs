@@ -254,6 +254,9 @@ fn run_retraction_and_operation_checks(
                 .saturating_add(outcome.dependencies_checked);
         }
         Err(reason) => {
+            let reproduced = verify_runner_up_becomes_first_after_retraction()
+                .err()
+                .is_some_and(|replay_err| replay_err == reason);
             failures.push(F10FailureRecord {
                 seed: base_seed,
                 case_id: "golden_runner_up_after_retraction".to_owned(),
@@ -266,8 +269,8 @@ fn run_retraction_and_operation_checks(
                     ken_compiler::evidence::ObservationKind::Lineage,
                 ],
                 first_differing_dependency: reason,
-                shrink_iterations: 0,
-                reproduced: true,
+                shrink_iterations: 1,
+                reproduced,
             });
         }
     }
@@ -278,6 +281,9 @@ fn run_retraction_and_operation_checks(
             strategies.insert("SourceReplay".to_owned());
         }
         Err(reason) => {
+            let reproduced = verify_f08_operation_conformance()
+                .err()
+                .is_some_and(|replay_err| replay_err == reason);
             failures.push(F10FailureRecord {
                 seed: base_seed,
                 case_id: "golden_f08_operation_conformance".to_owned(),
@@ -286,8 +292,8 @@ fn run_retraction_and_operation_checks(
                 minimized_history: Vec::new(),
                 requested_observations: vec![ken_compiler::evidence::ObservationKind::Values],
                 first_differing_dependency: reason,
-                shrink_iterations: 0,
-                reproduced: true,
+                shrink_iterations: 1,
+                reproduced,
             });
         }
     }
