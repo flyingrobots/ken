@@ -105,7 +105,7 @@ const READER_STYLE_TO_H1: &str = "</style>\n</head>\n<body>\n<div class=\"ken-pa
 const READER_H1_TO_STATIC_SUMMARY: &str = "</h1>\n<div class=\"ken-badge-row\">\n<span id=\"ken-replay-badge\" class=\"ken-badge\" data-ken-status=\"unverified\">Static summary · replay not run</span>\n</div>\n<div id=\"ken-live-announcer\" class=\"ken-sr-only\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\">Static summary · replay not run</div>\n<p id=\"ken-status-detail\" class=\"ken-status-detail\">Offline WASM worker has not executed yet. The static summary below is unverified.</p>\n<div id=\"ken-hypothetical-banner\" class=\"ken-hypothetical\" role=\"note\" data-ken-visible=\"false\"></div>\n</div>\n<div class=\"ken-controls\" role=\"toolbar\" aria-label=\"Replay and theme controls\">\n<button id=\"ken-btn-replay\" class=\"ken-btn ken-btn-primary\" type=\"button\">Replay</button>\n<button id=\"ken-btn-cancel\" class=\"ken-btn ken-btn-danger\" type=\"button\">Cancel</button>\n<button id=\"ken-theme-light\" class=\"ken-btn\" type=\"button\" data-ken-theme-btn=\"light\" aria-pressed=\"false\">Light</button>\n<button id=\"ken-theme-dark\" class=\"ken-btn\" type=\"button\" data-ken-theme-btn=\"dark\" aria-pressed=\"false\">Dark</button>\n<button id=\"ken-theme-system\" class=\"ken-btn\" type=\"button\" data-ken-theme-btn=\"system\" aria-pressed=\"true\">System</button>\n</div>\n</header>\n<noscript><div id=\"ken-noscript-notice\" class=\"ken-noscript\">Scripting is disabled. Offline WASM replay has not run; only the unverified static summary below is shown.</div></noscript>\n<main class=\"ken-grid\">\n<section id=\"ken-static-summary\" class=\"ken-card\" aria-labelledby=\"ken-static-heading\">\n<h2 id=\"ken-static-heading\">Unverified static summary</h2>\n<p id=\"ken-static-summary-text\">";
 
 /// Boilerplate between the static summary paragraph text and the artifact digest `<dd>`.
-const READER_STATIC_SUMMARY_TO_ARTIFACT_DIGEST: &str = "</p>\n<p class=\"ken-muted\">This static text is bundled for offline readability when scripting or WebAssembly is unavailable and is not a verified computation.</p>\n</section>\n<section id=\"ken-operations-section\" class=\"ken-card\" aria-labelledby=\"ken-operations-heading\">\n<h2 id=\"ken-operations-heading\">Offline reader actions</h2>\n<div class=\"ken-op-actions\" role=\"group\" aria-label=\"Counterfactual and baseline actions\">\n<button id=\"ken-btn-filter-g1\" class=\"ken-btn\" type=\"button\" data-ken-op=\"filterResultRows\" aria-describedby=\"ken-op-desc-filter\">Filter result rows: Hide g1</button>\n<button id=\"ken-btn-retract-source\" class=\"ken-btn\" type=\"button\" data-ken-op=\"retractSourceAssertion\" aria-describedby=\"ken-op-desc-retract\">Retract source assertion</button>\n<button id=\"ken-btn-reset\" class=\"ken-btn\" type=\"button\" data-ken-op=\"baseline\" aria-describedby=\"ken-op-desc-reset\">Reset</button>\n</div>\n<p id=\"ken-op-desc-filter\" class=\"ken-muted\">Filter result rows hides matching baseline rows without re-running history resolution.</p>\n<p id=\"ken-op-desc-retract\" class=\"ken-muted\">Retract source assertion re-resolves source history in a hypothetical branch and requires complete history.</p>\n<p id=\"ken-op-desc-reset\" class=\"ken-muted\">Reset restores the observed baseline query and clears hypothetical state.</p>\n<form id=\"ken-question-form\" class=\"ken-question-form\">\n<label for=\"ken-question-input\" class=\"ken-label\">New SQL question</label>\n<div class=\"ken-question-row\">\n<input id=\"ken-question-input\" class=\"ken-input\" type=\"text\" autocomplete=\"off\" placeholder=\"SELECT group, SUM(value) AS total FROM items WHERE group = 'g1' GROUP BY group\">\n<button id=\"ken-btn-ask\" class=\"ken-btn\" type=\"submit\">Run question</button>\n</div>\n</form>\n</section>\n<section id=\"ken-coverage-section\" class=\"ken-card\" aria-labelledby=\"ken-coverage-heading\">\n<h2 id=\"ken-coverage-heading\">Operation-specific coverage</h2>\n<ul id=\"ken-coverage-list\" class=\"ken-cov-list\">\n<li id=\"ken-cov-baseline\" data-ken-cov-status=\"pending\">Published baseline query · Pending</li>\n<li id=\"ken-cov-filter\" data-ken-cov-status=\"pending\">Filter result rows · Pending</li>\n<li id=\"ken-cov-retract\" data-ken-cov-status=\"pending\">Retract source assertion · Pending</li>\n<li id=\"ken-cov-question\" data-ken-cov-status=\"pending\">New SQL question · Fresh admission required per question</li>\n</ul>\n</section>\n<section id=\"ken-recomputed-section\" class=\"ken-card\" aria-labelledby=\"ken-results-heading\">\n<h2 id=\"ken-results-heading\">Recomputed offline results</h2>\n<ul id=\"ken-delta-list\" class=\"ken-delta-list\" aria-label=\"Counterfactual group deltas\" data-ken-visible=\"false\"></ul>\n<p id=\"ken-results-empty\" class=\"ken-muted\">Waiting for bounded WASM worker execution.</p>\n<table id=\"ken-results-table\" class=\"ken-table\">\n<thead id=\"ken-results-thead\"></thead>\n<tbody id=\"ken-results-tbody\"></tbody>\n</table>\n</section>\n<section id=\"ken-trust-section\" class=\"ken-card\" aria-labelledby=\"ken-trust-heading\">\n<h2 id=\"ken-trust-heading\">Verification &amp; identity facts</h2>\n<dl class=\"ken-facts\">\n<dt>Active operation</dt><dd id=\"ken-fact-operation\">Pending</dd>\n<dt>Transport integrity</dt><dd id=\"ken-fact-transport\">Not yet verified</dd>\n<dt>Evidence coverage</dt><dd id=\"ken-fact-coverage\">Pending</dd>\n<dt>Request footprint</dt><dd id=\"ken-fact-footprint\">Pending</dd>\n<dt>Replay match</dt><dd id=\"ken-fact-match\">Not run</dd>\n<dt>Source authentication</dt><dd id=\"ken-fact-auth\">Offline local carrier only · zero source credentials</dd>\n<dt>Scenario status</dt><dd id=\"ken-fact-scenario\">Not run</dd>\n<dt>Numeric profile</dt><dd id=\"ken-fact-profile\">Pending</dd>\n<dt>Result digest</dt><dd id=\"ken-fact-result-digest\">Pending</dd>\n<dt>Lineage refs</dt><dd id=\"ken-fact-lineage\">Pending</dd>\n<dt>Artifact digest</dt><dd id=\"ken-fact-artifact-digest\">";
+const READER_STATIC_SUMMARY_TO_ARTIFACT_DIGEST: &str = "</p>\n<p class=\"ken-muted\">This static text is bundled for offline readability when scripting or WebAssembly is unavailable and is not a verified computation.</p>\n</section>\n<section id=\"ken-operations-section\" class=\"ken-card\" aria-labelledby=\"ken-operations-heading\">\n<h2 id=\"ken-operations-heading\">Offline reader actions</h2>\n<div class=\"ken-op-actions\" role=\"group\" aria-label=\"Counterfactual and baseline actions\">\n<button id=\"ken-btn-filter-g1\" class=\"ken-btn\" type=\"button\" data-ken-op=\"filterResultRows\" aria-describedby=\"ken-op-desc-filter\">Filter result rows: Hide g1</button>\n<button id=\"ken-btn-retract-source\" class=\"ken-btn\" type=\"button\" data-ken-op=\"retractSourceAssertion\" aria-describedby=\"ken-op-desc-retract\">Retract source assertion</button>\n<button id=\"ken-btn-reset\" class=\"ken-btn\" type=\"button\" data-ken-op=\"baseline\" aria-describedby=\"ken-op-desc-reset\">Reset</button>\n</div>\n<p id=\"ken-op-desc-filter\" class=\"ken-muted\">Filter result rows hides matching baseline rows without re-running history resolution.</p>\n<p id=\"ken-op-desc-retract\" class=\"ken-muted\">Retract source assertion re-resolves source history in a hypothetical branch and requires complete history.</p>\n<p id=\"ken-op-desc-reset\" class=\"ken-muted\">Reset restores the observed baseline query and clears hypothetical state.</p>\n<form id=\"ken-question-form\" class=\"ken-question-form\">\n<label for=\"ken-question-input\" class=\"ken-label\">New SQL question</label>\n<div class=\"ken-question-row\">\n<input id=\"ken-question-input\" class=\"ken-input\" type=\"text\" autocomplete=\"off\" placeholder=\"SELECT group, SUM(value) AS total FROM items WHERE group = 'g1' GROUP BY group\">\n<button id=\"ken-btn-ask\" class=\"ken-btn\" type=\"submit\">Run question</button>\n</div>\n<label for=\"ken-question-params\" class=\"ken-label ken-params-label\">Typed parameters (optional JSON)</label>\n<input id=\"ken-question-params\" class=\"ken-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Optional JSON parameters\">\n<label class=\"ken-checkbox-label\"><input id=\"ken-question-preview\" type=\"checkbox\"> Preview over released rows only (completeness not established)</label>\n</form>\n</section>\n<section id=\"ken-coverage-section\" class=\"ken-card\" aria-labelledby=\"ken-coverage-heading\">\n<h2 id=\"ken-coverage-heading\">Operation-specific coverage</h2>\n<ul id=\"ken-coverage-list\" class=\"ken-cov-list\">\n<li id=\"ken-cov-baseline\" data-ken-cov-status=\"pending\">Published baseline query · Pending</li>\n<li id=\"ken-cov-filter\" data-ken-cov-status=\"pending\">Filter result rows · Pending</li>\n<li id=\"ken-cov-retract\" data-ken-cov-status=\"pending\">Retract source assertion · Pending</li>\n<li id=\"ken-cov-question\" data-ken-cov-status=\"pending\">New SQL question · Fresh admission required per question</li>\n</ul>\n</section>\n<section id=\"ken-recomputed-section\" class=\"ken-card\" aria-labelledby=\"ken-results-heading\">\n<h2 id=\"ken-results-heading\">Recomputed offline results</h2>\n<ul id=\"ken-delta-list\" class=\"ken-delta-list\" aria-label=\"Counterfactual group deltas\" data-ken-visible=\"false\"></ul>\n<p id=\"ken-results-empty\" class=\"ken-muted\">Waiting for bounded WASM worker execution.</p>\n<table id=\"ken-results-table\" class=\"ken-table\">\n<thead id=\"ken-results-thead\"></thead>\n<tbody id=\"ken-results-tbody\"></tbody>\n</table>\n</section>\n<section id=\"ken-history-section\" class=\"ken-card\" aria-labelledby=\"ken-history-heading\">\n<h2 id=\"ken-history-heading\">Local question history</h2>\n<p id=\"ken-history-empty\" class=\"ken-muted\">No follow-up questions submitted yet. Parent carrier and receipts remain unchanged.</p>\n<ol id=\"ken-history-list\" class=\"ken-history-list\" aria-label=\"Local offline question history\"></ol>\n</section>\n<section id=\"ken-trust-section\" class=\"ken-card\" aria-labelledby=\"ken-trust-heading\">\n<h2 id=\"ken-trust-heading\">Verification &amp; identity facts</h2>\n<dl class=\"ken-facts\">\n<dt>Active operation</dt><dd id=\"ken-fact-operation\">Pending</dd>\n<dt>Transport integrity</dt><dd id=\"ken-fact-transport\">Not yet verified</dd>\n<dt>Evidence coverage</dt><dd id=\"ken-fact-coverage\">Pending</dd>\n<dt>Request footprint</dt><dd id=\"ken-fact-footprint\">Pending</dd>\n<dt>Derived question digest</dt><dd id=\"ken-fact-question-digest\">None</dd>\n<dt>Query IR digest</dt><dd id=\"ken-fact-query-ir-digest\">Pending</dd>\n<dt>Publication state</dt><dd id=\"ken-fact-publication-state\">Local only · parent carrier unchanged</dd>\n<dt>Replay match</dt><dd id=\"ken-fact-match\">Not run</dd>\n<dt>Source authentication</dt><dd id=\"ken-fact-auth\">Offline local carrier only · zero source credentials</dd>\n<dt>Scenario status</dt><dd id=\"ken-fact-scenario\">Not run</dd>\n<dt>Numeric profile</dt><dd id=\"ken-fact-profile\">Pending</dd>\n<dt>Result digest</dt><dd id=\"ken-fact-result-digest\">Pending</dd>\n<dt>Lineage refs</dt><dd id=\"ken-fact-lineage\">Pending</dd>\n<dt>Artifact digest</dt><dd id=\"ken-fact-artifact-digest\">";
 
 /// Boilerplate between the artifact digest and the shell version `<dd>`.
 const READER_ARTIFACT_TO_SHELL_VERSION: &str =
@@ -1231,6 +1231,51 @@ mod tests {
     }
 
     #[test]
+    fn html_f3_on_compiled_catch_guards_stale_run_id_before_enter_unavailable() {
+        let compiled_start = READER_JS
+            .find("function onCompiled(wasmModule) {")
+            .unwrap_or_else(|| panic!("onCompiled callback missing from reader.js"));
+        let compile_err_offset = READER_JS[compiled_start..]
+            .find("function onCompileError(")
+            .unwrap_or_else(|| panic!("onCompileError callback missing from reader.js"));
+        let on_compiled_body = &READER_JS[compiled_start..compiled_start + compile_err_offset];
+
+        let catch_pos = on_compiled_body
+            .find("} catch (postErr) {")
+            .unwrap_or_else(|| panic!("onCompiled must catch synchronous postMessage errors"));
+        let catch_body = &on_compiled_body[catch_pos..];
+
+        let stale_guard_pos = catch_body
+            .find("if (myRunId !== activeRunId)")
+            .unwrap_or_else(|| {
+                panic!(
+                    "onCompiled catch (postErr) must guard stale runs with myRunId !== activeRunId"
+                )
+            });
+        let unavailable_pos = catch_body
+            .find("enterUnavailable(")
+            .unwrap_or_else(|| panic!("onCompiled catch (postErr) must call enterUnavailable"));
+
+        assert!(
+            stale_guard_pos < unavailable_pos,
+            "myRunId !== activeRunId guard must precede enterUnavailable in catch (postErr)"
+        );
+        let guard_block = &catch_body[stale_guard_pos..unavailable_pos];
+        assert!(
+            guard_block.contains("staleResponsesDropped += 1;"),
+            "stale postErr branch must increment staleResponsesDropped"
+        );
+        assert!(
+            guard_block.contains("terminateWorkerHandle(worker, blobUrl);"),
+            "stale postErr branch must terminate the stale worker handle"
+        );
+        assert!(
+            guard_block.contains("return;"),
+            "stale postErr branch must return before enterUnavailable"
+        );
+    }
+
+    #[test]
     fn html_f4_cr1_effective_max_document_bytes_componentwise_min_semantics() {
         let default_limits = OfflineReaderLimits::default();
         assert_eq!(
@@ -1375,5 +1420,93 @@ mod tests {
         };
         both_tightened.html.max_document_bytes = exact_len;
         assert_eq!(both_tightened.effective_max_document_bytes(), exact_len - 1);
+    }
+
+    #[test]
+    fn html_cr1_update_facts_on_reset_resets_question_coverage_without_clearing_carrier_capabilities()
+     {
+        let reset_start = READER_JS
+            .find("function updateFactsOnReset(matchLabel, operationLabel) {")
+            .unwrap_or_else(|| panic!("updateFactsOnReset missing from reader.js"));
+        let reset_end_rel = READER_JS[reset_start..]
+            .find("\n  }\n")
+            .unwrap_or_else(|| panic!("updateFactsOnReset closing brace missing from reader.js"));
+        let reset_body = &READER_JS[reset_start..reset_start + reset_end_rel];
+
+        assert!(
+            reset_body.contains("covQuestionEl"),
+            "updateFactsOnReset must reset request-specific covQuestionEl; body:\n{reset_body}"
+        );
+        assert!(
+            reset_body.contains("data-ken-cov-status") && reset_body.contains("\"pending\""),
+            "updateFactsOnReset must invalidate covQuestionEl data-ken-cov-status back to pending; body:\n{reset_body}"
+        );
+        assert!(
+            reset_body
+                .to_ascii_lowercase()
+                .contains("fresh admission required"),
+            "updateFactsOnReset must restore fresh-admission-required text on covQuestionEl; body:\n{reset_body}"
+        );
+        for carrier_el in ["covBaselineEl", "covFilterEl", "covRetractEl"] {
+            assert!(
+                !reset_body.contains(carrier_el),
+                "updateFactsOnReset must keep carrier-wide capability {carrier_el} separate; body:\n{reset_body}"
+            );
+        }
+
+        // Verify all three reset lifecycle paths invoke updateFactsOnReset.
+        for fn_sig in [
+            "function startReaderOperation(actionRequest, options) {",
+            "function cancelReplay(reason) {",
+            "function enterUnavailable(reason) {",
+        ] {
+            let fn_start = READER_JS
+                .find(fn_sig)
+                .unwrap_or_else(|| panic!("{fn_sig} missing from reader.js"));
+            let snippet = &READER_JS[fn_start..(fn_start + 1200).min(READER_JS.len())];
+            assert!(
+                snippet.contains("updateFactsOnReset("),
+                "{fn_sig} must call updateFactsOnReset"
+            );
+        }
+    }
+
+    #[test]
+    fn html_cr2_worker_creation_tracks_and_revokes_blob_url_before_and_on_constructor_failure() {
+        let start_op = READER_JS
+            .find("function startReaderOperation(actionRequest, options) {")
+            .unwrap_or_else(|| panic!("startReaderOperation missing from reader.js"));
+        let start_replay = READER_JS[start_op..]
+            .find("function startReplay(options) {")
+            .unwrap_or_else(|| panic!("startReplay missing from reader.js"));
+        let op_body = &READER_JS[start_op..start_op + start_replay];
+
+        let create_url_pos = op_body
+            .find("URL.createObjectURL(blob)")
+            .unwrap_or_else(|| panic!("URL.createObjectURL(blob) missing from reader.js"));
+        let track_url_pos = op_body
+            .find("liveBlobUrls.add(blobUrl)")
+            .unwrap_or_else(|| panic!("liveBlobUrls.add(blobUrl) missing from reader.js"));
+        let new_worker_pos = op_body
+            .find("new Worker(blobUrl)")
+            .unwrap_or_else(|| panic!("new Worker(blobUrl) missing from reader.js"));
+        assert!(
+            create_url_pos < track_url_pos && track_url_pos < new_worker_pos,
+            "liveBlobUrls.add(blobUrl) must happen after URL.createObjectURL(blob) and BEFORE new Worker(blobUrl)"
+        );
+
+        let catch_pos = op_body
+            .find("} catch (spawnErr) {")
+            .unwrap_or_else(|| panic!("catch (spawnErr) missing from reader.js"));
+        let catch_body = &op_body[catch_pos..];
+        let unavailable_pos = catch_body
+            .find("enterUnavailable(")
+            .unwrap_or_else(|| panic!("enterUnavailable missing from catch (spawnErr)"));
+        let before_unavailable = &catch_body[..unavailable_pos];
+        assert!(
+            before_unavailable.contains("terminateWorkerHandle(null, ")
+                || before_unavailable.contains("URL.revokeObjectURL("),
+            "catch (spawnErr) must revoke any created blobUrl before calling enterUnavailable; saw:\n{catch_body}"
+        );
     }
 }

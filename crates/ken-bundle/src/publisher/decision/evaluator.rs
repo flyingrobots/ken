@@ -496,6 +496,16 @@ fn verify_staged_candidate_bindings(
             });
     }
 
+    if candidate.disclosure_inventory_digest() != disclosure.inventory().inventory_digest() {
+        state
+            .deny_reasons
+            .insert(DecisionReason::StagedCandidateBindingMismatch {
+            detail:
+                "staged candidate disclosure inventory digest disagreed with evaluated disclosure"
+                    .to_owned(),
+        });
+    }
+
     let inv = candidate.inventory();
     if inv.template_id() != request.auth_request.template
         || inv.output_shape() != request.auth_request.output_shape
@@ -508,18 +518,33 @@ fn verify_staged_candidate_bindings(
             });
     }
 
-    if let Some(proj) = request.staged_projection {
-        let claim_matches =
-            inv.projected_claim_digest() == Some(proj.projected_claim().claim_digest.as_str());
-        let mapping_matches = candidate.private_derivation_mapping_digest()
-            == Some(proj.private_mapping().mapping_digest());
-        if !claim_matches || !mapping_matches {
-            state
-                .deny_reasons
-                .insert(DecisionReason::StagedCandidateBindingMismatch {
-                    detail: "staged candidate did not bind the supplied StagedProjection"
-                        .to_owned(),
-                });
+    match request.staged_projection {
+        Some(proj) => {
+            let claim_matches =
+                inv.projected_claim_digest() == Some(proj.projected_claim().claim_digest.as_str());
+            let mapping_matches = candidate.private_derivation_mapping_digest()
+                == Some(proj.private_mapping().mapping_digest());
+            if !claim_matches || !mapping_matches {
+                state
+                    .deny_reasons
+                    .insert(DecisionReason::StagedCandidateBindingMismatch {
+                        detail: "staged candidate did not bind the supplied StagedProjection"
+                            .to_owned(),
+                    });
+            }
+        }
+        None => {
+            if inv.projected_claim_digest().is_some()
+                || candidate.private_derivation_mapping_digest().is_some()
+            {
+                state
+                    .deny_reasons
+                    .insert(DecisionReason::StagedCandidateBindingMismatch {
+                        detail:
+                            "staged candidate bound a StagedProjection but request.staged_projection was None"
+                                .to_owned(),
+                    });
+            }
         }
     }
 

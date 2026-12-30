@@ -208,6 +208,7 @@ dependencies = [
  "ken-exec",
  "ken-history",
  "ken-numeric",
+ "ken-wasm-core",
  "ken-workbench",
  "parley-vous-core",
  "serde",

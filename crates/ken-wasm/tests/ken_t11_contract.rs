@@ -272,16 +272,253 @@ mod ken_t11_contract {
         out
     }
 
-    fn compiled_wasm_path() -> Option<&'static Path> {
+    fn node_available() -> bool {
+        Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn require_browser_runtime() -> bool {
+        matches!(
+            std::env::var("KEN_REQUIRE_BROWSER_RUNTIME").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    }
+
+    fn require_wasm_runtime() -> bool {
+        matches!(
+            std::env::var("KEN_REQUIRE_WASM_RUNTIME").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        ) || require_browser_runtime()
+    }
+
+    fn allow_prebuilt_wasm() -> bool {
+        matches!(
+            std::env::var("KEN_ALLOW_PREBUILT_WASM").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    }
+
+    fn explicit_prebuilt_wasm_path() -> Option<PathBuf> {
+        std::env::var("KEN_PREBUILT_WASM_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn has_wasm_std(rustc_bin: &Path) -> bool {
+        let Ok(out) = Command::new(rustc_bin)
+            .args(["--print", "sysroot"])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Path::new(&sysroot)
+            .join("lib/rustlib/wasm32-unknown-unknown/lib")
+            .is_dir()
+    }
+
+    fn find_wasm_toolchain_bin() -> Option<PathBuf> {
+        if let Ok(out) = Command::new("rustup").args(["which", "rustc"]).output()
+            && out.status.success()
+        {
+            let rustc_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if has_wasm_std(&rustc_path) {
+                return rustc_path.parent().map(Path::to_path_buf);
+            }
+        }
+        None
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MissingWasmTargetResolution {
+        UsePrebuilt(PathBuf),
+        Skip,
+        Fail(String),
+    }
+
+    /// Resolves what to do when `wasm32-unknown-unknown` is absent so `T11` NEVER
+    /// silently validates against a stale prebuilt `.wasm` artifact on disk.
+    fn resolve_missing_wasm_target(
+        require_runtime: bool,
+        allow_prebuilt: bool,
+        explicit_prebuilt: Option<&Path>,
+        default_prebuilt: &Path,
+        path_exists: impl Fn(&Path) -> bool,
+    ) -> MissingWasmTargetResolution {
+        if let Some(explicit) = explicit_prebuilt {
+            return if path_exists(explicit) {
+                MissingWasmTargetResolution::UsePrebuilt(explicit.to_path_buf())
+            } else {
+                MissingWasmTargetResolution::Fail(format!(
+                    "KEN_PREBUILT_WASM_PATH={} was set, but no .wasm artifact exists at that path",
+                    explicit.display()
+                ))
+            };
+        }
+        if allow_prebuilt {
+            return if path_exists(default_prebuilt) {
+                MissingWasmTargetResolution::UsePrebuilt(default_prebuilt.to_path_buf())
+            } else {
+                MissingWasmTargetResolution::Fail(format!(
+                    "KEN_ALLOW_PREBUILT_WASM=1 was set, but no prebuilt .wasm artifact exists at {}",
+                    default_prebuilt.display()
+                ))
+            };
+        }
+        if require_runtime {
+            MissingWasmTargetResolution::Fail(
+                "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but optional wasm32-unknown-unknown target is not installed (refusing to silently use a stale prebuilt .wasm; set KEN_ALLOW_PREBUILT_WASM=1 or KEN_PREBUILT_WASM_PATH to opt in explicitly)".to_owned(),
+            )
+        } else {
+            MissingWasmTargetResolution::Skip
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BrowserSmokePlan<'a> {
+        Run {
+            reader_path: &'a Path,
+            chrome_bin: &'a Path,
+        },
+        Skip,
+        Fail(String),
+    }
+
+    fn resolve_browser_smoke_plan<'a>(
+        require_browser: bool,
+        node_ok: bool,
+        reader_path: Option<&'a Path>,
+        chrome_bin: Option<&'a Path>,
+    ) -> BrowserSmokePlan<'a> {
+        if !node_ok {
+            return if require_browser {
+                BrowserSmokePlan::Fail(
+                    "KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable".to_owned(),
+                )
+            } else {
+                BrowserSmokePlan::Skip
+            };
+        }
+        let Some(reader_path) = reader_path else {
+            return if require_browser {
+                BrowserSmokePlan::Fail(
+                    "KEN_REQUIRE_BROWSER_RUNTIME=1 set but compiled WASM offline reader HTML is unavailable"
+                        .to_owned(),
+                )
+            } else {
+                BrowserSmokePlan::Skip
+            };
+        };
+        let Some(chrome_bin) = chrome_bin else {
+            return if require_browser {
+                BrowserSmokePlan::Fail(
+                    "KEN_REQUIRE_BROWSER_RUNTIME=1 set but no local Chrome/Chromium binary was found (set KEN_CHROME_BIN to override)"
+                        .to_owned(),
+                )
+            } else {
+                BrowserSmokePlan::Skip
+            };
+        };
+        BrowserSmokePlan::Run {
+            reader_path,
+            chrome_bin,
+        }
+    }
+
+    fn ensure_compiled_wasm() -> Option<&'static Path> {
         COMPILED_WASM
             .get_or_init(|| {
-                let candidate =
-                    repo_root().join("target/wasm32-unknown-unknown/release/ken_wasm.wasm");
-                if candidate.is_file() {
-                    Some(candidate)
-                } else {
-                    None
+                let root = repo_root();
+                let default_prebuilt =
+                    root.join("target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+
+                if !node_available() {
+                    assert!(
+                        !require_wasm_runtime(),
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
+                    );
+                    return None;
                 }
+
+                let toolchain_bin = find_wasm_toolchain_bin();
+                let default_has_wasm =
+                    toolchain_bin.is_none() && has_wasm_std(Path::new("rustc"));
+                if toolchain_bin.is_none() && !default_has_wasm {
+                    let explicit_prebuilt = explicit_prebuilt_wasm_path();
+                    return match resolve_missing_wasm_target(
+                        require_wasm_runtime(),
+                        allow_prebuilt_wasm(),
+                        explicit_prebuilt.as_deref(),
+                        &default_prebuilt,
+                        Path::is_file,
+                    ) {
+                        MissingWasmTargetResolution::UsePrebuilt(path) => Some(path),
+                        MissingWasmTargetResolution::Skip => None,
+                        MissingWasmTargetResolution::Fail(msg) => panic!("{msg}"),
+                    };
+                }
+
+                // Dedicated target subdir prevents contention with parallel workspace cargo tests
+                // and guarantees a fresh build of current ken-wasm sources (never stale prebuilt).
+                let wasm_target_dir = root.join("target/t11-wasm-contract");
+                let mut cmd = Command::new(
+                    toolchain_bin
+                        .as_ref()
+                        .map_or_else(|| PathBuf::from("cargo"), |b| b.join("cargo")),
+                );
+                if let Some(bin_dir) = &toolchain_bin {
+                    let old_path = std::env::var_os("PATH").unwrap_or_default();
+                    let mut paths = vec![bin_dir.clone()];
+                    paths.extend(std::env::split_paths(&old_path));
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        cmd.env("PATH", joined);
+                    }
+                }
+                let status = cmd
+                    .current_dir(&root)
+                    .env("CARGO_TARGET_DIR", &wasm_target_dir)
+                    .args([
+                        "build",
+                        "-p",
+                        "ken-wasm",
+                        "--target",
+                        "wasm32-unknown-unknown",
+                        "--release",
+                        "--locked",
+                    ])
+                    .status();
+                let Ok(status) = status else {
+                    assert!(
+                        !require_wasm_runtime(),
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but spawning `cargo build` for wasm32-unknown-unknown failed"
+                    );
+                    return None;
+                };
+                if !status.success() {
+                    assert!(
+                        !require_wasm_runtime(),
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but compiling ken-wasm for wasm32-unknown-unknown failed with status {status}"
+                    );
+                    return None;
+                }
+                let compiled =
+                    wasm_target_dir.join("wasm32-unknown-unknown/release/ken_wasm.wasm");
+                if !compiled.is_file() {
+                    assert!(
+                        !require_wasm_runtime(),
+                        "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but compiled wasm artifact was not produced at {}",
+                        compiled.display()
+                    );
+                    return None;
+                }
+                Some(compiled)
             })
             .as_deref()
     }
@@ -290,9 +527,10 @@ mod ken_t11_contract {
         CHROME_BIN
             .get_or_init(|| {
                 if let Ok(env_bin) = std::env::var("KEN_CHROME_BIN") {
-                    let p = PathBuf::from(env_bin);
-                    if p.is_file() {
-                        return Some(p);
+                    let trimmed = env_bin.trim();
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed);
+                        return p.is_file().then_some(p);
                     }
                 }
                 for candidate in [
@@ -305,6 +543,19 @@ mod ken_t11_contract {
                     let p = PathBuf::from(candidate);
                     if p.is_file() {
                         return Some(p);
+                    }
+                }
+                for name in ["google-chrome", "chromium", "chromium-browser"] {
+                    if let Ok(out) = Command::new("which").arg(name).output()
+                        && out.status.success()
+                    {
+                        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        if !s.is_empty() {
+                            let p = PathBuf::from(s);
+                            if p.is_file() {
+                                return Some(p);
+                            }
+                        }
                     }
                 }
                 None
@@ -1558,11 +1809,15 @@ mod ken_t11_contract {
             )
             .expect("write parent.ken");
 
-            let wasm_bytes = compiled_wasm_path().map(|p| {
+            let wasm_bytes = ensure_compiled_wasm().map(|p| {
                 let bytes = fs::read(p).expect("read compiled ken_wasm.wasm");
                 verify_zero_host_imports(&bytes).expect("compiled wasm zero host imports");
                 bytes
             });
+            assert!(
+                wasm_bytes.is_some() || !require_wasm_runtime(),
+                "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but compiled ken_wasm.wasm is unavailable"
+            );
 
             let presentation = ChildPresentationSpec {
                 title: dataset.title.clone(),
@@ -1813,11 +2068,22 @@ mod ken_t11_contract {
                             )
                             .map_err(|e| format!("native verify offline reader HTML failed: {e}"))?;
                             assert_eq!(report_reader.facts, report_ken.facts);
+                        }
 
-                            if find_chrome().is_some() {
+                        match resolve_browser_smoke_plan(
+                            require_browser_runtime(),
+                            node_available(),
+                            reloc_reader,
+                            find_chrome(),
+                        ) {
+                            BrowserSmokePlan::Run {
+                                reader_path,
+                                chrome_bin,
+                            } => {
                                 let smoke_script =
                                     repo_root().join("tools/wasm/offline-browser-smoke.mjs");
                                 let output = Command::new("node")
+                                    .env("KEN_CHROME_BIN", chrome_bin)
                                     .arg(&smoke_script)
                                     .arg("child-golden")
                                     .arg(reader_path)
@@ -1867,6 +2133,8 @@ mod ken_t11_contract {
                                     "offline browser child replay must trigger zero CSP violations"
                                 );
                             }
+                            BrowserSmokePlan::Skip => {}
+                            BrowserSmokePlan::Fail(msg) => return Err(msg),
                         }
 
                         Ok(())
@@ -2602,6 +2870,97 @@ mod ken_t11_contract {
                     "seed={seed} iter={iter}: child max_total_bytes - 1 must fail closed, got {err_child_total:?}"
                 );
             }
+        }
+
+        #[test]
+        fn missing_wasm_target_never_silently_uses_stale_prebuilt_artifact() {
+            let stale_default =
+                Path::new("/tmp/stale/target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+            let explicit_ok = Path::new("/tmp/explicit/ken_wasm.wasm");
+            let explicit_missing = Path::new("/tmp/explicit/missing.wasm");
+
+            // Stale prebuilt exists on disk, neither opt-in nor require set -> Skip (never silently use!).
+            assert_eq!(
+                resolve_missing_wasm_target(false, false, None, stale_default, |_| true),
+                MissingWasmTargetResolution::Skip
+            );
+
+            // Stale prebuilt exists on disk, require set, no opt-in -> Fail loudly!
+            assert!(matches!(
+                resolve_missing_wasm_target(true, false, None, stale_default, |_| true),
+                MissingWasmTargetResolution::Fail(msg) if msg.contains("stale prebuilt")
+            ));
+
+            // Explicit KEN_ALLOW_PREBUILT_WASM=1 opts in only when present.
+            assert_eq!(
+                resolve_missing_wasm_target(true, true, None, stale_default, |p| p
+                    == stale_default),
+                MissingWasmTargetResolution::UsePrebuilt(stale_default.to_path_buf())
+            );
+            assert!(matches!(
+                resolve_missing_wasm_target(false, true, None, stale_default, |_| false),
+                MissingWasmTargetResolution::Fail(msg) if msg.contains("KEN_ALLOW_PREBUILT_WASM=1")
+            ));
+
+            // Explicit KEN_PREBUILT_WASM_PATH opts in only when present.
+            assert_eq!(
+                resolve_missing_wasm_target(true, false, Some(explicit_ok), stale_default, |p| p
+                    == explicit_ok),
+                MissingWasmTargetResolution::UsePrebuilt(explicit_ok.to_path_buf())
+            );
+            assert!(matches!(
+                resolve_missing_wasm_target(
+                    false,
+                    false,
+                    Some(explicit_missing),
+                    stale_default,
+                    |_| false
+                ),
+                MissingWasmTargetResolution::Fail(msg) if msg.contains("KEN_PREBUILT_WASM_PATH")
+            ));
+        }
+
+        #[test]
+        fn browser_smoke_plan_enforces_require_browser_runtime_and_node_availability() {
+            let reader = Path::new("/tmp/relocated/child.reader.html");
+            let chrome = Path::new("/usr/bin/chromium");
+
+            // All runtimes present -> Run with explicit chrome_bin.
+            assert_eq!(
+                resolve_browser_smoke_plan(true, true, Some(reader), Some(chrome)),
+                BrowserSmokePlan::Run {
+                    reader_path: reader,
+                    chrome_bin: chrome,
+                }
+            );
+
+            // Missing node/reader/chrome with require_browser=false -> Skip cleanly (Linux CI).
+            assert_eq!(
+                resolve_browser_smoke_plan(false, false, Some(reader), Some(chrome)),
+                BrowserSmokePlan::Skip
+            );
+            assert_eq!(
+                resolve_browser_smoke_plan(false, true, None, Some(chrome)),
+                BrowserSmokePlan::Skip
+            );
+            assert_eq!(
+                resolve_browser_smoke_plan(false, true, Some(reader), None),
+                BrowserSmokePlan::Skip
+            );
+
+            // Missing node/reader/chrome with require_browser=true -> Fail loudly!
+            assert!(matches!(
+                resolve_browser_smoke_plan(true, false, Some(reader), Some(chrome)),
+                BrowserSmokePlan::Fail(msg) if msg.contains("`node`")
+            ));
+            assert!(matches!(
+                resolve_browser_smoke_plan(true, true, None, Some(chrome)),
+                BrowserSmokePlan::Fail(msg) if msg.contains("compiled WASM")
+            ));
+            assert!(matches!(
+                resolve_browser_smoke_plan(true, true, Some(reader), None),
+                BrowserSmokePlan::Fail(msg) if msg.contains("Chrome/Chromium")
+            ));
         }
     }
 }
