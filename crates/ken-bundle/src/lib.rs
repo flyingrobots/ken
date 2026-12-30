@@ -54,12 +54,16 @@ pub use carrier::{
 };
 pub use html::{
     DecodedHtmlBundleV2, ExtractedHtmlCarrier, HTML_CARRIER_PROFILE_V1, HTML_DISTRIBUTION_DOMAIN,
-    HTML_PAYLOAD_ELEMENT_ID, HTML_PAYLOAD_ENCODING_ATTR, HTML_PAYLOAD_ENCODING_BASE64,
-    HTML_PAYLOAD_MIME_TYPE, HTML_PAYLOAD_PROFILE_ATTR, HTML_SHELL_DOMAIN, HtmlCarrierDocument,
-    HtmlCarrierError, HtmlCarrierLimits, HtmlCarrierProfile, HtmlShellSpec,
-    compute_html_distribution_digest, compute_html_shell_digest, decode_html_carrier_v2,
-    decode_html_carrier_v2_reader, extract_carrier_bytes_from_html, read_html_carrier_v2_from_path,
-    render_html_carrier_v2, write_html_carrier_v2_to_path,
+    HTML_OFFLINE_READER_SHELL_VERSION, HTML_PAYLOAD_ELEMENT_ID, HTML_PAYLOAD_ENCODING_ATTR,
+    HTML_PAYLOAD_ENCODING_BASE64, HTML_PAYLOAD_MIME_TYPE, HTML_PAYLOAD_PROFILE_ATTR,
+    HTML_SHELL_DOMAIN, HTML_WASM_ELEMENT_ID, HTML_WASM_MIME_TYPE, HTML_WASM_SHA256_ATTR,
+    HTML_WORKER_SOURCE_ELEMENT_ID, HTML_WORKER_SOURCE_MIME_TYPE, HtmlCarrierDocument,
+    HtmlCarrierError, HtmlCarrierLimits, HtmlCarrierProfile, HtmlShellSpec, OfflineReaderDocument,
+    OfflineReaderLimits, OfflineReaderShellSpec, compute_html_distribution_digest,
+    compute_html_shell_digest, decode_html_carrier_v2, decode_html_carrier_v2_reader,
+    extract_carrier_bytes_from_html, read_html_carrier_v2_from_path, render_html_carrier_v2,
+    render_offline_html_reader_v2, write_html_carrier_v2_to_path,
+    write_offline_html_reader_v2_to_path,
 };
 pub use v2::{
     BUNDLE_V2_FORMAT_VERSION, BUNDLE_V2_MANIFEST_DOMAIN, BundleEntryInputV2, BundleEntryV2,
