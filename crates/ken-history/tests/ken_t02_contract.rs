@@ -12,6 +12,7 @@
 )]
 
 mod ken_t02_contract {
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
 
     use ken_canon::domain_digest_hex;
@@ -28,10 +29,11 @@ mod ken_t02_contract {
     };
     use ken_compiler::footprint::FootprintLimits;
     use ken_compiler::operations::{
-        DEFAULT_SOURCE_REHEARSAL_VERSION, OperationAdmissionOutcome, OperationAdmissionRequest,
-        OperationAdmissionToken, OperationEvidenceBundle, OperationFootprintVariant,
-        SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget,
-        SourceRoleCoverageState, SourceRoleEntry, admit_operation,
+        DEFAULT_SOURCE_REHEARSAL_VERSION, MAX_SOURCE_ROLES_ENTRIES, OperationAdmissionOutcome,
+        OperationAdmissionRequest, OperationAdmissionToken, OperationError,
+        OperationEvidenceBundle, OperationFootprintVariant, SourceHistoryInventory,
+        SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget, SourceRoleCoverageState,
+        SourceRoleEntry, admit_operation,
     };
     use ken_compiler::trust::{
         AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
@@ -46,15 +48,18 @@ mod ken_t02_contract {
         Assertion, AssertionId, AssertionKind, AssertionOverlay, AssertionOverlayTarget,
         AuthoritativeInventory, BranchFactTrace, CaptureInput, CoverageError, CutFileSource,
         CutManifest, OverlayBinding, PARLEY_PROVIDER_KIND, ResolutionDisposition, ResolveError,
-        ScenarioRefusalReason, ScenarioResolutionBudget, ScenarioResolutionRequest,
+        ScanError, ScenarioRefusalReason, ScenarioResolutionBudget, ScenarioResolutionRequest,
         build_source_history_inventory_from_assertions, build_source_history_inventory_from_cut,
         capture_manifest, compute_assertion_overlay_digest, compute_inventory_scope_digest,
         parse_assertion, pin_authoritative_inventory, resolve_parley_scenario,
-        resolve_verified_cut, scan_verified_cut,
+        resolve_verified_cut, scan_verified_cut, scan_verified_cut_with_limit,
     };
     use parley_vous_core::digest::sha256_hex;
     use parley_vous_core::memory::MemoryFilesystem;
-    use parley_vous_core::port::{Access, ByteWindow, Filesystem, UnixNanos};
+    use parley_vous_core::port::{
+        Access, ByteWindow, Filesystem, FsError, IfAbsent, Metadata, UnixNanos,
+    };
+    use parley_vous_core::read::CHUNK_BYTES;
     use serde::Deserialize;
     use serde_json::{Value, json};
 
@@ -2415,5 +2420,766 @@ mod ken_t02_contract {
             assert!(!diag.message.contains("other-tenant"));
             assert!(!diag.message.contains("audience:t02-test"));
         }
+    }
+
+    struct CountingFilesystem {
+        inner: MemoryFilesystem,
+        read_calls: Cell<u64>,
+        bytes_read: Cell<u64>,
+        paths_read: RefCell<BTreeSet<String>>,
+    }
+
+    impl CountingFilesystem {
+        fn new(inner: MemoryFilesystem) -> Self {
+            Self {
+                inner,
+                read_calls: Cell::new(0),
+                bytes_read: Cell::new(0),
+                paths_read: RefCell::new(BTreeSet::new()),
+            }
+        }
+
+        fn read_calls(&self) -> u64 {
+            self.read_calls.get()
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read.get()
+        }
+
+        fn paths_read(&self) -> BTreeSet<String> {
+            self.paths_read.borrow().clone()
+        }
+    }
+
+    impl Filesystem for CountingFilesystem {
+        fn read(&self, path: &str) -> Result<Vec<u8>, FsError> {
+            let bytes = self.inner.read(path)?;
+            self.read_calls.set(self.read_calls.get() + 1);
+            self.bytes_read
+                .set(self.bytes_read.get() + u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            self.paths_read.borrow_mut().insert(path.to_owned());
+            Ok(bytes)
+        }
+
+        fn read_at(&self, path: &str, window: ByteWindow) -> Result<Vec<u8>, FsError> {
+            let bytes = self.inner.read_at(path, window)?;
+            self.read_calls.set(self.read_calls.get() + 1);
+            self.bytes_read
+                .set(self.bytes_read.get() + u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            self.paths_read.borrow_mut().insert(path.to_owned());
+            Ok(bytes)
+        }
+
+        fn metadata(&self, path: &str) -> Result<Metadata, FsError> {
+            self.inner.metadata(path)
+        }
+
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {
+            self.inner.list_dir(path)
+        }
+
+        fn canonicalize(&self, path: &str) -> Result<String, FsError> {
+            self.inner.canonicalize(path)
+        }
+
+        fn create_dir_all(&mut self, path: &str, access: Access) -> Result<(), FsError> {
+            self.inner.create_dir_all(path, access)
+        }
+
+        fn create_new(&mut self, path: &str, bytes: &[u8], access: Access) -> Result<(), FsError> {
+            self.inner.create_new(path, bytes, access)
+        }
+
+        fn append(&mut self, path: &str, bytes: &[u8], if_absent: IfAbsent) -> Result<(), FsError> {
+            self.inner.append(path, bytes, if_absent)
+        }
+
+        fn hard_link(&mut self, existing: &str, new: &str) -> Result<(), FsError> {
+            self.inner.hard_link(existing, new)
+        }
+
+        fn remove_file(&mut self, path: &str) -> Result<(), FsError> {
+            self.inner.remove_file(path)
+        }
+
+        fn remove_dir_all(&mut self, path: &str) -> Result<(), FsError> {
+            self.inner.remove_dir_all(path)
+        }
+    }
+
+    fn mount_synthetic_facts_cut(
+        root: &str,
+        namespace: &str,
+        fact_count: usize,
+    ) -> (
+        MemoryFilesystem,
+        AuthoritativeInventory,
+        CutManifest,
+        String,
+        Vec<Assertion>,
+    ) {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        let path = format!("{root}/history/facts.jsonl");
+        fs.create_dir_all(&format!("{root}/history"), Access::Default)
+            .expect("mkdir");
+        let mut body = Vec::with_capacity(fact_count * 128);
+        for i in 0..fact_count {
+            let line = format!(
+                "{{\"run\":\"run-a\",\"seq\":{},\"fact_id\":\"f_{i:04}\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{{\"relation\":\"items\",\"value\":{i}}}}}\n",
+                i + 1
+            );
+            body.extend_from_slice(line.as_bytes());
+        }
+        fs.create_new(&path, &body, Access::Default)
+            .expect("write synthetic facts");
+        let inputs = vec![CaptureInput {
+            logical_name: "history/facts.jsonl".to_owned(),
+            path,
+            source: CutFileSource::History,
+        }];
+        let inventory =
+            pin_authoritative_inventory(&fs, namespace, "auth/v1", &inputs).expect("pin inventory");
+        let manifest = capture_manifest(&fs, namespace, &inputs).expect("capture manifest");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("scan cut");
+        let assertions: Vec<Assertion> = scanned
+            .records
+            .iter()
+            .map(|r| parse_assertion(r).expect("parse assertion"))
+            .collect();
+        (fs, inventory, manifest, scanned.cut_id, assertions)
+    }
+
+    /// Oracle: CR-24 — 3,276 facts emit 16,380 entries (<= `MAX_SOURCE_ROLES_ENTRIES` = 16,384);
+    /// both builders succeed, produce canonicalizable/digestible inventories, and resolve cleanly.
+    #[test]
+    fn source_history_builders_accept_3276_facts_at_format_limit() {
+        let (fs, inventory, manifest, cut_id, assertions) =
+            mount_synthetic_facts_cut("/cr24-3276", "cr24", 3_276);
+
+        let from_assertions =
+            build_source_history_inventory_from_assertions("items", &cut_id, &assertions)
+                .expect("3,276 facts fit within MAX_SOURCE_ROLES_ENTRIES");
+        let from_cut = build_source_history_inventory_from_cut(
+            &fs,
+            "/cr24-3276",
+            &inventory,
+            &manifest,
+            "items",
+        )
+        .expect("3,276 facts fit within MAX_SOURCE_ROLES_ENTRIES from cut");
+
+        assert_eq!(from_assertions.entries.len(), 3_276 * 5);
+        assert!(from_assertions.entries.len() <= MAX_SOURCE_ROLES_ENTRIES);
+        assert_eq!(from_assertions, from_cut);
+        assert!(from_assertions.canonicalize().is_ok());
+        assert!(from_assertions.canonical_digest_hex().is_ok());
+
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:cr24").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "cr24-3276-resolve",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "cr24".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f_0000", "run-a", 1).expect("target")],
+        )
+        .expect("overlay");
+
+        let out = resolve_parley_scenario(
+            &fs,
+            "/cr24-3276",
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:cr24",
+                source_history: Some(&from_cut),
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        assert_eq!(
+            out.status(),
+            CoverageDecisionStatus::Established,
+            "3,276-fact inventory must resolve cleanly, got {out:?}"
+        );
+    }
+
+    /// Oracle: CR-24 — 3,277 facts would emit 16,385 entries (> `MAX_SOURCE_ROLES_ENTRIES` = 16,384);
+    /// both public builders must fail closed before returning an un-canonicalizable inventory.
+    #[test]
+    fn source_history_builders_reject_3277_facts_exceeding_format_limit() {
+        let (fs, inventory, manifest, cut_id, assertions) =
+            mount_synthetic_facts_cut("/cr24-3277", "cr24", 3_277);
+
+        let from_assertions =
+            build_source_history_inventory_from_assertions("items", &cut_id, &assertions);
+        assert!(
+            matches!(
+                from_assertions,
+                Err(ResolveError::SourceHistoryInventory(
+                    OperationError::LimitExceeded {
+                        limit: "maxSourceRolesEntries",
+                        observed: 16_385,
+                        max: MAX_SOURCE_ROLES_ENTRIES,
+                    }
+                ))
+            ),
+            "3,277 facts (16,385 entries > 16,384) must return LimitExceeded from assertions, got {from_assertions:?}"
+        );
+
+        let from_cut = build_source_history_inventory_from_cut(
+            &fs,
+            "/cr24-3277",
+            &inventory,
+            &manifest,
+            "items",
+        );
+        assert!(
+            matches!(
+                from_cut,
+                Err(CoverageError::Resolve(
+                    ResolveError::SourceHistoryInventory(OperationError::LimitExceeded {
+                        limit: "maxSourceRolesEntries",
+                        observed: 16_385,
+                        max: MAX_SOURCE_ROLES_ENTRIES,
+                    })
+                ))
+            ),
+            "3,277 facts (16,385 entries > 16,384) must return LimitExceeded from cut, got {from_cut:?}"
+        );
+    }
+
+    /// Oracle: CR-24 — `build_source_history_inventory_from_assertions` must also reject
+    /// invalid `cut_id` or `relation` values that fail `SourceHistoryInventory::canonicalize`.
+    #[test]
+    fn source_history_builder_from_assertions_validates_format_invariants() {
+        let (_fs, _inventory, _manifest, cut_id, assertions) =
+            mount_synthetic_facts_cut("/cr24-format", "cr24", 1);
+
+        let bad_cut = build_source_history_inventory_from_assertions(
+            "items",
+            "not-a-64-hex-sha256",
+            &assertions,
+        );
+        assert!(
+            matches!(bad_cut, Err(ResolveError::SourceHistoryInventory(_))),
+            "invalid cut_id must return ResolveError::SourceHistoryInventory, got {bad_cut:?}"
+        );
+
+        let bad_rel = build_source_history_inventory_from_assertions("", &cut_id, &assertions);
+        assert!(
+            matches!(bad_rel, Err(ResolveError::SourceHistoryInventory(_))),
+            "empty relation must return ResolveError::SourceHistoryInventory, got {bad_rel:?}"
+        );
+    }
+
+    fn mount_multi_file_cut(
+        root: &str,
+        namespace: &str,
+        files: &[(&str, &[u8])],
+    ) -> (
+        MemoryFilesystem,
+        AuthoritativeInventory,
+        CutManifest,
+        String,
+        String,
+    ) {
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        let mut inputs = Vec::with_capacity(files.len());
+        for (logical_name, bytes) in files {
+            let path = format!("{root}/{logical_name}");
+            if let Some((parent, _)) = path.rsplit_once('/')
+                && !parent.is_empty()
+            {
+                fs.create_dir_all(parent, Access::Default)
+                    .expect("create parent dir");
+            }
+            fs.create_new(&path, bytes, Access::Default)
+                .expect("create file");
+            inputs.push(CaptureInput {
+                logical_name: (*logical_name).to_owned(),
+                path,
+                source: CutFileSource::History,
+            });
+        }
+        let inventory =
+            pin_authoritative_inventory(&fs, namespace, "auth/v1", &inputs).expect("pin inventory");
+        let manifest = capture_manifest(&fs, namespace, &inputs).expect("capture manifest");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("baseline scan");
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, &format!("scope:{namespace}"))
+                .expect("scope");
+        (fs, inventory, manifest, scanned.cut_id, scope_digest)
+    }
+
+    fn make_synthetic_jsonl(run: &str, fact_prefix: &str, count: u64, pad: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 1..=count {
+            let line = if pad {
+                format!(
+                    "{{\"run\":\"{run}\",\"seq\":{i},\"fact_id\":\"{fact_prefix}_{i:04}\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{{\"relation\":\"items\",\"value\":{i},\"pad\":\"0123456789abcdef\"}}}}\n"
+                )
+            } else {
+                format!(
+                    "{{\"run\":\"{run}\",\"seq\":{i},\"fact_id\":\"{fact_prefix}_{i:04}\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{{\"relation\":\"items\",\"value\":{i}}}}}\n"
+                )
+            };
+            out.extend_from_slice(line.as_bytes());
+        }
+        out
+    }
+
+    /// Oracle: CR-25 — `resolve_parley_scenario` enforces `budget.max_assertions` while scanning
+    /// so scanning stops on the first chunk that exceeds the limit without reading remaining
+    /// chunks or subsequent files.
+    #[test]
+    fn max_assertions_budget_stops_scanning_before_reading_remaining_chunks_and_files() {
+        let root = "/cr25-bounded";
+        let file1 = make_synthetic_jsonl("run-a", "f", 1_500, true);
+        assert!(
+            file1.len() > usize::try_from(CHUNK_BYTES).expect("u32 fits") * 2,
+            "file1 must span multiple chunks to probe bounded streaming reads"
+        );
+        let file2 = make_synthetic_jsonl("run-b", "g", 10, false);
+        let file3 = make_synthetic_jsonl("run-c", "h", 10, false);
+
+        let (fs, inventory, manifest, cut_id, scope_digest) = mount_multi_file_cut(
+            root,
+            "cr25",
+            &[
+                ("history/01_large.jsonl", &file1),
+                ("history/02_never_read.jsonl", &file2),
+                ("history/03_never_read.jsonl", &file3),
+            ],
+        );
+        let overlay = AssertionOverlay::new(
+            "cr25-budget-probe",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "cr25".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f_0001", "run-a", 1).expect("target")],
+        )
+        .expect("overlay");
+
+        let counting_fs = CountingFilesystem::new(fs);
+        let out = resolve_parley_scenario(
+            &counting_fs,
+            root,
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:cr25",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget {
+                    max_targets: 1,
+                    max_assertions: 2,
+                    max_facts: 100,
+                },
+            },
+        );
+
+        assert_eq!(out.status(), CoverageDecisionStatus::Rejected);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::BudgetExceeded {
+                    limit: "maxAssertions",
+                    observed: 3,
+                    max: 2,
+                })
+            ),
+            "expected BudgetExceeded(maxAssertions, observed=3, max=2), got {out:?}"
+        );
+        assert_eq!(
+            counting_fs.read_calls(),
+            1,
+            "bounded scanner must stop after the first chunk once max_assertions is exceeded"
+        );
+        assert!(
+            counting_fs.bytes_read() <= u64::from(CHUNK_BYTES),
+            "bounded scanner read {} bytes, exceeding single chunk cap {}",
+            counting_fs.bytes_read(),
+            CHUNK_BYTES
+        );
+        assert_eq!(
+            counting_fs.paths_read(),
+            BTreeSet::from([format!("{root}/history/01_large.jsonl")]),
+            "subsequent files must never be read after budget is exceeded"
+        );
+    }
+
+    /// Oracle: CR-25 — Missing or truncated later prefix files still yield
+    /// `RequiresEvidence(IncompletePrefix)` before reading any file content even when
+    /// `budget.max_assertions` is smaller than the first file's record count.
+    #[test]
+    fn max_assertions_budget_still_surfaces_missing_later_prefix_as_requires_evidence() {
+        let root = "/cr25-incomplete";
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        fs.create_dir_all(&format!("{root}/history"), Access::Default)
+            .expect("mkdir");
+
+        let mut file1 = Vec::new();
+        for i in 1..=20u64 {
+            let line = format!(
+                "{{\"run\":\"run-a\",\"seq\":{i},\"fact_id\":\"f_{i:04}\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{{\"relation\":\"items\",\"value\":{i}}}}}\n"
+            );
+            file1.extend_from_slice(line.as_bytes());
+        }
+        let file2 = b"{\"run\":\"run-b\",\"seq\":1,\"fact_id\":\"g_0001\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"items\",\"value\":1}}\n";
+
+        let p1 = format!("{root}/history/01_first.jsonl");
+        let p2 = format!("{root}/history/02_missing.jsonl");
+        fs.create_new(&p1, &file1, Access::Default)
+            .expect("create file1");
+        fs.create_new(&p2, file2, Access::Default)
+            .expect("create file2");
+
+        let inputs = vec![
+            CaptureInput {
+                logical_name: "history/01_first.jsonl".to_owned(),
+                path: p1,
+                source: CutFileSource::History,
+            },
+            CaptureInput {
+                logical_name: "history/02_missing.jsonl".to_owned(),
+                path: p2.clone(),
+                source: CutFileSource::History,
+            },
+        ];
+        let inventory =
+            pin_authoritative_inventory(&fs, "cr25m", "auth/v1", &inputs).expect("pin inventory");
+        let manifest = capture_manifest(&fs, "cr25m", &inputs).expect("capture manifest");
+        let scanned = scan_verified_cut(&fs, root, &manifest).expect("baseline scan");
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:cr25m").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "cr25-missing-probe",
+            OverlayBinding {
+                base_cut_digest: scanned.cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "cr25m".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f_0001", "run-a", 1).expect("target")],
+        )
+        .expect("overlay");
+
+        fs.remove_file(&p2).expect("remove second file");
+        let counting_fs = CountingFilesystem::new(fs);
+        let out = resolve_parley_scenario(
+            &counting_fs,
+            root,
+            &ScenarioResolutionRequest {
+                inventory: &inventory,
+                manifest: &manifest,
+                overlay: &overlay,
+                relation: "items",
+                authorization_scope: "scope:cr25m",
+                source_history: None,
+                admission_token: None,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget {
+                    max_targets: 1,
+                    max_assertions: 2,
+                    max_facts: 100,
+                },
+            },
+        );
+
+        assert_eq!(out.status(), CoverageDecisionStatus::RequiresEvidence);
+        assert!(
+            matches!(
+                out.reason(),
+                Some(ScenarioRefusalReason::IncompletePrefix { logical_name, .. })
+                    if logical_name == "history/02_missing.jsonl"
+            ),
+            "expected RequiresEvidence(IncompletePrefix), got {out:?}"
+        );
+        assert_eq!(
+            counting_fs.read_calls(),
+            0,
+            "metadata pre-check must surface missing prefix before reading any file content"
+        );
+    }
+
+    /// Oracle: CR-25 — Exact `max_assertions` boundary accepts cuts with blank lines and
+    /// idempotent duplicate `(run, seq)` records whose unique count equals `max_assertions`,
+    /// while `max_assertions - 1` rejects with `BudgetExceeded`.
+    #[test]
+    fn max_assertions_budget_handles_exact_boundary_blanks_and_idempotent_duplicates() {
+        let root = "/cr25-exact";
+        let file1 = concat!(
+            "\n",
+            "   \n",
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"f1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"items\",\"value\":10}}\n",
+            "{\"seq\":1,\"run\":\"run-a\",\"fact_id\":\"f1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"value\":10,\"relation\":\"items\"}}\n",
+        );
+        let file2 = concat!(
+            "{\"run\":\"run-a\",\"seq\":1,\"fact_id\":\"f1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"items\",\"value\":10}}\n",
+            "{\"run\":\"run-a\",\"seq\":2,\"fact_id\":\"f2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"items\",\"value\":20}}\n",
+        );
+        let (fs, inventory, manifest, cut_id, scope_digest) = mount_multi_file_cut(
+            root,
+            "cr25e",
+            &[
+                ("history/01.jsonl", file1.as_bytes()),
+                ("history/02.jsonl", file2.as_bytes()),
+            ],
+        );
+        let overlay = AssertionOverlay::new(
+            "cr25-exact-probe",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "cr25e".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f1", "run-a", 1).expect("target")],
+        )
+        .expect("overlay");
+
+        let run_with_limit = |max_assertions| {
+            resolve_parley_scenario(
+                &fs,
+                root,
+                &ScenarioResolutionRequest {
+                    inventory: &inventory,
+                    manifest: &manifest,
+                    overlay: &overlay,
+                    relation: "items",
+                    authorization_scope: "scope:cr25e",
+                    source_history: None,
+                    admission_token: None,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    budget: ScenarioResolutionBudget {
+                        max_targets: 1,
+                        max_assertions,
+                        max_facts: 10,
+                    },
+                },
+            )
+        };
+
+        let ok_out = run_with_limit(2);
+        assert_eq!(
+            ok_out.status(),
+            CoverageDecisionStatus::Established,
+            "2 unique records + blanks + duplicates must pass max_assertions=2, got {ok_out:?}"
+        );
+
+        let err_out = run_with_limit(1);
+        assert_eq!(err_out.status(), CoverageDecisionStatus::Rejected);
+        assert!(matches!(
+            err_out.reason(),
+            Some(ScenarioRefusalReason::BudgetExceeded {
+                limit: "maxAssertions",
+                observed: 2,
+                max: 1,
+            })
+        ));
+    }
+
+    /// Oracle: CR-26 — Indexed role completeness preserves distinct `IncompleteSourceHistory`
+    /// (missing / omitted role) vs `RedactedSourceHistory` (redacted role) outcomes and
+    /// canonical role precedence at the 3,276-fact (16,380-entry) format ceiling.
+    #[test]
+    fn indexed_role_completeness_preserves_missing_and_redacted_outcomes_at_scale() {
+        let (fs, inventory, manifest, cut_id, _assertions) =
+            mount_synthetic_facts_cut("/cr26-scale", "cr26", 3_276);
+        let base_inv = build_source_history_inventory_from_cut(
+            &fs,
+            "/cr26-scale",
+            &inventory,
+            &manifest,
+            "items",
+        )
+        .expect("build 3,276-fact source history");
+        let scope_digest =
+            compute_inventory_scope_digest(&inventory.digest, "scope:cr26").expect("scope");
+        let overlay = AssertionOverlay::new(
+            "cr26-scale-probe",
+            OverlayBinding {
+                base_cut_digest: cut_id,
+                provider: PARLEY_PROVIDER_KIND.to_owned(),
+                namespace: "cr26".to_owned(),
+                relation: "items".to_owned(),
+                scope_digest,
+            },
+            vec![AssertionOverlayTarget::new("f_3275", "run-a", 3_276).expect("target")],
+        )
+        .expect("overlay");
+        let resolve_with = |hist: &SourceHistoryInventory| {
+            resolve_parley_scenario(
+                &fs,
+                "/cr26-scale",
+                &ScenarioResolutionRequest {
+                    inventory: &inventory,
+                    manifest: &manifest,
+                    overlay: &overlay,
+                    relation: "items",
+                    authorization_scope: "scope:cr26",
+                    source_history: Some(hist),
+                    admission_token: None,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    budget: ScenarioResolutionBudget::DEFAULT,
+                },
+            )
+        };
+
+        // 1. Missing state on last fact's Tombstoned role -> IncompleteSourceHistory.
+        let mut missing_inv = base_inv.clone();
+        missing_inv
+            .entries
+            .iter_mut()
+            .find(|e| e.fact_id == "f_3275" && e.role == SourceHistoryRole::Tombstoned)
+            .expect("find last tombstoned entry")
+            .state = SourceRoleCoverageState::Missing;
+        let missing_out = resolve_with(&missing_inv);
+        assert_eq!(
+            missing_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            missing_out.reason(),
+            Some(ScenarioRefusalReason::IncompleteSourceHistory {
+                fact_id,
+                role: SourceHistoryRole::Tombstoned,
+                ..
+            }) if fact_id == "f_3275"
+        ));
+
+        // 2. Omitted entry for last fact's Excluded role -> IncompleteSourceHistory.
+        let mut omitted_inv = base_inv.clone();
+        omitted_inv
+            .entries
+            .retain(|e| !(e.fact_id == "f_3275" && e.role == SourceHistoryRole::Excluded));
+        let omitted_out = resolve_with(&omitted_inv);
+        assert_eq!(
+            omitted_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            omitted_out.reason(),
+            Some(ScenarioRefusalReason::IncompleteSourceHistory {
+                fact_id,
+                role: SourceHistoryRole::Excluded,
+                ..
+            }) if fact_id == "f_3275"
+        ));
+
+        // 3. Redacted state on last fact's Tombstoned role -> RedactedSourceHistory.
+        let mut redacted_inv = base_inv;
+        redacted_inv
+            .entries
+            .iter_mut()
+            .find(|e| e.fact_id == "f_3275" && e.role == SourceHistoryRole::Tombstoned)
+            .expect("find last tombstoned entry")
+            .state = SourceRoleCoverageState::Redacted;
+        let redacted_out = resolve_with(&redacted_inv);
+        assert_eq!(
+            redacted_out.status(),
+            CoverageDecisionStatus::RequiresEvidence
+        );
+        assert!(matches!(
+            redacted_out.reason(),
+            Some(ScenarioRefusalReason::RedactedSourceHistory {
+                fact_id,
+                role: SourceHistoryRole::Tombstoned,
+                ..
+            }) if fact_id == "f_3275"
+        ));
+    }
+
+    /// Oracle: CR-25 — Direct `scan_verified_cut_with_limit` contract: stops after one chunk
+    /// on overflow, handles `max_records = 0` on empty vs non-empty cuts, and matches
+    /// `scan_verified_cut` when within limit.
+    #[test]
+    fn scan_verified_cut_with_limit_enforces_bound_and_zero_limit() {
+        let root = "/cr25-direct";
+        let mut fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        fs.create_dir_all(&format!("{root}/history"), Access::Default)
+            .expect("mkdir");
+
+        let mut file1 = Vec::with_capacity(1_200 * 140);
+        for i in 1..=1_200u64 {
+            let line = format!(
+                "{{\"run\":\"run-a\",\"seq\":{i},\"fact_id\":\"f_{i:04}\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{{\"relation\":\"items\",\"value\":{i},\"pad\":\"0123456789abcdef\"}}}}\n"
+            );
+            file1.extend_from_slice(line.as_bytes());
+        }
+        let file2 = b"{\"run\":\"run-b\",\"seq\":1,\"fact_id\":\"g_0001\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"relation\":\"items\",\"value\":1}}\n";
+
+        let p1 = format!("{root}/history/01.jsonl");
+        let p2 = format!("{root}/history/02.jsonl");
+        fs.create_new(&p1, &file1, Access::Default)
+            .expect("create file1");
+        fs.create_new(&p2, file2, Access::Default)
+            .expect("create file2");
+
+        let inputs = vec![
+            CaptureInput {
+                logical_name: "history/01.jsonl".to_owned(),
+                path: p1.clone(),
+                source: CutFileSource::History,
+            },
+            CaptureInput {
+                logical_name: "history/02.jsonl".to_owned(),
+                path: p2,
+                source: CutFileSource::History,
+            },
+        ];
+        let manifest = capture_manifest(&fs, "cr25d", &inputs).expect("capture");
+
+        let counting_fs = CountingFilesystem::new(fs);
+        let err = scan_verified_cut_with_limit(&counting_fs, root, &manifest, 2)
+            .expect_err("limit 2 must reject 1,201-record cut");
+        assert_eq!(
+            err,
+            ScanError::RecordLimitExceeded {
+                observed: 3,
+                max: 2
+            }
+        );
+        assert_eq!(counting_fs.read_calls(), 1);
+        assert_eq!(counting_fs.paths_read(), BTreeSet::from([p1]));
+
+        let zero_err = scan_verified_cut_with_limit(&counting_fs, root, &manifest, 0)
+            .expect_err("limit 0 must reject non-empty cut");
+        assert_eq!(
+            zero_err,
+            ScanError::RecordLimitExceeded {
+                observed: 1,
+                max: 0
+            }
+        );
+
+        let full = scan_verified_cut(&counting_fs, root, &manifest).expect("full scan");
+        let exact = scan_verified_cut_with_limit(&counting_fs, root, &manifest, 1_201)
+            .expect("exact limit scan");
+        assert_eq!(full, exact);
+
+        let empty_fs = MemoryFilesystem::new(UnixNanos::new(1_700_000_000_000_000_000));
+        let empty_manifest = capture_manifest(&empty_fs, "empty", &[]).expect("empty manifest");
+        let empty_ok = scan_verified_cut_with_limit(&empty_fs, "/", &empty_manifest, 0)
+            .expect("limit 0 accepts empty cut");
+        assert_eq!(empty_ok.records.len(), 0);
     }
 }

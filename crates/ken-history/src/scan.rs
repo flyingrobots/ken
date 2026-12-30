@@ -11,13 +11,16 @@ use std::collections::BTreeMap;
 use ken_canon::{canonicalize_value_jcs, decode_strict_json, domain_digest_hex};
 use parley_vous_core::digest::sha256_hex;
 use parley_vous_core::location::normalise;
-use parley_vous_core::port::Filesystem;
-use parley_vous_core::read::{DefectCode, LineOutcome, scan_line, split_lines};
+use parley_vous_core::port::{ByteWindow, EntryKind, Filesystem, FsErrorKind};
+use parley_vous_core::read::{
+    CHUNK_BYTES, DefectCode, LineBuffer, LineOutcome, RawLine, scan_line, split_lines,
+};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::manifest::{
-    CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, read_prefix_bytes, verify_manifest,
+    CutFileEntry, CutManifest, CutManifestError, PARLEY_PROVIDER_KIND, VerifiedCut,
+    VerifiedCutEntry, validate_manifest_integrity,
 };
 
 /// Domain separator for relocation-invariant cut identity hashing.
@@ -127,6 +130,15 @@ pub enum ScanError {
     /// JSON serialization failure.
     #[error("cut identity serialization failed: {0}")]
     Serialize(String),
+
+    /// Scanned unique record count exceeded the caller's configured limit.
+    #[error("scanned record count exceeded limit: observed {observed} > max {max}")]
+    RecordLimitExceeded {
+        /// Observed unique record count when scanning stopped.
+        observed: usize,
+        /// Configured maximum unique records allowed.
+        max: usize,
+    },
 }
 
 /// Deterministically scans a complete JSONL byte slice using `parley-vous-core` line rules.
@@ -205,6 +217,276 @@ pub fn scan_jsonl_slice(
     Ok((by_key.into_values().collect(), skipped_blank_lines))
 }
 
+struct BoundedScanState {
+    merged: BTreeMap<(String, u64), ScannedRecord>,
+    max_records: usize,
+    skipped_blank_lines: u64,
+    deduplicated_records: u64,
+}
+
+impl BoundedScanState {
+    fn new(max_records: usize) -> Self {
+        Self {
+            merged: BTreeMap::new(),
+            max_records,
+            skipped_blank_lines: 0,
+            deduplicated_records: 0,
+        }
+    }
+
+    fn ingest_line(&mut self, logical_name: &str, raw_line: &RawLine) -> Result<(), ScanError> {
+        match scan_line(logical_name, raw_line.n, &raw_line.bytes) {
+            LineOutcome::Defect(defect) if defect.code == DefectCode::Blank => {
+                self.skipped_blank_lines = self.skipped_blank_lines.saturating_add(1);
+                Ok(())
+            }
+            LineOutcome::Defect(defect) => Err(ScanError::InvalidLine {
+                logical_name: logical_name.to_owned(),
+                line: u64::try_from(raw_line.n).unwrap_or(u64::MAX),
+                code: defect.code.as_str().to_owned(),
+                problem: defect.problem,
+            }),
+            LineOutcome::Record(rec) => {
+                let key = (rec.run.clone(), rec.seq);
+                if !self.merged.contains_key(&key) && self.merged.len() >= self.max_records {
+                    return Err(ScanError::RecordLimitExceeded {
+                        observed: self.merged.len().saturating_add(1),
+                        max: self.max_records,
+                    });
+                }
+                let value = decode_strict_json(rec.raw.as_bytes())?;
+                let canonical_bytes = canonicalize_value_jcs(&value)?;
+                let canonical_sha256 = sha256_hex(&canonical_bytes);
+                let raw_sha256 = sha256_hex(&raw_line.bytes);
+                let line = u64::try_from(raw_line.n).unwrap_or(u64::MAX);
+                if let Some(existing) = self.merged.get(&key) {
+                    if existing.canonical_sha256 != canonical_sha256 {
+                        return Err(ScanError::ConflictingRecord {
+                            run: rec.run,
+                            seq: rec.seq,
+                            existing_sha256: existing.canonical_sha256.clone(),
+                            conflicting_sha256: canonical_sha256,
+                            logical_name: logical_name.to_owned(),
+                            line,
+                        });
+                    }
+                    self.deduplicated_records = self.deduplicated_records.saturating_add(1);
+                } else {
+                    self.merged.insert(
+                        key,
+                        ScannedRecord {
+                            logical_name: logical_name.to_owned(),
+                            line,
+                            run: rec.run,
+                            seq: rec.seq,
+                            raw_sha256,
+                            canonical_sha256,
+                            value,
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn precheck_manifest_entries(
+    fs: &impl Filesystem,
+    norm_root: &str,
+    entries: &[CutFileEntry],
+) -> Result<Vec<(String, u64)>, CutManifestError> {
+    let mut checked = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = normalise(norm_root, &entry.logical_name).map_err(|e| {
+            CutManifestError::Filesystem {
+                logical_name: entry.logical_name.clone(),
+                message: e.to_string(),
+            }
+        })?;
+        let meta = fs.metadata(&path).map_err(|e| match e.kind() {
+            FsErrorKind::NotFound => CutManifestError::MissingPrefix {
+                logical_name: entry.logical_name.clone(),
+            },
+            _ => CutManifestError::Filesystem {
+                logical_name: entry.logical_name.clone(),
+                message: e.to_string(),
+            },
+        })?;
+        if meta.kind() != EntryKind::File {
+            return Err(CutManifestError::NotAFile {
+                logical_name: entry.logical_name.clone(),
+            });
+        }
+        let observed_bytes = meta.byte_len();
+        if observed_bytes < entry.byte_len {
+            return Err(CutManifestError::TruncatedPrefix {
+                logical_name: entry.logical_name.clone(),
+                expected_bytes: entry.byte_len,
+                actual_bytes: observed_bytes,
+            });
+        }
+        checked.push((path, observed_bytes));
+    }
+    Ok(checked)
+}
+
+fn scan_entry_bounded(
+    fs: &impl Filesystem,
+    path: &str,
+    entry: &CutFileEntry,
+    observed_bytes: u64,
+    state: &mut BoundedScanState,
+) -> Result<VerifiedCutEntry, ScanError> {
+    let mut line_buffer = LineBuffer::new();
+    let mut raw_prefix = Vec::new();
+    let mut offset = 0u64;
+    let chunk_cap = u64::from(CHUNK_BYTES);
+
+    while offset < entry.byte_len {
+        let remaining = entry.byte_len - offset;
+        let to_read = u32::try_from(remaining.min(chunk_cap)).unwrap_or(CHUNK_BYTES);
+        let chunk = fs
+            .read_at(path, ByteWindow::new(offset, to_read))
+            .map_err(|e| match e.kind() {
+                FsErrorKind::NotFound => CutManifestError::MissingPrefix {
+                    logical_name: entry.logical_name.clone(),
+                },
+                _ => CutManifestError::Filesystem {
+                    logical_name: entry.logical_name.clone(),
+                    message: e.to_string(),
+                },
+            })?;
+        if chunk.is_empty() {
+            break;
+        }
+        offset = offset.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        raw_prefix.extend_from_slice(&chunk);
+        for raw_line in line_buffer.push(&chunk) {
+            state.ingest_line(&entry.logical_name, &raw_line)?;
+        }
+    }
+
+    if offset < entry.byte_len {
+        return Err(CutManifestError::TruncatedPrefix {
+            logical_name: entry.logical_name.clone(),
+            expected_bytes: entry.byte_len,
+            actual_bytes: offset,
+        }
+        .into());
+    }
+
+    let actual_sha256 = sha256_hex(&raw_prefix);
+    if actual_sha256 != entry.sha256 {
+        return Err(CutManifestError::TamperedPrefix {
+            logical_name: entry.logical_name.clone(),
+            expected_sha256: entry.sha256.clone(),
+            actual_sha256,
+        }
+        .into());
+    }
+
+    if let Some(tail) = line_buffer.rest() {
+        return Err(CutManifestError::UnterminatedPrefix {
+            logical_name: entry.logical_name.clone(),
+            trailing_bytes: u64::try_from(tail.bytes.len()).unwrap_or(u64::MAX),
+        }
+        .into());
+    }
+
+    let actual_lines = u64::try_from(line_buffer.count()).unwrap_or(u64::MAX);
+    if actual_lines != entry.line_count {
+        return Err(CutManifestError::LineCountMismatch {
+            logical_name: entry.logical_name.clone(),
+            expected_lines: entry.line_count,
+            actual_lines,
+        }
+        .into());
+    }
+
+    Ok(VerifiedCutEntry {
+        logical_name: entry.logical_name.clone(),
+        source: entry.source,
+        committed_bytes: entry.byte_len,
+        observed_bytes,
+        appended_bytes: observed_bytes.saturating_sub(entry.byte_len),
+        line_count: entry.line_count,
+        sha256: entry.sha256.clone(),
+    })
+}
+
+/// Verifies a [`CutManifest`] and streams its committed prefixes in bounded chunks while
+/// enforcing `max_records`, returning both the [`VerifiedCut`] receipt and [`ScannedCut`].
+pub(crate) fn verify_and_scan_cut_with_limit(
+    fs: &impl Filesystem,
+    root: &str,
+    manifest: &CutManifest,
+    max_records: usize,
+) -> Result<(VerifiedCut, ScannedCut), ScanError> {
+    validate_manifest_integrity(manifest)?;
+    let norm_root = normalise("/", root).map_err(|e| ScanError::Filesystem {
+        logical_name: "/".to_owned(),
+        message: e.to_string(),
+    })?;
+
+    let entry_meta = precheck_manifest_entries(fs, &norm_root, &manifest.entries)?;
+    let mut state = BoundedScanState::new(max_records);
+    let mut verified_entries = Vec::with_capacity(manifest.entries.len());
+
+    for (entry, (path, observed_bytes)) in manifest.entries.iter().zip(entry_meta) {
+        let verified_entry = scan_entry_bounded(fs, &path, entry, observed_bytes, &mut state)?;
+        verified_entries.push(verified_entry);
+    }
+
+    let records: Vec<ScannedRecord> = state.merged.into_values().collect();
+    let cut_id = compute_cut_identity(
+        PARLEY_PROVIDER_KIND,
+        &manifest.namespace,
+        &manifest.digest,
+        &records,
+    )?;
+
+    let verified_cut = VerifiedCut {
+        digest: manifest.digest.clone(),
+        namespace: manifest.namespace.clone(),
+        entries: verified_entries,
+    };
+    let scanned_cut = ScannedCut {
+        provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
+        namespace: manifest.namespace.clone(),
+        manifest_digest: manifest.digest.clone(),
+        cut_id,
+        records,
+        skipped_blank_lines: state.skipped_blank_lines,
+        deduplicated_records: state.deduplicated_records,
+    };
+    Ok((verified_cut, scanned_cut))
+}
+
+/// Verifies a [`CutManifest`] against `root`, deterministically streams each committed
+/// prefix in bounded chunks, enforces `max_records` while scanning, rejects conflicting
+/// `(run, seq)` records across all files (`E05`), and computes a relocation-invariant cut
+/// identity (`E07`).
+///
+/// Missing or truncated prefixes are rejected via metadata pre-check before reading file
+/// contents. Once the number of unique `(run, seq)` records would exceed `max_records`,
+/// scanning stops immediately without reading remaining chunks or subsequent files and
+/// returns [`ScanError::RecordLimitExceeded`].
+///
+/// # Errors
+///
+/// Returns [`ScanError`] if manifest verification fails, any file fails scanning,
+/// unique records exceed `max_records`, or two records share `(run, seq)` with
+/// conflicting canonical payloads.
+pub fn scan_verified_cut_with_limit(
+    fs: &impl Filesystem,
+    root: &str,
+    manifest: &CutManifest,
+    max_records: usize,
+) -> Result<ScannedCut, ScanError> {
+    verify_and_scan_cut_with_limit(fs, root, manifest, max_records).map(|(_, scanned)| scanned)
+}
+
 /// Verifies a [`CutManifest`] against `root`, deterministically scans each committed
 /// prefix, rejects conflicting `(run, seq)` records across all files (`E05`), and
 /// computes a relocation-invariant cut identity (`E07`).
@@ -221,63 +503,7 @@ pub fn scan_verified_cut(
     root: &str,
     manifest: &CutManifest,
 ) -> Result<ScannedCut, ScanError> {
-    let verified = verify_manifest(fs, root, manifest)?;
-    let norm_root = normalise("/", root).map_err(|e| ScanError::Filesystem {
-        logical_name: "/".to_owned(),
-        message: e.to_string(),
-    })?;
-
-    let mut merged: BTreeMap<(String, u64), ScannedRecord> = BTreeMap::new();
-    let mut skipped_blank_lines = 0u64;
-    let mut deduplicated_records = 0u64;
-
-    for entry in &verified.entries {
-        let path =
-            normalise(&norm_root, &entry.logical_name).map_err(|e| ScanError::Filesystem {
-                logical_name: entry.logical_name.clone(),
-                message: e.to_string(),
-            })?;
-        let prefix = read_prefix_bytes(fs, &path, entry.committed_bytes, &entry.logical_name)?;
-        let (records, blanks) = scan_jsonl_slice(&entry.logical_name, &prefix)?;
-        skipped_blank_lines = skipped_blank_lines.saturating_add(blanks);
-
-        for rec in records {
-            let key = (rec.run.clone(), rec.seq);
-            if let Some(existing) = merged.get(&key) {
-                if existing.canonical_sha256 != rec.canonical_sha256 {
-                    return Err(ScanError::ConflictingRecord {
-                        run: rec.run,
-                        seq: rec.seq,
-                        existing_sha256: existing.canonical_sha256.clone(),
-                        conflicting_sha256: rec.canonical_sha256,
-                        logical_name: rec.logical_name,
-                        line: rec.line,
-                    });
-                }
-                deduplicated_records = deduplicated_records.saturating_add(1);
-            } else {
-                merged.insert(key, rec);
-            }
-        }
-    }
-
-    let records: Vec<ScannedRecord> = merged.into_values().collect();
-    let cut_id = compute_cut_identity(
-        PARLEY_PROVIDER_KIND,
-        &verified.namespace,
-        &verified.digest,
-        &records,
-    )?;
-
-    Ok(ScannedCut {
-        provider_kind: PARLEY_PROVIDER_KIND.to_owned(),
-        namespace: verified.namespace,
-        manifest_digest: verified.digest,
-        cut_id,
-        records,
-        skipped_blank_lines,
-        deduplicated_records,
-    })
+    scan_verified_cut_with_limit(fs, root, manifest, usize::MAX)
 }
 
 /// Computes the relocation-invariant domain-separated SHA-256 cut identity over

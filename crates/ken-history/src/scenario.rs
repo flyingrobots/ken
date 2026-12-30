@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use ken_compiler::evidence::CoverageDecisionStatus;
 use ken_compiler::operations::{
     OperationAdmissionToken, SourceHistoryInventory, SourceHistoryRole, SourceRoleCoverageState,
-    SourceRoleEntry,
 };
 use ken_compiler::trust::ScopeBinding;
 use ken_compiler::{ConsumerDiagnostic, DiagnosticDisclosurePolicy};
@@ -34,7 +33,7 @@ use crate::resolve::{
     SilverRow, ValidatedNativeHistory, build_source_history_inventory_from_validated,
     parse_assertion, resolve_validated_history_with_exclusions, validate_native_history,
 };
-use crate::scan::scan_verified_cut;
+use crate::scan::{ScanError, scan_verified_cut, verify_and_scan_cut_with_limit};
 
 /// Default maximum simultaneous retraction targets allowed in a scenario resolution.
 pub const DEFAULT_MAX_SCENARIO_TARGETS: usize = 1_024;
@@ -614,7 +613,8 @@ fn build_resolved_scenario(
 /// # Errors
 ///
 /// Returns [`CoverageError`] if inventory or manifest verification, scanning, assertion
-/// parsing, or native edge validation fails.
+/// parsing, native edge validation, or [`SourceHistoryInventory::canonicalize`] format
+/// limit validation fails.
 pub fn build_source_history_inventory_from_cut(
     fs: &impl Filesystem,
     root: &str,
@@ -646,8 +646,8 @@ pub fn build_source_history_inventory_from_cut(
 ///
 /// # Errors
 ///
-/// Returns [`ResolveError`] if native `(run, seq)`, retraction, or relation discriminator
-/// validation fails.
+/// Returns [`ResolveError`] if native `(run, seq)`, retraction, relation discriminator,
+/// or [`SourceHistoryInventory::canonicalize`] format limit validation fails.
 pub fn build_source_history_inventory_from_assertions(
     relation: &str,
     cut_id: &str,
@@ -660,7 +660,7 @@ pub fn build_source_history_inventory_from_assertions(
         cut_id,
         &history,
         Some(&included),
-    ))
+    )?)
 }
 
 fn check_bindings_and_authority(
@@ -943,35 +943,25 @@ fn verify_and_scan_complete_prefix(
         return Err(Box::new(classify_coverage_error(err, policy)));
     }
 
-    let verified_cut = match verify_manifest(fs, root, request.manifest) {
-        Ok(v) => v,
-        Err(err) => return Err(Box::new(classify_manifest_error(err, policy))),
-    };
-
-    let scanned = match scan_verified_cut(fs, root, request.manifest) {
-        Ok(s) => s,
-        Err(err) => {
-            return Err(Box::new(rejected(
-                ScenarioRefusalReason::InvalidAuthorityOrManifest {
-                    detail: err.to_string(),
-                },
-                policy,
-            )));
-        }
-    };
-
-    if scanned.records.len() > request.budget.max_assertions {
-        return Err(Box::new(rejected(
+    match verify_and_scan_cut_with_limit(fs, root, request.manifest, request.budget.max_assertions)
+    {
+        Ok(pair) => Ok(pair),
+        Err(ScanError::RecordLimitExceeded { observed, max }) => Err(Box::new(rejected(
             ScenarioRefusalReason::BudgetExceeded {
                 limit: "maxAssertions",
-                observed: scanned.records.len(),
-                max: request.budget.max_assertions,
+                observed,
+                max,
             },
             policy,
-        )));
+        ))),
+        Err(ScanError::Manifest(err)) => Err(Box::new(classify_manifest_error(err, policy))),
+        Err(err) => Err(Box::new(rejected(
+            ScenarioRefusalReason::InvalidAuthorityOrManifest {
+                detail: err.to_string(),
+            },
+            policy,
+        ))),
     }
-
-    Ok((verified_cut, scanned))
 }
 
 fn check_cut_and_source_history(
@@ -1013,14 +1003,16 @@ fn check_role_completeness<'a>(
     fact_ids: impl IntoIterator<Item = &'a str>,
     policy: DiagnosticDisclosurePolicy,
 ) -> Result<(), Box<ScenarioResolutionOutcome>> {
+    let role_states: BTreeMap<(&str, SourceHistoryRole), SourceRoleCoverageState> = canonical
+        .entries
+        .iter()
+        .map(|entry| ((entry.fact_id.as_str(), entry.role), entry.state))
+        .collect();
+
     for fact_id in fact_ids {
         for role in SourceHistoryRole::ALL {
-            match canonical.role_entry(fact_id, role) {
-                None
-                | Some(SourceRoleEntry {
-                    state: SourceRoleCoverageState::Missing,
-                    ..
-                }) => {
+            match role_states.get(&(fact_id, role)).copied() {
+                None | Some(SourceRoleCoverageState::Missing) => {
                     return Err(Box::new(requires_evidence(
                         ScenarioRefusalReason::IncompleteSourceHistory {
                             fact_id: fact_id.to_owned(),
@@ -1032,10 +1024,7 @@ fn check_role_completeness<'a>(
                         policy,
                     )));
                 }
-                Some(SourceRoleEntry {
-                    state: SourceRoleCoverageState::Redacted,
-                    ..
-                }) => {
+                Some(SourceRoleCoverageState::Redacted) => {
                     return Err(Box::new(requires_evidence(
                         ScenarioRefusalReason::RedactedSourceHistory {
                             fact_id: fact_id.to_owned(),
@@ -1047,10 +1036,7 @@ fn check_role_completeness<'a>(
                         policy,
                     )));
                 }
-                Some(SourceRoleEntry {
-                    state: SourceRoleCoverageState::Complete,
-                    ..
-                }) => {}
+                Some(SourceRoleCoverageState::Complete) => {}
             }
         }
     }
@@ -1132,13 +1118,13 @@ fn cross_check_source_history_against_native(
     scoped_facts: &BTreeSet<String>,
 ) -> Result<(), Box<ScenarioResolutionOutcome>> {
     let policy = request.disclosure_policy;
-    let expected = build_source_history_inventory_from_validated(
+    let expected_canonical = build_source_history_inventory_from_validated(
         request.relation,
         verified_cut_id,
         native_history,
         Some(scoped_facts),
-    );
-    let expected_canonical = expected.canonicalize().map_err(|err| {
+    )
+    .map_err(|err| {
         Box::new(rejected(
             ScenarioRefusalReason::InvalidSourceHistoryInventory {
                 detail: err.to_string(),

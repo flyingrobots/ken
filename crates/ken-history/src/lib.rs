@@ -73,7 +73,7 @@ pub use resolve::{
 };
 pub use scan::{
     CUT_IDENTITY_DOMAIN, ScanError, ScannedCut, ScannedRecord, compute_cut_identity,
-    scan_jsonl_slice, scan_verified_cut,
+    scan_jsonl_slice, scan_verified_cut, scan_verified_cut_with_limit,
 };
 pub use scenario::{
     BranchResolutionTrace, DEFAULT_MAX_SCENARIO_ASSERTIONS, DEFAULT_MAX_SCENARIO_FACTS,
