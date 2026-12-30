@@ -335,11 +335,15 @@ mod ken_u12_contract {
                 );
 
                 // Phase 2: Brand-new OS recovery process reopens store and reconciles.
+                // A hard OS exit (`std::process::exit(77)`) mid-write terminates without running
+                // Rust `Drop` on `IntentHandoffLockGuard`, leaving `<root>/locks/intent-*.lock`
+                // on disk; after confirming child exit, operator recovery breaks the stale lock.
+                let hard_mid_write_exit = case.interruption_kind == "mid_write_hard_exit";
                 let recovery_run = run_job(
                     &dir,
                     "02_recovery_reconcile",
                     WorkerAction::Reconcile {
-                        break_stale_lock_first: false,
+                        break_stale_lock_first: hard_mid_write_exit,
                     },
                 );
                 assert_eq!(
@@ -358,12 +362,21 @@ mod ken_u12_contract {
                     case.scenario_id
                 );
 
-                let WorkerOutcome::Reconciled { report, .. } = recovery_receipt.outcome else {
+                let WorkerOutcome::Reconciled {
+                    report,
+                    broke_stale_lock,
+                } = recovery_receipt.outcome
+                else {
                     panic!(
                         "scenario {} expected Reconciled outcome, got {:?}",
                         case.scenario_id, recovery_receipt.outcome
                     );
                 };
+                assert_eq!(
+                    broke_stale_lock, hard_mid_write_exit,
+                    "scenario {} stale per-intent lock must exist iff child hard-exited mid-write",
+                    case.scenario_id
+                );
                 let after_recovery = counts_from_reconciliation(&report, &dir.sink_log_path());
 
                 assert_eq!(
@@ -637,18 +650,28 @@ mod ken_u12_contract {
             );
 
             // Process 4: Reopen and audit pending, in-progress, and completed deliveries TOGETHER!
+            // Process 2 hard-exited (`exit(77)`) mid-write while holding B's per-intent handoff
+            // lock; after confirming exit, operator recovery clears that stale intent lock.
             let run_rec = run_job(
                 &dir,
                 "04_reconcile_all",
                 WorkerAction::Reconcile {
-                    break_stale_lock_first: false,
+                    break_stale_lock_first: true,
                 },
             );
             assert_eq!(run_rec.exit_code, Some(0), "rec stderr: {}", run_rec.stderr);
-            let rec_report = match run_rec.receipt.expect("reconcile receipt").outcome {
-                WorkerOutcome::Reconciled { report, .. } => report,
-                other => panic!("expected Reconciled, got {other:?}"),
-            };
+            let (rec_report, broke_stale_lock) =
+                match run_rec.receipt.expect("reconcile receipt").outcome {
+                    WorkerOutcome::Reconciled {
+                        report,
+                        broke_stale_lock,
+                    } => (report, broke_stale_lock),
+                    other => panic!("expected Reconciled, got {other:?}"),
+                };
+            assert!(
+                broke_stale_lock,
+                "hard mid-write exit of B must leave a stale per-intent lock cleared by recovery"
+            );
 
             assert_eq!(rec_report.intents.len(), 3);
             assert_eq!(rec_report.delivered_intents().len(), 1);
@@ -1792,20 +1815,30 @@ mod ken_u12_contract {
                     seen_pids.insert(r.worker_pid);
                 }
 
-                // Step 2: Reconcile in a fresh OS process.
+                // Step 2: Reconcile in a fresh OS process (clearing stale per-intent lock iff
+                // mode 3 hard-exited inside `write_committed_bytes` after confirming child exit).
+                let hard_mid_write_exit = mode_sel == 3;
                 let rec = run_job(
                     &dir,
                     "02_reconcile",
                     WorkerAction::Reconcile {
-                        break_stale_lock_first: false,
+                        break_stale_lock_first: hard_mid_write_exit,
                     },
                 );
                 assert_eq!(rec.exit_code, Some(0), "seed={seed} cycle={cycle}");
                 let rec_receipt = rec.receipt.expect("rec receipt");
                 seen_pids.insert(rec_receipt.worker_pid);
-                let WorkerOutcome::Reconciled { report, .. } = rec_receipt.outcome else {
+                let WorkerOutcome::Reconciled {
+                    report,
+                    broke_stale_lock,
+                } = rec_receipt.outcome
+                else {
                     panic!("seed={seed} cycle={cycle}: expected Reconciled");
                 };
+                assert_eq!(
+                    broke_stale_lock, hard_mid_write_exit,
+                    "seed={seed} cycle={cycle}: stale per-intent lock must exist iff hard mid-write exit"
+                );
                 assert_eq!(
                     report.total_exposure_count,
                     usize::from(expect_committed),
