@@ -34,6 +34,7 @@ pub mod base64;
 pub mod carrier_replay;
 mod expected_result_json;
 pub mod inspect;
+pub mod parity_report;
 pub mod profiles;
 pub mod protocol;
 pub mod reader_ops;
@@ -58,6 +59,13 @@ pub use carrier_replay::{
 pub use inspect::{
     WASM_BINARY_MAGIC, WASM_BINARY_VERSION, WasmExport, WasmExportKind, WasmImport, WasmImportKind,
     WasmInspectError, WasmModuleInventory, inspect_wasm_module, verify_zero_host_imports,
+};
+pub use parity_report::{
+    BranchSemanticCommitments, ExamHostEnvironment, HostParityVerdict, HostRuntimeTelemetry,
+    ParityProbeComparison, REPLAY_PARITY_CORPUS_DOMAIN, REPLAY_PARITY_REPORT_VERSION,
+    REPLAY_PARITY_SEMANTIC_DOMAIN, RankBoundaryStressSummary, ReplayParityReport,
+    SemanticHostCommitment, SemanticProbeOutcome, build_replay_parity_report,
+    compare_host_commitments, compute_semantic_commitment_digest, encode_parity_report_jcs,
 };
 pub use profiles::{
     NumericProfileEntry, resolve_numeric_profile, supported_numeric_profiles,
