@@ -16,6 +16,8 @@ mod ken_t03_contract {
     use std::cell::{Cell, RefCell};
     use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     use ken_compiler::containment::{
         ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
@@ -3772,6 +3774,8 @@ mod ken_t03_contract {
         read_calls: Cell<u64>,
         paths_read: RefCell<BTreeSet<String>>,
         read_at_fault: ReadAtFault,
+        cancel_on_read_call: Option<(u64, Arc<AtomicBool>)>,
+        cancel_on_metadata_call: Option<(u64, Arc<AtomicBool>)>,
     }
 
     impl<'a> SpyFilesystem<'a> {
@@ -3782,12 +3786,36 @@ mod ken_t03_contract {
                 read_calls: Cell::new(0),
                 paths_read: RefCell::new(BTreeSet::new()),
                 read_at_fault: ReadAtFault::None,
+                cancel_on_read_call: None,
+                cancel_on_metadata_call: None,
             }
         }
 
         fn with_fault(inner: &'a MemoryFilesystem, fault: ReadAtFault) -> Self {
             Self {
                 read_at_fault: fault,
+                ..Self::new(inner)
+            }
+        }
+
+        fn cancelling_on_read_call(
+            inner: &'a MemoryFilesystem,
+            call_num: u64,
+            cancelled: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                cancel_on_read_call: Some((call_num, cancelled)),
+                ..Self::new(inner)
+            }
+        }
+
+        fn cancelling_on_metadata_call(
+            inner: &'a MemoryFilesystem,
+            call_num: u64,
+            cancelled: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                cancel_on_metadata_call: Some((call_num, cancelled)),
                 ..Self::new(inner)
             }
         }
@@ -3813,8 +3841,14 @@ mod ken_t03_contract {
         }
 
         fn read_at(&self, path: &str, window: ByteWindow) -> Result<Vec<u8>, FsError> {
-            self.read_calls.set(self.read_calls.get() + 1);
+            let next_call = self.read_calls.get() + 1;
+            self.read_calls.set(next_call);
             self.paths_read.borrow_mut().insert(path.to_owned());
+            if let Some((trigger, ref flag)) = self.cancel_on_read_call
+                && next_call == trigger
+            {
+                flag.store(true, AtomicOrdering::SeqCst);
+            }
             match self.read_at_fault {
                 ReadAtFault::NotFoundOnPath(target) if path.ends_with(target) => {
                     return Err(FsError::new(
@@ -3843,7 +3877,13 @@ mod ken_t03_contract {
         }
 
         fn metadata(&self, path: &str) -> Result<Metadata, FsError> {
-            self.metadata_calls.set(self.metadata_calls.get() + 1);
+            let next_call = self.metadata_calls.get() + 1;
+            self.metadata_calls.set(next_call);
+            if let Some((trigger, ref flag)) = self.cancel_on_metadata_call
+                && next_call == trigger
+            {
+                flag.store(true, AtomicOrdering::SeqCst);
+            }
             self.inner.metadata(path)
         }
 
@@ -4512,5 +4552,578 @@ mod ken_t03_contract {
             "invalid schema must still beat RequiresEvidence(RedactedSourceHistory), got {bad_schema_out:?}"
         );
         assert_eq!(spy_bad_schema.read_calls(), 0);
+    }
+
+    /// Oracle: CR-1 — `execute_resolved_scenario_branch` MUST enforce immutable resolver
+    /// provenance on `request.resolved: &ResolvedScenario`, rejecting any caller mutation
+    /// to `branch_rows`, row payloads, `trace`, or `baseline_evidence` before execution
+    /// (`baseline_executions == 0`, `branch_executions == 0`).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cr1_pre_resolved_branch_rejects_tampered_branch_rows_and_trace_before_execution() {
+        let fixture = load_fixture();
+        let ds = &fixture.datasets.ranked151210;
+        let mounted = mount_files(
+            "/pr03-cr1",
+            &fixture.provider,
+            &fixture.authority_id,
+            &ds.namespace,
+            &ds.relation,
+            &ds.authorization_scope,
+            &ds.files,
+        );
+        let ir = ranked_top_k_query_ir(&ds.relation, None, 1);
+        let harness = build_harness(&mounted, ir, &ds.scenario_id, &ds.targets);
+
+        let resolved_t02 = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &ScenarioResolutionRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: Some(&harness.source_token),
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        let base_resolved = resolved_t02.as_resolved().expect("resolve scenario");
+
+        // Sanity: untampered scenario executes cleanly and promotes g2 = 12.
+        let ok_out = execute_resolved_scenario_branch(&ResolvedBranchRequest {
+            resolved: base_resolved,
+            overlay: &harness.overlay,
+            admission_token: &harness.source_token,
+            plan: &harness.plan,
+            ir: &harness.ir,
+            schema: &harness.schema,
+            expected_baseline_receipt: &harness.baseline_receipt,
+            exec_ctx: &harness.exec_ctx,
+            disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+            exec_budget: ExactBudget::default(),
+        });
+        let ok_exec = ok_out.as_executed().expect("untampered scenario executes");
+        assert_eq!(
+            ok_exec.branch_rows[0].fields.get("group"),
+            Some(&Value::String("g2".to_owned()))
+        );
+
+        // 1. Delete `g2` from `branch_rows` (metadata and baseline remain intact!).
+        let mut deleted_g2 = base_resolved.clone();
+        deleted_g2
+            .branch_rows
+            .retain(|row| row.payload.get("group").and_then(JsonValue::as_str) != Some("g2"));
+        assert!(
+            deleted_g2.branch_rows.len() < base_resolved.branch_rows.len(),
+            "test setup must remove g2 from branch_rows"
+        );
+
+        // 2. Mutate a branch row value in place.
+        let mut mutated_value = base_resolved.clone();
+        if let Some(first) = mutated_value.branch_rows.first_mut()
+            && let Some(obj) = first.payload.as_object_mut()
+        {
+            obj.insert("value".to_owned(), serde_json::json!(999));
+        }
+
+        // 3. Mutate `trace.facts` by dropping a fact trace entry.
+        let mut mutated_trace = base_resolved.clone();
+        mutated_trace.trace.facts.pop();
+
+        // 4. Mutate `baseline_evidence` by clearing it.
+        let mut mutated_evidence = base_resolved.clone();
+        mutated_evidence.baseline_evidence.clear();
+
+        for (label, tampered) in [
+            ("deleted_g2_branch_row", deleted_g2),
+            ("mutated_branch_row_value", mutated_value),
+            ("mutated_trace_facts", mutated_trace),
+            ("mutated_baseline_evidence", mutated_evidence),
+        ] {
+            let out = execute_resolved_scenario_branch(&ResolvedBranchRequest {
+                resolved: &tampered,
+                overlay: &harness.overlay,
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                exec_budget: ExactBudget::default(),
+            });
+            assert!(
+                matches!(
+                    out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ResolvedScenarioMismatch { .. },
+                        ..
+                    }
+                ),
+                "{label}: tampered ResolvedScenario must fail closed as Rejected(ResolvedScenarioMismatch), got {out:?}"
+            );
+            assert_eq!(out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(out.counts().branch_executions, 0, "{label}");
+        }
+    }
+
+    /// Oracle: CR-2 — Both `orchestrate_parley_scenario_branch` and
+    /// `execute_resolved_scenario_branch` MUST bind `BranchRelationSchema` field types to
+    /// the admitted query IR's referenced input field types before any filesystem I/O or
+    /// execution, preventing a NULL baseline from masking an `ExactInt` vs `ExactRational`
+    /// schema mismatch that surfaces after retracting the NULL assertion.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cr2_schema_field_types_bound_to_admitted_ir_before_io_and_execution() {
+        let files = vec![FixtureFile {
+            logical_name: "history/01_null_head.jsonl".to_owned(),
+            source: CutFileSource::History,
+            lines: vec![
+                serde_json::json!({
+                    "run": "run-a",
+                    "seq": 1,
+                    "fact_id": "f1",
+                    "kind": "assert",
+                    "effective_at": 1,
+                    "observed_at": 10,
+                    "payload": { "group": "g1", "value": 10 }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "run": "run-a",
+                    "seq": 2,
+                    "fact_id": "f1",
+                    "kind": "assert",
+                    "effective_at": 2,
+                    "observed_at": 20,
+                    "payload": { "group": "g1", "value": null }
+                })
+                .to_string(),
+            ],
+        }];
+        let targets = vec![FixtureTarget {
+            fact_id: "f1".to_owned(),
+            run: "run-a".to_owned(),
+            seq: 2,
+        }];
+        let mounted = mount_files(
+            "/pr03-cr2",
+            "parley-vous",
+            "auth:cr2",
+            "ns:cr2",
+            "metrics",
+            "scope:cr2",
+            &files,
+        );
+        let ir = grouped_sum_query_ir(&mounted.relation, None);
+        let harness = build_harness(&mounted, ir, "scen:cr2-null-head", &targets);
+
+        // Baseline row has value=NULL, so SUM(value) is NULL.
+        let resolved_t02 = resolve_parley_scenario(
+            &mounted.fs,
+            &mounted.root,
+            &ScenarioResolutionRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: Some(&harness.source_token),
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                budget: ScenarioResolutionBudget::DEFAULT,
+            },
+        );
+        let resolved = resolved_t02.as_resolved().expect("resolve CR-2 scenario");
+
+        // Matching ExactInt schema succeeds on both entry points and yields ExactInt(10).
+        let ok_orch = orchestrate_parley_scenario_branch(
+            &mounted.fs,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        let ok_exec = ok_orch
+            .as_executed()
+            .expect("matching ExactInt schema succeeds");
+        assert_eq!(
+            ok_exec.baseline_rows[0].fields.get("total"),
+            Some(&Value::Null)
+        );
+        let expected_ten =
+            ExactBigInt::from_i128(10, &ExactTracker::new(ExactBudget::default())).unwrap();
+        assert_eq!(
+            ok_exec.branch_rows[0].fields.get("total"),
+            Some(&Value::ExactInt(expected_ten))
+        );
+
+        // Mismatched schemas:
+        // (a) `value` declared as ExactRational while admitted IR declares ExactInt;
+        // (b) `value` omitted from schema altogether;
+        // (c) `group` declared as ExactInt while admitted IR declares String.
+        let rational_value_schema = BranchRelationSchema {
+            relation: mounted.relation.clone(),
+            fact_id_field: None,
+            fields: vec![
+                TypedFieldRef {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: Some("dimension".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactRational,
+                    unit: Some("count".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+            ],
+        };
+        let missing_value_schema = BranchRelationSchema {
+            relation: mounted.relation.clone(),
+            fact_id_field: None,
+            fields: vec![TypedFieldRef {
+                field_id: "group".to_owned(),
+                semantic_type: SemanticType::String,
+                unit: Some("dimension".to_owned()),
+                currency: None,
+                temporal_role: None,
+            }],
+        };
+        let wrong_group_schema = BranchRelationSchema {
+            relation: mounted.relation.clone(),
+            fact_id_field: None,
+            fields: vec![
+                TypedFieldRef {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                    unit: Some("dimension".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "value".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                    unit: Some("count".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+            ],
+        };
+
+        for (label, bad_schema) in [
+            ("value_exact_rational_vs_exact_int", &rational_value_schema),
+            ("missing_value_field", &missing_value_schema),
+            ("group_exact_int_vs_string", &wrong_group_schema),
+        ] {
+            let spy = SpyFilesystem::new(&mounted.fs);
+            let orch_out = orchestrate_parley_scenario_branch(
+                &spy,
+                &mounted.root,
+                &ParleyBranchRequest {
+                    inventory: &mounted.inventory,
+                    manifest: &mounted.manifest,
+                    overlay: &harness.overlay,
+                    relation: &mounted.relation,
+                    authorization_scope: &mounted.authorization_scope,
+                    source_history: Some(&mounted.source_history),
+                    admission_token: &harness.source_token,
+                    plan: &harness.plan,
+                    ir: &harness.ir,
+                    schema: bad_schema,
+                    expected_baseline_receipt: &harness.baseline_receipt,
+                    exec_ctx: &harness.exec_ctx,
+                    disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                    scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                    exec_budget: ExactBudget::default(),
+                },
+            );
+            assert!(
+                matches!(
+                    orch_out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ScopeBindingMismatch {
+                            field: "schema",
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "{label} (orchestrate): expected Rejected(ScopeBindingMismatch(schema)), got {orch_out:?}"
+            );
+            assert_eq!(orch_out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(orch_out.counts().branch_executions, 0, "{label}");
+            assert_eq!(
+                spy.metadata_calls(),
+                0,
+                "{label}: zero metadata I/O before schema check"
+            );
+            assert_eq!(
+                spy.read_calls(),
+                0,
+                "{label}: zero read I/O before schema check"
+            );
+
+            let direct_out = execute_resolved_scenario_branch(&ResolvedBranchRequest {
+                resolved,
+                overlay: &harness.overlay,
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: bad_schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &harness.exec_ctx,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                exec_budget: ExactBudget::default(),
+            });
+            assert!(
+                matches!(
+                    direct_out,
+                    BranchExecutionOutcome::Rejected {
+                        reason: BranchRefusalReason::ScopeBindingMismatch {
+                            field: "schema",
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "{label} (direct): expected Rejected(ScopeBindingMismatch(schema)), got {direct_out:?}"
+            );
+            assert_eq!(direct_out.counts().baseline_executions, 0, "{label}");
+            assert_eq!(direct_out.counts().branch_executions, 0, "{label}");
+        }
+    }
+
+    /// Oracle: CR-3 — Cooperative cancellation MUST propagate into BOTH history passes
+    /// (baseline prefix scan and counterfactual scenario resolution), stopping immediately
+    /// without reading remaining files or chunks once `exec_ctx.is_cancelled()` becomes true.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cr3_cancellation_stops_both_history_passes_before_reading_remaining_files() {
+        let files = vec![
+            FixtureFile {
+                logical_name: "history/01_base.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    serde_json::json!({
+                        "run": "run-a",
+                        "seq": 1,
+                        "fact_id": "f1",
+                        "kind": "assert",
+                        "effective_at": 1,
+                        "observed_at": 10,
+                        "payload": { "group": "g1", "value": 10 }
+                    })
+                    .to_string(),
+                ],
+            },
+            FixtureFile {
+                logical_name: "history/02_mid.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    serde_json::json!({
+                        "run": "run-a",
+                        "seq": 2,
+                        "fact_id": "f1",
+                        "kind": "assert",
+                        "effective_at": 2,
+                        "observed_at": 20,
+                        "payload": { "group": "g1", "value": 15 }
+                    })
+                    .to_string(),
+                ],
+            },
+            FixtureFile {
+                logical_name: "history/03_tail.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    serde_json::json!({
+                        "run": "run-b",
+                        "seq": 1,
+                        "fact_id": "f2",
+                        "kind": "assert",
+                        "effective_at": 1,
+                        "observed_at": 15,
+                        "payload": { "group": "g2", "value": 12 }
+                    })
+                    .to_string(),
+                ],
+            },
+        ];
+        let targets = vec![FixtureTarget {
+            fact_id: "f1".to_owned(),
+            run: "run-a".to_owned(),
+            seq: 2,
+        }];
+        let mounted = mount_files(
+            "/pr03-cr3",
+            "parley-vous",
+            "auth:cr3",
+            "ns:cr3",
+            "metrics",
+            "scope:cr3",
+            &files,
+        );
+        let ir = ranked_top_k_query_ir(&mounted.relation, None, 1);
+        let harness = build_harness(&mounted, ir, "scen:cr3-cancel", &targets);
+
+        // Case A: Cancel during Pass 1 (baseline prefix scan) on the 1st file read.
+        let ctx_pass1 = ExecContext::with_scopes([mounted.relation.clone()]);
+        let spy_pass1 = SpyFilesystem::cancelling_on_read_call(
+            &mounted.fs,
+            1,
+            Arc::clone(&ctx_pass1.cancelled),
+        );
+        let out_pass1 = orchestrate_parley_scenario_branch(
+            &spy_pass1,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &ctx_pass1,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                out_pass1,
+                BranchExecutionOutcome::Failed {
+                    error: BranchExecError::Cancelled,
+                    ..
+                }
+            ),
+            "Pass 1 mid-scan cancellation must return Failed(Cancelled), got {out_pass1:?}"
+        );
+        assert_eq!(out_pass1.counts().baseline_executions, 0);
+        assert_eq!(out_pass1.counts().branch_executions, 0);
+        assert_eq!(
+            spy_pass1.read_calls(),
+            1,
+            "Pass 1 must stop after reading the 1st file without reading remaining files"
+        );
+        assert_eq!(
+            spy_pass1.paths_read().len(),
+            1,
+            "Pass 1 must not touch history/02_mid.jsonl or history/03_tail.jsonl"
+        );
+
+        // Case B: Cancel during Pass 2 (`resolve_parley_scenario`) on its 1st file read
+        // (the 4th overall `read_at` call after Pass 1 read all 3 files and baseline verified).
+        let ctx_pass2 = ExecContext::with_scopes([mounted.relation.clone()]);
+        let spy_pass2 = SpyFilesystem::cancelling_on_read_call(
+            &mounted.fs,
+            4,
+            Arc::clone(&ctx_pass2.cancelled),
+        );
+        let out_pass2 = orchestrate_parley_scenario_branch(
+            &spy_pass2,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &ctx_pass2,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                out_pass2,
+                BranchExecutionOutcome::Failed {
+                    error: BranchExecError::Cancelled,
+                    ..
+                }
+            ),
+            "Pass 2 mid-scan cancellation must return Failed(Cancelled), got {out_pass2:?}"
+        );
+        assert_eq!(out_pass2.counts().baseline_executions, 1);
+        assert_eq!(out_pass2.counts().branch_executions, 0);
+        assert_eq!(
+            spy_pass2.read_calls(),
+            4,
+            "Pass 2 must stop after reading its 1st file (call #4) without reading remaining files"
+        );
+
+        // Case C: Cancel during Pass 1 metadata pre-check on the 1st file.
+        let ctx_meta = ExecContext::with_scopes([mounted.relation.clone()]);
+        let spy_meta = SpyFilesystem::cancelling_on_metadata_call(
+            &mounted.fs,
+            1,
+            Arc::clone(&ctx_meta.cancelled),
+        );
+        let out_meta = orchestrate_parley_scenario_branch(
+            &spy_meta,
+            &mounted.root,
+            &ParleyBranchRequest {
+                inventory: &mounted.inventory,
+                manifest: &mounted.manifest,
+                overlay: &harness.overlay,
+                relation: &mounted.relation,
+                authorization_scope: &mounted.authorization_scope,
+                source_history: Some(&mounted.source_history),
+                admission_token: &harness.source_token,
+                plan: &harness.plan,
+                ir: &harness.ir,
+                schema: &harness.schema,
+                expected_baseline_receipt: &harness.baseline_receipt,
+                exec_ctx: &ctx_meta,
+                disclosure_policy: DiagnosticDisclosurePolicy::FullInternal,
+                scenario_budget: ScenarioResolutionBudget::DEFAULT,
+                exec_budget: ExactBudget::default(),
+            },
+        );
+        assert!(
+            matches!(
+                out_meta,
+                BranchExecutionOutcome::Failed {
+                    error: BranchExecError::Cancelled,
+                    ..
+                }
+            ),
+            "Metadata pre-check cancellation must return Failed(Cancelled), got {out_meta:?}"
+        );
+        assert_eq!(spy_meta.metadata_calls(), 1);
+        assert_eq!(spy_meta.read_calls(), 0);
     }
 }

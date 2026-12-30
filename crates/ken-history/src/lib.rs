@@ -74,12 +74,13 @@ pub use resolve::{
 pub use scan::{
     CUT_IDENTITY_DOMAIN, ScanError, ScannedCut, ScannedRecord, compute_cut_identity,
     scan_jsonl_slice, scan_verified_cut, scan_verified_cut_with_limit,
-    verify_and_scan_cut_with_limit,
+    verify_and_scan_cut_with_limit, verify_and_scan_cut_with_limit_cancellable,
 };
 pub use scenario::{
     BranchResolutionTrace, DEFAULT_MAX_SCENARIO_ASSERTIONS, DEFAULT_MAX_SCENARIO_FACTS,
-    DEFAULT_MAX_SCENARIO_TARGETS, ResolvedScenario, ScenarioRefusalReason,
-    ScenarioResolutionBudget, ScenarioResolutionOutcome, ScenarioResolutionRequest,
-    build_source_history_inventory_from_assertions, build_source_history_inventory_from_cut,
-    resolve_parley_scenario,
+    DEFAULT_MAX_SCENARIO_TARGETS, RESOLVED_SCENARIO_PROVENANCE_DOMAIN, ResolvedScenario,
+    ScenarioCancelled, ScenarioRefusalReason, ScenarioResolutionBudget, ScenarioResolutionOutcome,
+    ScenarioResolutionRequest, build_source_history_inventory_from_assertions,
+    build_source_history_inventory_from_cut, resolve_parley_scenario,
+    resolve_parley_scenario_cancellable,
 };
