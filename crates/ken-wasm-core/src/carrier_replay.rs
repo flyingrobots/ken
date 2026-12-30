@@ -52,13 +52,13 @@ use ken_delta::{
     compute_branch_trace_digest_hex,
 };
 use ken_exec::{
-    BranchExecError, BranchExecutionOutcome, BranchRelationSchema, DerivationReceipt, ExecContext,
-    InMemoryCutProvider, ParleyBranchRequest, Row, Value, execute_with_budget,
-    orchestrate_parley_scenario_branch,
+    BranchExecError, BranchExecutionOutcome, BranchRefusalReason, BranchRelationSchema,
+    DerivationReceipt, ExecContext, InMemoryCutProvider, ParleyBranchRequest, Row, Value,
+    execute_with_budget, orchestrate_parley_scenario_branch,
 };
 use ken_history::{
     AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND,
-    PARLEY_RESOLVER_VERSION, build_source_history_inventory_from_cut,
+    PARLEY_RESOLVER_VERSION, ScenarioRefusalReason, build_source_history_inventory_from_cut,
     compute_assertion_overlay_digest, parse_assertion_overlay_json,
     parse_authoritative_inventory_json, parse_manifest_json, resolve_verified_cut,
     scan_verified_cut,
@@ -764,8 +764,171 @@ fn load_carrier_inputs(
     })
 }
 
+/// Fixed, architecture-independent per-row accounting overhead for in-memory
+/// segment store budget checks (avoids 32-bit WASM vs 64-bit native divergence).
+const SEGMENT_ROW_OVERHEAD_BYTES: usize = 32;
+
+/// Fixed, architecture-independent per-field accounting overhead (`String` key +
+/// `CanonicalValue` enum header + `BTreeMap` node overhead).
+const SEGMENT_FIELD_OVERHEAD_BYTES: usize = 64;
+
+fn estimate_canonical_value_bytes(value: &CanonicalValue) -> Option<usize> {
+    let payload = match value {
+        CanonicalValue::Null | CanonicalValue::Bool(_) | CanonicalValue::Binary64Finite(_) => 8,
+        CanonicalValue::String(s) => s.len(),
+        CanonicalValue::ExactInt(i) => i.as_str().len(),
+        CanonicalValue::ExactRational(r) => r.num().len().checked_add(r.den().len())?,
+    };
+    SEGMENT_FIELD_OVERHEAD_BYTES.checked_add(payload)
+}
+
+fn estimate_segment_rows_bytes(rows: &[BTreeMap<String, CanonicalValue>]) -> Option<usize> {
+    let mut total: usize = 0;
+    for row in rows {
+        total = total.checked_add(SEGMENT_ROW_OVERHEAD_BYTES)?;
+        for (k, v) in row {
+            let entry_bytes = k.len().checked_add(estimate_canonical_value_bytes(v)?)?;
+            total = total.checked_add(entry_bytes)?;
+        }
+    }
+    Some(total)
+}
+
+struct SegmentRetentionTracker {
+    retained_rows: usize,
+    retained_bytes: usize,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl SegmentRetentionTracker {
+    fn new(limits: &WasmLimits) -> Self {
+        Self {
+            retained_rows: 0,
+            retained_bytes: 0,
+            max_rows: limits.max_rows,
+            max_bytes: limits
+                .bundle_limits
+                .max_carrier_bytes
+                .min(limits.max_request_bytes),
+        }
+    }
+
+    fn reserve(&mut self, add_rows: usize, add_bytes: usize) -> Result<(), WasmAdapterError> {
+        let next_rows = self.retained_rows.checked_add(add_rows).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained row count overflows max_rows ({})",
+                    self.max_rows
+                ),
+            )
+        })?;
+        if next_rows > self.max_rows {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained row count {next_rows} exceeds max_rows ({})",
+                    self.max_rows
+                ),
+            ));
+        }
+        let next_bytes = self.retained_bytes.checked_add(add_bytes).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained byte footprint overflows cap ({})",
+                    self.max_bytes
+                ),
+            )
+        })?;
+        if next_bytes > self.max_bytes {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment store retained byte footprint {next_bytes} exceeds cap ({})",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.retained_rows = next_rows;
+        self.retained_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+fn register_bronze_segments(
+    store: &mut CutBoundSegmentStore,
+    loaded: &LoadedCarrierInputs,
+    first_non_empty_rows: Option<(&[BTreeMap<String, CanonicalValue>], usize)>,
+    tracker: &mut SegmentRetentionTracker,
+) -> Result<(), WasmAdapterError> {
+    let bronze_count = loaded
+        .coverage_manifest
+        .segments
+        .iter()
+        .filter(|seg| seg.layer == Layer::Bronze)
+        .count();
+    if bronze_count == 0 {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::RequiresEvidence,
+            "coverage manifest declares no Bronze segment for source history",
+        ));
+    }
+
+    if let Some((template_rows, template_bytes)) = first_non_empty_rows {
+        let total_bronze_rows = template_rows
+            .len()
+            .checked_mul(bronze_count)
+            .ok_or_else(|| {
+                WasmAdapterError::new(
+                    WasmErrorCode::BudgetExhausted,
+                    format!(
+                        "Bronze segment clone row count overflows max_rows ({})",
+                        tracker.max_rows
+                    ),
+                )
+            })?;
+        let total_bronze_bytes = template_bytes.checked_mul(bronze_count).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "Bronze segment clone byte footprint overflows cap ({})",
+                    tracker.max_bytes
+                ),
+            )
+        })?;
+        tracker.reserve(total_bronze_rows, total_bronze_bytes)?;
+    }
+
+    let bronze_digest = loaded
+        .source_history
+        .canonical_digest_hex()
+        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
+    for seg in &loaded.coverage_manifest.segments {
+        if seg.layer == Layer::Bronze {
+            let bronze_rows: Vec<SegmentRow> = first_non_empty_rows
+                .map(|(rows, _)| {
+                    rows.iter()
+                        .map(|values| SegmentRow {
+                            values: values.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            store
+                .register_verified_segment(&seg.segment_id, &bronze_digest, bronze_rows)
+                .map_err(|e| {
+                    WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string())
+                })?;
+        }
+    }
+    Ok(())
+}
+
 fn build_in_memory_segment_store(
     loaded: &LoadedCarrierInputs,
+    limits: &WasmLimits,
 ) -> Result<CutBoundSegmentStore, WasmAdapterError> {
     let mut store = CutBoundSegmentStore::new(
         PARLEY_PROVIDER_KIND,
@@ -773,42 +936,35 @@ fn build_in_memory_segment_store(
         &loaded.cut_id,
     )
     .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
-    let mut first_rows = Vec::new();
+    let mut tracker = SegmentRetentionTracker::new(limits);
+    let mut first_non_empty_rows: Option<(&[BTreeMap<String, CanonicalValue>], usize)> = None;
+
     for (seg_id, rows) in &loaded.segment_rows.segments {
+        let seg_bytes = estimate_segment_rows_bytes(rows).ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::BudgetExhausted,
+                format!(
+                    "segment {seg_id:?} byte footprint overflows cap ({})",
+                    tracker.max_bytes
+                ),
+            )
+        })?;
+        tracker.reserve(rows.len(), seg_bytes)?;
+        if first_non_empty_rows.is_none() && !rows.is_empty() {
+            first_non_empty_rows = Some((rows.as_slice(), seg_bytes));
+        }
         let seg_rows: Vec<SegmentRow> = rows
             .iter()
             .map(|values| SegmentRow {
                 values: values.clone(),
             })
             .collect();
-        if first_rows.is_empty() {
-            first_rows.clone_from(&seg_rows);
-        }
         let _ = store
             .register_segment_rows(seg_id, seg_rows)
             .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
     }
-    let bronze_digest = loaded
-        .source_history
-        .canonical_digest_hex()
-        .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
-    let mut bronze_count: usize = 0;
-    for seg in &loaded.coverage_manifest.segments {
-        if seg.layer == Layer::Bronze {
-            store
-                .register_verified_segment(&seg.segment_id, &bronze_digest, first_rows.clone())
-                .map_err(|e| {
-                    WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string())
-                })?;
-            bronze_count = bronze_count.saturating_add(1);
-        }
-    }
-    if bronze_count == 0 {
-        return Err(WasmAdapterError::new(
-            WasmErrorCode::RequiresEvidence,
-            "coverage manifest declares no Bronze segment for source history",
-        ));
-    }
+
+    register_bronze_segments(&mut store, loaded, first_non_empty_rows, &mut tracker)?;
     Ok(store)
 }
 
@@ -897,7 +1053,7 @@ fn run_in_memory_admission(
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
     let eval_time = UtcTimestamp::parse(&request.evaluation_time)
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::InvalidRequest, e.to_string()))?;
-    let store = build_in_memory_segment_store(loaded)?;
+    let store = build_in_memory_segment_store(loaded, limits)?;
     let variant = build_source_rehearsal_variant(loaded, scope_binding.scope_digest())?;
 
     let authorization = CheckedAuthorization {
@@ -958,7 +1114,6 @@ fn run_in_memory_admission(
         solver_config: &solver_config,
     };
 
-    let _ = limits;
     match admit_operation(&req, &verifier) {
         OperationAdmissionOutcome::Admitted(token) => Ok(*token),
         OperationAdmissionOutcome::RequiresEvidence {
@@ -1010,9 +1165,16 @@ fn unwrap_branch_outcome(
             disclosure_policy,
             ..
         } => {
+            let code = match &reason {
+                BranchRefusalReason::ScenarioResolution(
+                    ScenarioRefusalReason::BudgetExceeded { .. },
+                ) => WasmErrorCode::BudgetExhausted,
+                other if other.code() == "BUDGET_EXCEEDED" => WasmErrorCode::BudgetExhausted,
+                _ => WasmErrorCode::ScenarioRejected,
+            };
             let diag = reason.to_consumer_diagnostic(disclosure_policy);
             Err(WasmAdapterError::with_refusal(
-                WasmErrorCode::ScenarioRejected,
+                code,
                 reason.code(),
                 diag.message,
             ))
@@ -1075,6 +1237,17 @@ fn row_field_key(row: &Row) -> RowFieldKey {
         .collect()
 }
 
+fn contains_group(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Scan { .. } => false,
+        QueryNode::Group { .. } => true,
+        QueryNode::Filter { input, .. }
+        | QueryNode::Project { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => contains_group(input),
+    }
+}
+
 fn contains_group_or_project(node: &QueryNode) -> bool {
     match node {
         QueryNode::Scan { .. } => false,
@@ -1085,31 +1258,45 @@ fn contains_group_or_project(node: &QueryNode) -> bool {
     }
 }
 
-fn collect_query_filters(
+#[derive(Default)]
+struct QueryAttributionShape {
+    pre_group_filters: Vec<Expr>,
+    has_post_filter: bool,
+    has_inner_limit: bool,
+}
+
+fn inspect_query_attribution_shape(
     node: &QueryNode,
     below_group: bool,
-    pre_group: &mut Vec<Expr>,
-    has_post_filter: &mut bool,
+    shape: &mut QueryAttributionShape,
 ) {
     match node {
         QueryNode::Scan { .. } => {}
         QueryNode::Filter { input, predicate } => {
-            collect_query_filters(input, below_group, pre_group, has_post_filter);
+            inspect_query_attribution_shape(input, below_group, shape);
             if below_group && !contains_group_or_project(input) {
-                pre_group.push(predicate.clone());
+                shape.pre_group_filters.push(predicate.clone());
             } else if contains_group_or_project(input) {
-                *has_post_filter = true;
+                shape.has_post_filter = true;
             } else {
-                pre_group.push(predicate.clone());
+                shape.pre_group_filters.push(predicate.clone());
             }
         }
         QueryNode::Group { input, .. } => {
-            collect_query_filters(input, true, pre_group, has_post_filter);
+            inspect_query_attribution_shape(input, true, shape);
         }
-        QueryNode::Project { input, .. }
-        | QueryNode::Sort { input, .. }
-        | QueryNode::Limit { input, .. } => {
-            collect_query_filters(input, below_group, pre_group, has_post_filter);
+        QueryNode::Limit { input, .. } => {
+            // A Limit below Group (or a Limit with no Group below it when Silver-row
+            // additive/AVG/order-stat decomposition runs over all rows) changes the
+            // population seen by aggregation. Outer Limit strictly above Group stays
+            // valid for RankBoundary / AdditiveWithRankBoundary.
+            if below_group || !contains_group(input) {
+                shape.has_inner_limit = true;
+            }
+            inspect_query_attribution_shape(input, below_group, shape);
+        }
+        QueryNode::Project { input, .. } | QueryNode::Sort { input, .. } => {
+            inspect_query_attribution_shape(input, below_group, shape);
         }
     }
 }
@@ -1281,15 +1468,9 @@ fn run_branch_attribution(
         WasmDeltaStrategy::Unsupported { .. } => Vec::new(),
     };
 
-    let mut pre_group_filters = Vec::new();
-    let mut has_post_filter = false;
-    collect_query_filters(
-        &loaded.query_ir.root,
-        false,
-        &mut pre_group_filters,
-        &mut has_post_filter,
-    );
-    if has_post_filter
+    let mut shape = QueryAttributionShape::default();
+    inspect_query_attribution_shape(&loaded.query_ir.root, false, &mut shape);
+    if shape.has_post_filter
         && !matches!(
             strategy_wire,
             WasmDeltaStrategy::SilverDiffOnly { .. } | WasmDeltaStrategy::Unsupported { .. }
@@ -1300,19 +1481,26 @@ fn run_branch_attribution(
             "post-group or post-projection filter predicate is unsupported for Silver-row delta decomposition",
         ));
     }
+    if shape.has_inner_limit && strategy_accepts_silver_predicate(strategy_wire) {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            "inner or pre-group LIMIT is unsupported for Silver-row delta decomposition",
+        ));
+    }
 
-    let matching_keys =
-        if !pre_group_filters.is_empty() && strategy_accepts_silver_predicate(strategy_wire) {
-            Some(evaluate_silver_filter_keys(
-                loaded,
-                executed,
-                &pre_group_filters,
-                exec_ctx,
-                limits,
-            )?)
-        } else {
-            None
-        };
+    let matching_keys = if !shape.pre_group_filters.is_empty()
+        && strategy_accepts_silver_predicate(strategy_wire)
+    {
+        Some(evaluate_silver_filter_keys(
+            loaded,
+            executed,
+            &shape.pre_group_filters,
+            exec_ctx,
+            limits,
+        )?)
+    } else {
+        None
+    };
 
     let pred_closure = matching_keys
         .as_ref()
