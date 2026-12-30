@@ -1,0 +1,99 @@
+{
+  "format": "ken.test-fixture.z02-local-investigation-comparison/v1",
+  "probes": ["PR03", "PR05", "PR08"],
+  "issue": "flyingrobots/ken#130",
+  "description": "Offline two-investigation local comparison fixtures for Z02 (PR05 / PR08 / RFC 04): verifies data-only carrier extraction without viewer execution, E19 evidence-only contribution (ev-old -> ev-new at 150 with delta zero), additive numeric reconciliation against an independent oracle, unmatched profile refusal, missing left history refusal without discarding valid originals, unapproved vs explicitly mapped policy comparison, cached-digest false-attribution detection, and carrier-swap / attachment-order permutation fuzzing.",
+  "provider": "parley-vous",
+  "authorityId": "parley-vous.inventory/v1",
+  "resolverVersion": "ken.resolver/v1",
+  "audience": "audience:z02-local-comparator",
+  "issuerId": "ken.z02-attester/v1",
+  "verifierProfileId": "ken.verifier/v1",
+  "localReconstructorId": "ken.z02-local-reconstructor/v1",
+  "pinnedKey": {
+    "keyId": "key-z02-v1",
+    "algorithm": "ken-hmac-sha256/v1",
+    "secretHex": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50"
+  },
+  "evaluationTime": "2026-09-20T12:00:00Z",
+  "hostileViewerSentinel": "KEN_Z02_FORBIDDEN_IMPORTED_VIEWER_EXECUTED_SENTINEL",
+  "datasets": {
+    "e19EvidenceOnly": {
+      "namespace": "z02-e19",
+      "relation": "metrics",
+      "authorizationScope": "scope:z02:e19-complete",
+      "leftFiles": [
+        {
+          "logicalName": "history/01_ev_old.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"ev-old\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        }
+      ],
+      "rightFiles": [
+        {
+          "logicalName": "history/01_ev_old.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"ev-old\",\"seq\":1,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_ev_new.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"ev-new\",\"seq\":2,\"fact_id\":\"e1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g_e19\",\"value\":150}}"
+          ]
+        }
+      ],
+      "expectedGroup": "g_e19",
+      "expectedTotal": "150",
+      "expectedDelta": "0",
+      "expectedBeforeEvidenceToken": "parley:e1:ev-old:1@",
+      "expectedAfterEvidenceToken": "parley:e1:ev-new:2@"
+    },
+    "additiveNumericDelta": {
+      "namespace": "z02-additive",
+      "relation": "metrics",
+      "authorizationScope": "scope:z02:additive-complete",
+      "leftFiles": [
+        {
+          "logicalName": "history/01_before.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-before\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+            "{\"run\":\"run-before\",\"seq\":2,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+            "{\"run\":\"run-before\",\"seq\":3,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+          ]
+        }
+      ],
+      "rightFiles": [
+        {
+          "logicalName": "history/01_before.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-before\",\"seq\":1,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+            "{\"run\":\"run-before\",\"seq\":2,\"fact_id\":\"r2\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g2\",\"value\":12}}",
+            "{\"run\":\"run-before\",\"seq\":3,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":10,\"payload\":{\"group\":\"g3\",\"value\":7}}"
+          ]
+        },
+        {
+          "logicalName": "history/02_after.jsonl",
+          "source": "history",
+          "lines": [
+            "{\"run\":\"run-after\",\"seq\":4,\"fact_id\":\"r1\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+            "{\"run\":\"run-after\",\"seq\":5,\"fact_id\":\"r3\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g2\",\"value\":7}}",
+            "{\"run\":\"run-after\",\"seq\":6,\"fact_id\":\"r4\",\"kind\":\"assert\",\"effective_at\":1,\"observed_at\":20,\"payload\":{\"group\":\"g4\",\"value\":20}}"
+          ]
+        }
+      ],
+      "expectedGroupDeltas": {
+        "g1": { "before": "15", "after": "10", "delta": "-5" },
+        "g2": { "before": "12", "after": "19", "delta": "7" },
+        "g3": { "before": "7", "after": null, "delta": "-7" },
+        "g4": { "before": null, "after": "20", "delta": "20" }
+      }
+    }
+  }
+}
