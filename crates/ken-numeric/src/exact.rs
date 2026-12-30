@@ -182,17 +182,41 @@ impl ExactBigInt {
     /// Returns [`ExactError::InvalidLiteral`] on malformed tokens or
     /// [`ExactError::BudgetExceeded`] if bit length exceeds `tracker`.
     pub fn parse_str(raw: &str, tracker: &mut ExactTracker) -> Result<Self, ExactError> {
-        let digits = raw.strip_prefix('-').unwrap_or(raw);
+        let (is_negative, digits) = match raw.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ExactError::InvalidLiteral {
                 raw: raw.to_owned(),
                 reason: "expected optional '-' followed by ASCII digits only",
             });
         }
-        let parsed = BigInt::from_str(raw).map_err(|_| ExactError::InvalidLiteral {
+        let significant = digits.trim_start_matches('0');
+        if significant.is_empty() {
+            return Ok(Self(BigInt::zero()));
+        }
+        // Any positive integer with `d >= 1` significant decimal digits satisfies
+        // `n >= 10^(d - 1) >= 8^(d - 1) = 2^(3 * (d - 1))`, so its magnitude
+        // requires at least `3 * (d - 1) + 1` bits. Reject before calling
+        // `BigInt::from_str` (whose base-10 conversion is quadratic in digit count).
+        let digit_count = u64::try_from(significant.len()).unwrap_or(u64::MAX);
+        let min_bits = digit_count
+            .saturating_sub(1)
+            .saturating_mul(3)
+            .saturating_add(1);
+        if min_bits > tracker.budget.max_int_bits {
+            return Err(ExactError::BudgetExceeded {
+                kind: "int_bits",
+                limit: tracker.budget.max_int_bits,
+                actual: min_bits,
+            });
+        }
+        let magnitude = BigInt::from_str(significant).map_err(|_| ExactError::InvalidLiteral {
             raw: raw.to_owned(),
             reason: "failed to parse exact integer",
         })?;
+        let parsed = if is_negative { -magnitude } else { magnitude };
         tracker.check_int_bits(&parsed)?;
         Ok(Self(parsed))
     }
