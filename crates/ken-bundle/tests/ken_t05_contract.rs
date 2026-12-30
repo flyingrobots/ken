@@ -596,6 +596,121 @@ mod ken_t05_contract {
             assert!(grandchild_alt.manifest.offline_complete);
         }
 
+        /// Regression (`ken_t05_contract::golden`, FB-6): Acyclic multi-generation
+        /// chain `Baseline B0 -> Branch B1 (parentManifest = "parent/manifest.json")
+        /// -> Branch B2 (parentManifest = "parent/manifest.json", B0 embedded at
+        /// "baseline/b0_manifest.json")` exports, verifies, and round-trips through
+        /// `.ken` with `parent_replay_available == true` and `offline_complete == true`.
+        #[test]
+        fn reused_parent_manifest_path_across_generations_verifies_and_round_trips() {
+            let limits = BundleLimitsV2::default();
+            let baseline_b0 = export_sample_baseline(limits);
+            let sample_b1 = export_sample_branch(&baseline_b0, true, limits);
+
+            // Re-export B1 using standard path "parent/manifest.json".
+            let b1_entries: Vec<BundleEntryInputV2> = sample_b1
+                .manifest
+                .entries
+                .iter()
+                .map(|e| {
+                    let bytes = sample_b1
+                        .files
+                        .iter()
+                        .find(|(p, _)| p == &e.path)
+                        .expect("embedded bytes")
+                        .1
+                        .clone();
+                    let path = if e.role == BundleRoleV2::ParentManifest {
+                        "parent/manifest.json".to_owned()
+                    } else {
+                        e.path.clone()
+                    };
+                    BundleEntryInputV2::Embedded {
+                        role: e.role,
+                        path,
+                        bytes,
+                    }
+                })
+                .collect();
+            let branch_b1 = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: baseline_b0.artifact_digest().to_owned(),
+                }),
+                b1_entries,
+                limits,
+            )
+            .expect("B1 export succeeds");
+            assert!(branch_b1.manifest.offline_complete);
+
+            let b1_manifest_bytes = encode_manifest_v2_jcs(&branch_b1.manifest).unwrap();
+            let make_b2_base = || {
+                let mut entries = grandchild_base_entries(b1_manifest_bytes.clone());
+                for entry in &mut entries {
+                    if let BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::ParentManifest,
+                        path,
+                        ..
+                    } = entry
+                    {
+                        *path = "parent/manifest.json".to_owned();
+                    }
+                }
+                entries
+            };
+
+            // B2 reuses "parent/manifest.json" for B1 and embeds B0 at "baseline/b0_manifest.json".
+            let mut b2_entries = make_b2_base();
+            append_missing_parent_blobs(
+                &mut b2_entries,
+                &branch_b1,
+                |_| true,
+                |p| (p == "parent/manifest.json").then(|| "baseline/b0_manifest.json".to_owned()),
+            );
+            let branch_b2 = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: branch_b1.artifact_digest().to_owned(),
+                }),
+                b2_entries,
+                limits,
+            )
+            .expect("B2 export with reused parent/manifest.json path succeeds");
+            assert!(branch_b2.manifest.offline_complete);
+
+            let caps_b2 = verify_bundle_v2(&branch_b2, limits).expect("verify B2");
+            assert!(caps_b2.all_declared_entries_embedded);
+            assert!(caps_b2.parent_replay_available);
+            assert!(caps_b2.offline_complete);
+            let carrier = encode_carrier_v2(&branch_b2, limits).expect("encode B2");
+            assert_eq!(decode_carrier_v2(&carrier, limits).unwrap(), branch_b2);
+
+            // When B2 reuses "parent/manifest.json" for B1 but omits B0's manifest,
+            // B1's manifest at "parent/manifest.json" must NOT be mistaken for B0 nor
+            // falsely rejected as a cycle; it cleanly reports incomplete parent replay.
+            let mut b2_missing_b0 = make_b2_base();
+            append_missing_parent_blobs(
+                &mut b2_missing_b0,
+                &branch_b1,
+                |p| p != "parent/manifest.json",
+                |_| None,
+            );
+            let b2_incomplete = export_bundle_v2(
+                BundleKindV2::Branch,
+                Some(ParentRefV2 {
+                    parent_artifact_digest: branch_b1.artifact_digest().to_owned(),
+                }),
+                b2_missing_b0,
+                limits,
+            )
+            .expect("B2 missing B0 manifest exports cleanly with offline_complete = false");
+            let caps_incomplete =
+                verify_bundle_v2(&b2_incomplete, limits).expect("verify incomplete B2");
+            assert!(!caps_incomplete.parent_replay_available);
+            assert!(!caps_incomplete.offline_complete);
+            assert!(!b2_incomplete.manifest.offline_complete);
+        }
+
         /// Acceptance (`ken_t05_contract::golden`): Existing v1 fixture hashes remain
         /// bit-for-bit stable and version dispatch routes v1 vs v2 cleanly without
         /// altering v1 transport semantics.
@@ -960,7 +1075,8 @@ mod ken_t05_contract {
                 Err(BundleV2Error::TrailingCarrierBytes { extra_bytes: 1 })
             ));
 
-            // 4. Extra payload appended in `.ken` header payload_count.
+            // 4a. Extra payload appended with incremented `.ken` header payload_count fails
+            // pre-allocation because payload_count disagrees with manifest embedded count.
             let mut extra_payload = encode_carrier_v2(&bundle, limits).unwrap();
             let new_count = u32::try_from(bundle.files.len() + 1).unwrap();
             extra_payload[16..20].copy_from_slice(&new_count.to_be_bytes());
@@ -972,6 +1088,35 @@ mod ken_t05_contract {
             extra_payload.extend_from_slice(b"evil");
             assert!(matches!(
                 decode_carrier_v2(&extra_payload, limits),
+                Err(BundleV2Error::MalformedCarrier { .. })
+            ));
+
+            // 4b. Matching payload_count with an undeclared entry path fails with UnexpectedEntry.
+            let manifest_bytes = encode_manifest_v2_jcs(&bundle.manifest).unwrap();
+            let mut smuggled_payload = Vec::new();
+            smuggled_payload.extend_from_slice(CARRIER_MAGIC);
+            smuggled_payload.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
+            smuggled_payload.extend_from_slice(&0u16.to_be_bytes());
+            smuggled_payload
+                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
+            smuggled_payload
+                .extend_from_slice(&u32::try_from(bundle.files.len()).unwrap().to_be_bytes());
+            smuggled_payload.extend_from_slice(&manifest_bytes);
+            for (path, data) in &bundle.files[..bundle.files.len() - 1] {
+                smuggled_payload
+                    .extend_from_slice(&u16::try_from(path.len()).unwrap().to_be_bytes());
+                smuggled_payload.extend_from_slice(path.as_bytes());
+                smuggled_payload
+                    .extend_from_slice(&u64::try_from(data.len()).unwrap().to_be_bytes());
+                smuggled_payload.extend_from_slice(data);
+            }
+            smuggled_payload
+                .extend_from_slice(&u16::try_from(extra_path.len()).unwrap().to_be_bytes());
+            smuggled_payload.extend_from_slice(extra_path);
+            smuggled_payload.extend_from_slice(&4u64.to_be_bytes());
+            smuggled_payload.extend_from_slice(b"evil");
+            assert!(matches!(
+                decode_carrier_v2(&smuggled_payload, limits),
                 Err(BundleV2Error::UnexpectedEntry { ref path }) if path == "smuggled/extra.bin"
             ));
         }
@@ -1039,10 +1184,11 @@ mod ken_t05_contract {
                 Err(BundleV2Error::CycleDetected { .. })
             ));
 
-            // 2. Embedded parent_manifest references its own path (manifest path cycle).
+            // 2. Embedded parent_manifest references its own artifact digest (manifest digest cycle).
             let mut cyclic_parent_manifest = valid_branch.manifest.clone();
-            cyclic_parent_manifest.role_map.parent_manifest =
-                Some("parent/manifest.v2.json".to_owned());
+            cyclic_parent_manifest.parent = Some(ParentRefV2 {
+                parent_artifact_digest: cyclic_parent_manifest.artifact_digest.clone(),
+            });
             let cyclic_parent_bytes = encode_manifest_v2_jcs(&cyclic_parent_manifest).unwrap();
             let inputs_with_cyclic_parent: Vec<BundleEntryInputV2> = valid_branch
                 .manifest
@@ -1077,7 +1223,7 @@ mod ken_t05_contract {
             );
             assert!(
                 matches!(res, Err(BundleV2Error::CycleDetected { .. })),
-                "expected CycleDetected on embedded parent path cycle, got {res:?}"
+                "expected CycleDetected on embedded parent digest cycle, got {res:?}"
             );
 
             // 3. Embedded parent_manifest digest mismatch with parent.parent_artifact_digest.
@@ -1329,6 +1475,31 @@ mod ken_t05_contract {
             fs::remove_dir_all(&dir).unwrap();
         }
 
+        /// Regression (`ken_t05_contract::boundary`, FB-10): Passing a symlink as
+        /// `src_dir` itself to `load_and_verify_v2_from_dir` fails closed with
+        /// `CycleDetected`.
+        #[cfg(unix)]
+        #[test]
+        fn symlink_src_dir_is_rejected_by_load_and_verify_v2_from_dir() {
+            use std::os::unix::fs::symlink;
+            let limits = BundleLimitsV2::default();
+            let bundle = export_sample_baseline(limits);
+            let real_dir = scratch_dir("src-dir-symlink-target");
+            let holder_dir = scratch_dir("src-dir-symlink-holder");
+            let manifest = import_bundle_v2_to_dir(&bundle, &real_dir, limits).unwrap();
+            let symlink_dir = holder_dir.join("bundle-link");
+            symlink(&real_dir, &symlink_dir).expect("create symlink to bundle directory");
+
+            let res = load_and_verify_v2_from_dir(&symlink_dir, &manifest, limits);
+            assert!(
+                matches!(res, Err(BundleV2Error::CycleDetected { .. })),
+                "expected CycleDetected when src_dir itself is a symlink, got {res:?}"
+            );
+
+            fs::remove_dir_all(&holder_dir).unwrap();
+            fs::remove_dir_all(&real_dir).unwrap();
+        }
+
         /// Acceptance (`ken_t05_contract::boundary`): Exact limits succeed and off-by-one
         /// oversize manifests, entries, totals, counts, and carriers fail.
         #[test]
@@ -1434,20 +1605,11 @@ mod ken_t05_contract {
                 })
             ));
 
-            let mut forged_data_len = Vec::new();
-            forged_data_len.extend_from_slice(CARRIER_MAGIC);
-            forged_data_len.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
-            forged_data_len.extend_from_slice(&0u16.to_be_bytes());
-            forged_data_len
-                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
-            forged_data_len
-                .extend_from_slice(&u32::try_from(bundle.files.len()).unwrap().to_be_bytes());
-            forged_data_len.extend_from_slice(&manifest_bytes);
-            let first_path = bundle.files[0].0.as_bytes();
-            forged_data_len
-                .extend_from_slice(&u16::try_from(first_path.len()).unwrap().to_be_bytes());
-            forged_data_len.extend_from_slice(first_path);
-            forged_data_len.extend_from_slice(&u64::MAX.to_be_bytes());
+            let mut forged_data_len = encode_carrier_v2(&bundle, default_limits).unwrap();
+            let first_data_len_offset =
+                CARRIER_HEADER_LEN + manifest_bytes.len() + 2 + bundle.files[0].0.len();
+            forged_data_len[first_data_len_offset..first_data_len_offset + 8]
+                .copy_from_slice(&u64::MAX.to_be_bytes());
             assert!(matches!(
                 decode_carrier_v2(&forged_data_len, default_limits),
                 Err(BundleV2Error::LimitExceeded {
@@ -1455,6 +1617,66 @@ mod ken_t05_contract {
                     ..
                 })
             ));
+        }
+
+        /// Regression (`ken_t05_contract::boundary`, FB-8): Under a large
+        /// `limits.max_entries`, a crafted header claiming `payload_count = 1_000_000`
+        /// with 0 trailing payload bytes fails closed before allocating payload
+        /// storage, and a matching `payload_count` with fewer than `payload_count * 11`
+        /// remaining bytes fails closed before allocation with `TruncatedCarrier`.
+        #[test]
+        fn crafted_payload_count_fails_before_allocation_under_large_max_entries() {
+            let default_limits = BundleLimitsV2::default();
+            let bundle = export_sample_baseline(default_limits);
+            let manifest_bytes = encode_manifest_v2_jcs(&bundle.manifest).unwrap();
+            let large_limits = BundleLimitsV2 {
+                max_entries: 1_000_000,
+                ..default_limits
+            };
+
+            // 1. Header claims 1_000_000 payloads while manifest declares 9 embedded entries.
+            let mut huge_payload_count =
+                Vec::with_capacity(CARRIER_HEADER_LEN + manifest_bytes.len());
+            huge_payload_count.extend_from_slice(CARRIER_MAGIC);
+            huge_payload_count.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
+            huge_payload_count.extend_from_slice(&0u16.to_be_bytes());
+            huge_payload_count
+                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
+            huge_payload_count.extend_from_slice(&1_000_000u32.to_be_bytes());
+            huge_payload_count.extend_from_slice(&manifest_bytes);
+
+            let res_mismatch = decode_carrier_v2(&huge_payload_count, large_limits);
+            assert!(
+                matches!(res_mismatch, Err(BundleV2Error::MalformedCarrier { .. })),
+                "expected MalformedCarrier on payload_count vs manifest embedded count mismatch, got {res_mismatch:?}"
+            );
+
+            // 2. Header matches manifest embedded count, but 0 payload bytes remain
+            // (fewer than `payload_count * 11` minimum framing bytes).
+            let mut truncated_payloads =
+                Vec::with_capacity(CARRIER_HEADER_LEN + manifest_bytes.len());
+            truncated_payloads.extend_from_slice(CARRIER_MAGIC);
+            truncated_payloads.extend_from_slice(&CARRIER_WIRE_VERSION_V2.to_be_bytes());
+            truncated_payloads.extend_from_slice(&0u16.to_be_bytes());
+            truncated_payloads
+                .extend_from_slice(&u32::try_from(manifest_bytes.len()).unwrap().to_be_bytes());
+            truncated_payloads
+                .extend_from_slice(&u32::try_from(bundle.files.len()).unwrap().to_be_bytes());
+            truncated_payloads.extend_from_slice(&manifest_bytes);
+
+            let expected_min_bytes = bundle.files.len() * 11;
+            let res_truncated = decode_carrier_v2(&truncated_payloads, large_limits);
+            assert!(
+                matches!(
+                    res_truncated,
+                    Err(BundleV2Error::TruncatedCarrier {
+                        context: "carrier payloads",
+                        expected,
+                        available: 0,
+                    }) if expected == expected_min_bytes
+                ),
+                "expected pre-allocation TruncatedCarrier(expected={expected_min_bytes}, available=0), got {res_truncated:?}"
+            );
         }
 
         /// Acceptance (`ken_t05_contract::boundary`): Declared external references are

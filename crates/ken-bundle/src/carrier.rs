@@ -44,6 +44,10 @@ pub const CARRIER_WIRE_VERSION_V2: u16 = 2;
 /// Fixed byte length of the `.ken` carrier header.
 pub const CARRIER_HEADER_LEN: usize = 20;
 
+/// Minimum wire byte length of one framed embedded payload entry:
+/// 2-byte `path_len` + at least 1 byte of non-empty path + 8-byte `data_len`.
+const MIN_PAYLOAD_FRAME_BYTES: usize = 11;
+
 /// Peeks the wire version from a `.ken` carrier prefix without allocating.
 ///
 /// # Errors
@@ -294,6 +298,41 @@ fn decode_carrier_payloads(
     manifest_by_path: &BTreeMap<&str, &BundleEntryV2>,
     limits: BundleLimitsV2,
 ) -> Result<Vec<(String, Vec<u8>)>, BundleV2Error> {
+    let expected_embedded_count = manifest_by_path
+        .values()
+        .filter(|entry| matches!(entry.availability, EntryAvailabilityV2::Embedded))
+        .count();
+    if payload_count != expected_embedded_count {
+        return Err(BundleV2Error::MalformedCarrier {
+            detail: format!(
+                "carrier payload_count {payload_count} does not match manifest embedded entry count {expected_embedded_count}"
+            ),
+        });
+    }
+    let remaining =
+        bytes
+            .len()
+            .checked_sub(start_offset)
+            .ok_or(BundleV2Error::TruncatedCarrier {
+                context: "carrier payloads",
+                expected: 0,
+                available: 0,
+            })?;
+    let min_payload_bytes = payload_count.checked_mul(MIN_PAYLOAD_FRAME_BYTES).ok_or(
+        BundleV2Error::TruncatedCarrier {
+            context: "carrier payloads",
+            expected: usize::MAX,
+            available: remaining,
+        },
+    )?;
+    if min_payload_bytes > remaining {
+        return Err(BundleV2Error::TruncatedCarrier {
+            context: "carrier payloads",
+            expected: min_payload_bytes,
+            available: remaining,
+        });
+    }
+
     let mut offset = start_offset;
     let mut files = Vec::with_capacity(payload_count);
     let mut seen_paths = BTreeSet::new();
