@@ -442,27 +442,26 @@ pub fn build_projected_claim(
         request.exec_budget,
     )?;
     let projected_bytes = projected_claim.to_canonical_bytes()?;
-    if projected_bytes.len() > request.limits.max_bytes {
-        review_reasons.push(ProjectionReason::AnalysisBudgetExhausted {
-            limit_kind: "bytes",
-            limit: u64::try_from(request.limits.max_bytes).unwrap_or(u64::MAX),
-            actual: u64::try_from(projected_bytes.len()).unwrap_or(u64::MAX),
-        });
-        return Ok(build_blocked_outcome(deny_reasons, review_reasons));
-    }
-
-    // Defense-in-depth: independently replay our own staged bytes before returning Staged.
-    let replay_report =
-        replay_projected_claim_bytes(&projected_bytes, request.limits, request.exec_budget)?;
     check_no_private_digest_leak(
         request,
         &projected_bytes,
         &projected_claim,
         &mut deny_reasons,
     );
-    if !deny_reasons.is_empty() {
+    if projected_bytes.len() > request.limits.max_bytes {
+        review_reasons.push(ProjectionReason::AnalysisBudgetExhausted {
+            limit_kind: "bytes",
+            limit: u64::try_from(request.limits.max_bytes).unwrap_or(u64::MAX),
+            actual: u64::try_from(projected_bytes.len()).unwrap_or(u64::MAX),
+        });
+    }
+    if !deny_reasons.is_empty() || !review_reasons.is_empty() {
         return Ok(build_blocked_outcome(deny_reasons, review_reasons));
     }
+
+    // Defense-in-depth: independently replay our own staged bytes before returning Staged.
+    let replay_report =
+        replay_projected_claim_bytes(&projected_bytes, request.limits, request.exec_budget)?;
 
     let projected_bytes_digest = sha256_hex(&projected_bytes);
     let staged = assemble_staged_projection(
@@ -740,10 +739,10 @@ fn check_replayable_branch_target(
         ParentLinkDisposition::NotApplicable,
         (None, None, None),
     );
-    let Some(bp) = &request.branch_provenance else {
+    if request.branch_provenance.is_none() {
         deny_reasons.push(ProjectionReason::MissingBranchProvenance);
         return Ok(blocked_stub);
-    };
+    }
     let auth_mode = request
         .disclosure_decision
         .authority_decision()
@@ -766,16 +765,21 @@ fn check_replayable_branch_target(
         return Ok(blocked_stub);
     };
     parent_ref.validate()?;
-    if (request.release_mode != ReleaseMode::FullDisclosure
-        || auth_mode != ReleaseMode::FullDisclosure)
-        && (parent_ref.parent_projected_cut_digest == bp.parent_cut_digest
-            || parent_ref.parent_claim_digest == bp.parent_derivation_digest)
-    {
-        deny_reasons.push(ProjectionReason::ForbiddenParentLink {
-            detail:
-                "private parent digest cannot be exported as an authorized public parent reference"
-                    .to_owned(),
-        });
+    if !is_full_disclosure_authorized(request) {
+        for (label, digest) in collect_private_digests(request, None) {
+            if !digest.is_empty()
+                && (parent_ref
+                    .parent_projected_cut_digest
+                    .eq_ignore_ascii_case(digest)
+                    || parent_ref.parent_claim_digest.eq_ignore_ascii_case(digest))
+            {
+                deny_reasons.push(ProjectionReason::ForbiddenParentLink {
+                    detail: format!(
+                        "private digest {label} cannot be exported as an authorized public parent reference"
+                    ),
+                });
+            }
+        }
     }
     let rel_authorized = request
         .disclosure_decision
@@ -1220,6 +1224,94 @@ fn verify_checked_cell_anchor(
     }
 }
 
+fn is_full_disclosure_authorized(request: &ProjectionRequest<'_>) -> bool {
+    request.release_mode == ReleaseMode::FullDisclosure
+        && request
+            .disclosure_decision
+            .authority_decision()
+            .release_mode()
+            == ReleaseMode::FullDisclosure
+}
+
+fn allowed_public_parent_digests(
+    request_mode: ReleaseMode,
+    auth_mode: ReleaseMode,
+    authorized_parent: Option<&AuthorizedPublicParentRef>,
+) -> BTreeSet<&str> {
+    if request_mode == ReleaseMode::FullDisclosure && auth_mode == ReleaseMode::FullDisclosure {
+        authorized_parent
+            .map(|p| {
+                BTreeSet::from([
+                    p.parent_projected_cut_digest.as_str(),
+                    p.parent_claim_digest.as_str(),
+                ])
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    }
+}
+
+fn collect_private_digests<'a>(
+    request: &'a ProjectionRequest<'_>,
+    public_claim: Option<&ProjectedClaim>,
+) -> Vec<(&'static str, &'a str)> {
+    let orig = &request.private_source.receipt;
+    let orig_deriv = &orig.derivation_receipt;
+
+    let mut digests: Vec<(&'static str, &'a str)> = vec![
+        ("originalCutDigest", orig_deriv.cut_digest.as_str()),
+        ("originalCatalogDigest", orig_deriv.catalog_digest.as_str()),
+        (
+            "originalDerivationDigest",
+            orig_deriv.derivation_digest.as_str(),
+        ),
+        (
+            "originalCheckedReceiptDigest",
+            orig.checked_receipt_digest.as_str(),
+        ),
+        (
+            "originalContextBindingDigest",
+            orig.context_binding_digest.as_str(),
+        ),
+        ("originalFootprintDigest", orig.footprint_digest.as_str()),
+        ("originalManifestDigest", orig.manifest_digest.as_str()),
+        ("originalDecisionDigest", orig.decision_digest.as_str()),
+        (
+            "originalTrustSnapshotDigest",
+            orig.trust_snapshot_digest.as_str(),
+        ),
+        (
+            "originalAdmissionPolicyDigest",
+            orig.admission_policy_digest.as_str(),
+        ),
+        ("originalScopeDigest", orig.scope_digest.as_str()),
+    ];
+    if public_claim.is_none_or(|c| orig_deriv.result_digest != c.public_receipt.result_digest) {
+        digests.push(("originalResultDigest", orig_deriv.result_digest.as_str()));
+    }
+    if public_claim.is_none_or(|c| orig_deriv.query_ir_digest != c.public_receipt.query_ir_digest) {
+        digests.push(("originalQueryIrDigest", orig_deriv.query_ir_digest.as_str()));
+    }
+    for w in &orig.accepted_witness_digests {
+        digests.push(("originalWitnessDigest", w.as_str()));
+    }
+    if let Some(bp) = &request.branch_provenance {
+        digests.push(("privateParentCutDigest", bp.parent_cut_digest.as_str()));
+        digests.push((
+            "privateParentDerivationDigest",
+            bp.parent_derivation_digest.as_str(),
+        ));
+        if let Some(d) = &bp.overlay_digest {
+            digests.push(("privateOverlayDigest", d.as_str()));
+        }
+        if let Some(d) = &bp.rehearsal_digest {
+            digests.push(("privateRehearsalDigest", d.as_str()));
+        }
+    }
+    digests
+}
+
 fn check_no_private_digest_leak(
     request: &ProjectionRequest<'_>,
     projected_bytes: &[u8],
@@ -1255,65 +1347,16 @@ fn check_no_private_digest_leak(
         return;
     };
 
-    let allowed_public_parent_digests: BTreeSet<&str> = claim
-        .projected_cut
-        .authorized_parent
-        .as_ref()
-        .map(|p| {
-            BTreeSet::from([
-                p.parent_projected_cut_digest.as_str(),
-                p.parent_claim_digest.as_str(),
-            ])
-        })
-        .unwrap_or_default();
+    let allowed_public_parent_digests = allowed_public_parent_digests(
+        request.release_mode,
+        request
+            .disclosure_decision
+            .authority_decision()
+            .release_mode(),
+        claim.projected_cut.authorized_parent.as_ref(),
+    );
 
-    let mut forbidden_digests: Vec<(&str, &str)> = vec![
-        ("originalCutDigest", orig_deriv.cut_digest.as_str()),
-        ("originalCatalogDigest", orig_deriv.catalog_digest.as_str()),
-        (
-            "originalDerivationDigest",
-            orig_deriv.derivation_digest.as_str(),
-        ),
-        (
-            "originalCheckedReceiptDigest",
-            orig.checked_receipt_digest.as_str(),
-        ),
-        (
-            "originalContextBindingDigest",
-            orig.context_binding_digest.as_str(),
-        ),
-        ("originalFootprintDigest", orig.footprint_digest.as_str()),
-        ("originalManifestDigest", orig.manifest_digest.as_str()),
-        ("originalDecisionDigest", orig.decision_digest.as_str()),
-        (
-            "originalTrustSnapshotDigest",
-            orig.trust_snapshot_digest.as_str(),
-        ),
-        (
-            "originalAdmissionPolicyDigest",
-            orig.admission_policy_digest.as_str(),
-        ),
-        ("originalScopeDigest", orig.scope_digest.as_str()),
-    ];
-    if orig_deriv.query_ir_digest != claim.public_receipt.query_ir_digest {
-        forbidden_digests.push(("originalQueryIrDigest", orig_deriv.query_ir_digest.as_str()));
-    }
-    for w in &orig.accepted_witness_digests {
-        forbidden_digests.push(("originalWitnessDigest", w.as_str()));
-    }
-    if let Some(bp) = &request.branch_provenance {
-        forbidden_digests.push(("privateParentCutDigest", bp.parent_cut_digest.as_str()));
-        forbidden_digests.push((
-            "privateParentDerivationDigest",
-            bp.parent_derivation_digest.as_str(),
-        ));
-        if let Some(d) = &bp.overlay_digest {
-            forbidden_digests.push(("privateOverlayDigest", d.as_str()));
-        }
-        if let Some(d) = &bp.rehearsal_digest {
-            forbidden_digests.push(("privateRehearsalDigest", d.as_str()));
-        }
-    }
+    let forbidden_digests = collect_private_digests(request, Some(claim));
 
     for (label, digest) in forbidden_digests {
         if digest.len() >= 16
@@ -1557,5 +1600,42 @@ mod tests {
                 if source_field == "missing_col"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn allowed_public_parent_digests_only_exempts_dual_full_disclosure() {
+        let parent_ref = AuthorizedPublicParentRef {
+            parent_projected_cut_digest: "a".repeat(64),
+            parent_claim_digest: "b".repeat(64),
+            public_branch_label: "branch-public".to_owned(),
+            authorized_relationship: "rel.parent".to_owned(),
+        };
+        let modes = [
+            ReleaseMode::PublicMaterial,
+            ReleaseMode::RestrictedAggregate,
+            ReleaseMode::FullDisclosure,
+        ];
+        for req_mode in modes {
+            for auth_mode in modes {
+                let allowed = allowed_public_parent_digests(req_mode, auth_mode, Some(&parent_ref));
+                if req_mode == ReleaseMode::FullDisclosure
+                    && auth_mode == ReleaseMode::FullDisclosure
+                {
+                    assert_eq!(
+                        allowed,
+                        BTreeSet::from([
+                            parent_ref.parent_projected_cut_digest.as_str(),
+                            parent_ref.parent_claim_digest.as_str(),
+                        ]),
+                        "dual FullDisclosure should exempt authorized parent digests"
+                    );
+                } else {
+                    assert!(
+                        allowed.is_empty(),
+                        "non-FullDisclosure pair ({req_mode:?}, {auth_mode:?}) must never exempt parent digests"
+                    );
+                }
+            }
+        }
     }
 }
