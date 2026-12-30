@@ -793,6 +793,7 @@ fn scan_and_prepare_left(
     let left_rel_ref = request.ir.join_node().left.scan_relation();
     let left_raw_rows = scan_checked_side(
         guarded,
+        JoinSide::Left,
         left_rel_ref,
         cut_digest,
         request.exec_ctx,
@@ -846,6 +847,7 @@ fn scan_and_build_right_index(
     let right_rel_ref = request.ir.join_node().right.scan_relation();
     let right_raw_rows = scan_checked_side(
         guarded,
+        JoinSide::Right,
         right_rel_ref,
         cut_digest,
         request.exec_ctx,
@@ -1027,13 +1029,14 @@ pub(crate) fn check_cancelled(
 
 fn scan_checked_side(
     provider: &ForwardJoinBoundaryProvider<'_>,
+    side: JoinSide,
     relation: &RelationRef,
     cut_digest: &str,
     exec_ctx: &ExecContext,
     phase: ForwardJoinPhase,
     tracer: Option<&ForwardJoinTracer>,
 ) -> Result<Vec<Row>, ForwardJoinError> {
-    match provider.scan(relation, cut_digest, exec_ctx) {
+    match provider.scan_side(side, relation, cut_digest, exec_ctx) {
         Ok(rows) => Ok(rows),
         Err(ExecError::Cancelled) => {
             if let Some(t) = tracer {
@@ -1055,9 +1058,10 @@ struct ForwardJoinBoundaryProvider<'a> {
     right_scans: AtomicUsize,
 }
 
-impl CutProvider for ForwardJoinBoundaryProvider<'_> {
-    fn scan(
+impl ForwardJoinBoundaryProvider<'_> {
+    fn scan_side(
         &self,
+        side: JoinSide,
         relation: &RelationRef,
         cut_digest: &str,
         ctx: &ExecContext,
@@ -1078,30 +1082,203 @@ impl CutProvider for ForwardJoinBoundaryProvider<'_> {
                 relation: relation.name.clone(),
             });
         }
-        if relation.name == self.expected_left_relation {
-            let prior = self.left_scans.fetch_add(1, Ordering::SeqCst);
-            if prior >= 1 {
-                return Err(ExecError::TypeMismatch {
-                    detail: "forward join refused duplicate left scan".to_owned(),
-                });
+        match side {
+            JoinSide::Left => {
+                if relation.name != self.expected_left_relation {
+                    return Err(ExecError::ScopeDenied {
+                        relation: relation.name.clone(),
+                    });
+                }
+                let prior = self.left_scans.fetch_add(1, Ordering::SeqCst);
+                if prior >= 1 {
+                    return Err(ExecError::TypeMismatch {
+                        detail: "forward join refused duplicate left scan".to_owned(),
+                    });
+                }
             }
-        } else if relation.name == self.expected_right_relation {
-            if !self.allow_right_scan {
-                return Err(ExecError::TypeMismatch {
-                    detail: "forward join refused right scan under EmptyLeftNoScan".to_owned(),
-                });
+            JoinSide::Right => {
+                if relation.name != self.expected_right_relation {
+                    return Err(ExecError::ScopeDenied {
+                        relation: relation.name.clone(),
+                    });
+                }
+                if !self.allow_right_scan {
+                    return Err(ExecError::TypeMismatch {
+                        detail: "forward join refused right scan under EmptyLeftNoScan".to_owned(),
+                    });
+                }
+                let prior = self.right_scans.fetch_add(1, Ordering::SeqCst);
+                if prior >= 1 {
+                    return Err(ExecError::TypeMismatch {
+                        detail: "forward join refused duplicate right scan".to_owned(),
+                    });
+                }
             }
-            let prior = self.right_scans.fetch_add(1, Ordering::SeqCst);
-            if prior >= 1 {
-                return Err(ExecError::TypeMismatch {
-                    detail: "forward join refused duplicate right scan".to_owned(),
-                });
-            }
-        } else {
-            return Err(ExecError::ScopeDenied {
-                relation: relation.name.clone(),
-            });
         }
         self.inner.scan(relation, cut_digest, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::exec::{InMemoryCutProvider, Value};
+
+    fn employee_rel() -> RelationRef {
+        RelationRef {
+            layer: Layer::Silver,
+            name: "Employee".to_owned(),
+            schema_digest: None,
+        }
+    }
+
+    fn make_employee_provider() -> InMemoryCutProvider {
+        let mut provider = InMemoryCutProvider::new();
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_owned(), Value::String("e1".to_owned()));
+        provider.insert("cut-self", "Employee", vec![Row::new(fields)]);
+        provider
+    }
+
+    #[test]
+    fn g11_self_join_boundary_provider_allows_independent_left_and_right_scans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inner = make_employee_provider();
+        let guarded = ForwardJoinBoundaryProvider {
+            inner: &inner,
+            expected_cut_digest: "cut-self",
+            expected_left_relation: "Employee",
+            expected_right_relation: "Employee",
+            allow_right_scan: true,
+            left_scans: AtomicUsize::new(0),
+            right_scans: AtomicUsize::new(0),
+        };
+        let ctx = ExecContext::with_scopes(["Employee"]);
+        let rel = employee_rel();
+
+        let left_rows = scan_checked_side(
+            &guarded,
+            JoinSide::Left,
+            &rel,
+            "cut-self",
+            &ctx,
+            ForwardJoinPhase::LeftScan,
+            None,
+        )?;
+        assert_eq!(left_rows.len(), 1);
+        assert_eq!(guarded.left_scans.load(Ordering::SeqCst), 1);
+        assert_eq!(guarded.right_scans.load(Ordering::SeqCst), 0);
+
+        let right_rows = scan_checked_side(
+            &guarded,
+            JoinSide::Right,
+            &rel,
+            "cut-self",
+            &ctx,
+            ForwardJoinPhase::RightScan,
+            None,
+        )?;
+        assert_eq!(right_rows.len(), 1);
+        assert_eq!(guarded.left_scans.load(Ordering::SeqCst), 1);
+        assert_eq!(guarded.right_scans.load(Ordering::SeqCst), 1);
+
+        let dup_left = scan_checked_side(
+            &guarded,
+            JoinSide::Left,
+            &rel,
+            "cut-self",
+            &ctx,
+            ForwardJoinPhase::LeftScan,
+            None,
+        );
+        assert!(matches!(
+            dup_left,
+            Err(ForwardJoinError::Exec(ExecError::TypeMismatch { .. }))
+        ));
+
+        let dup_right = scan_checked_side(
+            &guarded,
+            JoinSide::Right,
+            &rel,
+            "cut-self",
+            &ctx,
+            ForwardJoinPhase::RightScan,
+            None,
+        );
+        assert!(matches!(
+            dup_right,
+            Err(ForwardJoinError::Exec(ExecError::TypeMismatch { .. }))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn g11_self_join_empty_left_no_scan_refuses_right_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inner = make_employee_provider();
+        let guarded = ForwardJoinBoundaryProvider {
+            inner: &inner,
+            expected_cut_digest: "cut-self",
+            expected_left_relation: "Employee",
+            expected_right_relation: "Employee",
+            allow_right_scan: false,
+            left_scans: AtomicUsize::new(0),
+            right_scans: AtomicUsize::new(0),
+        };
+        let ctx = ExecContext::with_scopes(["Employee"]);
+        let rel = employee_rel();
+
+        let left_rows = scan_checked_side(
+            &guarded,
+            JoinSide::Left,
+            &rel,
+            "cut-self",
+            &ctx,
+            ForwardJoinPhase::LeftScan,
+            None,
+        )?;
+        assert_eq!(left_rows.len(), 1);
+
+        let right_err = scan_checked_side(
+            &guarded,
+            JoinSide::Right,
+            &rel,
+            "cut-self",
+            &ctx,
+            ForwardJoinPhase::RightScan,
+            None,
+        );
+        assert!(
+            matches!(
+                right_err,
+                Err(ForwardJoinError::Exec(ExecError::TypeMismatch { ref detail }))
+                    if detail.contains("EmptyLeftNoScan")
+            ),
+            "expected EmptyLeftNoScan refusal on self-join right scan, got {right_err:?}"
+        );
+
+        let wrong_rel = RelationRef {
+            layer: Layer::Silver,
+            name: "Other".to_owned(),
+            schema_digest: None,
+        };
+        let wrong_ctx = ExecContext::with_scopes(["Employee", "Other"]);
+        let wrong_right = scan_checked_side(
+            &guarded,
+            JoinSide::Right,
+            &wrong_rel,
+            "cut-self",
+            &wrong_ctx,
+            ForwardJoinPhase::RightScan,
+            None,
+        );
+        assert!(matches!(
+            wrong_right,
+            Err(ForwardJoinError::Exec(ExecError::ScopeDenied { .. }))
+        ));
+        Ok(())
     }
 }

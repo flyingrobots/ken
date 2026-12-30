@@ -19,7 +19,10 @@ mod ken_v04_contract {
     use std::sync::atomic::AtomicBool;
 
     use ken_canon::ExactInt;
-    use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
+    use ken_catalog::{
+        CheckedCatalogPair, catalog_digest_hex, load_catalog_v2_json,
+        load_checked_catalog_pair_json,
+    };
     use ken_compiler::containment::SegmentRow;
     use ken_compiler::evidence::{
         AuthorityKind, CanonicalValue, CompletenessKind, ObservationKind,
@@ -46,7 +49,7 @@ mod ken_v04_contract {
         QueryNode, QueryNodeV2, RelationRef, SemanticType, SortDirection, SortKeyV2,
     };
     use ken_exec::{
-        ExecContext, ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError,
+        ExecContext, ExecError, ForwardJoinBudget, ForwardJoinDispatchRequest, ForwardJoinError,
         ForwardJoinPhase, ForwardJoinResult, ForwardJoinTraceFault, ForwardJoinTracer, GrainKey,
         GrainScalar, InMemoryCutProvider, JoinMatchState, JoinUnmatchedReason, Row,
         ScanSpyProvider, Value, execute_forward_join, execute_forward_join_traced, execute_linear,
@@ -223,6 +226,58 @@ mod ken_v04_contract {
                 verifier,
                 auth: checked_auth(),
             }
+        }
+
+        fn with_order_tag_and_score() -> Self {
+            let mut base: JsonValue = serde_json::from_str(BASE_CATALOG_JSON).expect("parse base");
+            let order_fields = base["relations"][1]["fields"]
+                .as_array_mut()
+                .expect("Order fields array");
+            order_fields.push(serde_json::json!({
+                "id": "tag",
+                "physicalType": "String",
+                "semanticType": {
+                    "quantityKind": "OrderTag",
+                    "unit": "code",
+                    "currency": null,
+                    "temporalRole": null,
+                    "law": "NON_ADDITIVE",
+                    "additiveAcross": [],
+                    "zeroDenominator": null
+                }
+            }));
+            order_fields.push(serde_json::json!({
+                "id": "score",
+                "physicalType": "Float64",
+                "semanticType": {
+                    "quantityKind": "OrderScore",
+                    "unit": "ratio",
+                    "currency": null,
+                    "temporalRole": null,
+                    "law": "NON_ADDITIVE",
+                    "additiveAcross": [],
+                    "zeroDenominator": null
+                }
+            }));
+            let base_str = serde_json::to_string(&base).expect("serialize base");
+            let parsed_base = load_catalog_v2_json(&base_str).expect("load modified base");
+            let base_digest = catalog_digest_hex(&parsed_base).expect("digest modified base");
+
+            let mut companion: JsonValue =
+                serde_json::from_str(COMPANION_CATALOG_JSON).expect("parse companion");
+            companion["baseCatalogDigest"] = JsonValue::String(base_digest);
+            companion["relations"]["Order"]["fields"]["tag"] = serde_json::json!({
+                "nullable": false,
+                "domain": null,
+                "roles": ["quasi"]
+            });
+            companion["relations"]["Order"]["fields"]["score"] = serde_json::json!({
+                "nullable": false,
+                "domain": null,
+                "roles": ["quasi"]
+            });
+            let companion_str = serde_json::to_string(&companion).expect("serialize companion");
+            Self::from_catalog_json(&base_str, &companion_str)
         }
 
         fn pinned_pair(&self) -> PinnedCatalogPair {
@@ -2252,6 +2307,501 @@ mod ken_v04_contract {
                     }
                 }
             }
+        }
+
+        fn tagged_order_row(
+            id: &str,
+            buyer: &str,
+            cents: i128,
+            tag: &str,
+            score: f64,
+            ev: &str,
+        ) -> Row {
+            let mut fields = BTreeMap::new();
+            fields.insert("id".to_owned(), Value::String(id.to_owned()));
+            fields.insert("buyer".to_owned(), Value::String(buyer.to_owned()));
+            fields.insert("cents".to_owned(), exact_int(cents));
+            fields.insert("tag".to_owned(), Value::String(tag.to_owned()));
+            fields.insert("score".to_owned(), Value::Binary64Finite(score));
+            Row::with_evidence(fields, vec![ev.to_owned()])
+        }
+
+        fn tagged_order_seg(id: &str, buyer: &str, cents: i64, tag: &str) -> SegmentRow {
+            let mut values = BTreeMap::new();
+            values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
+            values.insert("buyer".to_owned(), CanonicalValue::String(buyer.to_owned()));
+            values.insert("cents".to_owned(), seg_int(cents));
+            values.insert("tag".to_owned(), CanonicalValue::String(tag.to_owned()));
+            values.insert("score".to_owned(), CanonicalValue::Null);
+            SegmentRow { values }
+        }
+
+        #[test]
+        fn j05_group_bucket_keys_do_not_collide_on_nul_delimiter_strings() {
+            // Oracle: G-10 (structured group key tuple must never collide on embedded NUL bytes).
+            let harness = V04Harness::with_order_tag_and_score();
+
+            let orders = vec![
+                tagged_order_row("o1", "C1", 100, "x\0b=str:y", 0.0, "ev:o:1"),
+                tagged_order_row("o2", "C2", 200, "x", 0.0, "ev:o:2"),
+            ];
+            let orders_seg = vec![
+                tagged_order_seg("o1", "C1", 100, "placeholder-1"),
+                tagged_order_seg("o2", "C2", 200, "placeholder-2"),
+            ];
+            let customers = vec![
+                customer_row("C1", Some("z"), "ev:c:1"),
+                customer_row("C2", Some("y\0b=str:z"), "ev:c:2"),
+            ];
+            let customers_seg = vec![
+                customer_seg("C1", Some("placeholder-a")),
+                customer_seg("C2", Some("placeholder-b")),
+            ];
+
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: vec![
+                        GroupKeyV2 {
+                            alias: "a".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "tag".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                        GroupKeyV2 {
+                            alias: "b".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Right,
+                                field_id: "region".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                    ],
+                    measures: vec![MeasureV2 {
+                        alias: "total_cents".to_owned(),
+                        op: AggregateOp::Sum,
+                        expr: Some(ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        }),
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let res = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &make_provider(orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("group with embedded NUL string keys must execute");
+
+            assert_eq!(
+                res.rows.len(),
+                2,
+                "distinct (a, b) tuples with embedded NUL must not collide into one group bucket"
+            );
+            let totals: BTreeMap<(String, String), Value> = res
+                .rows
+                .iter()
+                .map(|r| {
+                    let Value::String(a) = &r.fields["a"] else {
+                        panic!("expected string a");
+                    };
+                    let Value::String(b) = &r.fields["b"] else {
+                        panic!("expected string b");
+                    };
+                    ((a.clone(), b.clone()), r.fields["total_cents"].clone())
+                })
+                .collect();
+            assert_eq!(
+                totals.get(&("x\0b=str:y".to_owned(), "z".to_owned())),
+                Some(&exact_int(100))
+            );
+            assert_eq!(
+                totals.get(&("x".to_owned(), "y\0b=str:z".to_owned())),
+                Some(&exact_int(200))
+            );
+        }
+
+        #[test]
+        fn j05_group_bucket_keys_merge_negative_and_positive_zero_binary64() {
+            // Oracle: G-10 (-0.0 and +0.0 must normalize into one canonical +0.0 group bucket).
+            let harness = V04Harness::with_order_tag_and_score();
+
+            let make_order = |id: &str, buyer: &str, score: f64, ev: &str| {
+                let mut fields = BTreeMap::new();
+                fields.insert("id".to_owned(), Value::String(id.to_owned()));
+                fields.insert("buyer".to_owned(), Value::String(buyer.to_owned()));
+                fields.insert("cents".to_owned(), Value::Binary64Finite(10.0));
+                fields.insert("tag".to_owned(), Value::String("t".to_owned()));
+                fields.insert("score".to_owned(), Value::Binary64Finite(score));
+                Row::with_evidence(fields, vec![ev.to_owned()])
+            };
+            let make_order_seg = |id: &str, buyer: &str| {
+                let mut values = BTreeMap::new();
+                values.insert("id".to_owned(), CanonicalValue::String(id.to_owned()));
+                values.insert("buyer".to_owned(), CanonicalValue::String(buyer.to_owned()));
+                values.insert("cents".to_owned(), seg_int(10));
+                values.insert("tag".to_owned(), CanonicalValue::String("t".to_owned()));
+                values.insert("score".to_owned(), CanonicalValue::Null);
+                SegmentRow { values }
+            };
+
+            let orders_seg = vec![make_order_seg("o1", "A"), make_order_seg("o2", "A")];
+            let (customers, customers_seg) = canonical_customers();
+
+            let mut ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: vec![GroupKeyV2 {
+                        alias: "score_key".to_owned(),
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "score".to_owned(),
+                            semantic_type: SemanticType::Binary64Finite,
+                        },
+                    }],
+                    measures: vec![MeasureV2 {
+                        alias: "row_count".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            ir.numeric_profile = KEN_BINARY64_PROFILE_ID.to_owned();
+
+            let checked = harness.admit_forward(
+                &ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            for orders in [
+                vec![
+                    make_order("o1", "A", -0.0, "ev:o:1"),
+                    make_order("o2", "A", 0.0, "ev:o:2"),
+                ],
+                vec![
+                    make_order("o1", "A", 0.0, "ev:o:1"),
+                    make_order("o2", "A", -0.0, "ev:o:2"),
+                ],
+            ] {
+                let res = harness
+                    .execute_forward(
+                        &checked,
+                        &ir,
+                        &make_provider(orders, customers.clone()),
+                        ForwardJoinBudget::DEFAULT,
+                    )
+                    .expect("binary64 group over -0.0 and +0.0 must succeed");
+                assert_eq!(
+                    res.rows.len(),
+                    1,
+                    "-0.0 and +0.0 must collapse into a single group bucket"
+                );
+                assert_eq!(res.rows[0].fields["row_count"], exact_int(2));
+                match res.rows[0].fields["score_key"] {
+                    Value::Binary64Finite(f) => {
+                        assert_eq!(f, 0.0);
+                        assert!(
+                            !f.is_sign_negative(),
+                            "canonical zero group key must be +0.0"
+                        );
+                    }
+                    ref other => panic!("expected Binary64Finite(0.0), got {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn j05_post_join_sort_enforces_comparison_budget_and_propagates_type_mismatch() {
+            // Oracle: G-13 (Sort must charge maxComparisons and propagate cmp_non_null TypeMismatch).
+            let harness = V04Harness::new();
+            let (orders, orders_seg) = canonical_orders();
+            let (customers, customers_seg) = canonical_customers();
+
+            let raw_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Left)),
+            );
+            let sort_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Sort {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Left))),
+                    keys: vec![SortKeyV2 {
+                        expr: ExprV2::JoinField {
+                            side: JoinSide::Left,
+                            field_id: "cents".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+            );
+
+            let checked_raw = harness.admit_forward(
+                &raw_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let checked_sort = harness.admit_forward(
+                &sort_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let provider = make_provider(orders, customers.clone());
+            let raw_res = harness
+                .execute_forward(&checked_raw, &raw_ir, &provider, ForwardJoinBudget::DEFAULT)
+                .expect("raw join succeeds");
+            let sort_res = harness
+                .execute_forward(
+                    &checked_sort,
+                    &sort_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("sorted join succeeds");
+            assert!(
+                sort_res.usage.comparisons > raw_res.usage.comparisons,
+                "post-join Sort must charge comparisons: sort={} vs raw={}",
+                sort_res.usage.comparisons,
+                raw_res.usage.comparisons
+            );
+
+            // Tighten max_comparisons to exactly what raw join used so Sort must fail closed.
+            let err_budget = harness
+                .execute_forward(
+                    &checked_sort,
+                    &sort_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_comparisons: raw_res.usage.comparisons,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("Sort must fail when maxComparisons is exhausted");
+            assert!(
+                matches!(
+                    err_budget,
+                    ForwardJoinError::BudgetExceeded {
+                        limit: "maxComparisons",
+                        phase: ForwardJoinPhase::PostJoinEval,
+                        ..
+                    }
+                ),
+                "expected PostJoinEval maxComparisons error, got {err_budget:?}"
+            );
+
+            // Runtime type mismatch on non-key sort field must propagate instead of being swallowed.
+            let mut mismatched_row = order_row("2", Some("A"), 200, "ev:order:2");
+            mismatched_row
+                .fields
+                .insert("cents".to_owned(), Value::String("not-an-int".to_owned()));
+            let mismatched_orders = vec![
+                order_row("1", Some("A"), 100, "ev:order:1"),
+                mismatched_row,
+                order_row("3", None, 300, "ev:order:3"),
+            ];
+            let err_ty = harness
+                .execute_forward(
+                    &checked_sort,
+                    &sort_ir,
+                    &make_provider(mismatched_orders, customers),
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect_err("Sort must propagate TypeMismatch on heterogeneous key values");
+            assert!(
+                matches!(
+                    err_ty,
+                    ForwardJoinError::Exec(ExecError::TypeMismatch { .. })
+                ),
+                "expected ExecError::TypeMismatch, got {err_ty:?}"
+            );
+        }
+
+        #[test]
+        fn j05_empty_ungrouped_aggregate_enforces_max_output_rows_zero() {
+            // Oracle: G-13 (empty_group_output emits 1 row for ungrouped aggregate; maxOutputRows=0 must fail).
+            let harness = V04Harness::new();
+            let (_, customers_seg) = canonical_customers();
+            let (customers, _) = canonical_customers();
+
+            let ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "row_count".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            let checked = harness.admit_forward(
+                &ir,
+                Vec::new(),
+                customers_seg,
+                JoinMatchCoverageMode::EmptyLeftNoScan,
+            );
+            let provider = make_provider(Vec::new(), customers);
+
+            let err = harness
+                .execute_forward(
+                    &checked,
+                    &ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_output_rows: 0,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("ungrouped aggregate over empty input must respect maxOutputRows=0");
+            assert!(
+                matches!(
+                    err,
+                    ForwardJoinError::BudgetExceeded {
+                        limit: "maxOutputRows",
+                        phase: ForwardJoinPhase::PostJoinEval,
+                        observed: 1,
+                        max: 0,
+                    }
+                ),
+                "expected PostJoinEval maxOutputRows(1 > 0), got {err:?}"
+            );
+        }
+
+        #[test]
+        fn j05_group_bucket_partitioning_enforces_working_memory_budget() {
+            // Oracle: G-13 (partition_group_buckets must charge buffered rows against maxWorkingMemoryBytes).
+            let harness = V04Harness::with_order_tag_and_score();
+            let (customers, customers_seg) = canonical_customers();
+
+            // 30 orders with tiny grains ("o00".."o29") and large 1 KiB non-grain `tag` payloads
+            // all collapsing into ONE tiny COUNT(*) bucket.
+            // Finalized grouped row drops `tag` (~1 KiB total for grains + COUNT), while
+            // partition_group_buckets buffers all 30 large rows (> 30 KiB).
+            let mut orders = Vec::new();
+            let mut orders_seg = Vec::new();
+            let big_tag = "x".repeat(1024);
+            for idx in 0..30usize {
+                let id = format!("o{idx:02}");
+                let mut fields = BTreeMap::new();
+                fields.insert("id".to_owned(), Value::String(id.clone()));
+                fields.insert("buyer".to_owned(), Value::String("A".to_owned()));
+                fields.insert("cents".to_owned(), exact_int(10));
+                fields.insert("tag".to_owned(), Value::String(big_tag.clone()));
+                fields.insert("score".to_owned(), Value::Binary64Finite(0.0));
+                orders.push(Row::with_evidence(fields, vec![format!("ev:o:{idx}")]));
+
+                let mut seg_vals = BTreeMap::new();
+                seg_vals.insert("id".to_owned(), CanonicalValue::String(id));
+                seg_vals.insert("buyer".to_owned(), CanonicalValue::String("A".to_owned()));
+                seg_vals.insert("cents".to_owned(), seg_int(10));
+                seg_vals.insert("tag".to_owned(), CanonicalValue::String("t".to_owned()));
+                seg_vals.insert("score".to_owned(), CanonicalValue::Null);
+                orders_seg.push(SegmentRow { values: seg_vals });
+            }
+            let provider = make_provider(orders, customers);
+
+            let raw_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner)),
+            );
+            let group_ir = wrap_ir(
+                harness.pair.companion_digest(),
+                QueryNodeV2::Group {
+                    input: Box::new(QueryNodeV2::Join(base_forward_join_node(JoinKind::Inner))),
+                    keys: Vec::new(),
+                    measures: vec![MeasureV2 {
+                        alias: "row_count".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                },
+            );
+            let checked_raw = harness.admit_forward(
+                &raw_ir,
+                orders_seg.clone(),
+                customers_seg.clone(),
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+            let checked_group = harness.admit_forward(
+                &group_ir,
+                orders_seg,
+                customers_seg,
+                JoinMatchCoverageMode::FullRightRelation,
+            );
+
+            let raw_res = harness
+                .execute_forward(&checked_raw, &raw_ir, &provider, ForwardJoinBudget::DEFAULT)
+                .expect("raw join succeeds");
+            let group_res = harness
+                .execute_forward(
+                    &checked_group,
+                    &group_ir,
+                    &provider,
+                    ForwardJoinBudget::DEFAULT,
+                )
+                .expect("grouped join succeeds");
+
+            // Buffering 30 rows with 1 KiB non-grain payloads must charge > 20 KiB beyond raw join,
+            // whereas the finalized grouped row alone is only ~1.5 KiB.
+            let delta = group_res
+                .usage
+                .working_memory_bytes
+                .saturating_sub(raw_res.usage.working_memory_bytes);
+            assert!(
+                delta >= 20_000,
+                "expected partition_group_buckets to charge buffered rows (delta={delta})"
+            );
+
+            // Cap memory at raw peak + 4096 bytes: plenty for probe + single finalized grouped row,
+            // but must fail closed inside partition_group_buckets.
+            let tight_cap = raw_res.usage.working_memory_bytes.saturating_add(4096);
+            let err = harness
+                .execute_forward(
+                    &checked_group,
+                    &group_ir,
+                    &provider,
+                    ForwardJoinBudget {
+                        max_working_memory_bytes: tight_cap,
+                        ..ForwardJoinBudget::DEFAULT
+                    },
+                )
+                .expect_err("tight memory cap must fail closed in partition_group_buckets");
+            assert!(
+                matches!(
+                    err,
+                    ForwardJoinError::BudgetExceeded {
+                        limit: "maxWorkingMemoryBytes",
+                        phase: ForwardJoinPhase::PostJoinEval,
+                        ..
+                    }
+                ),
+                "expected PostJoinEval maxWorkingMemoryBytes error, got {err:?}"
+            );
         }
     }
 }

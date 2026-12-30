@@ -44,10 +44,6 @@ impl BudgetTracker {
         self.comparisons
     }
 
-    pub(crate) const fn max_output_rows(&self) -> usize {
-        self.budget.max_output_rows
-    }
-
     pub(crate) fn charge_memory(
         &mut self,
         bytes: usize,
@@ -1055,7 +1051,7 @@ fn canonical_evidence_refs(refs: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn estimate_value_bytes(val: &Value) -> usize {
+pub(crate) fn estimate_value_bytes(val: &Value) -> usize {
     match val {
         Value::Null | Value::Bool(_) | Value::Binary64Finite(_) => 16,
         Value::String(s) => 24usize.saturating_add(s.len()),
