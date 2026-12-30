@@ -1,0 +1,1550 @@
+//! Contract tests for `T06` — bounded HTML carrier writer, data-only inert payload
+//! extractor, malformed document corpus, and browser-vs-native differential oracle
+//! (`ken.html-carrier/v1`, `RFC 13` §4, `ADR 0004`, `PR04`).
+//!
+//! Structured into `ken_t06_contract::golden` and `ken_t06_contract::boundary` so
+//! `cargo test --test ken_t06_contract`, `cargo test ken_t06_contract::golden`, and
+//! `cargo test ken_t06_contract::boundary` execute the exact acceptance probes.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code fails loudly"
+)]
+
+mod ken_t06_contract {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::Cursor;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ken_bundle::{
+        BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, HTML_CARRIER_PROFILE_V1,
+        HTML_PAYLOAD_ELEMENT_ID, HTML_PAYLOAD_ENCODING_ATTR, HTML_PAYLOAD_ENCODING_BASE64,
+        HTML_PAYLOAD_MIME_TYPE, HTML_PAYLOAD_PROFILE_ATTR, HtmlCarrierError, HtmlCarrierLimits,
+        HtmlCarrierProfile, HtmlShellSpec, ParentRefV2, PortableBundleV2,
+        compute_html_distribution_digest, compute_html_shell_digest, decode_html_carrier_v2,
+        decode_html_carrier_v2_reader, encode_carrier_v2, export_bundle_v2,
+        extract_carrier_bytes_from_html, read_html_carrier_v2_from_path, render_html_carrier_v2,
+        write_html_carrier_v2_to_path,
+    };
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+
+    static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("repo root")
+            .to_path_buf()
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let n = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ken-t06-contract-{}-{label}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    /// Deterministic seeded `XorShift64` PRNG for hermetic fuzz/stress testing
+    /// (zero ambient randomness; seed printed on any assertion failure).
+    struct SeededRng(u64);
+
+    impl SeededRng {
+        const fn new(seed: u64) -> Self {
+            Self(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            })
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            let bound_u64 = u64::try_from(bound).expect("bound fits u64");
+            usize::try_from(self.next_u64() % bound_u64).expect("remainder fits usize")
+        }
+
+        fn fill_bytes(&mut self, len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(u8::try_from(self.next_u64() & 0xFF).expect("byte"));
+            }
+            out
+        }
+    }
+
+    fn baseline_entry_inputs(pinned_input_bytes: Vec<u8>) -> Vec<BundleEntryInputV2> {
+        vec![
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::Query,
+                path: "query/query.ir.json".to_owned(),
+                bytes: br#"{"version":"data-query-ir/v1","relation":"items"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::BaseCatalog,
+                path: "catalog/base.catalog.json".to_owned(),
+                bytes: br#"{"format":"wesley-data-catalog/v2","relations":["items"]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::EvidenceCatalog,
+                path: "catalog/evidence.catalog.json".to_owned(),
+                bytes: br#"{"version":"ken.evidence-catalog/v1","relations":["items"]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::NumericProfile,
+                path: "profiles/numeric.json".to_owned(),
+                bytes: br#"{"profile":"bunny.exact/v1"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExecutionProfile,
+                path: "profiles/execution.json".to_owned(),
+                bytes: br#"{"profile":"ken.exec/v1"}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::CoverageManifest,
+                path: "evidence/coverage.manifest.json".to_owned(),
+                bytes: br#"{"version":"ken.coverage-manifest/v1","segments":[]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::PinnedInput,
+                path: "inputs/cut-items.jsonl".to_owned(),
+                bytes: pinned_input_bytes,
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedResult,
+                path: "expected/result.json".to_owned(),
+                bytes: br#"{"rows":[{"group":"g1","sum":15}]}"#.to_vec(),
+            },
+            BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::ExpectedLineage,
+                path: "expected/lineage.json".to_owned(),
+                bytes: br#"{"rows":[{"ordinal":0,"refs":["run-a:2"]}]}"#.to_vec(),
+            },
+        ]
+    }
+
+    fn export_sample_baseline(limits: BundleLimitsV2) -> PortableBundleV2 {
+        export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            baseline_entry_inputs(
+                b"{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"val\":10}\n{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"val\":15}\n".to_vec(),
+            ),
+            limits,
+        )
+        .expect("baseline export succeeds")
+    }
+
+    /// Independent reference RFC 4648 base64 encoder for test fixture construction
+    /// (does not share implementation with `ken_bundle::html`).
+    fn oracle_encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// Independent browser-DOM selection oracle modeling WHATWG HTML5 first-wins
+    /// attribute resolution, `document.getElementById`, `querySelectorAll`, and
+    /// `window.atob` (without sharing code with `ken-bundle`'s native extractor).
+    mod browser_dom_oracle {
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        pub struct DomElement {
+            pub tag: String,
+            pub attrs_first_wins: BTreeMap<String, String>,
+            pub text_content: String,
+            pub in_template: bool,
+        }
+
+        fn is_ascii_ws(b: u8) -> bool {
+            matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+        }
+
+        fn skip_comment(bytes: &[u8], mut i: usize) -> usize {
+            i += 4;
+            if bytes[i..].starts_with(b">") {
+                return i + 1;
+            }
+            if bytes[i..].starts_with(b"->") {
+                return i + 2;
+            }
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"-->") {
+                    return i + 3;
+                }
+                if bytes[i..].starts_with(b"--!>") {
+                    return i + 4;
+                }
+                i += 1;
+            }
+            i
+        }
+
+        fn parse_attrs_first_wins(
+            html: &str,
+            bytes: &[u8],
+            mut i: usize,
+        ) -> (BTreeMap<String, String>, usize) {
+            let mut attrs = BTreeMap::new();
+            while i < bytes.len() {
+                while i < bytes.len() && (is_ascii_ws(bytes[i]) || bytes[i] == b'/') {
+                    i += 1;
+                }
+                if i >= bytes.len() || bytes[i] == b'>' {
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                let a_start = i;
+                while i < bytes.len()
+                    && !is_ascii_ws(bytes[i])
+                    && bytes[i] != b'='
+                    && bytes[i] != b'>'
+                    && bytes[i] != b'/'
+                {
+                    i += 1;
+                }
+                let attr_name = html[a_start..i].to_ascii_lowercase();
+                while i < bytes.len() && is_ascii_ws(bytes[i]) {
+                    i += 1;
+                }
+                let value = if i < bytes.len() && bytes[i] == b'=' {
+                    i += 1;
+                    while i < bytes.len() && is_ascii_ws(bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                        let quote = bytes[i];
+                        i += 1;
+                        let v_start = i;
+                        while i < bytes.len() && bytes[i] != quote {
+                            i += 1;
+                        }
+                        let v = html[v_start..i].to_owned();
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                        v
+                    } else {
+                        let v_start = i;
+                        while i < bytes.len() && !is_ascii_ws(bytes[i]) && bytes[i] != b'>' {
+                            i += 1;
+                        }
+                        html[v_start..i].to_owned()
+                    }
+                } else {
+                    String::new()
+                };
+                attrs.entry(attr_name).or_insert(value);
+            }
+            (attrs, i)
+        }
+
+        fn scan_raw_body(html: &str, bytes: &[u8], tag: &str, start: usize) -> (String, usize) {
+            let close_needle = format!("</{tag}");
+            let mut scan = start;
+            while scan < bytes.len() {
+                if scan + close_needle.len() < bytes.len()
+                    && html[scan..scan + close_needle.len()].eq_ignore_ascii_case(&close_needle)
+                {
+                    let after = bytes[scan + close_needle.len()];
+                    if is_ascii_ws(after) || after == b'/' || after == b'>' {
+                        let mut end = scan + close_needle.len();
+                        while end < bytes.len() && bytes[end] != b'>' {
+                            end += 1;
+                        }
+                        if end < bytes.len() {
+                            end += 1;
+                        }
+                        return (html[start..scan].to_owned(), end);
+                    }
+                }
+                scan += 1;
+            }
+            (html[start..].to_owned(), bytes.len())
+        }
+
+        /// Parses HTML into a flat list of DOM elements following WHATWG HTML5
+        /// comments, raw-text/script-data, first-wins attribute deduplication,
+        /// and `<template>` fragment separation.
+        pub fn parse_dom_elements(html: &str) -> Vec<DomElement> {
+            let bytes = html.as_bytes();
+            let mut i = 0usize;
+            let mut template_depth = 0usize;
+            let mut out = Vec::new();
+
+            while i < bytes.len() {
+                if bytes[i] != b'<' {
+                    i += 1;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"<!--") {
+                    i = skip_comment(bytes, i);
+                    continue;
+                }
+                if bytes[i..].starts_with(b"<!") || bytes[i..].starts_with(b"<?") {
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                        end += 1;
+                    }
+                    if html[start..end].eq_ignore_ascii_case("template") {
+                        template_depth = template_depth.saturating_sub(1);
+                    }
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
+                    i += 1;
+                    continue;
+                }
+                let name_start = i + 1;
+                let mut name_end = name_start;
+                while name_end < bytes.len()
+                    && !is_ascii_ws(bytes[name_end])
+                    && bytes[name_end] != b'>'
+                    && bytes[name_end] != b'/'
+                {
+                    name_end += 1;
+                }
+                let tag = html[name_start..name_end].to_ascii_lowercase();
+                let (attrs, after_start) = parse_attrs_first_wins(html, bytes, name_end);
+                i = after_start;
+
+                if tag == "template" {
+                    template_depth += 1;
+                    out.push(DomElement {
+                        tag,
+                        attrs_first_wins: attrs,
+                        text_content: String::new(),
+                        in_template: false,
+                    });
+                    continue;
+                }
+
+                let text_content = if matches!(
+                    tag.as_str(),
+                    "script"
+                        | "style"
+                        | "textarea"
+                        | "title"
+                        | "xmp"
+                        | "iframe"
+                        | "noembed"
+                        | "noframes"
+                ) {
+                    let (body, next) = scan_raw_body(html, bytes, &tag, i);
+                    i = next;
+                    body
+                } else {
+                    String::new()
+                };
+
+                out.push(DomElement {
+                    tag,
+                    attrs_first_wins: attrs,
+                    text_content,
+                    in_template: template_depth > 0,
+                });
+            }
+            out
+        }
+
+        /// Simulates browser `document.getElementById(HTML_PAYLOAD_ELEMENT_ID)` and
+        /// `querySelectorAll('script[type="application/vnd.ken.carrier+base64"]')`
+        /// followed by `atob`, returning `Ok(bytes)` only when both browser queries
+        /// unambiguously select the exact same single inert payload element.
+        pub fn browser_select_and_decode(html: &str) -> Result<Vec<u8>, String> {
+            let elements = parse_dom_elements(html);
+            let main_tree: Vec<&DomElement> = elements.iter().filter(|e| !e.in_template).collect();
+
+            let by_id = main_tree.iter().copied().find(|e| {
+                e.attrs_first_wins.get("id").map(String::as_str) == Some(HTML_PAYLOAD_ELEMENT_ID)
+            });
+            let by_type: Vec<&DomElement> = main_tree
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.tag == "script"
+                        && e.attrs_first_wins
+                            .get("type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case(HTML_PAYLOAD_MIME_TYPE))
+                })
+                .collect();
+
+            let Some(el) = by_id else {
+                return Err("getElementById returned null".to_owned());
+            };
+            if by_type.len() != 1 || !std::ptr::eq(el, by_type[0]) {
+                return Err("getElementById and querySelectorAll disagreed".to_owned());
+            }
+            oracle_decode_atob(&el.text_content)
+        }
+
+        fn oracle_decode_atob(raw: &str) -> Result<Vec<u8>, String> {
+            let filtered: Vec<u8> = raw.bytes().filter(|b| !is_ascii_ws(*b)).collect();
+            if filtered.is_empty() || !filtered.len().is_multiple_of(4) {
+                return Err("invalid base64 length".to_owned());
+            }
+            let val = |b: u8| -> Result<u8, String> {
+                match b {
+                    b'A'..=b'Z' => Ok(b - b'A'),
+                    b'a'..=b'z' => Ok(b - b'a' + 26),
+                    b'0'..=b'9' => Ok(b - b'0' + 52),
+                    b'+' => Ok(62),
+                    b'/' => Ok(63),
+                    _ => Err(format!("bad b64 byte {b}")),
+                }
+            };
+            let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+            for (idx, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
+                let is_last = (idx + 1) * 4 == filtered.len();
+                let a = val(chunk[0])?;
+                let b = val(chunk[1])?;
+                match (chunk[2], chunk[3]) {
+                    (b'=', b'=') if is_last => {
+                        out.push((a << 2) | (b >> 4));
+                    }
+                    (c, b'=') if is_last => {
+                        let c = val(c)?;
+                        out.push((a << 2) | (b >> 4));
+                        out.push((b << 4) | (c >> 2));
+                    }
+                    (c, d) => {
+                        let c = val(c)?;
+                        let d = val(d)?;
+                        out.push((a << 2) | (b >> 4));
+                        out.push((b << 4) | (c >> 2));
+                        out.push((c << 6) | d);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct V2BundleFixture {
+        kind: BundleKindV2,
+        parent_artifact_digest: Option<String>,
+        entries: Vec<V2FixtureEntry>,
+        expected_artifact_digest: String,
+        expected_carrier_sha256: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct V2FixtureEntry {
+        role: BundleRoleV2,
+        path: String,
+        availability: String,
+        content_utf8: Option<String>,
+        locator: Option<String>,
+        size_bytes: Option<u64>,
+        sha256: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MalformedCorpus {
+        profile: String,
+        cases: Vec<MalformedCase>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MalformedCase {
+        id: String,
+        expected_error: String,
+        rationale: String,
+        html: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HtmlGoldenFixture {
+        profile: String,
+        source_bundle_fixture: String,
+        expected_artifact_digest: String,
+        expected_carrier_sha256: String,
+        shells: Vec<HtmlGoldenShellCase>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HtmlGoldenShellCase {
+        name: String,
+        title: String,
+        shell_version: String,
+        static_summary: String,
+        expected_shell_digest: String,
+        expected_distribution_digest: String,
+        expected_html_bytes_len: usize,
+    }
+
+    fn fixture_to_inputs(entries: &[V2FixtureEntry]) -> Vec<BundleEntryInputV2> {
+        entries
+            .iter()
+            .map(|e| match e.availability.as_str() {
+                "embedded" => BundleEntryInputV2::Embedded {
+                    role: e.role,
+                    path: e.path.clone(),
+                    bytes: e
+                        .content_utf8
+                        .as_ref()
+                        .expect("embedded contentUtf8")
+                        .as_bytes()
+                        .to_vec(),
+                },
+                "external" => BundleEntryInputV2::External {
+                    role: e.role,
+                    path: e.path.clone(),
+                    locator: e.locator.clone().expect("external locator"),
+                    size_bytes: e.size_bytes.expect("external sizeBytes"),
+                    sha256: e.sha256.clone().expect("external sha256"),
+                },
+                other => panic!("unexpected availability {other:?}"),
+            })
+            .collect()
+    }
+
+    fn error_variant_name(err: &HtmlCarrierError) -> &'static str {
+        match err {
+            HtmlCarrierError::InvalidUtf8 => "InvalidUtf8",
+            HtmlCarrierError::LimitExceeded { .. } => "LimitExceeded",
+            HtmlCarrierError::MissingPayload => "MissingPayload",
+            HtmlCarrierError::EmptyPayload => "EmptyPayload",
+            HtmlCarrierError::DuplicatePayload { .. } => "DuplicatePayload",
+            HtmlCarrierError::DuplicatePayloadId { .. } => "DuplicatePayloadId",
+            HtmlCarrierError::DuplicateAttribute { .. } => "DuplicateAttribute",
+            HtmlCarrierError::UnsupportedProfile { .. } => "UnsupportedProfile",
+            HtmlCarrierError::MalformedPayloadElement { .. } => "MalformedPayloadElement",
+            HtmlCarrierError::AmbiguousHtml { .. } => "AmbiguousHtml",
+            HtmlCarrierError::MalformedHtml { .. } => "MalformedHtml",
+            HtmlCarrierError::UnclosedElement { .. } => "UnclosedElement",
+            HtmlCarrierError::TruncatedEncoding { .. } => "TruncatedEncoding",
+            HtmlCarrierError::InvalidEncoding { .. } => "InvalidEncoding",
+            HtmlCarrierError::Carrier(_) => "Carrier",
+            HtmlCarrierError::Io(_) => "Io",
+            _ => "Other",
+        }
+    }
+
+    mod golden {
+        use super::*;
+
+        /// Acceptance (`ken_t06_contract::golden`): Extracted carrier bytes match the
+        /// original `.ken` carrier byte-for-byte even when entry text and shell text
+        /// contain HTML end tags (`</script>`, `</body>`, `</html>`, `<!--`, `]]>`).
+        #[test]
+        fn extracted_bytes_match_input_carrier_even_with_html_end_tags_in_entry_text() {
+            let limits = HtmlCarrierLimits::default();
+            let hostile_entry_text = b"{\"factId\":\"r1\",\"note\":\"</script><script>alert('xss')</script></SCRIPT></body></html><!-- ]]> </template></noscript>\"}\n".to_vec();
+            let mut inputs = baseline_entry_inputs(hostile_entry_text.clone());
+            // Also include an auxiliary entry containing all 256 byte values.
+            inputs.push(BundleEntryInputV2::Embedded {
+                role: BundleRoleV2::Auxiliary,
+                path: "aux/all-bytes.bin".to_owned(),
+                bytes: (0u8..=255u8).collect(),
+            });
+
+            let bundle = export_bundle_v2(BundleKindV2::Baseline, None, inputs, limits.bundle)
+                .expect("export bundle with HTML end tags");
+            let expected_carrier =
+                encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken carrier");
+            let expected_carrier_sha = sha256_hex(&expected_carrier);
+
+            let shell = HtmlShellSpec {
+                title: "Investigation </title></script><script>alert(1)</script>".to_owned(),
+                shell_version: "ken.shell-inert/v1".to_owned(),
+                static_summary: "Total 15 </main></script></body></html><!-- comment".to_owned(),
+            };
+
+            let doc = render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, limits)
+                .expect("render HTML carrier");
+            assert_eq!(doc.profile, HtmlCarrierProfile::V1);
+            assert_eq!(doc.carrier_bytes, expected_carrier);
+            assert_eq!(doc.carrier_sha256, expected_carrier_sha);
+            assert_eq!(doc.artifact_digest, bundle.artifact_digest());
+            assert_eq!(
+                doc.distribution_digest,
+                compute_html_distribution_digest(&doc.html_bytes)
+            );
+
+            // Slice extraction recovers identical carrier bytes.
+            let extracted =
+                extract_carrier_bytes_from_html(&doc.html_bytes, HtmlCarrierProfile::V1, limits)
+                    .expect("extract carrier bytes from HTML");
+            assert_eq!(extracted.carrier_bytes, expected_carrier);
+            assert_eq!(extracted.carrier_sha256, expected_carrier_sha);
+            assert_eq!(extracted.shell_digest, doc.shell_digest);
+            assert_eq!(extracted.distribution_digest, doc.distribution_digest);
+
+            // Full decode recovers identical bundle + exact hostile entry bytes.
+            let decoded = decode_html_carrier_v2(&doc.html_bytes, HtmlCarrierProfile::V1, limits)
+                .expect("decode HTML carrier");
+            assert_eq!(decoded.bundle, bundle);
+            assert_eq!(decoded.extracted, extracted);
+            let recovered_input = decoded
+                .bundle
+                .files
+                .iter()
+                .find(|(p, _)| p == "inputs/cut-items.jsonl")
+                .expect("pinned input present");
+            assert_eq!(recovered_input.1, hostile_entry_text);
+
+            // Stream reader and relocated file path (after deleting original directory) agree byte-for-byte.
+            let from_reader = decode_html_carrier_v2_reader(
+                Cursor::new(&doc.html_bytes),
+                HtmlCarrierProfile::V1,
+                limits,
+            )
+            .expect("decode from reader");
+            assert_eq!(from_reader, decoded);
+
+            let dir_a = scratch_dir("html-reloc-a");
+            let dir_b = scratch_dir("html-reloc-b");
+            let file_a = dir_a.join("investigation.html");
+            let file_b = dir_b.join("investigation.html");
+            let written = write_html_carrier_v2_to_path(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &shell,
+                &file_a,
+                limits,
+            )
+            .expect("write HTML carrier");
+            assert_eq!(written, doc);
+            fs::copy(&file_a, &file_b).expect("relocate HTML carrier");
+            fs::remove_dir_all(&dir_a).expect("delete original dir");
+
+            let reloaded = read_html_carrier_v2_from_path(&file_b, HtmlCarrierProfile::V1, limits)
+                .expect("read relocated HTML carrier");
+            assert_eq!(reloaded, decoded);
+            fs::remove_dir_all(&dir_b).expect("cleanup dir B");
+
+            // Browser DOM differential oracle agrees byte-for-byte on rendered HTML.
+            let html_str = std::str::from_utf8(&doc.html_bytes).expect("utf-8 html");
+            let browser_bytes = browser_dom_oracle::browser_select_and_decode(html_str)
+                .expect("browser oracle selects exact inert element");
+            assert_eq!(browser_bytes, expected_carrier);
+        }
+
+        /// Acceptance (`ken_t06_contract::golden`): Shell identity stays strictly separate
+        /// from investigation identity (`ADR 0004`, `RFC 13` §4).
+        #[test]
+        fn shell_identity_stays_separate_from_investigation_identity() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle_a = export_sample_baseline(limits.bundle);
+            let bundle_b = export_bundle_v2(
+                BundleKindV2::Baseline,
+                None,
+                baseline_entry_inputs(
+                    b"{\"factId\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"val\":42}\n".to_vec(),
+                ),
+                limits.bundle,
+            )
+            .expect("export bundle B");
+            assert_ne!(bundle_a.artifact_digest(), bundle_b.artifact_digest());
+
+            let shell_1 = HtmlShellSpec {
+                title: "Publisher Alpha Renderer".to_owned(),
+                shell_version: "alpha.shell/v1".to_owned(),
+                static_summary: "Alpha static summary".to_owned(),
+            };
+            let shell_2 = HtmlShellSpec {
+                title: "Publisher Beta Renderer".to_owned(),
+                shell_version: "beta.shell/v2".to_owned(),
+                static_summary: "Beta static summary".to_owned(),
+            };
+
+            let first_alpha =
+                render_html_carrier_v2(&bundle_a, HtmlCarrierProfile::V1, &shell_1, limits)
+                    .expect("render A1");
+            let first_beta =
+                render_html_carrier_v2(&bundle_a, HtmlCarrierProfile::V1, &shell_2, limits)
+                    .expect("render A2");
+            let second_alpha =
+                render_html_carrier_v2(&bundle_b, HtmlCarrierProfile::V1, &shell_1, limits)
+                    .expect("render B1");
+
+            // Same investigation in two different shells -> identical carrier & artifactDigest, different shell & distribution digests.
+            assert_eq!(first_alpha.artifact_digest, first_beta.artifact_digest);
+            assert_eq!(first_alpha.carrier_bytes, first_beta.carrier_bytes);
+            assert_eq!(first_alpha.carrier_sha256, first_beta.carrier_sha256);
+            assert_ne!(first_alpha.shell_digest, first_beta.shell_digest);
+            assert_ne!(
+                first_alpha.distribution_digest,
+                first_beta.distribution_digest
+            );
+
+            // Two different investigations in the SAME shell -> identical shell_digest, different artifact/carrier/distribution digests.
+            assert_eq!(first_alpha.shell_digest, second_alpha.shell_digest);
+            assert_ne!(first_alpha.artifact_digest, second_alpha.artifact_digest);
+            assert_ne!(first_alpha.carrier_sha256, second_alpha.carrier_sha256);
+            assert_ne!(
+                first_alpha.distribution_digest,
+                second_alpha.distribution_digest
+            );
+
+            // Shell digest formula is non-ambiguous across prefix/suffix split boundaries.
+            assert_ne!(
+                compute_html_shell_digest(b"ab", b"c"),
+                compute_html_shell_digest(b"a", b"bc")
+            );
+        }
+
+        /// Acceptance (`ken_t06_contract::golden`): Committed PR04 baseline and branch
+        /// fixtures round-trip through HTML carrier preserving exact T05 pinned hashes.
+        #[test]
+        fn committed_pr04_v2_fixtures_roundtrip_through_html_with_identical_hashes() {
+            let limits = HtmlCarrierLimits::default();
+            let shell = HtmlShellSpec::default();
+            for rel in [
+                "fixtures/replay/pr04_v2_baseline_bundle.json",
+                "fixtures/replay/pr04_v2_branch_bundle.json",
+            ] {
+                let raw = fs::read_to_string(repo_root().join(rel)).expect("read v2 fixture");
+                let fixture: V2BundleFixture =
+                    serde_json::from_str(&raw).expect("parse v2 fixture");
+                let parent = fixture.parent_artifact_digest.map(|d| ParentRefV2 {
+                    parent_artifact_digest: d,
+                });
+                let bundle = export_bundle_v2(
+                    fixture.kind,
+                    parent,
+                    fixture_to_inputs(&fixture.entries),
+                    limits.bundle,
+                )
+                .expect("export v2 fixture");
+                let raw_carrier =
+                    encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken carrier");
+
+                let rendered =
+                    render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, limits)
+                        .expect("render HTML");
+                let decoded =
+                    decode_html_carrier_v2(&rendered.html_bytes, HtmlCarrierProfile::V1, limits)
+                        .expect("decode HTML");
+
+                assert_eq!(decoded.extracted.carrier_bytes, raw_carrier);
+                assert_eq!(
+                    decoded.extracted.carrier_sha256,
+                    fixture.expected_carrier_sha256
+                );
+                assert_eq!(
+                    decoded.bundle.artifact_digest(),
+                    fixture.expected_artifact_digest
+                );
+            }
+        }
+
+        /// Acceptance (`ken_t06_contract::golden`): Independently computed HTML golden
+        /// vectors match exact `shellDigest`, `distributionDigest`, `carrierSha256`,
+        /// `artifactDigest`, and rendered byte length.
+        #[test]
+        fn committed_html_golden_vectors_match_independent_reference_digests() {
+            let limits = HtmlCarrierLimits::default();
+            let raw_html_fix = fs::read_to_string(
+                repo_root().join("fixtures/replay/pr04_html_carrier_golden.json"),
+            )
+            .expect("read HTML golden fixture");
+            let html_fix: HtmlGoldenFixture =
+                serde_json::from_str(&raw_html_fix).expect("parse HTML golden fixture");
+            assert_eq!(html_fix.profile, HTML_CARRIER_PROFILE_V1);
+
+            let raw_bundle = fs::read_to_string(repo_root().join(&html_fix.source_bundle_fixture))
+                .expect("read source bundle fixture");
+            let bundle_fix: V2BundleFixture =
+                serde_json::from_str(&raw_bundle).expect("parse source bundle fixture");
+            let bundle = export_bundle_v2(
+                bundle_fix.kind,
+                bundle_fix.parent_artifact_digest.map(|d| ParentRefV2 {
+                    parent_artifact_digest: d,
+                }),
+                fixture_to_inputs(&bundle_fix.entries),
+                limits.bundle,
+            )
+            .expect("export source bundle");
+
+            assert!(!html_fix.shells.is_empty());
+            for case in &html_fix.shells {
+                let shell = HtmlShellSpec {
+                    title: case.title.clone(),
+                    shell_version: case.shell_version.clone(),
+                    static_summary: case.static_summary.clone(),
+                };
+                let doc = render_html_carrier_v2(&bundle, HtmlCarrierProfile::V1, &shell, limits)
+                    .expect("render golden HTML");
+                assert_eq!(
+                    doc.artifact_digest, html_fix.expected_artifact_digest,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    doc.carrier_sha256, html_fix.expected_carrier_sha256,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    doc.shell_digest, case.expected_shell_digest,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    doc.distribution_digest, case.expected_distribution_digest,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    doc.html_bytes.len(),
+                    case.expected_html_bytes_len,
+                    "{}",
+                    case.name
+                );
+
+                let decoded =
+                    decode_html_carrier_v2(&doc.html_bytes, HtmlCarrierProfile::V1, limits)
+                        .expect("decode golden HTML");
+                assert_eq!(decoded.bundle, bundle);
+                assert_eq!(decoded.extracted.shell_digest, case.expected_shell_digest);
+                assert_eq!(
+                    decoded.extracted.distribution_digest,
+                    case.expected_distribution_digest
+                );
+            }
+        }
+
+        /// Acceptance (`ken_t06_contract::golden`): Independent publisher HTML documents
+        /// with varied attribute order, quoting, whitespace, comments, `<style>`, `<svg>`
+        /// icons, and wrapped base64 match both the native extractor and browser DOM oracle.
+        #[test]
+        fn third_party_publisher_html_variants_match_browser_dom_oracle() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+
+            // Wrap base64 with all five WHATWG ASCII whitespace characters (\t, \n, \x0c, \r, ' ').
+            let wrapped_b64 = format!(
+                "\n  {}\r\n\t{}\x0c{}\n",
+                &b64[..16],
+                &b64[16..48],
+                &b64[48..]
+            );
+
+            let html = format!(
+                concat!(
+                    "<!DOCTYPE html>\n",
+                    "<html lang=\"en\"><head>",
+                    "<meta charset=\"utf-8\">",
+                    "<title>Fake &lt;script id=&quot;ken-investigation-payload&quot;&gt; in title</title>",
+                    "<style>/* <script id=\"ken-investigation-payload\">ignored</script> */</style>",
+                    "<!-- <script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script> -->",
+                    "<!--><!--->",
+                    "</head><body>",
+                    "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0L10 10\"/></svg>",
+                    "<textarea><script id=\"ken-investigation-payload\">not an element</script></textarea>",
+                    "<noscript><p>JavaScript disabled: static summary only.</p></noscript>",
+                    "<SCRIPT\n  data-ken-encoding = 'base64'\t",
+                    "DATA-KEN-PROFILE = \"ken.html-carrier/v1\"\r\n",
+                    "TYPE=application/vnd.ken.carrier+base64 ",
+                    "ID = ken-investigation-payload>{payload}</SCRIPT >",
+                    "</body></html>"
+                ),
+                payload = wrapped_b64
+            );
+
+            let extracted =
+                extract_carrier_bytes_from_html(html.as_bytes(), HtmlCarrierProfile::V1, limits)
+                    .expect("extract publisher HTML variant");
+            assert_eq!(extracted.carrier_bytes, carrier);
+
+            let browser_bytes = browser_dom_oracle::browser_select_and_decode(&html)
+                .expect("browser oracle agrees on publisher HTML");
+            assert_eq!(browser_bytes, carrier);
+            assert_eq!(
+                HtmlCarrierProfile::parse(HTML_CARRIER_PROFILE_V1).unwrap(),
+                HtmlCarrierProfile::V1
+            );
+        }
+    }
+
+    mod boundary {
+        use super::*;
+
+        /// Acceptance (`ken_t06_contract::boundary`): Every malformed, duplicate,
+        /// smuggled, truncated, or ambiguous HTML document in the committed PR04 corpus
+        /// fails closed with its exact expected refusal category.
+        #[test]
+        fn malformed_document_corpus_refusal_matrix_fails_closed() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let valid_b64 = oracle_encode_base64(&carrier);
+
+            let raw = fs::read_to_string(
+                repo_root().join("fixtures/replay/pr04_html_malformed_corpus.json"),
+            )
+            .expect("read malformed HTML corpus");
+            let corpus: MalformedCorpus =
+                serde_json::from_str(&raw).expect("parse malformed HTML corpus");
+            assert_eq!(corpus.profile, HTML_CARRIER_PROFILE_V1);
+            assert!(
+                corpus.cases.len() >= 30,
+                "malformed corpus must cover comprehensive refusal matrix"
+            );
+
+            for case in &corpus.cases {
+                let html = case.html.replace("{{VALID_B64}}", &valid_b64);
+                let err_extract = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                )
+                .expect_err(&format!(
+                    "corpus case {:?} must fail ({})",
+                    case.id, case.rationale
+                ));
+                assert_eq!(
+                    error_variant_name(&err_extract),
+                    case.expected_error,
+                    "corpus case {:?} returned wrong error variant: {err_extract:?}",
+                    case.id
+                );
+
+                // Full decoder must also fail with the exact same variant (never partial artifact).
+                let err_decode =
+                    decode_html_carrier_v2(html.as_bytes(), HtmlCarrierProfile::V1, limits)
+                        .expect_err(&format!("decode must fail on {:?}", case.id));
+                assert_eq!(
+                    error_variant_name(&err_decode),
+                    case.expected_error,
+                    "decode mismatch for {:?}",
+                    case.id
+                );
+            }
+        }
+
+        /// Acceptance (`ken_t06_contract::boundary`): Importing a document with an
+        /// executable script marker never calls the script, never touches the network,
+        /// and never confuses script string literals with the inert payload element.
+        #[test]
+        fn importing_document_with_script_marker_never_executes_script_or_touches_network() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let valid_b64 = oracle_encode_base64(&carrier);
+
+            // Bind a real local loopback listener to assert ZERO outbound connections.
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let addr = listener.local_addr().expect("local addr");
+
+            let html_with_active_script = format!(
+                concat!(
+                    "<!DOCTYPE html><html><head>",
+                    "<script>",
+                    "globalThis.__KEN_SCRIPT_EXECUTED = true;",
+                    "fetch('http://{addr}/script-marker-called');",
+                    "const readerLookup = document.getElementById('ken-investigation-payload');",
+                    "const decoy = '<script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script>';",
+                    "</script>",
+                    "</head><body>",
+                    "<script id=\"{id}\" type=\"{mime}\" {pattr}=\"{prof}\" {eattr}=\"{enc}\">{b64}</script>",
+                    "</body></html>"
+                ),
+                addr = addr,
+                id = HTML_PAYLOAD_ELEMENT_ID,
+                mime = HTML_PAYLOAD_MIME_TYPE,
+                pattr = HTML_PAYLOAD_PROFILE_ATTR,
+                prof = HTML_CARRIER_PROFILE_V1,
+                eattr = HTML_PAYLOAD_ENCODING_ATTR,
+                enc = HTML_PAYLOAD_ENCODING_BASE64,
+                b64 = valid_b64
+            );
+
+            let decoded = decode_html_carrier_v2(
+                html_with_active_script.as_bytes(),
+                HtmlCarrierProfile::V1,
+                limits,
+            )
+            .expect("data-only import succeeds despite executable script marker");
+            assert_eq!(decoded.bundle, bundle);
+            assert_eq!(decoded.extracted.carrier_bytes, carrier);
+
+            // Assert ZERO connections were attempted to the loopback endpoint.
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "data-only HTML import must never execute scripts or initiate network I/O"
+            );
+
+            // When ONLY the decoy inside an executable script exists (no real inert element),
+            // both native extractor and browser oracle find NO payload element.
+            let decoy_only_html = concat!(
+                "<!DOCTYPE html><html><body>",
+                "<script>const x = '<script id=\"ken-investigation-payload\" type=\"application/vnd.ken.carrier+base64\" data-ken-profile=\"ken.html-carrier/v1\" data-ken-encoding=\"base64\">AAAA</script>';</script>",
+                "</body></html>"
+            );
+            assert_eq!(
+                extract_carrier_bytes_from_html(
+                    decoy_only_html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits
+                ),
+                Err(HtmlCarrierError::MissingPayload)
+            );
+            assert!(browser_dom_oracle::browser_select_and_decode(decoy_only_html).is_err());
+        }
+
+        /// Acceptance (`ken_t06_contract::boundary`): Document size, encoded base64 size,
+        /// decoded carrier size, tag size, and attribute count limits are enforced before decoding.
+        #[test]
+        fn size_bounds_and_decoded_overflow_enforced_before_decoding() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, default_limits.bundle).expect("encode .ken");
+            let doc = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &HtmlShellSpec::default(),
+                default_limits,
+            )
+            .expect("render valid doc");
+            let b64_len = oracle_encode_base64(&carrier).len();
+
+            // 1. Exact boundary passes for document, encoded, and decoded limits.
+            let exact_limits = HtmlCarrierLimits {
+                bundle: BundleLimitsV2 {
+                    max_carrier_bytes: carrier.len(),
+                    ..default_limits.bundle
+                },
+                max_document_bytes: doc.html_bytes.len(),
+                max_encoded_payload_bytes: b64_len,
+                max_decoded_bytes: carrier.len(),
+                max_attributes_per_tag: 4,
+                max_tag_bytes: 512,
+            };
+            let ok = extract_carrier_bytes_from_html(
+                &doc.html_bytes,
+                HtmlCarrierProfile::V1,
+                exact_limits,
+            )
+            .expect("exact limits must succeed");
+            assert_eq!(ok.carrier_bytes, carrier);
+
+            // 2. Document size overflow by 1 byte fails before scanning.
+            let mut tight_doc = exact_limits;
+            tight_doc.max_document_bytes = doc.html_bytes.len() - 1;
+            assert_eq!(
+                extract_carrier_bytes_from_html(&doc.html_bytes, HtmlCarrierProfile::V1, tight_doc),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_document_bytes",
+                    limit: doc.html_bytes.len() - 1,
+                    actual: doc.html_bytes.len(),
+                })
+            );
+
+            // 3. Encoded payload size overflow by 1 byte fails before base64 decoding.
+            let mut tight_encoded = exact_limits;
+            tight_encoded.max_encoded_payload_bytes = b64_len - 1;
+            assert_eq!(
+                extract_carrier_bytes_from_html(
+                    &doc.html_bytes,
+                    HtmlCarrierProfile::V1,
+                    tight_encoded
+                ),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "encoded_payload_bytes",
+                    limit: b64_len - 1,
+                    actual: b64_len,
+                })
+            );
+
+            // 4. Decoded-size overflow (encoded fits, decoded exceeds max_decoded_bytes by 1 byte).
+            let mut tight_decoded = exact_limits;
+            tight_decoded.max_decoded_bytes = carrier.len() - 1;
+            assert_eq!(
+                extract_carrier_bytes_from_html(
+                    &doc.html_bytes,
+                    HtmlCarrierProfile::V1,
+                    tight_decoded
+                ),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "decoded_payload_bytes",
+                    limit: carrier.len() - 1,
+                    actual: carrier.len(),
+                })
+            );
+
+            // 5. Decoded-size overflow via bundle.max_carrier_bytes also fails before decoding.
+            let mut tight_carrier_limit = exact_limits;
+            tight_carrier_limit.bundle.max_carrier_bytes = carrier.len() - 1;
+            assert_eq!(
+                extract_carrier_bytes_from_html(
+                    &doc.html_bytes,
+                    HtmlCarrierProfile::V1,
+                    tight_carrier_limit
+                ),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "decoded_payload_bytes",
+                    limit: carrier.len() - 1,
+                    actual: carrier.len(),
+                })
+            );
+        }
+
+        /// Acceptance (`ken_t06_contract::boundary`): Start tag byte length and attribute
+        /// count caps are enforced before storing attributes.
+        #[test]
+        fn tag_size_and_attribute_count_limits_fail_closed() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let doc = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &HtmlShellSpec::default(),
+                default_limits,
+            )
+            .expect("render valid doc");
+
+            let mut tight_tag = default_limits;
+            tight_tag.max_tag_bytes = 32;
+            assert!(matches!(
+                extract_carrier_bytes_from_html(&doc.html_bytes, HtmlCarrierProfile::V1, tight_tag),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_tag_bytes",
+                    ..
+                })
+            ));
+
+            let mut tight_attrs = default_limits;
+            tight_attrs.max_attributes_per_tag = 3;
+            assert!(matches!(
+                extract_carrier_bytes_from_html(
+                    &doc.html_bytes,
+                    HtmlCarrierProfile::V1,
+                    tight_attrs
+                ),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_tag_attributes",
+                    ..
+                })
+            ));
+        }
+
+        /// Acceptance (`ken_t06_contract::boundary`): Stream reader bounds, non-UTF-8,
+        /// NUL bytes, non-WHATWG whitespace, unsupported profile parsing, and symlinks fail closed.
+        #[test]
+        fn utf8_nul_non_whatwg_ws_stream_and_symlink_boundaries_fail_closed() {
+            let default_limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(default_limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, default_limits.bundle).expect("encode .ken");
+            let doc = render_html_carrier_v2(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &HtmlShellSpec::default(),
+                default_limits,
+            )
+            .expect("render valid doc");
+
+            // 1. Bounded reader stops immediately on an infinite stream.
+            let bounded_reader_limits = HtmlCarrierLimits {
+                max_document_bytes: 256,
+                ..default_limits
+            };
+            assert_eq!(
+                decode_html_carrier_v2_reader(
+                    std::io::repeat(b'A'),
+                    HtmlCarrierProfile::V1,
+                    bounded_reader_limits
+                ),
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_document_bytes",
+                    limit: 256,
+                    actual: 257,
+                })
+            );
+
+            // 2. Non-UTF-8 and NUL byte documents fail closed.
+            assert_eq!(
+                extract_carrier_bytes_from_html(
+                    &[0xFF, 0xFE, b'<', b'h', b't', b'm', b'l', b'>'],
+                    HtmlCarrierProfile::V1,
+                    default_limits
+                ),
+                Err(HtmlCarrierError::InvalidUtf8)
+            );
+            let mut with_nul = doc.html_bytes.clone();
+            with_nul.insert(10, 0x00);
+            assert!(matches!(
+                extract_carrier_bytes_from_html(&with_nul, HtmlCarrierProfile::V1, default_limits),
+                Err(HtmlCarrierError::MalformedHtml { .. })
+            ));
+
+            // 3. Unsupported profile parse fails closed.
+            assert_eq!(
+                HtmlCarrierProfile::parse("ken.html-carrier/v99"),
+                Err(HtmlCarrierError::UnsupportedProfile {
+                    found: "ken.html-carrier/v99".to_owned(),
+                    expected: HTML_CARRIER_PROFILE_V1,
+                })
+            );
+
+            // 4. Non-WHATWG whitespace (vertical tab \x0b, U+00A0 NBSP) inside base64 is rejected.
+            let b64 = oracle_encode_base64(&carrier);
+            for (label, bad_ws) in [("vtab", "\x0b"), ("nbsp", "\u{00A0}")] {
+                let bad_html = format!(
+                    "<!DOCTYPE html><html><body><script id=\"{id}\" type=\"{mime}\" {pattr}=\"{prof}\" {eattr}=\"{enc}\">{a}{bad_ws}{b}</script></body></html>",
+                    id = HTML_PAYLOAD_ELEMENT_ID,
+                    mime = HTML_PAYLOAD_MIME_TYPE,
+                    pattr = HTML_PAYLOAD_PROFILE_ATTR,
+                    prof = HTML_CARRIER_PROFILE_V1,
+                    eattr = HTML_PAYLOAD_ENCODING_ATTR,
+                    enc = HTML_PAYLOAD_ENCODING_BASE64,
+                    a = &b64[..8],
+                    b = &b64[8..],
+                );
+                assert!(
+                    matches!(
+                        extract_carrier_bytes_from_html(
+                            bad_html.as_bytes(),
+                            HtmlCarrierProfile::V1,
+                            default_limits
+                        ),
+                        Err(HtmlCarrierError::InvalidEncoding { .. })
+                    ),
+                    "non-WHATWG whitespace {label} must fail base64 validation"
+                );
+            }
+
+            // 5. Symlink path is rejected on both read and write.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let dir = scratch_dir("html-symlink");
+                let real = dir.join("real.html");
+                let link = dir.join("link.html");
+                fs::write(&real, &doc.html_bytes).expect("write real");
+                symlink(&real, &link).expect("create symlink");
+                assert!(matches!(
+                    read_html_carrier_v2_from_path(&link, HtmlCarrierProfile::V1, default_limits),
+                    Err(HtmlCarrierError::AmbiguousHtml { .. })
+                ));
+                assert!(matches!(
+                    write_html_carrier_v2_to_path(
+                        &bundle,
+                        HtmlCarrierProfile::V1,
+                        &HtmlShellSpec::default(),
+                        &link,
+                        default_limits
+                    ),
+                    Err(HtmlCarrierError::AmbiguousHtml { .. })
+                ));
+                fs::remove_dir_all(&dir).expect("cleanup symlink dir");
+            }
+        }
+
+        /// Fuzz & stress (`T06`): Compare native extractor against independent browser
+        /// DOM oracle across all 24 attribute permutations, all 3 quoting styles, and all 5
+        /// WHATWG ASCII whitespace characters (360 exhaustive combinations).
+        #[test]
+        fn fuzz_attribute_order_quoting_and_whitespace_match_browser_oracle() {
+            let limits = HtmlCarrierLimits::default();
+            let ws_tokens = [" ", "\t", "\n", "\r\n", "\x0c"];
+            let base_bundle = export_sample_baseline(limits.bundle);
+            let base_carrier = encode_carrier_v2(&base_bundle, limits.bundle).expect("encode");
+            let base_b64 = oracle_encode_base64(&base_carrier);
+
+            let mut checked_cases = 0usize;
+            for perm_idx in 0usize..24 {
+                for quote_style in 0usize..3 {
+                    for (ws_idx, ws) in ws_tokens.iter().enumerate() {
+                        let tag = build_permuted_script_tag(perm_idx, quote_style, ws);
+                        let split = ((perm_idx + 1) * 17) % (base_b64.len() - 1) + 1;
+                        let payload =
+                            format!("{ws}{}{ws}{}{ws}", &base_b64[..split], &base_b64[split..]);
+                        let html = format!(
+                            "<!DOCTYPE html><html><body><!-- decoy <script id=\"ken-investigation-payload\">XXXX</script> -->{tag}{payload}</script></body></html>"
+                        );
+
+                        let native = extract_carrier_bytes_from_html(
+                            html.as_bytes(),
+                            HtmlCarrierProfile::V1,
+                            limits,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "native failed (perm={perm_idx}, quote={quote_style}, ws={ws_idx}): {e:?}"
+                            )
+                        });
+                        let browser = browser_dom_oracle::browser_select_and_decode(&html)
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "browser oracle failed (perm={perm_idx}, quote={quote_style}, ws={ws_idx}): {e}"
+                                )
+                            });
+                        assert_eq!(native.carrier_bytes, base_carrier);
+                        assert_eq!(browser, base_carrier);
+                        checked_cases += 1;
+                    }
+                }
+            }
+            assert_eq!(checked_cases, 360);
+        }
+
+        /// Fuzz & stress (`T06`): Seeded stress over randomized binary payloads and exact
+        /// decoded/encoded/document size boundaries.
+        #[test]
+        fn fuzz_seeded_payload_sizes_and_exact_maximum_boundaries_match_browser_oracle() {
+            const SEED: u64 = 0x5430_365F_4655_5A5A; // "T06_FUZZ"
+            let mut rng = SeededRng::new(SEED);
+            let limits = HtmlCarrierLimits::default();
+            let ws_tokens = [" ", "\t", "\n", "\r\n", "\x0c"];
+
+            for iter in 0usize..64 {
+                let extra_len = if iter == 63 {
+                    4096
+                } else {
+                    rng.next_usize(512)
+                };
+                let extra_bytes = rng.fill_bytes(extra_len);
+                let mut inputs = baseline_entry_inputs(b"{\"factId\":\"fuzz\"}\n".to_vec());
+                inputs.push(BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::Auxiliary,
+                    path: "aux/fuzz.bin".to_owned(),
+                    bytes: extra_bytes,
+                });
+                let bundle = export_bundle_v2(BundleKindV2::Baseline, None, inputs, limits.bundle)
+                    .expect("export fuzz bundle");
+                let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+                let b64 = oracle_encode_base64(&carrier);
+
+                let ws = ws_tokens[rng.next_usize(ws_tokens.len())];
+                let html = format!(
+                    "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{ws}{b64}{ws}</script></body></html>"
+                );
+                let exact_limits = HtmlCarrierLimits {
+                    bundle: BundleLimitsV2 {
+                        max_carrier_bytes: carrier.len(),
+                        ..limits.bundle
+                    },
+                    max_document_bytes: html.len(),
+                    max_encoded_payload_bytes: b64.len() + ws.len() * 2,
+                    max_decoded_bytes: carrier.len(),
+                    max_attributes_per_tag: 8,
+                    max_tag_bytes: 512,
+                };
+                let native = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    exact_limits,
+                )
+                .unwrap_or_else(|e| panic!("seed={SEED:#x} iter={iter} exact limit failed: {e:?}"));
+                let browser =
+                    browser_dom_oracle::browser_select_and_decode(&html).unwrap_or_else(|e| {
+                        panic!("seed={SEED:#x} iter={iter} browser oracle failed: {e}")
+                    });
+                assert_eq!(native.carrier_bytes, carrier, "seed={SEED:#x} iter={iter}");
+                assert_eq!(browser, carrier, "seed={SEED:#x} iter={iter}");
+
+                let mut over = exact_limits;
+                over.max_decoded_bytes = carrier.len() - 1;
+                assert!(
+                    matches!(
+                        extract_carrier_bytes_from_html(
+                            html.as_bytes(),
+                            HtmlCarrierProfile::V1,
+                            over
+                        ),
+                        Err(HtmlCarrierError::LimitExceeded {
+                            kind: "decoded_payload_bytes",
+                            ..
+                        })
+                    ),
+                    "seed={SEED:#x} iter={iter} decoded overflow must fail"
+                );
+            }
+        }
+
+        fn build_permuted_script_tag(perm_idx: usize, quote_style: usize, ws: &str) -> String {
+            let mut attrs = [
+                ("id", HTML_PAYLOAD_ELEMENT_ID),
+                ("type", HTML_PAYLOAD_MIME_TYPE),
+                (HTML_PAYLOAD_PROFILE_ATTR, HTML_CARRIER_PROFILE_V1),
+                (HTML_PAYLOAD_ENCODING_ATTR, HTML_PAYLOAD_ENCODING_BASE64),
+            ];
+            let mut rem = perm_idx;
+            for i in (1..attrs.len()).rev() {
+                let j = rem % (i + 1);
+                rem /= i + 1;
+                attrs.swap(i, j);
+            }
+            let mut tag = String::from("<script");
+            for (k, v) in attrs {
+                tag.push_str(ws);
+                tag.push_str(k);
+                match quote_style {
+                    0 => {
+                        tag.push_str("=\"");
+                        tag.push_str(v);
+                        tag.push('"');
+                    }
+                    1 => {
+                        tag.push_str(" = '");
+                        tag.push_str(v);
+                        tag.push('\'');
+                    }
+                    _ => {
+                        tag.push('=');
+                        tag.push_str(v);
+                    }
+                }
+            }
+            tag.push('>');
+            tag
+        }
+
+        /// Fuzz & stress (`T06`): Any duplicate payload ID (on any tag, before or after)
+        /// and any truncated base64 prefix always fails closed in the native extractor.
+        #[test]
+        fn fuzz_duplicate_ids_and_truncations_always_fail_closed() {
+            let limits = HtmlCarrierLimits::default();
+            let bundle = export_sample_baseline(limits.bundle);
+            let carrier = encode_carrier_v2(&bundle, limits.bundle).expect("encode .ken");
+            let b64 = oracle_encode_base64(&carrier);
+
+            let decoy_tags = [
+                "div", "span", "p", "section", "article", "meta", "template", "noscript", "script",
+                "svg", "math",
+            ];
+            for decoy_tag in decoy_tags {
+                for place_before in [true, false] {
+                    let decoy = match decoy_tag {
+                        "meta" => {
+                            format!("<meta id=\"{HTML_PAYLOAD_ELEMENT_ID}\" content=\"decoy\">")
+                        }
+                        "script" => format!(
+                            "<script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script>"
+                        ),
+                        _ => format!(
+                            "<{decoy_tag} id=\"{HTML_PAYLOAD_ELEMENT_ID}\">decoy</{decoy_tag}>"
+                        ),
+                    };
+                    let real = format!(
+                        "<script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{b64}</script>"
+                    );
+                    let html = if place_before {
+                        format!("<!DOCTYPE html><html><body>{decoy}{real}</body></html>")
+                    } else {
+                        format!("<!DOCTYPE html><html><body>{real}{decoy}</body></html>")
+                    };
+
+                    let res = extract_carrier_bytes_from_html(
+                        html.as_bytes(),
+                        HtmlCarrierProfile::V1,
+                        limits,
+                    );
+                    assert!(
+                        matches!(
+                            res,
+                            Err(HtmlCarrierError::DuplicatePayloadId { .. }
+                                | HtmlCarrierError::DuplicatePayload { .. }
+                                | HtmlCarrierError::AmbiguousHtml { .. })
+                        ),
+                        "duplicate id on <{decoy_tag}> (before={place_before}) must fail closed, got {res:?}"
+                    );
+                }
+            }
+
+            // Every truncated base64 prefix of the valid carrier fails closed.
+            for cut in (1..b64.len()).step_by(13) {
+                let truncated = &b64[..cut];
+                let html = format!(
+                    "<!DOCTYPE html><html><body><script id=\"{HTML_PAYLOAD_ELEMENT_ID}\" type=\"{HTML_PAYLOAD_MIME_TYPE}\" {HTML_PAYLOAD_PROFILE_ATTR}=\"{HTML_CARRIER_PROFILE_V1}\" {HTML_PAYLOAD_ENCODING_ATTR}=\"{HTML_PAYLOAD_ENCODING_BASE64}\">{truncated}</script></body></html>"
+                );
+                let res = extract_carrier_bytes_from_html(
+                    html.as_bytes(),
+                    HtmlCarrierProfile::V1,
+                    limits,
+                );
+                assert!(
+                    res.is_err(),
+                    "truncated base64 at offset {cut} (len={}) must fail",
+                    b64.len()
+                );
+                if cut % 4 != 0 {
+                    assert!(
+                        matches!(res, Err(HtmlCarrierError::TruncatedEncoding { .. })),
+                        "non-multiple-of-4 truncation at {cut} must report TruncatedEncoding, got {res:?}"
+                    );
+                }
+            }
+        }
+    }
+}
