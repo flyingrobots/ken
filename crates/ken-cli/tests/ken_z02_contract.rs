@@ -2892,10 +2892,18 @@ mod ken_z02_contract {
     /// Builds a paired observed baseline `.ken` carrier and a verified counterfactual
     /// `BundleKindV2::Branch` `.ken` carrier retracting `(fact_id, run, seq)` so the branch
     /// output total differs from its parent baseline while sharing the same `baseline_receipt`.
-    #[allow(clippy::too_many_lines)]
     fn build_baseline_and_retracted_branch_carriers(
         fix: &Z02Fixture,
         spec: RetractedBranchSpec<'_>,
+    ) -> (Vec<u8>, Vec<u8>, String) {
+        build_baseline_and_retracted_branch_carriers_with_scenario(fix, spec, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_baseline_and_retracted_branch_carriers_with_scenario(
+        fix: &Z02Fixture,
+        spec: RetractedBranchSpec<'_>,
+        scenario_id_override: Option<&str>,
     ) -> (Vec<u8>, Vec<u8>, String) {
         let RetractedBranchSpec {
             namespace,
@@ -3259,8 +3267,12 @@ mod ken_z02_contract {
             encode_carrier_v2(&baseline_bundle, BundleLimitsV2::default()).expect("encode base");
 
         // Build counterfactual branch carrier retracting the requested fact.
+        let scenario_id = scenario_id_override.map_or_else(
+            || format!("z02-branch-retract-{retract_fact_id}"),
+            str::to_owned,
+        );
         let overlay = AssertionOverlay::new(
-            format!("z02-branch-retract-{retract_fact_id}"),
+            scenario_id,
             OverlayBinding {
                 base_cut_digest: scanned.cut_id.clone(),
                 provider: PARLEY_PROVIDER_KIND.to_owned(),
@@ -4358,5 +4370,1712 @@ mod ken_z02_contract {
             !avg_json.contains("ungrouped, unlimited"),
             "serialized RedactedGeneric report must not leak internal AVG reason"
         );
+    }
+
+    fn rewrite_bronze_claim_in_carrier(
+        carrier: &BuiltCarrier,
+        mutate_bronze: impl FnOnce(&mut CoverageClaimProofEntry),
+    ) -> Vec<u8> {
+        let mut manifest: CoverageManifest = serde_json::from_slice(
+            carrier
+                .entries
+                .iter()
+                .find_map(|e| match e {
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::CoverageManifest,
+                        bytes,
+                        ..
+                    } => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .expect("coverage manifest entry"),
+        )
+        .expect("parse coverage manifest");
+        let mut proofs: CoverageClaimProofsEntry = serde_json::from_slice(
+            carrier
+                .entries
+                .iter()
+                .find_map(|e| match e {
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::PinnedInput,
+                        path,
+                        bytes,
+                    } if path == "inputs/claim-proofs.json" => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .expect("claim proofs entry"),
+        )
+        .expect("parse claim proofs");
+
+        let bronze_entry = proofs
+            .claims
+            .iter_mut()
+            .find(|c| c.claim_id == "claim-bronze")
+            .expect("bronze claim proof entry");
+        mutate_bronze(bronze_entry);
+
+        let new_bronze_wd = witness_digest_hex(&bronze_entry.witness).expect("bronze wd");
+        bronze_entry.witness.witness_digest = Some(new_bronze_wd.clone());
+
+        let bronze_claim = manifest
+            .coverage_claims
+            .iter_mut()
+            .find(|c| c.claim_id == "claim-bronze")
+            .expect("bronze coverage claim");
+        bronze_claim.witness_digest = Some(new_bronze_wd);
+        manifest.manifest_digest = None;
+        manifest.manifest_digest = Some(manifest_digest_hex(&manifest).expect("manifest digest"));
+
+        let manifest_bytes =
+            canonicalize_value_jcs(&serde_json::to_value(&manifest).expect("manifest json"))
+                .expect("manifest jcs");
+        let proofs_bytes =
+            canonicalize_value_jcs(&serde_json::to_value(&proofs).expect("proofs json"))
+                .expect("proofs jcs");
+
+        let entries: Vec<BundleEntryInputV2> = carrier
+            .entries
+            .iter()
+            .cloned()
+            .map(|e| match e {
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::CoverageManifest,
+                    path,
+                    ..
+                } => BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::CoverageManifest,
+                    path,
+                    bytes: manifest_bytes.clone(),
+                },
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path,
+                    ..
+                } if path == "inputs/claim-proofs.json" => BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::PinnedInput,
+                    path,
+                    bytes: proofs_bytes.clone(),
+                },
+                other => other,
+            })
+            .collect();
+
+        let bundle = export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("re-export tampered bundle");
+        encode_carrier_v2(&bundle, BundleLimitsV2::default()).expect("encode tampered ken")
+    }
+
+    fn assert_right_bronze_rejected_never_reconciled(
+        report: &ken_cli::compare::ComparisonReport,
+        case: &str,
+    ) {
+        assert_eq!(
+            report.left.status,
+            SideEvaluationStatus::Verified,
+            "{case}: left side must remain Verified"
+        );
+        assert!(
+            report.left.has_verified_resolution_history,
+            "{case}: left side must retain verified Bronze history"
+        );
+        assert!(
+            !report.right.has_verified_resolution_history,
+            "{case}: invalid Bronze witness must NOT be upgraded to has_verified_resolution_history=true"
+        );
+        assert_ne!(
+            report.facts.comparison_status,
+            ComparisonStatus::Reconciled,
+            "{case}: invalid Bronze witness must NEVER produce Reconciled"
+        );
+        assert!(
+            !report.facts.same_policy_reconciled,
+            "{case}: same_policy_reconciled must be false"
+        );
+        assert!(
+            !report.facts.refusals.is_empty(),
+            "{case}: expected non-empty refusals"
+        );
+    }
+
+    fn assert_right_bronze_history_rejected(
+        report: &ken_cli::compare::ComparisonReport,
+        case: &str,
+    ) {
+        assert_right_bronze_rejected_never_reconciled(report, case);
+        assert_eq!(
+            report.right.status,
+            SideEvaluationStatus::Verified,
+            "{case}: right side Silver verification must pass independently so Bronze gate is exercised; refusals={:?}",
+            report.facts.refusals
+        );
+        assert_eq!(
+            report.facts.comparison_status,
+            ComparisonStatus::RequiresEvidence,
+            "{case}: expected RequiresEvidence when only Bronze history fails, got {:?}",
+            report.facts.comparison_status
+        );
+        assert!(
+            report
+                .facts
+                .refusals
+                .iter()
+                .any(|r| r.code == "MISSING_RIGHT_HISTORY" && r.side == Some(ComparisonSide::Right)),
+            "{case}: expected MISSING_RIGHT_HISTORY refusal, got {:?}",
+            report.facts.refusals
+        );
+    }
+
+    /// Regression test (`F-1`): forged, revoked, expired, and wrong-audience Bronze witnesses
+    /// MUST be rejected (never upgraded via local reconstruction) even when the recipient
+    /// authorizes `local_reconstructor` and pins the carrier's inventory digest.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn forged_revoked_expired_wrong_audience_bronze_witnesses_rejected_under_local_reconstructor() {
+        let fix = load_fixture();
+        let e19 = &fix.datasets.e19_evidence_only;
+
+        let left = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &e19.namespace,
+                relation: &e19.relation,
+                authorization_scope: &e19.authorization_scope,
+                files: &e19.left_files,
+                numeric_profile: NumericProfile::ExactV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+        let right = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &e19.namespace,
+                relation: &e19.relation,
+                authorization_scope: &e19.authorization_scope,
+                files: &e19.right_files,
+                numeric_profile: NumericProfile::ExactV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+        let base_policy = build_policy(
+            &fix,
+            &e19.namespace,
+            &e19.relation,
+            &e19.authorization_scope,
+            &[
+                left.inventory_digest.clone(),
+                right.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        assert!(base_policy.local_reconstructor.is_some());
+        assert!(
+            base_policy
+                .authorized_inventory_digests
+                .contains(&right.inventory_digest)
+        );
+        let current_trust_digest =
+            trust_snapshot_digest_hex(&base_policy.current_trust_snapshot).expect("trust digest");
+
+        // 1. Forged Bronze attestation signature under current trust snapshot.
+        let forged_right_ken = rewrite_bronze_claim_in_carrier(&right, |entry| {
+            let WireWitnessProof::Attestation { attestation } = &mut entry.proof else {
+                panic!("expected attestation proof");
+            };
+            let flipped = if attestation.signature.starts_with('0') {
+                '1'
+            } else {
+                '0'
+            };
+            attestation
+                .signature
+                .replace_range(0..1, &flipped.to_string());
+        });
+        let forged_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &forged_right_ken,
+            CarrierFormat::Ken,
+            &base_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare with forged bronze");
+        assert_right_bronze_rejected_never_reconciled(&forged_report, "forged-bronze");
+
+        // 2. Revoked Bronze signing key (separate key registered and revoked in current trust;
+        //    also tested with a rotated trust_snapshot_digest so revocation beats rotation!).
+        let revoked_key_id = "k-z02-bronze-revoked";
+        let revoked_secret_hex = "9999999999999999999999999999999999999999999999999999999999999999";
+        let mut revoked_policy = base_policy.clone();
+        let mut tmp_verifier = OfflineTrustVerifier::new();
+        let revoked_key_digest = tmp_verifier
+            .register_key(
+                revoked_key_id,
+                &fix.pinned_key.algorithm,
+                revoked_secret_hex,
+            )
+            .expect("register revoked key");
+        revoked_policy.pinned_keys.push(PinnedKeyMaterial {
+            key_id: revoked_key_id.to_owned(),
+            algorithm: fix.pinned_key.algorithm.clone(),
+            secret_hex: revoked_secret_hex.to_owned(),
+        });
+        revoked_policy.current_trust_snapshot.authorities[0]
+            .pinned_keys
+            .push(TrustedKey {
+                key_id: revoked_key_id.to_owned(),
+                algorithm: fix.pinned_key.algorithm.clone(),
+                key_digest: revoked_key_digest,
+                status: KeyStatus::Revoked,
+            });
+        revoked_policy
+            .current_trust_snapshot
+            .revoked_key_ids
+            .push(revoked_key_id.to_owned());
+        revoked_policy.current_trust_snapshot.snapshot_digest = None;
+        let revoked_trust_digest =
+            trust_snapshot_digest_hex(&revoked_policy.current_trust_snapshot)
+                .expect("revoked trust digest");
+        revoked_policy.current_trust_snapshot.snapshot_digest = Some(revoked_trust_digest.clone());
+
+        let revoked_bronze_right_ken = rewrite_bronze_claim_in_carrier(&right, |entry| {
+            entry.witness.witness_digest = None;
+            let wd = witness_digest_hex(&entry.witness).expect("wd");
+            entry.witness.witness_digest = Some(wd);
+            let att = OfflineTrustVerifier::sign_attestation(
+                &entry.witness,
+                &current_trust_digest,
+                &fix.audience,
+                revoked_key_id,
+                &fix.pinned_key.algorithm,
+                revoked_secret_hex,
+            )
+            .expect("sign with revoked key");
+            entry.proof = WireWitnessProof::Attestation { attestation: att };
+        });
+        let revoked_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &revoked_bronze_right_ken,
+            CarrierFormat::Ken,
+            &revoked_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare with revoked bronze");
+        assert_right_bronze_rejected_never_reconciled(&revoked_report, "revoked-bronze");
+
+        // 3. Expired Bronze witness under current trust snapshot (passes T09 Silver check,
+        //    so Gate 3a/3b in verify_side_resolution_history MUST reject without falling back!).
+        let expired_right_ken = rewrite_bronze_claim_in_carrier(&right, |entry| {
+            entry.witness.authority_ref.valid_until = Some("2026-01-02T00:00:00Z".to_owned());
+            entry.witness.witness_digest = None;
+            let wd = witness_digest_hex(&entry.witness).expect("wd");
+            entry.witness.witness_digest = Some(wd);
+            let att = OfflineTrustVerifier::sign_attestation(
+                &entry.witness,
+                &current_trust_digest,
+                &fix.audience,
+                &fix.pinned_key.key_id,
+                &fix.pinned_key.algorithm,
+                &fix.pinned_key.secret_hex,
+            )
+            .expect("sign expired bronze");
+            entry.proof = WireWitnessProof::Attestation { attestation: att };
+        });
+        let expired_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &expired_right_ken,
+            CarrierFormat::Ken,
+            &base_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare with expired bronze");
+        assert_right_bronze_history_rejected(&expired_report, "expired-bronze");
+
+        // 4. Wrong-audience Bronze attestation under current trust snapshot.
+        let wrong_aud_right_ken = rewrite_bronze_claim_in_carrier(&right, |entry| {
+            entry.witness.witness_digest = None;
+            let wd = witness_digest_hex(&entry.witness).expect("wd");
+            entry.witness.witness_digest = Some(wd);
+            let att = OfflineTrustVerifier::sign_attestation(
+                &entry.witness,
+                &current_trust_digest,
+                "aud:wrong-recipient",
+                &fix.pinned_key.key_id,
+                &fix.pinned_key.algorithm,
+                &fix.pinned_key.secret_hex,
+            )
+            .expect("sign wrong-audience bronze");
+            entry.proof = WireWitnessProof::Attestation { attestation: att };
+        });
+        let wrong_aud_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &wrong_aud_right_ken,
+            CarrierFormat::Ken,
+            &base_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare with wrong-audience bronze");
+        assert_right_bronze_rejected_never_reconciled(&wrong_aud_report, "wrong-audience-bronze");
+
+        // 5. Missing-proof Bronze claim under current trust snapshot (passes T09 Silver check,
+        //    so Gate 3a/3b MUST reject instead of reconstructing from inventory).
+        let missing_proof_right_ken = rewrite_bronze_claim_in_carrier(&right, |entry| {
+            entry.proof = WireWitnessProof::None;
+        });
+        let missing_proof_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &missing_proof_right_ken,
+            CarrierFormat::Ken,
+            &base_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare with missing-proof bronze");
+        assert_right_bronze_history_rejected(&missing_proof_report, "missing-proof-bronze");
+    }
+
+    /// Regression test (`F-1`): genuine pure trust-snapshot rotation with an authorized
+    /// `local_reconstructor` and pinned inventory digests MUST still verify Bronze
+    /// `ResolutionHistory` via local reconstruction and reconcile cleanly, while disabling
+    /// `local_reconstructor` fails closed.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pure_trust_rotation_bronze_history_reconciles_via_authorized_local_reconstructor() {
+        let fix = load_fixture();
+        let e19 = &fix.datasets.e19_evidence_only;
+
+        let left = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &e19.namespace,
+                relation: &e19.relation,
+                authorization_scope: &e19.authorization_scope,
+                files: &e19.left_files,
+                numeric_profile: NumericProfile::ExactV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+        let right = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &e19.namespace,
+                relation: &e19.relation,
+                authorization_scope: &e19.authorization_scope,
+                files: &e19.right_files,
+                numeric_profile: NumericProfile::ExactV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+
+        let rotated_key_id = "k-z02-rotated-active";
+        let rotated_secret_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut rotated_verifier = OfflineTrustVerifier::new();
+        let rotated_key_digest = rotated_verifier
+            .register_key(
+                rotated_key_id,
+                &fix.pinned_key.algorithm,
+                rotated_secret_hex,
+            )
+            .expect("register rotated key");
+
+        let mut rotated_policy = build_policy(
+            &fix,
+            &e19.namespace,
+            &e19.relation,
+            &e19.authorization_scope,
+            &[
+                left.inventory_digest.clone(),
+                right.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        rotated_policy.current_trust_snapshot.snapshot_id =
+            format!("trust-z02-{}-rotated", e19.namespace);
+        rotated_policy.current_trust_snapshot.authorities[0].pinned_keys = vec![TrustedKey {
+            key_id: rotated_key_id.to_owned(),
+            algorithm: fix.pinned_key.algorithm.clone(),
+            key_digest: rotated_key_digest,
+            status: KeyStatus::Active,
+        }];
+        rotated_policy.current_trust_snapshot.snapshot_digest = None;
+        let rotated_digest =
+            trust_snapshot_digest_hex(&rotated_policy.current_trust_snapshot).expect("digest");
+        rotated_policy.current_trust_snapshot.snapshot_digest = Some(rotated_digest);
+        rotated_policy.pinned_keys = vec![PinnedKeyMaterial {
+            key_id: rotated_key_id.to_owned(),
+            algorithm: fix.pinned_key.algorithm.clone(),
+            secret_hex: rotated_secret_hex.to_owned(),
+        }];
+
+        let rotated_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &right.ken_bytes,
+            CarrierFormat::Ken,
+            &rotated_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare under genuine trust rotation");
+        assert_eq!(rotated_report.left.status, SideEvaluationStatus::Verified);
+        assert_eq!(rotated_report.right.status, SideEvaluationStatus::Verified);
+        assert!(rotated_report.left.has_verified_resolution_history);
+        assert!(rotated_report.right.has_verified_resolution_history);
+        assert_eq!(
+            rotated_report.facts.comparison_status,
+            ComparisonStatus::Reconciled
+        );
+        assert!(rotated_report.facts.same_policy_reconciled);
+        assert_eq!(rotated_report.facts.refusals, Vec::new());
+
+        // Without local_reconstructor, rotated trust must fail closed.
+        let mut no_rec_policy = rotated_policy;
+        no_rec_policy.local_reconstructor = None;
+        let no_rec_report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &right.ken_bytes,
+            CarrierFormat::Ken,
+            &no_rec_policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare without local reconstructor");
+        assert_eq!(
+            no_rec_report.facts.comparison_status,
+            ComparisonStatus::SideVerificationFailed
+        );
+        assert!(!no_rec_report.facts.same_policy_reconciled);
+    }
+
+    /// Regression test (`F-2`): grouped `SUM` with `LIMIT 1` that aliases its group key
+    /// (`SELECT group AS grp, SUM(value) AS total ... GROUP BY group ORDER BY total DESC LIMIT 1`,
+    /// and via `GroupKey.alias` + enclosing `Project`) MUST populate `rank_boundary` `entrants`,
+    /// `departures`, `before_top_k`, and `after_top_k` accurately on a leader flip.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn aliased_grouped_sum_limit_leader_flip_populates_rank_boundary() {
+        let fix = load_fixture();
+        let namespace = "z02-aliased-rank-flip";
+        let relation = "metrics";
+        let scope = "scope:z02:aliased-rank-flip";
+
+        // Left: g1=10, g2=25 -> leader is g2.
+        // Right: g1=40, g2=25 -> leader flips to g1!
+        let left_files = vec![FixtureFile {
+            logical_name: "history/01_before.jsonl".to_owned(),
+            source: CutFileSource::History,
+            lines: vec![
+                r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                r#"{"run":"r1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":25}}"#.to_owned(),
+            ],
+        }];
+        let right_files = vec![
+            FixtureFile {
+                logical_name: "history/01_before.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                    r#"{"run":"r1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":25}}"#.to_owned(),
+                ],
+            },
+            FixtureFile {
+                logical_name: "history/02_after.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"r2","seq":3,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":40}}"#.to_owned(),
+                ],
+            },
+        ];
+
+        // Case A: SELECT group AS grp, SUM(value) AS total FROM metrics GROUP BY group ORDER BY total DESC LIMIT 1
+        let project_aliased_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root: QueryNode::Limit {
+                count: 1,
+                input: Box::new(QueryNode::Sort {
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "total".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                    input: Box::new(QueryNode::Project {
+                        fields: vec![
+                            ProjectedField {
+                                alias: "grp".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "group".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "total".to_owned(),
+                                expr: Expr::AggregateRef {
+                                    alias: "total".to_owned(),
+                                    agg: AggregateOp::Sum,
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                        input: Box::new(QueryNode::Group {
+                            keys: vec![GroupKey {
+                                alias: "group".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "group".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            }],
+                            measures: vec![Measure {
+                                alias: "total".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            }],
+                            input: Box::new(QueryNode::Scan {
+                                relation: RelationRef {
+                                    layer: Layer::Silver,
+                                    name: relation.to_owned(),
+                                    schema_digest: None,
+                                },
+                            }),
+                        }),
+                    }),
+                }),
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        };
+
+        let base_spec = BuildCarrierSpec {
+            namespace,
+            relation,
+            authorization_scope: scope,
+            files: &left_files,
+            numeric_profile: NumericProfile::ExactV1,
+            include_bronze_history_coverage: true,
+            mark_external_dependency: false,
+            tamper_expected_result_rows: None,
+        };
+        let (left_a, right_a) =
+            build_exact_pair_with_ir(&fix, base_spec, &right_files, &project_aliased_ir, false);
+        let policy = build_policy(
+            &fix,
+            namespace,
+            relation,
+            scope,
+            &[
+                left_a.inventory_digest.clone(),
+                right_a.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+
+        let report_a = compare_carriers_bytes(
+            &left_a.ken_bytes,
+            CarrierFormat::Ken,
+            &right_a.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare project-aliased grouped LIMIT");
+        assert_eq!(
+            report_a.facts.comparison_status,
+            ComparisonStatus::Reconciled
+        );
+        assert!(report_a.facts.same_policy_reconciled);
+        let delta_a = report_a
+            .facts
+            .same_policy_delta
+            .as_ref()
+            .expect("same_policy_delta");
+        match &delta_a.measure_delta {
+            ComparisonMeasureDelta::AdditiveWithRankBoundary {
+                group_field,
+                measure_field,
+                all_reconciled,
+                rank_boundary,
+                ..
+            } => {
+                assert_eq!(group_field, "group");
+                assert_eq!(measure_field, "value");
+                assert!(*all_reconciled);
+                assert_eq!(rank_boundary.rank_field, "grp");
+                assert_eq!(rank_boundary.limit, 1);
+                assert_eq!(rank_boundary.before_top_k, vec!["g2".to_owned()]);
+                assert_eq!(rank_boundary.after_top_k, vec!["g1".to_owned()]);
+                assert_eq!(rank_boundary.entrants, vec!["g1".to_owned()]);
+                assert_eq!(rank_boundary.departures, vec!["g2".to_owned()]);
+            }
+            other => panic!("expected AdditiveWithRankBoundary, got {other:?}"),
+        }
+
+        // Case B: GroupKey alias ("g_key") chained through outer Project alias ("leader_grp").
+        let chained_aliased_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root: QueryNode::Limit {
+                count: 1,
+                input: Box::new(QueryNode::Sort {
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "total".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        direction: SortDirection::Desc,
+                        nulls: NullsOrder::Last,
+                    }],
+                    input: Box::new(QueryNode::Project {
+                        fields: vec![
+                            ProjectedField {
+                                alias: "leader_grp".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "g_key".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "total".to_owned(),
+                                expr: Expr::AggregateRef {
+                                    alias: "total".to_owned(),
+                                    agg: AggregateOp::Sum,
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                        input: Box::new(QueryNode::Group {
+                            keys: vec![GroupKey {
+                                alias: "g_key".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "group".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            }],
+                            measures: vec![Measure {
+                                alias: "total".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            }],
+                            input: Box::new(QueryNode::Scan {
+                                relation: RelationRef {
+                                    layer: Layer::Silver,
+                                    name: relation.to_owned(),
+                                    schema_digest: None,
+                                },
+                            }),
+                        }),
+                    }),
+                }),
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        };
+
+        let (left_b, right_b) =
+            build_exact_pair_with_ir(&fix, base_spec, &right_files, &chained_aliased_ir, false);
+        let report_b = compare_carriers_bytes(
+            &left_b.ken_bytes,
+            CarrierFormat::Ken,
+            &right_b.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare chained-aliased grouped LIMIT");
+        assert_eq!(
+            report_b.facts.comparison_status,
+            ComparisonStatus::Reconciled
+        );
+        match &report_b
+            .facts
+            .same_policy_delta
+            .as_ref()
+            .expect("delta")
+            .measure_delta
+        {
+            ComparisonMeasureDelta::AdditiveWithRankBoundary { rank_boundary, .. } => {
+                assert_eq!(rank_boundary.rank_field, "leader_grp");
+                assert_eq!(rank_boundary.before_top_k, vec!["g2".to_owned()]);
+                assert_eq!(rank_boundary.after_top_k, vec!["g1".to_owned()]);
+                assert_eq!(rank_boundary.entrants, vec!["g1".to_owned()]);
+                assert_eq!(rank_boundary.departures, vec!["g2".to_owned()]);
+            }
+            other => panic!("expected AdditiveWithRankBoundary, got {other:?}"),
+        }
+    }
+
+    /// Regression test (`F-2`): grouped `SUM` with `LIMIT 1` whose enclosing `Project` drops
+    /// the group key MUST fail closed to `UnsupportedDecomposition` (never emitting an empty
+    /// rank boundary under `ComparisonStatus::Reconciled`) while preserving both verified originals.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dropped_group_key_grouped_sum_limit_fails_closed_to_unsupported_decomposition() {
+        let fix = load_fixture();
+        let namespace = "z02-dropped-group-rank";
+        let relation = "metrics";
+        let scope = "scope:z02:dropped-group-rank";
+
+        let left_files = vec![FixtureFile {
+            logical_name: "history/01_before.jsonl".to_owned(),
+            source: CutFileSource::History,
+            lines: vec![
+                r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                r#"{"run":"r1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":25}}"#.to_owned(),
+            ],
+        }];
+        let right_files = vec![
+            FixtureFile {
+                logical_name: "history/01_before.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                    r#"{"run":"r1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":25}}"#.to_owned(),
+                ],
+            },
+            FixtureFile {
+                logical_name: "history/02_after.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"r2","seq":3,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":40}}"#.to_owned(),
+                ],
+            },
+        ];
+
+        // Outer Project drops the group key AFTER deterministic Sort(total DESC, group ASC) + LIMIT 1.
+        let dropped_group_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root: QueryNode::Project {
+                fields: vec![ProjectedField {
+                    alias: "total".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "total".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                }],
+                input: Box::new(QueryNode::Limit {
+                    count: 1,
+                    input: Box::new(QueryNode::Sort {
+                        keys: vec![
+                            SortKey {
+                                expr: Expr::Field {
+                                    field_id: "total".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                direction: SortDirection::Desc,
+                                nulls: NullsOrder::Last,
+                            },
+                            SortKey {
+                                expr: Expr::Field {
+                                    field_id: "group".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                direction: SortDirection::Asc,
+                                nulls: NullsOrder::Last,
+                            },
+                        ],
+                        input: Box::new(QueryNode::Group {
+                            keys: vec![GroupKey {
+                                alias: "group".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "group".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                            }],
+                            measures: vec![Measure {
+                                alias: "total".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            }],
+                            input: Box::new(QueryNode::Scan {
+                                relation: RelationRef {
+                                    layer: Layer::Silver,
+                                    name: relation.to_owned(),
+                                    schema_digest: None,
+                                },
+                            }),
+                        }),
+                    }),
+                }),
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        };
+
+        let base_spec = BuildCarrierSpec {
+            namespace,
+            relation,
+            authorization_scope: scope,
+            files: &left_files,
+            numeric_profile: NumericProfile::ExactV1,
+            include_bronze_history_coverage: true,
+            mark_external_dependency: false,
+            tamper_expected_result_rows: None,
+        };
+        let (left, right) =
+            build_exact_pair_with_ir(&fix, base_spec, &right_files, &dropped_group_ir, false);
+        let policy = build_policy(
+            &fix,
+            namespace,
+            relation,
+            scope,
+            &[
+                left.inventory_digest.clone(),
+                right.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+
+        let report = compare_carriers_bytes(
+            &left.ken_bytes,
+            CarrierFormat::Ken,
+            &right.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare dropped-group-key grouped LIMIT");
+        assert_eq!(
+            report.left.status,
+            SideEvaluationStatus::Verified,
+            "left failed: {:?}",
+            report.facts.refusals
+        );
+        assert_eq!(
+            report.right.status,
+            SideEvaluationStatus::Verified,
+            "right failed: {:?}",
+            report.facts.refusals
+        );
+        assert_unsupported_decomposition_preserves_originals(&report, "total");
+    }
+
+    /// Regression test (`CR-11`): cross-policy comparison MUST check that the recipient policy's
+    /// `allowed_observations` permits `ObservationKind::PerGrainExplanation` and refuse cleanly
+    /// (preserving both independently verified originals) when it is omitted.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_policy_comparison_refuses_when_per_grain_explanation_not_allowed() {
+        let fix = load_fixture();
+        let e19 = &fix.datasets.e19_evidence_only;
+
+        let left_exact = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &e19.namespace,
+                relation: &e19.relation,
+                authorization_scope: &e19.authorization_scope,
+                files: &e19.left_files,
+                numeric_profile: NumericProfile::ExactV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+        let right_b64 = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &e19.namespace,
+                relation: &e19.relation,
+                authorization_scope: &e19.authorization_scope,
+                files: &e19.right_files,
+                numeric_profile: NumericProfile::Binary64FiniteV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+
+        let approved_mapping = PolicyComparisonMapping {
+            version: POLICY_MAPPING_VERSION.to_owned(),
+            mapping_id: "map-cr11-obs-check".to_owned(),
+            approved: true,
+            rationale: "explicit exact-to-binary64 mapping for CR-11 observation gate test"
+                .to_owned(),
+            expected_left_numeric_profile_id: Some(EXACT_PROFILE_ID.to_owned()),
+            expected_right_numeric_profile_id: Some(KEN_BINARY64_PROFILE_ID.to_owned()),
+            allow_query_ir_change: true,
+            allow_catalog_change: true,
+            allow_numeric_profile_change: true,
+            allow_execution_profile_change: false,
+            allow_scope_change: false,
+        };
+        let opts = ComparisonOptions {
+            policy_mapping: Some(approved_mapping),
+            ..ComparisonOptions::default()
+        };
+
+        let mut denied_policy = build_policy(
+            &fix,
+            &e19.namespace,
+            &e19.relation,
+            &e19.authorization_scope,
+            &[
+                left_exact.inventory_digest.clone(),
+                right_b64.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        denied_policy
+            .allowed_observations
+            .remove(&ObservationKind::PerGrainExplanation);
+
+        let refused = compare_carriers_bytes(
+            &left_exact.ken_bytes,
+            CarrierFormat::Ken,
+            &right_b64.ken_bytes,
+            CarrierFormat::Ken,
+            &denied_policy,
+            &opts,
+        )
+        .expect("cross-policy comparison without PerGrainExplanation returns structured refusal");
+        assert_eq!(refused.left.status, SideEvaluationStatus::Verified);
+        assert_eq!(refused.right.status, SideEvaluationStatus::Verified);
+        assert_eq!(
+            refused.facts.comparison_status,
+            ComparisonStatus::Incompatible,
+            "missing PerGrainExplanation must refuse cross-policy comparison, got {:?}",
+            refused.facts.comparison_status
+        );
+        assert!(!refused.facts.same_policy_reconciled);
+        assert!(refused.facts.cross_policy_delta.is_none());
+        assert!(
+            refused.facts.refusals.iter().any(
+                |r| r.code == "ACCESS_DENIED" && r.dimension.as_deref() == Some("observations")
+            ),
+            "expected ACCESS_DENIED refusal on observations, got {:?}",
+            refused.facts.refusals
+        );
+
+        // Under RedactedGeneric, refusal detail is redacted while preserving the code.
+        let mut redacted_denied_policy = denied_policy.clone();
+        redacted_denied_policy.disclosure_policy = DiagnosticDisclosurePolicy::RedactedGeneric;
+        let redacted_refused = compare_carriers_bytes(
+            &left_exact.ken_bytes,
+            CarrierFormat::Ken,
+            &right_b64.ken_bytes,
+            CarrierFormat::Ken,
+            &redacted_denied_policy,
+            &opts,
+        )
+        .expect("redacted observation refusal");
+        assert_eq!(
+            redacted_refused.facts.comparison_status,
+            ComparisonStatus::Incompatible
+        );
+        assert_eq!(
+            redacted_refused.facts.refusals[0].detail,
+            REDACTED_FAILURE_DETAIL
+        );
+
+        // Re-enabling PerGrainExplanation permits the approved cross-policy comparison.
+        let mut allowed_policy = denied_policy;
+        allowed_policy
+            .allowed_observations
+            .insert(ObservationKind::PerGrainExplanation);
+        let mapped = compare_carriers_bytes(
+            &left_exact.ken_bytes,
+            CarrierFormat::Ken,
+            &right_b64.ken_bytes,
+            CarrierFormat::Ken,
+            &allowed_policy,
+            &opts,
+        )
+        .expect("cross-policy comparison with PerGrainExplanation succeeds");
+        assert_eq!(
+            mapped.facts.comparison_status,
+            ComparisonStatus::CrossPolicyMapped
+        );
+        assert!(mapped.facts.cross_policy_delta.is_some());
+    }
+
+    /// Regression test (`CR-12`): an ungrouped `SELECT ... ORDER BY ... LIMIT k` query MUST
+    /// dispatch to `ComparisonMeasureDelta::RankBoundary` reporting entrants, departures, and
+    /// reordered keys (both unaliased and projected-aliased), and fail closed to
+    /// `UnsupportedDecomposition` when an outer `Project` drops the grain key.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ungrouped_limit_query_emits_rank_boundary_entrants_and_departures() {
+        let fix = load_fixture();
+        let namespace = "z02-ungrouped-rank-limit";
+        let relation = "metrics";
+        let scope = "scope:z02:ungrouped-rank-limit";
+
+        // Left: f1=10, f2=30, f3=20 -> top 2 by value DESC, fact_id ASC is ["f2", "f3"].
+        // Right: f1=40, f2=30, f3=20 -> top 2 flips to ["f1", "f2"] (entrant f1, departure f3, reordered f2).
+        let left_files = vec![FixtureFile {
+            logical_name: "history/01_before.jsonl".to_owned(),
+            source: CutFileSource::History,
+            lines: vec![
+                r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                r#"{"run":"r1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":30}}"#.to_owned(),
+                r#"{"run":"r1","seq":3,"fact_id":"f3","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g3","value":20}}"#.to_owned(),
+            ],
+        }];
+        let right_files = vec![
+            FixtureFile {
+                logical_name: "history/01_before.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"r1","seq":1,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g1","value":10}}"#.to_owned(),
+                    r#"{"run":"r1","seq":2,"fact_id":"f2","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g2","value":30}}"#.to_owned(),
+                    r#"{"run":"r1","seq":3,"fact_id":"f3","kind":"assert","effective_at":1,"observed_at":10,"payload":{"group":"g3","value":20}}"#.to_owned(),
+                ],
+            },
+            FixtureFile {
+                logical_name: "history/02_after.jsonl".to_owned(),
+                source: CutFileSource::History,
+                lines: vec![
+                    r#"{"run":"r2","seq":4,"fact_id":"f1","kind":"assert","effective_at":1,"observed_at":20,"payload":{"group":"g1","value":40}}"#.to_owned(),
+                ],
+            },
+        ];
+
+        let base_spec = BuildCarrierSpec {
+            namespace,
+            relation,
+            authorization_scope: scope,
+            files: &left_files,
+            numeric_profile: NumericProfile::ExactV1,
+            include_bronze_history_coverage: true,
+            mark_external_dependency: false,
+            tamper_expected_result_rows: None,
+        };
+
+        // Case A: Direct ungrouped SELECT fact_id, value FROM metrics ORDER BY value DESC, fact_id ASC LIMIT 2
+        let ungrouped_limit_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root: QueryNode::Limit {
+                count: 2,
+                input: Box::new(QueryNode::Sort {
+                    keys: vec![
+                        SortKey {
+                            expr: Expr::Field {
+                                field_id: "value".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            direction: SortDirection::Desc,
+                            nulls: NullsOrder::Last,
+                        },
+                        SortKey {
+                            expr: Expr::Field {
+                                field_id: "fact_id".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            direction: SortDirection::Asc,
+                            nulls: NullsOrder::Last,
+                        },
+                    ],
+                    input: Box::new(QueryNode::Project {
+                        fields: vec![
+                            ProjectedField {
+                                alias: "fact_id".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "fact_id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "value".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: relation.to_owned(),
+                                schema_digest: None,
+                            },
+                        }),
+                    }),
+                }),
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        };
+
+        let (left_a, right_a) =
+            build_exact_pair_with_ir(&fix, base_spec, &right_files, &ungrouped_limit_ir, false);
+        let policy = build_policy(
+            &fix,
+            namespace,
+            relation,
+            scope,
+            &[
+                left_a.inventory_digest.clone(),
+                right_a.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+
+        let report_a = compare_carriers_bytes(
+            &left_a.ken_bytes,
+            CarrierFormat::Ken,
+            &right_a.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare ungrouped LIMIT");
+        assert_eq!(
+            report_a.facts.comparison_status,
+            ComparisonStatus::Reconciled,
+            "ungrouped LIMIT should reconcile via RankBoundary, got {:?}",
+            report_a.facts
+        );
+        assert!(report_a.facts.same_policy_reconciled);
+        match &report_a
+            .facts
+            .same_policy_delta
+            .as_ref()
+            .expect("delta")
+            .measure_delta
+        {
+            ComparisonMeasureDelta::RankBoundary { rank_boundary } => {
+                assert_eq!(rank_boundary.rank_field, "fact_id");
+                assert_eq!(rank_boundary.limit, 2);
+                assert_eq!(
+                    rank_boundary.before_top_k,
+                    vec!["f2".to_owned(), "f3".to_owned()]
+                );
+                assert_eq!(
+                    rank_boundary.after_top_k,
+                    vec!["f1".to_owned(), "f2".to_owned()]
+                );
+                assert_eq!(rank_boundary.entrants, vec!["f1".to_owned()]);
+                assert_eq!(rank_boundary.departures, vec!["f3".to_owned()]);
+                assert_eq!(rank_boundary.reordered, vec!["f2".to_owned()]);
+            }
+            other => panic!("expected RankBoundary, got {other:?}"),
+        }
+
+        // Case B: Aliased grain key (SELECT fact_id AS row_id, value ... LIMIT 2)
+        let aliased_ungrouped_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root: QueryNode::Project {
+                fields: vec![
+                    ProjectedField {
+                        alias: "row_id".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "fact_id".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedField {
+                        alias: "value".to_owned(),
+                        expr: Expr::Field {
+                            field_id: "value".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                ],
+                input: Box::new(QueryNode::Limit {
+                    count: 2,
+                    input: Box::new(QueryNode::Sort {
+                        keys: vec![
+                            SortKey {
+                                expr: Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                direction: SortDirection::Desc,
+                                nulls: NullsOrder::Last,
+                            },
+                            SortKey {
+                                expr: Expr::Field {
+                                    field_id: "fact_id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                direction: SortDirection::Asc,
+                                nulls: NullsOrder::Last,
+                            },
+                        ],
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: relation.to_owned(),
+                                schema_digest: None,
+                            },
+                        }),
+                    }),
+                }),
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        };
+        let (left_b, right_b) =
+            build_exact_pair_with_ir(&fix, base_spec, &right_files, &aliased_ungrouped_ir, false);
+        let report_b = compare_carriers_bytes(
+            &left_b.ken_bytes,
+            CarrierFormat::Ken,
+            &right_b.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare aliased ungrouped LIMIT");
+        assert_eq!(
+            report_b.facts.comparison_status,
+            ComparisonStatus::Reconciled
+        );
+        match &report_b
+            .facts
+            .same_policy_delta
+            .as_ref()
+            .expect("delta")
+            .measure_delta
+        {
+            ComparisonMeasureDelta::RankBoundary { rank_boundary } => {
+                assert_eq!(rank_boundary.rank_field, "row_id");
+                assert_eq!(rank_boundary.entrants, vec!["f1".to_owned()]);
+                assert_eq!(rank_boundary.departures, vec!["f3".to_owned()]);
+                assert_eq!(rank_boundary.reordered, vec!["f2".to_owned()]);
+            }
+            other => panic!("expected RankBoundary, got {other:?}"),
+        }
+
+        // Case C: Outer Project drops the grain key -> fails closed to UnsupportedDecomposition.
+        let dropped_grain_ir = QueryIr {
+            version: DATA_QUERY_IR_VERSION.to_owned(),
+            root: QueryNode::Project {
+                fields: vec![ProjectedField {
+                    alias: "value".to_owned(),
+                    expr: Expr::Field {
+                        field_id: "value".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                }],
+                input: Box::new(QueryNode::Limit {
+                    count: 2,
+                    input: Box::new(QueryNode::Sort {
+                        keys: vec![
+                            SortKey {
+                                expr: Expr::Field {
+                                    field_id: "value".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                direction: SortDirection::Desc,
+                                nulls: NullsOrder::Last,
+                            },
+                            SortKey {
+                                expr: Expr::Field {
+                                    field_id: "fact_id".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                direction: SortDirection::Asc,
+                                nulls: NullsOrder::Last,
+                            },
+                        ],
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                layer: Layer::Silver,
+                                name: relation.to_owned(),
+                                schema_digest: None,
+                            },
+                        }),
+                    }),
+                }),
+            },
+            parameters: BTreeMap::new(),
+            numeric_profile: EXACT_PROFILE_ID.to_owned(),
+            execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+        };
+        let (left_c, right_c) =
+            build_exact_pair_with_ir(&fix, base_spec, &right_files, &dropped_grain_ir, false);
+        let report_c = compare_carriers_bytes(
+            &left_c.ken_bytes,
+            CarrierFormat::Ken,
+            &right_c.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("compare dropped-grain ungrouped LIMIT");
+        assert_unsupported_decomposition_preserves_originals(&report_c, "rank_boundary");
+    }
+
+    /// Regression test (`CR-14`): cross-policy comparison involving a counterfactual branch MUST
+    /// bind BOTH `left.scenario_digest` and `right.scenario_digest` into the cross-policy
+    /// comparison delta identity so changing only a branch scenario ID (with identical baseline
+    /// receipts and resolved Silver rows) produces a distinct `cross_policy_delta.delta_digest`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_policy_branch_comparison_binds_scenario_digest_in_delta_identity() {
+        let fix = load_fixture();
+        let add_ds = &fix.datasets.additive_numeric_delta;
+
+        // Left: observed Binary64FiniteV1 baseline carrier.
+        let left_b64 = build_carrier(
+            &fix,
+            BuildCarrierSpec {
+                namespace: &add_ds.namespace,
+                relation: &add_ds.relation,
+                authorization_scope: &add_ds.authorization_scope,
+                files: &add_ds.left_files,
+                numeric_profile: NumericProfile::Binary64FiniteV1,
+                include_bronze_history_coverage: true,
+                mark_external_dependency: false,
+                tamper_expected_result_rows: None,
+            },
+        );
+
+        // Right A & B: two ExactV1 counterfactual branches over the EXACT SAME baseline cut
+        // retracting the EXACT SAME assertion (identical baseline receipt & resolved Silver rows),
+        // differing ONLY in `scenario_id` -> `scenario_digest`.
+        let branch_spec = RetractedBranchSpec {
+            namespace: &add_ds.namespace,
+            relation: &add_ds.relation,
+            authorization_scope: &add_ds.authorization_scope,
+            files: &add_ds.left_files,
+            retract_fact_id: "r1",
+            retract_run: "run-before",
+            retract_seq: 1,
+        };
+        let (_, branch_alpha_ken, branch_inv) =
+            build_baseline_and_retracted_branch_carriers_with_scenario(
+                &fix,
+                branch_spec,
+                Some("z02-cr14-scenario-alpha"),
+            );
+        let (_, branch_beta_ken, _) = build_baseline_and_retracted_branch_carriers_with_scenario(
+            &fix,
+            branch_spec,
+            Some("z02-cr14-scenario-beta"),
+        );
+
+        let policy = build_policy(
+            &fix,
+            &add_ds.namespace,
+            &add_ds.relation,
+            &add_ds.authorization_scope,
+            &[left_b64.inventory_digest.clone(), branch_inv],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+        let mapping = PolicyComparisonMapping {
+            version: POLICY_MAPPING_VERSION.to_owned(),
+            mapping_id: "map-cr14-b64-to-exact-branch".to_owned(),
+            approved: true,
+            rationale: "explicit cross-policy comparison against counterfactual branch".to_owned(),
+            expected_left_numeric_profile_id: Some(KEN_BINARY64_PROFILE_ID.to_owned()),
+            expected_right_numeric_profile_id: Some(EXACT_PROFILE_ID.to_owned()),
+            allow_query_ir_change: true,
+            allow_catalog_change: true,
+            allow_numeric_profile_change: true,
+            allow_execution_profile_change: false,
+            allow_scope_change: false,
+        };
+        let opts = ComparisonOptions {
+            policy_mapping: Some(mapping),
+            ..ComparisonOptions::default()
+        };
+
+        let rep_alpha = compare_carriers_bytes(
+            &left_b64.ken_bytes,
+            CarrierFormat::Ken,
+            &branch_alpha_ken,
+            CarrierFormat::Ken,
+            &policy,
+            &opts,
+        )
+        .expect("compare left vs branch alpha");
+        let rep_beta = compare_carriers_bytes(
+            &left_b64.ken_bytes,
+            CarrierFormat::Ken,
+            &branch_beta_ken,
+            CarrierFormat::Ken,
+            &policy,
+            &opts,
+        )
+        .expect("compare left vs branch beta");
+
+        assert_eq!(
+            rep_alpha.facts.comparison_status,
+            ComparisonStatus::CrossPolicyMapped
+        );
+        assert_eq!(
+            rep_beta.facts.comparison_status,
+            ComparisonStatus::CrossPolicyMapped
+        );
+        assert!(rep_alpha.facts.contains_counterfactual);
+        assert!(rep_beta.facts.contains_counterfactual);
+        assert_ne!(
+            rep_alpha.right.scenario_digest, rep_beta.right.scenario_digest,
+            "distinct scenario IDs must yield distinct scenario digests"
+        );
+        assert_eq!(
+            rep_alpha.right.replayed_result_digest, rep_beta.right.replayed_result_digest,
+            "both branches retract the same target and have identical resolved rows/output"
+        );
+
+        let cp_alpha = rep_alpha
+            .facts
+            .cross_policy_delta
+            .as_ref()
+            .expect("alpha cross-policy delta");
+        let cp_beta = rep_beta
+            .facts
+            .cross_policy_delta
+            .as_ref()
+            .expect("beta cross-policy delta");
+        assert_ne!(
+            cp_alpha.delta_digest, cp_beta.delta_digest,
+            "changing only branch scenario ID must change cross-policy comparison delta_digest"
+        );
+    }
+
+    /// Regression test (`CR-15`): when two verified carriers share identical base catalog,
+    /// query IR, observed cut, and rows, but differ in their verified companion
+    /// `ken.evidence-catalog/v1` under an approved `allow_catalog_change` mapping, cross-policy
+    /// comparison MUST record `evidenceCatalogDigest` in `policy_changes`, set
+    /// `has_definition_change = true` and `is_zero_delta = false`, include `"definition_change"`
+    /// in `attributions`, and reflect the difference in `delta_digest`, while rejecting any
+    /// unverified/tampered companion evidence catalog.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_policy_companion_evidence_catalog_diff_sets_definition_change_and_nonzero_delta() {
+        let fix = load_fixture();
+        let e19 = &fix.datasets.e19_evidence_only;
+
+        let spec = BuildCarrierSpec {
+            namespace: &e19.namespace,
+            relation: &e19.relation,
+            authorization_scope: &e19.authorization_scope,
+            files: &e19.left_files,
+            numeric_profile: NumericProfile::ExactV1,
+            include_bronze_history_coverage: true,
+            mark_external_dependency: false,
+            tamper_expected_result_rows: None,
+        };
+        let left_non_null = build_carrier_with_ir(&fix, spec, None, false);
+        let right_nullable = build_carrier_with_ir(&fix, spec, None, true);
+
+        let policy = build_policy(
+            &fix,
+            &e19.namespace,
+            &e19.relation,
+            &e19.authorization_scope,
+            &[
+                left_non_null.inventory_digest.clone(),
+                right_nullable.inventory_digest.clone(),
+            ],
+            DiagnosticDisclosurePolicy::FullInternal,
+        );
+
+        // 1. Without a mapping, differing companion evidence catalog fails closed.
+        let unmapped = compare_carriers_bytes(
+            &left_non_null.ken_bytes,
+            CarrierFormat::Ken,
+            &right_nullable.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions::default(),
+        )
+        .expect("unmapped evidence-catalog diff returns refusal");
+        assert_eq!(
+            unmapped.facts.comparison_status,
+            ComparisonStatus::PolicyMappingRequired
+        );
+        assert!(
+            unmapped
+                .facts
+                .refusals
+                .iter()
+                .any(|r| r.code == "INCOMPATIBLE_EVIDENCE_CATALOG")
+        );
+
+        // 2. With approved allow_catalog_change mapping, cross-policy view MUST reflect the
+        //    companion evidence-catalog change as a non-zero definition change!
+        let catalog_mapping = PolicyComparisonMapping {
+            version: POLICY_MAPPING_VERSION.to_owned(),
+            mapping_id: "map-cr15-evidence-catalog".to_owned(),
+            approved: true,
+            rationale: "explicit mapping for nullable companion evidence-catalog update".to_owned(),
+            expected_left_numeric_profile_id: Some(EXACT_PROFILE_ID.to_owned()),
+            expected_right_numeric_profile_id: Some(EXACT_PROFILE_ID.to_owned()),
+            allow_query_ir_change: false,
+            allow_catalog_change: true,
+            allow_numeric_profile_change: false,
+            allow_execution_profile_change: false,
+            allow_scope_change: false,
+        };
+        let mapped = compare_carriers_bytes(
+            &left_non_null.ken_bytes,
+            CarrierFormat::Ken,
+            &right_nullable.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions {
+                policy_mapping: Some(catalog_mapping.clone()),
+                ..ComparisonOptions::default()
+            },
+        )
+        .expect("mapped evidence-catalog comparison");
+        assert_eq!(
+            mapped.facts.comparison_status,
+            ComparisonStatus::CrossPolicyMapped
+        );
+        let cp = mapped
+            .facts
+            .cross_policy_delta
+            .as_ref()
+            .expect("cross_policy_delta");
+        assert_eq!(
+            cp.left_policy_identity.catalog_digest, cp.right_policy_identity.catalog_digest,
+            "base catalog digest must be identical"
+        );
+        assert_ne!(
+            cp.left_policy_identity.evidence_catalog_digest,
+            cp.right_policy_identity.evidence_catalog_digest,
+            "companion evidence catalog digest must differ"
+        );
+        assert!(
+            !cp.is_zero_delta,
+            "accepted companion evidence-catalog difference must set is_zero_delta = false"
+        );
+        assert!(
+            cp.has_definition_change,
+            "accepted companion evidence-catalog difference must set has_definition_change = true"
+        );
+        assert!(!cp.has_observation_delta);
+        assert!(
+            cp.attributions.iter().any(|a| a == "definition_change"),
+            "attributions must include definition_change, got {:?}",
+            cp.attributions
+        );
+        assert!(
+            cp.policy_changes.iter().any(|c| {
+                c.dimension == "evidenceCatalogDigest"
+                    && c.category == "definition_change"
+                    && c.from == cp.left_policy_identity.evidence_catalog_digest
+                    && c.to == cp.right_policy_identity.evidence_catalog_digest
+            }),
+            "policy_changes must record evidenceCatalogDigest difference, got {:?}",
+            cp.policy_changes
+        );
+
+        // Comparing in reverse direction must yield a distinct delta_digest (binding from/to).
+        let mapped_rev = compare_carriers_bytes(
+            &right_nullable.ken_bytes,
+            CarrierFormat::Ken,
+            &left_non_null.ken_bytes,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions {
+                policy_mapping: Some(catalog_mapping.clone()),
+                ..ComparisonOptions::default()
+            },
+        )
+        .expect("reverse mapped evidence-catalog comparison");
+        assert_ne!(
+            cp.delta_digest,
+            mapped_rev
+                .facts
+                .cross_policy_delta
+                .as_ref()
+                .expect("rev cp")
+                .delta_digest,
+            "evidenceCatalogDigest change direction must be bound in cross-policy delta_digest"
+        );
+
+        // 3. Unverified/tampered companion evidence catalog MUST fail side verification and never
+        //    be accepted as a mapped catalog difference.
+        let tampered_entries: Vec<BundleEntryInputV2> = right_nullable
+            .entries
+            .iter()
+            .cloned()
+            .map(|e| match e {
+                BundleEntryInputV2::Embedded {
+                    role: BundleRoleV2::EvidenceCatalog,
+                    path,
+                    ..
+                } => {
+                    let (_, alt_ev_cat, _, _) = build_catalog_pair_with_nullability(
+                        &e19.relation,
+                        NumericProfile::ExactV1,
+                        false,
+                    );
+                    let bytes = canonicalize_value_jcs(
+                        &serde_json::to_value(&alt_ev_cat).expect("alt ev json"),
+                    )
+                    .expect("alt ev jcs");
+                    BundleEntryInputV2::Embedded {
+                        role: BundleRoleV2::EvidenceCatalog,
+                        path,
+                        bytes,
+                    }
+                }
+                other => other,
+            })
+            .collect();
+        let tampered_bundle = export_bundle_v2(
+            BundleKindV2::Baseline,
+            None,
+            tampered_entries,
+            BundleLimitsV2::default(),
+        )
+        .expect("export tampered ev catalog bundle");
+        let tampered_ken =
+            encode_carrier_v2(&tampered_bundle, BundleLimitsV2::default()).expect("encode");
+
+        let tampered_res = compare_carriers_bytes(
+            &left_non_null.ken_bytes,
+            CarrierFormat::Ken,
+            &tampered_ken,
+            CarrierFormat::Ken,
+            &policy,
+            &ComparisonOptions {
+                policy_mapping: Some(catalog_mapping),
+                ..ComparisonOptions::default()
+            },
+        )
+        .expect("tampered evidence catalog returns structured refusal");
+        assert_eq!(
+            tampered_res.facts.comparison_status,
+            ComparisonStatus::SideVerificationFailed
+        );
+        assert!(tampered_res.facts.cross_policy_delta.is_none());
     }
 }

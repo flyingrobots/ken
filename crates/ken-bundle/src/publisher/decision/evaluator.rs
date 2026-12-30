@@ -29,8 +29,8 @@ use super::super::projection::StagedProjection;
 use super::super::residual_classes::ResidualClassReport;
 use super::super::staging::{StagedPublicationCandidate, StagingOutcome};
 use super::composition::{
-    CrossPolicyComparisonContext, ProtectedWitnessStore, RestrictedCompositionInput,
-    evaluate_restricted_composition,
+    CandidateCellPayload, CandidateCellRole, CrossPolicyComparisonContext, ProtectedWitnessStore,
+    RestrictedCompositionInput, evaluate_restricted_composition,
 };
 use super::record::{
     AuthorizationSnapshotBinding, DecisionPhase, DecisionReason, DeliveryAuthorityState,
@@ -523,6 +523,15 @@ fn verify_staged_candidate_bindings(
         });
     }
 
+    if candidate.query_ir_digest() != disclosure.query_ir_digest() {
+        state
+            .deny_reasons
+            .insert(DecisionReason::StagedCandidateBindingMismatch {
+                detail: "staged candidate query IR digest disagreed with evaluated disclosure"
+                    .to_owned(),
+            });
+    }
+
     let inv = candidate.inventory();
     if inv.template_id() != request.auth_request.template
         || inv.output_shape() != request.auth_request.output_shape
@@ -535,7 +544,29 @@ fn verify_staged_candidate_bindings(
             });
     }
 
-    match request.staged_projection {
+    verify_staged_projection_binding(candidate, request.staged_projection, disclosure, state);
+
+    StagedSubjectBinding {
+        staged_candidate_digest: candidate.candidate_digest().to_owned(),
+        staged_inventory_digest: inv.inventory_digest().to_owned(),
+        final_byte_digest: inv.final_file_sha256().to_owned(),
+        final_byte_len: inv.final_byte_len(),
+        artifact_digest: inv.artifact_digest().to_owned(),
+        distribution_digest: inv.distribution_digest().to_owned(),
+        carrier_sha256: inv.carrier_sha256().to_owned(),
+        renderer_binding_digest: inv.renderer_binding_digest().to_owned(),
+        carrier_kind: inv.carrier_kind(),
+    }
+}
+
+fn verify_staged_projection_binding(
+    candidate: &StagedPublicationCandidate,
+    staged_projection: Option<&StagedProjection>,
+    disclosure: &DisclosureDecision,
+    state: &mut EvalAccumulator,
+) {
+    let inv = candidate.inventory();
+    match staged_projection {
         Some(proj) => {
             let claim_matches =
                 inv.projected_claim_digest() == Some(proj.projected_claim().claim_digest.as_str());
@@ -546,6 +577,19 @@ fn verify_staged_candidate_bindings(
                     .deny_reasons
                     .insert(DecisionReason::StagedCandidateBindingMismatch {
                         detail: "staged candidate did not bind the supplied StagedProjection"
+                            .to_owned(),
+                    });
+            }
+            let receipt_query_digest = &proj
+                .private_mapping()
+                .original_checked_receipt()
+                .derivation_receipt
+                .query_ir_digest;
+            if receipt_query_digest != disclosure.query_ir_digest() {
+                state
+                    .deny_reasons
+                    .insert(DecisionReason::StagedCandidateBindingMismatch {
+                        detail: "staged projection original checked receipt query IR digest disagreed with evaluated disclosure"
                             .to_owned(),
                     });
             }
@@ -563,18 +607,6 @@ fn verify_staged_candidate_bindings(
                     });
             }
         }
-    }
-
-    StagedSubjectBinding {
-        staged_candidate_digest: candidate.candidate_digest().to_owned(),
-        staged_inventory_digest: inv.inventory_digest().to_owned(),
-        final_byte_digest: inv.final_file_sha256().to_owned(),
-        final_byte_len: inv.final_byte_len(),
-        artifact_digest: inv.artifact_digest().to_owned(),
-        distribution_digest: inv.distribution_digest().to_owned(),
-        carrier_sha256: inv.carrier_sha256().to_owned(),
-        renderer_binding_digest: inv.renderer_binding_digest().to_owned(),
-        carrier_kind: inv.carrier_kind(),
     }
 }
 
@@ -596,6 +628,11 @@ fn evaluate_mode_composition(
             .insert(DecisionReason::RestrictedCompositionMissing);
         return Ok(None);
     };
+    if let Some(proj) = request.staged_projection
+        && !verify_staged_projection_composition_binding(proj, comp_input, state)
+    {
+        return Ok(None);
+    }
     let comp_out = evaluate_restricted_composition(
         policy,
         request.authorizer,
@@ -606,6 +643,113 @@ fn evaluate_mode_composition(
     state.deny_reasons.extend(comp_out.deny_reasons);
     state.review_reasons.extend(comp_out.review_reasons);
     Ok(comp_out.report)
+}
+
+fn verify_staged_projection_composition_binding(
+    proj: &StagedProjection,
+    comp_input: &RestrictedCompositionInput,
+    state: &mut EvalAccumulator,
+) -> bool {
+    let mapping = proj.private_mapping();
+    let projected_cells = &proj.projected_claim().projected_cut.cells;
+    let cell_mappings = mapping.cell_mappings();
+
+    if mapping.original_cut_digest() != comp_input.cut_digest {
+        state
+            .deny_reasons
+            .insert(DecisionReason::StagedCandidateBindingMismatch {
+                detail:
+                    "staged projection original cut digest disagreed with restricted composition cut_digest"
+                        .to_owned(),
+            });
+        return false;
+    }
+
+    if cell_mappings.is_empty() || cell_mappings.len() != projected_cells.len() {
+        state
+            .deny_reasons
+            .insert(DecisionReason::StagedCandidateBindingMismatch {
+                detail: format!(
+                    "staged projection cell mappings ({}) disagreed with projected cut cell count ({})",
+                    cell_mappings.len(),
+                    projected_cells.len()
+                ),
+            });
+        return false;
+    }
+
+    let mut staged_commitments = BTreeSet::new();
+    for cell_map in cell_mappings {
+        let Some(commitment) = cell_map.checked_cell_commitment_digest() else {
+            state
+                .deny_reasons
+                .insert(DecisionReason::StagedCandidateBindingMismatch {
+                    detail: format!(
+                        "staged projection cell {:?} lacked a U03 CheckedCellAnchor commitment digest",
+                        cell_map.public_cell_ref()
+                    ),
+                });
+            return false;
+        };
+        if !staged_commitments.insert(commitment) {
+            state
+                .deny_reasons
+                .insert(DecisionReason::StagedCandidateBindingMismatch {
+                    detail: format!(
+                        "staged projection contained duplicate U03 cell commitment digest {commitment:?}"
+                    ),
+                });
+            return false;
+        }
+    }
+
+    let mut composed_commitments = BTreeSet::new();
+    for component in &comp_input.candidate_cells {
+        if component.role == CandidateCellRole::AuxiliaryTotal {
+            continue;
+        }
+        match &component.payload {
+            CandidateCellPayload::Checked(cell) => {
+                let digest = cell.map_digest();
+                if !composed_commitments.insert(digest) {
+                    state
+                        .deny_reasons
+                        .insert(DecisionReason::StagedCandidateBindingMismatch {
+                            detail: format!(
+                                "restricted composition contained duplicate checked cell commitment {digest:?}"
+                            ),
+                        });
+                    return false;
+                }
+            }
+            CandidateCellPayload::BlockedResolution { cell_id, .. } => {
+                state
+                    .deny_reasons
+                    .insert(DecisionReason::StagedCandidateBindingMismatch {
+                        detail: format!(
+                            "restricted composition component {:?} ({cell_id:?}) failed U03 resolution and cannot bind staged projection cells",
+                            component.component_id
+                        ),
+                    });
+                return false;
+            }
+        }
+    }
+
+    if staged_commitments != composed_commitments {
+        let missing = staged_commitments.difference(&composed_commitments).count();
+        let extra = composed_commitments.difference(&staged_commitments).count();
+        state
+            .deny_reasons
+            .insert(DecisionReason::StagedCandidateBindingMismatch {
+                detail: format!(
+                    "staged projection output cell commitments disagreed with restricted composition checked maps (missing={missing}, extra={extra})"
+                ),
+            });
+        return false;
+    }
+
+    true
 }
 
 fn determine_phase(

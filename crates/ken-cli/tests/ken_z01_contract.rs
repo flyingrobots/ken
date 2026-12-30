@@ -22,15 +22,16 @@ mod ken_z01_contract {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ken_bundle::{
-        BundleLimitsV2, HTML_OFFLINE_READER_SHELL_VERSION, HtmlCarrierProfile, OfflineReaderLimits,
-        OfflineReaderShellSpec, decode_carrier_v2, write_offline_html_reader_v2_to_path,
+        BundleLimitsV2, BundleV2Error, HTML_OFFLINE_READER_SHELL_VERSION, HtmlCarrierError,
+        HtmlCarrierProfile, OfflineReaderLimits, OfflineReaderShellSpec, decode_carrier_v2,
+        write_offline_html_reader_v2_to_path,
     };
     use ken_canon::domain_digest_hex;
     use ken_cli::ask::{
-        OFFLINE_QUESTION_REPORT_VERSION, OfflineQuestionLimits, OfflineQuestionRecord,
+        AskError, OFFLINE_QUESTION_REPORT_VERSION, OfflineQuestionLimits, OfflineQuestionRecord,
         OfflineQuestionRequest, OfflineQuestionSession,
     };
-    use ken_cli::verify::{CarrierFormat, CarrierKind};
+    use ken_cli::verify::{CarrierFormat, CarrierKind, VerifyError};
     use ken_compiler::evidence::{
         CanonicalValue, CompletenessKind, CoverageClaim, DEFAULT_COVERAGE_CHECK_VERSION,
         EstablishmentKind, FieldEquality, FieldInterval, PopulationDomain, SegmentDescriptor,
@@ -1863,6 +1864,134 @@ mod ken_z01_contract {
                     );
                 }
             }
+        }
+
+        fn assert_verify_bundle_limit_rejected(
+            ken_bytes: &[u8],
+            html_bytes: &[u8],
+            limits: &OfflineQuestionLimits,
+            expected_kind: &'static str,
+            expected_limit: usize,
+        ) {
+            for format in [CarrierFormat::Ken, CarrierFormat::Auto] {
+                let err = OfflineQuestionSession::from_carrier_bytes(ken_bytes, format, *limits)
+                    .expect_err("raw .ken carrier must fail when verify.bundle limit is tightened");
+                assert!(
+                    matches!(
+                        err,
+                        AskError::Verify(VerifyError::Carrier(BundleV2Error::LimitExceeded {
+                            kind,
+                            limit,
+                            ..
+                        })) if kind == expected_kind && limit == expected_limit
+                    ),
+                    "expected Verify(Carrier(LimitExceeded {expected_kind}={expected_limit})) for {format:?}, got: {err:?}"
+                );
+            }
+
+            let html_err = OfflineQuestionSession::from_carrier_bytes(
+                html_bytes,
+                CarrierFormat::Html,
+                *limits,
+            )
+            .expect_err("html carrier must fail when verify.bundle limit is tightened");
+            assert!(
+                matches!(
+                    html_err,
+                    AskError::Html(HtmlCarrierError::Carrier(BundleV2Error::LimitExceeded {
+                        kind,
+                        limit,
+                        ..
+                    })) if kind == expected_kind && limit == expected_limit
+                ),
+                "expected Html(Carrier(LimitExceeded {expected_kind}={expected_limit})), got: {html_err:?}"
+            );
+        }
+
+        #[test]
+        fn raw_ken_carrier_enforces_verify_bundle_limits_matching_html_carrier() {
+            // Oracle: CR-9 — OfflineQuestionSession::from_carrier_bytes must enforce
+            // limits.verify.bundle (max_entries, max_entry_bytes, etc.) on raw .ken carriers
+            // before copying or base64-encoding, matching HTML carrier enforcement, while
+            // keeping limits.wasm as an additional bound.
+            let fixture = load_fixture();
+            let carrier = build_scope_carrier(&fixture, &fixture.two_day_ken_scope);
+            let bundle = decode_carrier_v2(&carrier.carrier_bytes, BundleLimitsV2::default())
+                .expect("decode valid .ken carrier with default limits");
+            let entry_count = bundle.manifest.entries.len();
+            let max_entry_len = bundle
+                .files
+                .iter()
+                .map(|(_, data)| data.len())
+                .max()
+                .expect("carrier must have at least one embedded entry");
+            assert!(entry_count > 1, "fixture carrier must contain >1 entries");
+            assert!(
+                max_entry_len > 1,
+                "fixture carrier must have non-empty entry"
+            );
+
+            let scratch = scratch_dir("cr9-verify-bundle-limits");
+            let html_path = scratch.join("two_day.html");
+            write_offline_html_reader_v2_to_path(
+                &bundle,
+                HtmlCarrierProfile::V1,
+                &OfflineReaderShellSpec::default(),
+                b"\0asm\x01\0\0\0",
+                &html_path,
+                OfflineReaderLimits::default(),
+            )
+            .expect("write matching HTML carrier");
+            let html_bytes = fs::read(&html_path).expect("read matching HTML carrier");
+
+            let default_limits = OfflineQuestionLimits::default();
+            OfflineQuestionSession::from_carrier_bytes(
+                &carrier.carrier_bytes,
+                CarrierFormat::Ken,
+                default_limits,
+            )
+            .expect("default limits must accept valid raw .ken carrier");
+            OfflineQuestionSession::from_carrier_bytes(
+                &html_bytes,
+                CarrierFormat::Html,
+                default_limits,
+            )
+            .expect("default limits must accept valid .html carrier");
+
+            let mut tight_entries = OfflineQuestionLimits::default();
+            tight_entries.verify.bundle.max_entries = entry_count - 1;
+            assert_verify_bundle_limit_rejected(
+                &carrier.carrier_bytes,
+                &html_bytes,
+                &tight_entries,
+                "entries",
+                entry_count - 1,
+            );
+
+            let mut tight_entry_bytes = OfflineQuestionLimits::default();
+            tight_entry_bytes.verify.bundle.max_entry_bytes = max_entry_len - 1;
+            assert_verify_bundle_limit_rejected(
+                &carrier.carrier_bytes,
+                &html_bytes,
+                &tight_entry_bytes,
+                "entry_bytes",
+                max_entry_len - 1,
+            );
+
+            let mut tight_wasm = OfflineQuestionLimits::default();
+            tight_wasm.wasm.bundle_limits.max_entries = entry_count - 1;
+            let wasm_entries_err = OfflineQuestionSession::from_carrier_bytes(
+                &carrier.carrier_bytes,
+                CarrierFormat::Ken,
+                tight_wasm,
+            )
+            .expect_err(
+                "raw .ken carrier must still fail when wasm.bundle_limits.max_entries is tightened",
+            );
+            assert!(
+                matches!(wasm_entries_err, AskError::Eval(_)),
+                "expected Eval error when wasm limits tighten beyond verify limits, got: {wasm_entries_err:?}"
+            );
         }
     }
 }

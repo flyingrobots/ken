@@ -33,8 +33,9 @@
 mod ken_t11_contract {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::io::Write as _;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -116,8 +117,9 @@ mod ken_t11_contract {
     };
     use ken_wasm::{
         EvaluateReaderOperationRequest, EvaluateReaderOperationResult, ReaderActionRequest,
-        ReaderCoverageStatus, ReplayMatchStatus, WASM_REQUEST_VERSION, WasmOperation, WasmRequest,
-        WasmResponse, encode_base64, execute_request_bytes, verify_zero_host_imports,
+        ReaderCoverageStatus, ReplayMatchStatus, WASM_ABI_VERSION, WASM_REQUEST_VERSION,
+        WasmOperation, WasmRequest, WasmResponse, decode_base64_bounded, encode_base64,
+        execute_request_bytes, verify_zero_host_imports,
     };
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
@@ -378,6 +380,155 @@ mod ken_t11_contract {
             )
         } else {
             MissingWasmTargetResolution::Skip
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HeadlessWasmEnvelope {
+        response_base64: String,
+        wasm_build_id: String,
+        imports: Vec<JsonValue>,
+        exports: Vec<JsonValue>,
+        abi_version: u32,
+        live_allocations_after: u32,
+        live_bytes_after: u32,
+        peak_live_bytes: u32,
+        linear_memory_bytes: usize,
+        elapsed_ms: f64,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum HeadlessWasmPlan<'a> {
+        Run { wasm_path: &'a Path },
+        Skip,
+        Fail(String),
+    }
+
+    fn resolve_headless_wasm_plan(
+        require_wasm: bool,
+        node_ok: bool,
+        compiled_wasm: Option<&Path>,
+    ) -> HeadlessWasmPlan<'_> {
+        if !node_ok {
+            return if require_wasm {
+                HeadlessWasmPlan::Fail(
+                    "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but `node` is unavailable"
+                        .to_owned(),
+                )
+            } else {
+                HeadlessWasmPlan::Skip
+            };
+        }
+        let Some(wasm_path) = compiled_wasm else {
+            return if require_wasm {
+                HeadlessWasmPlan::Fail(
+                    "KEN_REQUIRE_WASM_RUNTIME=1 or KEN_REQUIRE_BROWSER_RUNTIME=1 set but compiled ken_wasm.wasm is unavailable"
+                        .to_owned(),
+                )
+            } else {
+                HeadlessWasmPlan::Skip
+            };
+        };
+        HeadlessWasmPlan::Run { wasm_path }
+    }
+
+    fn run_headless_wasm_envelope(
+        wasm_path: &Path,
+        req_bytes: &[u8],
+    ) -> Result<HeadlessWasmEnvelope, String> {
+        let runner = repo_root().join("tools/wasm/headless-runner.mjs");
+        let mut child = Command::new("node")
+            .arg(&runner)
+            .arg(wasm_path)
+            .arg("envelope")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn headless-runner.mjs failed: {e}"))?;
+        {
+            let stdin = child
+                .stdin
+                .as_mut()
+                .ok_or_else(|| "headless-runner.mjs stdin pipe missing".to_owned())?;
+            stdin
+                .write_all(req_bytes)
+                .map_err(|e| format!("write request bytes to headless-runner.mjs failed: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("wait headless-runner.mjs failed: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "headless-runner.mjs failed ({:?}): {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("parse headless-runner.mjs envelope JSON failed: {e}"))
+    }
+
+    fn execute_wasm_request_with_headless_parity(
+        req_bytes: &[u8],
+        compiled_wasm: Option<&Path>,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let native_resp_bytes = execute_request_bytes(req_bytes, &AtomicBool::new(false));
+        match resolve_headless_wasm_plan(require_wasm_runtime(), node_available(), compiled_wasm) {
+            HeadlessWasmPlan::Run { wasm_path } => {
+                let env = run_headless_wasm_envelope(wasm_path, req_bytes)?;
+                if env.abi_version != WASM_ABI_VERSION {
+                    return Err(format!(
+                        "compiled WASM ABI version mismatch: expected {WASM_ABI_VERSION}, got {}",
+                        env.abi_version
+                    ));
+                }
+                if env.wasm_build_id.len() != 64 {
+                    return Err(format!(
+                        "compiled WASM build id must be 64 hex chars, got {}",
+                        env.wasm_build_id.len()
+                    ));
+                }
+                if env.exports.len() < 14 {
+                    return Err(format!(
+                        "compiled WASM missing required exports: got {}",
+                        env.exports.len()
+                    ));
+                }
+                if !env.imports.is_empty() {
+                    return Err(format!(
+                        "compiled WASM declared unexpected host imports: {:?}",
+                        env.imports
+                    ));
+                }
+                if env.live_allocations_after != 0 || env.live_bytes_after != 0 {
+                    return Err(format!(
+                        "compiled WASM leaked allocations after execution: allocs={}, bytes={}",
+                        env.live_allocations_after, env.live_bytes_after
+                    ));
+                }
+                if env.peak_live_bytes == 0 || env.linear_memory_bytes == 0 || env.elapsed_ms < 0.0
+                {
+                    return Err(format!(
+                        "invalid headless WASM telemetry: peak={}, linear={}, elapsed={}",
+                        env.peak_live_bytes, env.linear_memory_bytes, env.elapsed_ms
+                    ));
+                }
+                let headless_resp_bytes =
+                    decode_base64_bounded(&env.response_base64, 16 * 1024 * 1024)
+                        .map_err(|e| format!("decode headless WASM responseBase64 failed: {e}"))?;
+                if headless_resp_bytes != native_resp_bytes {
+                    return Err(format!(
+                        "native vs headless Node WASM canonical response mismatch!\nnative: {}\nwasm:   {}",
+                        String::from_utf8_lossy(&native_resp_bytes),
+                        String::from_utf8_lossy(&headless_resp_bytes)
+                    ));
+                }
+                Ok((headless_resp_bytes, true))
+            }
+            HeadlessWasmPlan::Skip => Ok((native_resp_bytes, false)),
+            HeadlessWasmPlan::Fail(msg) => Err(msg),
         }
     }
 
@@ -1809,7 +1960,8 @@ mod ken_t11_contract {
             )
             .expect("write parent.ken");
 
-            let wasm_bytes = ensure_compiled_wasm().map(|p| {
+            let compiled_wasm_path = ensure_compiled_wasm();
+            let wasm_bytes = compiled_wasm_path.map(|p| {
                 let bytes = fs::read(p).expect("read compiled ken_wasm.wasm");
                 verify_zero_host_imports(&bytes).expect("compiled wasm zero host imports");
                 bytes
@@ -2023,8 +2175,17 @@ mod ken_t11_contract {
                         };
                         let wasm_req_bytes =
                             serde_json::to_vec(&wasm_req).map_err(|e| e.to_string())?;
-                        let wasm_resp_bytes =
-                            execute_request_bytes(&wasm_req_bytes, &AtomicBool::new(false));
+                        let (wasm_resp_bytes, headless_wasm_executed) =
+                            execute_wasm_request_with_headless_parity(
+                                &wasm_req_bytes,
+                                compiled_wasm_path,
+                            )?;
+                        if require_wasm_runtime() {
+                            assert!(
+                                headless_wasm_executed,
+                                "KEN_REQUIRE_WASM_RUNTIME=1 requires executing compiled ken_wasm.wasm through Node headless-runner.mjs"
+                            );
+                        }
                         let wasm_resp: WasmResponse =
                             serde_json::from_slice(&wasm_resp_bytes).map_err(|e| e.to_string())?;
                         let WasmResponse::Ok { result, .. } = wasm_resp else {
@@ -2697,10 +2858,19 @@ mod ken_t11_contract {
                     },
                 )),
             };
-            let wasm_resp_bytes = execute_request_bytes(
-                &serde_json::to_vec(&wasm_req).unwrap(),
-                &AtomicBool::new(false),
-            );
+            let tampered_req_bytes = serde_json::to_vec(&wasm_req).unwrap();
+            let (wasm_resp_bytes, headless_wasm_executed) =
+                execute_wasm_request_with_headless_parity(
+                    &tampered_req_bytes,
+                    ensure_compiled_wasm(),
+                )
+                .expect("tampered child WASM replay parity");
+            if require_wasm_runtime() {
+                assert!(
+                    headless_wasm_executed,
+                    "KEN_REQUIRE_WASM_RUNTIME=1 requires executing tampered-child probe through Node headless-runner.mjs"
+                );
+            }
             let wasm_resp: WasmResponse = serde_json::from_slice(&wasm_resp_bytes).unwrap();
             let WasmResponse::Ok { result, .. } = wasm_resp else {
                 panic!("expected WASM Ok with mismatch status, got {wasm_resp:?}");
@@ -2960,6 +3130,41 @@ mod ken_t11_contract {
             assert!(matches!(
                 resolve_browser_smoke_plan(true, true, Some(reader), None),
                 BrowserSmokePlan::Fail(msg) if msg.contains("Chrome/Chromium")
+            ));
+        }
+
+        #[test]
+        fn headless_wasm_plan_runs_independently_of_chrome_and_enforces_require_wasm_runtime() {
+            let wasm = Path::new("/tmp/target/wasm32-unknown-unknown/release/ken_wasm.wasm");
+
+            // Node + compiled WASM available -> Run regardless of Chrome availability.
+            assert_eq!(
+                resolve_headless_wasm_plan(true, true, Some(wasm)),
+                HeadlessWasmPlan::Run { wasm_path: wasm }
+            );
+            assert_eq!(
+                resolve_headless_wasm_plan(false, true, Some(wasm)),
+                HeadlessWasmPlan::Run { wasm_path: wasm }
+            );
+
+            // Missing node or compiled WASM with require_wasm=false -> Skip cleanly.
+            assert_eq!(
+                resolve_headless_wasm_plan(false, false, Some(wasm)),
+                HeadlessWasmPlan::Skip
+            );
+            assert_eq!(
+                resolve_headless_wasm_plan(false, true, None),
+                HeadlessWasmPlan::Skip
+            );
+
+            // Missing node or compiled WASM with require_wasm=true -> Fail loudly.
+            assert!(matches!(
+                resolve_headless_wasm_plan(true, false, Some(wasm)),
+                HeadlessWasmPlan::Fail(msg) if msg.contains("`node`")
+            ));
+            assert!(matches!(
+                resolve_headless_wasm_plan(true, true, None),
+                HeadlessWasmPlan::Fail(msg) if msg.contains("ken_wasm.wasm")
             ));
         }
     }
