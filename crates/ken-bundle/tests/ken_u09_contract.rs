@@ -23,37 +23,40 @@ mod ken_u09_contract {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use ken_bundle::publisher::{
-        AnalysisLimits, AudienceRecord, BranchValueBasis, CandidateCellComponent,
-        CandidateCellRole, CandidateQuerySpec, CatalogPairBinding, CellResolutionRequest,
-        CheckedCellContributions, CommitCandidateInput, CommitConflictPolicy, CommitOutcome,
-        CommitStatement, ContributionBounds, ContributionRecord, DecisionReason,
-        DeliveryIntentState, DisclosureClassifier, DisclosureContext, EffectiveInterval,
-        ExactContributionBounds, FaultPlan, FieldClassification, GrantEffect, HistoryAvailability,
-        HistoryQueryRequest, HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation,
-        OverlapEdge, OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode,
+        AnalysisLimits, AudienceRecord, BranchValueBasis, CONTRIBUTION_MAP_DOMAIN,
+        CandidateCellComponent, CandidateCellRole, CandidateQuerySpec, CatalogPairBinding,
+        CellResolutionRequest, CheckedCellContributions, CommitCandidateInput,
+        CommitConflictPolicy, CommitOutcome, CommitStatement, ContributionBounds,
+        ContributionRecord, DELIVERY_INTENT_DOMAIN, DOMAIN_HEAD_DOMAIN, DecisionReason,
+        DeliveryIntentState, DisclosureClassifier, DisclosureContext, EXPOSURE_RECORD_DOMAIN,
+        EXPOSURE_WITNESS_DOMAIN, EffectiveInterval, ExactContributionBounds, FaultPlan,
+        FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
+        HistoryResolutionOutcome, HistoryWatermarkCheck, IntegrityViolation, OverlapEdge,
+        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode,
         PriorExposureModeling, ProtectionUnitSpec, PublicReleaseStatus, PublisherStore,
         QueryAccessState, RELEASE_BLOCKED_CODE, ReleaseAuthRequest, ReleaseAuthorizer,
-        ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
-        ReleaseVerdict, RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput,
-        STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, SeparationEvidence, SessionExportState,
-        SnapshotConflictReason, SourceFanout, StagedCandidateInput, StagedCarrierKind,
-        StagedPublicationCandidate, StagingBlockReason, StagingLimits, StagingOutcome,
-        StagingRequest, StagingTarget, StoreError, StoreInitConfig, StoreLimits,
-        TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
-        resolve_cell_contributions, resolve_history_snapshot, stage_publication,
+        ReleaseCoverageBinding, ReleaseEvaluationError, ReleaseGrant, ReleaseMode, ReleasePolicy,
+        ReleasePolicySpec, ReleaseVerdict, RendererApproval, RestrictedAggregateRules,
+        RestrictedCompositionInput, STORE_HEAD_DOMAIN, STORE_STATE_DOMAIN, SeparationEvidence,
+        SessionExportState, SnapshotConflictReason, SourceFanout, StagedCandidateInput,
+        StagedCarrierKind, StagedPublicationCandidate, StagingBlockReason, StagingLimits,
+        StagingOutcome, StagingRequest, StagingTarget, StoreError, StoreInitConfig, StoreLimits,
+        TrustedPolicyRegistry, UnitKeyValue, UnitMapping, UnitResolutionError,
+        UnitResolutionOutcome, resolve_cell_contributions, resolve_history_snapshot,
+        stage_publication,
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, PortableBundleV2,
         export_bundle_v2,
     };
-    use ken_canon::{canonicalize_value_jcs, domain_digest_hex};
+    use ken_canon::{ExactInt, canonicalize_value_jcs, domain_digest_hex, encode_exact_int};
     use ken_catalog::{CheckedCatalogPair, load_checked_catalog_pair_json};
     use ken_compiler::{
         DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, Layer, ProjectedField, QueryIr,
         QueryNode, RelationRef, SemanticType,
     };
     use serde::Deserialize;
-    use serde_json::Value as JsonValue;
+    use serde_json::{Value as JsonValue, json};
 
     const ISSUER_ID: &str = "ken.policy-owner.synthetic/v1";
     const EVAL_EPOCH_SECS: i64 = 1_775_000_000;
@@ -4207,6 +4210,798 @@ mod ken_u09_contract {
                     .any(|r| matches!(r, DecisionReason::ExposureWitnessMismatch { .. })),
                 "expected ExposureWitnessMismatch review reason, got: {:?}",
                 decision.review_reasons()
+            );
+        }
+
+        fn resign_store_state_and_head(
+            root: &Path,
+            generation: u64,
+            mutator: impl FnOnce(&mut JsonValue),
+        ) {
+            let state_path = root
+                .join("state")
+                .join(format!("gen-{generation:020}.state"));
+            let mut state_env: JsonValue =
+                serde_json::from_slice(&fs::read(&state_path).expect("read state"))
+                    .expect("parse state");
+            mutator(state_env.get_mut("payload").expect("state payload"));
+            let new_state_digest =
+                domain_digest_hex(STORE_STATE_DOMAIN, &state_env["payload"]).expect("digest state");
+            state_env["envelopeDigest"] = JsonValue::String(new_state_digest.clone());
+            fs::write(
+                &state_path,
+                canonicalize_value_jcs(&state_env).expect("jcs state"),
+            )
+            .expect("write state");
+
+            let head_path = root.join("HEAD");
+            let mut head_env: JsonValue =
+                serde_json::from_slice(&fs::read(&head_path).expect("read HEAD"))
+                    .expect("parse HEAD");
+            head_env["payload"]["stateDigest"] = JsonValue::String(new_state_digest);
+            let new_head_digest =
+                domain_digest_hex(STORE_HEAD_DOMAIN, &head_env["payload"]).expect("digest head");
+            head_env["envelopeDigest"] = JsonValue::String(new_head_digest);
+            fs::write(
+                &head_path,
+                canonicalize_value_jcs(&head_env).expect("jcs head"),
+            )
+            .expect("write HEAD");
+        }
+
+        fn recompute_stored_intent_digest(intent: &JsonValue) -> String {
+            let immutable = json!({
+                "applicableDomains": intent["applicableDomains"],
+                "artifactDigest": intent["artifactDigest"],
+                "audience": intent["audience"],
+                "carrierKind": intent["carrierKind"],
+                "committedGeneration": intent["committedGeneration"],
+                "decisionId": intent["decisionId"],
+                "destination": intent["destination"],
+                "distributionDigest": intent["distributionDigest"],
+                "exposureIds": intent["exposureIds"],
+                "finalByteDigest": intent["finalByteDigest"],
+                "finalByteLen": intent["finalByteLen"],
+                "intentId": intent["intentId"],
+                "policyDigest": intent["policyDigest"],
+                "policyId": intent["policyId"],
+                "policyRevision": intent["policyRevision"],
+                "principal": intent["principal"],
+                "purpose": intent["purpose"],
+                "releaseMode": intent["releaseMode"],
+                "requestId": intent["requestId"],
+                "stagedCandidateDigest": intent["stagedCandidateDigest"],
+            });
+            domain_digest_hex(DELIVERY_INTENT_DOMAIN, &immutable).expect("digest delivery intent")
+        }
+
+        fn commit_two_allowed_releases(
+            label: &str,
+        ) -> (
+            TempStoreDir,
+            Dc06AtomicCommitFixture,
+            u64,
+            String,
+            String,
+            String,
+            String,
+        ) {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new(label);
+            let policy = build_policy(
+                &pair,
+                "policy.u09.s1f1",
+                1,
+                &fx.domains.partner_a_domain,
+                &[
+                    "aud.partner-a",
+                    "aud.partner-b",
+                    "aud.partner-c",
+                    "aud.disjoint",
+                ],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    format!("store.{label}"),
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init store");
+            store.enable_publication().expect("enable publication");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.s1f1")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "s1f1.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+
+            let staged_a = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "s1f1-a",
+            );
+            let restricted_a = build_restricted_input(
+                &fx.worked_trace,
+                "A",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_a = build_commit_input(
+                "req.s1f1.a",
+                "a.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&restricted_a),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                decision: dec_a,
+                delivery_intent: intent_a,
+                ..
+            } = store.evaluate_and_commit(&input_a).expect("commit A")
+            else {
+                panic!("expected CommittedAllow for A");
+            };
+
+            let staged_b = stage_candidate_for_store(
+                &store,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "s1f1-b",
+            );
+            let restricted_b = build_restricted_input(
+                &fx.worked_trace,
+                "B",
+                BranchValueBasis::FrozenContributions,
+            );
+            let input_b = build_commit_input(
+                "req.s1f1.b",
+                "b.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_b,
+                Some(&restricted_b),
+                &fx.worked_trace.cut_digest,
+            );
+            let CommitOutcome::CommittedAllow {
+                generation,
+                decision: dec_b,
+                delivery_intent: intent_b,
+                ..
+            } = store.evaluate_and_commit(&input_b).expect("commit B")
+            else {
+                panic!("expected CommittedAllow for B");
+            };
+
+            (
+                tmp,
+                fx,
+                generation,
+                dec_a.decision_digest().to_owned(),
+                intent_a.intent_id().to_owned(),
+                dec_b.decision_digest().to_owned(),
+                intent_b.intent_id().to_owned(),
+            )
+        }
+
+        #[test]
+        fn integrity_rejects_swapped_delivery_intent_id_and_mismatched_exposure_ids() {
+            // (a) Swapped deliveryIntentId between two Allow decisions must fail closed.
+            {
+                let (tmp, _fx, generation, dec_a, intent_a, dec_b, intent_b) =
+                    commit_two_allowed_releases("s1f1-swap-intent");
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    payload["decisions"][&dec_a]["deliveryIntentId"] =
+                        JsonValue::String(intent_b.clone());
+                    payload["decisions"][&dec_b]["deliveryIntentId"] =
+                        JsonValue::String(intent_a.clone());
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("swapped deliveryIntentId must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::AllowDecisionMissingDeliveryIntent { decision_id }
+                                    if decision_id == &dec_a
+                            ))
+                            && violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::AllowDecisionMissingDeliveryIntent { decision_id }
+                                    if decision_id == &dec_b
+                            ))
+                    ),
+                    "expected AllowDecisionMissingDeliveryIntent for both swapped decisions, got: {err:?}"
+                );
+            }
+
+            // (b) Decision entry carrying bogus or subset exposureIds must fail closed.
+            {
+                let (tmp, _fx, generation, dec_a, _intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases("s1f1-bogus-dec-exps");
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    payload["decisions"][&dec_a]["exposureIds"] = json!(["exp.bogus.forged"]);
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("bogus decision exposureIds must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::AllowDecisionMissingExposure { decision_id }
+                                    if decision_id == &dec_a
+                            ))
+                    ),
+                    "expected AllowDecisionMissingExposure for bogus exposureIds, got: {err:?}"
+                );
+            }
+            {
+                let (tmp, _fx, generation, dec_a, _intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases("s1f1-subset-dec-exps");
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    let arr = payload["decisions"][&dec_a]["exposureIds"]
+                        .as_array_mut()
+                        .expect("exposureIds array");
+                    assert!(arr.len() >= 2, "need multi-domain exposures to test subset");
+                    arr.pop();
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("subset decision exposureIds must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::AllowDecisionMissingExposure { decision_id }
+                                    if decision_id == &dec_a
+                            ))
+                    ),
+                    "expected AllowDecisionMissingExposure for subset exposureIds, got: {err:?}"
+                );
+            }
+
+            // (c) Delivery intent carrying a strict subset of its decision's ledger exposures must fail closed.
+            {
+                let (tmp, _fx, generation, _dec_a, intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases("s1f1-subset-intent-exps");
+                let mut dropped_exp_id = String::new();
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    let intent = &mut payload["deliveryIntents"][&intent_a];
+                    let arr = intent["exposureIds"]
+                        .as_array_mut()
+                        .expect("exposureIds array");
+                    assert!(arr.len() >= 2, "need multi-domain exposures to test subset");
+                    dropped_exp_id = arr
+                        .pop()
+                        .expect("pop exposure id")
+                        .as_str()
+                        .expect("string")
+                        .to_owned();
+                    let new_digest = recompute_stored_intent_digest(intent);
+                    intent["intentDigest"] = JsonValue::String(new_digest);
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("subset delivery intent exposureIds must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::DeliveryIntentMissingExposure {
+                                    intent_id,
+                                    exposure_id,
+                                } if intent_id == &intent_a && exposure_id == &dropped_exp_id
+                            ))
+                    ),
+                    "expected DeliveryIntentMissingExposure for dropped exposure {dropped_exp_id}, got: {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn integrity_rejects_dropped_or_field_altered_request_bindings() {
+            // (a) Dropping a committed Allow decision's request_bindings entry must fail closed.
+            {
+                let (tmp, _fx, generation, _dec_a, _intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases("s1f1-drop-rb");
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    payload["requestBindings"]
+                        .as_object_mut()
+                        .expect("requestBindings map")
+                        .remove("req.s1f1.a");
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("dropped request_binding must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::RequestBindingInconsistent { request_id, .. }
+                                    if request_id == "req.s1f1.a"
+                            ))
+                    ),
+                    "expected RequestBindingInconsistent for dropped binding, got: {err:?}"
+                );
+            }
+
+            // (b) Altering any single bound field of CommittedRequestBinding must fail closed.
+            let field_mutations: [(&str, JsonValue); 11] = [
+                ("principal", json!("analyst.tampered")),
+                ("purpose", json!("purpose.tampered")),
+                ("policyId", json!("policy.tampered")),
+                ("policyRevision", json!(999)),
+                ("policyDigest", json!("0".repeat(64))),
+                ("stagedCandidateDigest", json!("1".repeat(64))),
+                ("finalByteLen", json!(1)),
+                ("finalByteDigest", json!("2".repeat(64))),
+                ("destination", json!("dest.tampered")),
+                ("audience", json!("aud.tampered")),
+                ("exposureIds", json!(["exp.tampered"])),
+            ];
+
+            for (field, tampered_value) in field_mutations {
+                let (tmp, _fx, generation, _dec_a, _intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases(&format!("s1f1-rb-{field}"));
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    payload["requestBindings"]["req.s1f1.a"][field] = tampered_value;
+                });
+                let err = PublisherStore::open(tmp.path()).expect_err(&format!(
+                    "tampered request_binding.{field} must fail integrity check"
+                ));
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::RequestBindingInconsistent { request_id, .. }
+                                    if request_id == "req.s1f1.a"
+                            ))
+                    ),
+                    "expected RequestBindingInconsistent for tampered field {field}, got: {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn integrity_rejects_deleted_watermarked_or_expected_ledger_partition() {
+            // (a) Deleting an untouched expected domain partition (seq 0, no exposures) must fail closed.
+            {
+                let (tmp, fx, generation, _dec_a, _intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases("s1f1-del-expected-part");
+                let target_domain = fx.domains.disjoint_domain.clone();
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    payload["ledger"]["partitions"]
+                        .as_object_mut()
+                        .expect("partitions map")
+                        .remove(&target_domain);
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("deleted expected ledger partition must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::PartitionChainCorrupted { domain_id, .. }
+                                    if domain_id == &target_domain
+                            ))
+                    ),
+                    "expected PartitionChainCorrupted for missing expected domain {target_domain}, got: {err:?}"
+                );
+            }
+
+            // (b) Deleting a watermarked ledger partition (min_expected_sequence > 0) must emit
+            //     PartitionWatermarkViolated (observed_sequence: 0) and PartitionChainCorrupted.
+            {
+                let (tmp, fx, generation, _dec_a, _intent_a, _dec_b, _intent_b) =
+                    commit_two_allowed_releases("s1f1-del-watermarked-part");
+                let target_domain = fx.domains.disjoint_domain.clone();
+                resign_store_state_and_head(tmp.path(), generation, |payload| {
+                    payload["ledger"]["partitions"]
+                        .as_object_mut()
+                        .expect("partitions map")
+                        .remove(&target_domain);
+                    payload["ledger"]["watermarks"]
+                        .as_object_mut()
+                        .expect("watermarks map")
+                        .insert(
+                            target_domain.clone(),
+                            json!({
+                                "domainId": target_domain,
+                                "minExpectedSequence": 3,
+                            }),
+                        );
+                });
+                let err = PublisherStore::open(tmp.path())
+                    .expect_err("deleted watermarked ledger partition must fail integrity check");
+                assert!(
+                    matches!(
+                        err,
+                        StoreError::IntegrityCheckFailed { ref violations }
+                            if violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::PartitionWatermarkViolated {
+                                    domain_id,
+                                    expected_min_sequence: 3,
+                                    observed_sequence: 0,
+                                } if domain_id == &target_domain
+                            ))
+                            && violations.iter().any(|v| matches!(
+                                v,
+                                IntegrityViolation::PartitionChainCorrupted { domain_id, .. }
+                                    if domain_id == &target_domain
+                            ))
+                    ),
+                    "expected PartitionWatermarkViolated + PartitionChainCorrupted for missing watermarked domain {target_domain}, got: {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn open_fails_closed_on_stored_witness_cell_below_min_distinct_units_with_matching_digest()
+        {
+            let (tmp, fx, generation, _dec_a, _intent_a, _dec_b, _intent_b) =
+                commit_two_allowed_releases("s1f2-undersized-witness-cell");
+
+            // Tamper the first stored RestrictedCells witness cell to have only 1 unit (< min_distinct_units 5),
+            // recomputing its exact mapDigest, witnessDigest, exposure witnessDigest, partition head chain,
+            // state envelopeDigest, and HEAD so the ONLY invariant violated is k-distinct-units.
+            resign_store_state_and_head(tmp.path(), generation, |payload| {
+                let target_domain = fx.domains.partner_a_domain.clone();
+                let exp_id =
+                    payload["ledger"]["partitions"][&target_domain]["exposures"][0]["exposureId"]
+                        .as_str()
+                        .expect("exposureId")
+                        .to_owned();
+
+                let witness = &mut payload["witnesses"][&exp_id];
+                let witness_id = witness["witnessId"].as_str().expect("witnessId").to_owned();
+                let cell = &mut witness["modeling"]["cells"][0];
+                let sole = {
+                    let contribs = cell["contributions"]
+                        .as_array_mut()
+                        .expect("contributions array");
+                    contribs.truncate(1);
+                    contribs[0].clone()
+                };
+                let amt_str = sole["amountMinorUnits"]
+                    .as_str()
+                    .expect("amountMinorUnits")
+                    .to_owned();
+                let amt_exact = ExactInt::parse(&amt_str).expect("exact amt");
+                let min_exact =
+                    ExactInt::parse(cell["minMinorUnits"].as_str().expect("min")).expect("min");
+                let max_exact =
+                    ExactInt::parse(cell["maxMinorUnits"].as_str().expect("max")).expect("max");
+                let sole_comp_val = sole["unit"]["components"][0]["value"]
+                    .as_str()
+                    .expect("unit string value");
+                let map_payload = json!({
+                    "format": CONTRIBUTION_MAP_DOMAIN,
+                    "cellId": cell["cellId"],
+                    "cutDigest": cell["cutDigest"],
+                    "measureName": cell["measureName"],
+                    "timeBasis": cell["timeBasis"],
+                    "unitSpec": {
+                        "domain": cell["unitSpec"]["domain"],
+                        "keyFields": cell["unitSpec"]["keyFields"],
+                    },
+                    "minDistinctUnits": cell["minDistinctUnits"],
+                    "bounds": {
+                        "minMinorUnits": encode_exact_int(&min_exact),
+                        "maxMinorUnits": encode_exact_int(&max_exact),
+                    },
+                    "cellTotal": encode_exact_int(&amt_exact),
+                    "entries": [
+                        {
+                            "domain": sole["unit"]["domain"],
+                            "components": [
+                                { "kind": "string", "value": sole_comp_val }
+                            ],
+                            "contribution": encode_exact_int(&amt_exact),
+                        }
+                    ],
+                });
+                let new_map_digest = domain_digest_hex(CONTRIBUTION_MAP_DOMAIN, &map_payload)
+                    .expect("recompute mapDigest");
+                cell["mapDigest"] = JsonValue::String(new_map_digest.clone());
+                let cell_id = cell["cellId"].as_str().expect("cellId").to_owned();
+
+                let witness_payload = json!({
+                    "exposureId": exp_id,
+                    "modeling": {
+                        "kind": "restricted_cells",
+                        "cellMapDigests": { cell_id: new_map_digest },
+                        "knownUnits": [],
+                    },
+                    "version": EXPOSURE_WITNESS_DOMAIN,
+                    "witnessId": witness_id,
+                });
+                let new_witness_digest =
+                    domain_digest_hex(EXPOSURE_WITNESS_DOMAIN, &witness_payload)
+                        .expect("recompute witnessDigest");
+                witness["witnessDigest"] = JsonValue::String(new_witness_digest.clone());
+
+                // Update the matching exposure's witness_digest and recompute the partition's head chain.
+                let partition = &mut payload["ledger"]["partitions"][&target_domain];
+                partition["exposures"][0]["witness"]["witness_digest"] =
+                    JsonValue::String(new_witness_digest);
+                let mut head_digest = domain_digest_hex(
+                    DOMAIN_HEAD_DOMAIN,
+                    &json!({
+                        "domainId": target_domain,
+                        "sequence": 0,
+                        "kind": "genesis",
+                    }),
+                )
+                .expect("genesis head");
+                for exp in partition["exposures"].as_array().expect("exposures") {
+                    let exp_payload = json!({
+                        "exposureId": exp["exposureId"],
+                        "domainId": exp["domainId"],
+                        "sequence": exp["sequence"],
+                        "decisionId": exp["decisionId"],
+                        "audienceId": exp["audienceId"],
+                        "policyId": exp["policyId"],
+                        "policyRevision": exp["policyRevision"],
+                        "mode": exp["mode"],
+                        "kind": exp["kind"],
+                        "artifactName": exp["artifactName"],
+                        "byteDigest": exp["byteDigest"],
+                        "witness": exp["witness"],
+                    });
+                    let exp_digest = domain_digest_hex(EXPOSURE_RECORD_DOMAIN, &exp_payload)
+                        .expect("exposure digest");
+                    head_digest = domain_digest_hex(
+                        DOMAIN_HEAD_DOMAIN,
+                        &json!({
+                            "domainId": target_domain,
+                            "prevHeadDigest": head_digest,
+                            "sequence": exp["sequence"],
+                            "exposureDigest": exp_digest,
+                        }),
+                    )
+                    .expect("chained head");
+                }
+                partition["claimedHeadDigest"] = JsonValue::String(head_digest.clone());
+                if let Some(wm) = payload["ledger"]["watermarks"].get_mut(&target_domain)
+                    && wm.get("expectedHeadDigest").is_some()
+                {
+                    wm["expectedHeadDigest"] = JsonValue::String(head_digest);
+                }
+            });
+
+            let err = PublisherStore::open(tmp.path()).expect_err(
+                "stored witness cell below min_distinct_units must fail closed on open",
+            );
+            assert!(
+                matches!(
+                    err,
+                    StoreError::UnitResolution(UnitResolutionError::InvalidIdentifier {
+                        field: "contributions",
+                        ..
+                    })
+                ),
+                "expected StoreError::UnitResolution(InvalidIdentifier {{ field: \"contributions\" }}), got: {err:?}"
+            );
+        }
+
+        #[test]
+        fn multi_component_allow_candidate_repeating_identical_cell_across_roles_commits_and_colliding_digest_fails()
+         {
+            let fx = load_u09_fixture();
+            let pair = load_dc03_catalog_pair();
+            let tmp = TempStoreDir::new("s1f3-multi-role-cell");
+
+            let policy = build_policy(
+                &pair,
+                "policy.u09.s1f3",
+                1,
+                &fx.domains.partner_a_domain,
+                &["aud.partner-a", "aud.partner-b", "aud.partner-c"],
+                None,
+            );
+            let index = build_multi_domain_overlap_index(&fx.domains, 1);
+            let store = PublisherStore::initialize(
+                tmp.path(),
+                StoreInitConfig::new(
+                    "store.u09.s1f3",
+                    BTreeSet::from([ISSUER_ID.to_owned()]),
+                    vec![policy.clone()],
+                    index,
+                ),
+            )
+            .expect("init store");
+            store.enable_publication().expect("enable publication");
+
+            let auth_req = build_auth_request(
+                &pair,
+                &policy,
+                "aud.partner-a",
+                ReleaseMode::RestrictedAggregate,
+                "dest.partner-sftp",
+            );
+            let queries = [public_projection_query("ds.s1f3")];
+            let empty_labels = BTreeMap::new();
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                "aud.partner-a",
+                "multi-role.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let staged_a = stage_candidate(&pair, &policy, &auth_req, &queries[0], "s1f3-a");
+
+            let cell_a = build_checked_cell(&fx.worked_trace, "A");
+            let spec = ProtectionUnitSpec::new(
+                fx.worked_trace.unit_domain.clone(),
+                fx.worked_trace.unit_key_fields.clone(),
+            )
+            .expect("unit spec");
+            let multi_role_restricted = RestrictedCompositionInput {
+                cut_digest: fx.worked_trace.cut_digest.clone(),
+                measure_name: fx.worked_trace.measure_name.clone(),
+                time_basis: fx.worked_trace.time_basis.clone(),
+                unit_spec: spec.clone(),
+                candidate_cells: vec![
+                    CandidateCellComponent::from_checked(
+                        "comp.baseline.A",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell_a.clone(),
+                    ),
+                    CandidateCellComponent::from_checked(
+                        "comp.left.A",
+                        CandidateCellRole::ComparisonLeft,
+                        BranchValueBasis::FrozenContributions,
+                        cell_a.clone(),
+                    ),
+                ],
+                additional_known_units: Vec::new(),
+            };
+            let input_a = build_commit_input(
+                "req.s1f3.multi-role",
+                "multi-role.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_a,
+                Some(&multi_role_restricted),
+                &fx.worked_trace.cut_digest,
+            );
+
+            let outcome = store
+                .evaluate_and_commit(&input_a)
+                .expect("valid multi-role candidate repeating identical cell must commit");
+            assert!(
+                matches!(outcome, CommitOutcome::CommittedAllow { .. }),
+                "expected CommittedAllow for multi-role identical cell, got: {outcome:?}"
+            );
+
+            // Reopen and verify integrity plus deduplicated witness cell storage.
+            let reopened =
+                PublisherStore::open(tmp.path()).expect("reopen after multi-role commit");
+            let report = reopened.verify_integrity().expect("verify integrity");
+            assert_eq!(report.verified_decision_count, 1);
+            assert_eq!(report.verified_exposure_count, 3);
+            let snap = reopened.read_snapshot().expect("snapshot");
+            for wit in snap.witness_store().witnesses().values() {
+                let PriorExposureModeling::RestrictedCells { cells, .. } = wit.modeling() else {
+                    panic!("expected RestrictedCells witness");
+                };
+                assert_eq!(
+                    cells.len(),
+                    1,
+                    "identical cell repeated across roles must be deduplicated once in witness"
+                );
+                assert_eq!(cells[0].cell_id(), cell_a.cell_id());
+                assert_eq!(cells[0].map_digest(), cell_a.map_digest());
+            }
+
+            // Negative boundary: two distinct CheckedCellContributions sharing the same cell_id
+            // with different map_digest MUST still fail closed with DuplicateCandidateCell.
+            let mut trace_colliding = load_u09_fixture().worked_trace;
+            let cell_a_id = trace_colliding.candidates["A"].cell_id.clone();
+            trace_colliding
+                .candidates
+                .get_mut("B")
+                .expect("candidate B")
+                .cell_id = cell_a_id;
+            let cell_b_same_id = build_checked_cell(&trace_colliding, "B");
+            assert_eq!(cell_b_same_id.cell_id(), cell_a.cell_id());
+            assert_ne!(cell_b_same_id.map_digest(), cell_a.map_digest());
+
+            let staged_collide = stage_candidate_for_store(
+                &reopened,
+                &pair,
+                &policy,
+                &auth_req,
+                &history_req,
+                &queries[0],
+                "s1f3-collide",
+            );
+            let colliding_restricted = RestrictedCompositionInput {
+                cut_digest: fx.worked_trace.cut_digest.clone(),
+                measure_name: fx.worked_trace.measure_name.clone(),
+                time_basis: fx.worked_trace.time_basis.clone(),
+                unit_spec: spec,
+                candidate_cells: vec![
+                    CandidateCellComponent::from_checked(
+                        "comp.collide.1",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell_a,
+                    ),
+                    CandidateCellComponent::from_checked(
+                        "comp.collide.2",
+                        CandidateCellRole::ComparisonRight,
+                        BranchValueBasis::FrozenContributions,
+                        cell_b_same_id,
+                    ),
+                ],
+                additional_known_units: Vec::new(),
+            };
+            let input_collide = build_commit_input(
+                "req.s1f3.collide",
+                "collide.ken",
+                &auth_req,
+                &pair,
+                &queries,
+                &empty_labels,
+                &history_req,
+                &staged_collide,
+                Some(&colliding_restricted),
+                &fx.worked_trace.cut_digest,
+            );
+            let collide_err = reopened
+                .evaluate_and_commit(&input_collide)
+                .expect_err("colliding cell_id with distinct map_digest must fail closed");
+            assert!(
+                matches!(
+                    collide_err,
+                    StoreError::Evaluation(ReleaseEvaluationError::DuplicateCandidateCell { .. })
+                ),
+                "expected StoreError::Evaluation(DuplicateCandidateCell), got: {collide_err:?}"
             );
         }
     }

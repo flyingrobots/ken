@@ -2046,8 +2046,18 @@ fn build_domain_exposure_and_witness(
                             .to_owned(),
                     })?;
             let mut cells = Vec::with_capacity(comp.candidate_cells.len());
+            let mut seen_cell_digests: BTreeMap<&str, &str> = BTreeMap::new();
             for component in &comp.candidate_cells {
                 if let CandidateCellPayload::Checked(cell) = &component.payload {
+                    if seen_cell_digests
+                        .get(cell.cell_id())
+                        .is_some_and(|&digest| digest == cell.map_digest())
+                    {
+                        continue;
+                    }
+                    seen_cell_digests
+                        .entry(cell.cell_id())
+                        .or_insert(cell.map_digest());
                     cells.push((**cell).clone());
                 }
             }
