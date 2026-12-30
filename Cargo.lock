@@ -162,7 +162,9 @@ dependencies = [
  "ken-canon",
  "ken-catalog",
  "ken-compiler",
+ "ken-delta",
  "ken-exec",
+ "ken-history",
  "ken-numeric",
  "serde",
  "serde_json",
@@ -304,6 +306,8 @@ version = "0.1.0"
 dependencies = [
  "ken-bundle",
  "ken-canon",
+ "ken-catalog",
+ "ken-cli",
  "ken-compiler",
  "ken-delta",
  "ken-exec",

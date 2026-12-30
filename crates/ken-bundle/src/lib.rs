@@ -36,6 +36,7 @@
 
 pub mod bundle;
 pub mod carrier;
+pub mod child;
 pub mod html;
 pub mod publisher;
 pub mod v2;
@@ -51,6 +52,15 @@ pub use carrier::{
     CARRIER_HEADER_LEN, CARRIER_MAGIC, CARRIER_WIRE_VERSION_V2, decode_carrier_v2,
     decode_carrier_v2_reader, encode_carrier_v2, inspect_carrier_version,
     read_carrier_v2_from_path, write_carrier_v2_to_path,
+};
+pub use child::{
+    ChildAssemblyError, ChildAssemblyLimits, ChildAssemblyPolicy, ChildDependencyDisposition,
+    ChildDependencyEntry, ChildDependencyInventory, ChildIncompleteReason,
+    ChildOfflineCompletenessClaim, ChildPresentationSpec, ChildReleaseStatus, ChildScenarioSpec,
+    DEFAULT_MAX_COMBINED_GENERATION_BYTES, ExcludedParentEntry, ExternalDependencyOverride,
+    HYPOTHETICAL_TITLE_PREFIX, ParentExclusionReason, ParentInclusionMode, RelocatedChildReceipt,
+    StagedChildInvestigation, assemble_staged_child_investigation, build_hypothetical_html_shell,
+    build_hypothetical_offline_reader_shell, reconstruct_parent_bundle_from_child,
 };
 pub use html::{
     DecodedHtmlBundleV2, ExtractedHtmlCarrier, HTML_CARRIER_PROFILE_V1, HTML_DISTRIBUTION_DOMAIN,

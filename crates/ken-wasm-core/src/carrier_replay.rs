@@ -393,15 +393,36 @@ struct ValidatedCarrierProfiles {
     resolution_profile_digest: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NumericProfileCompatDoc {
+    profile: String,
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    profile_digest: Option<String>,
+}
+
 fn validate_carrier_profiles(
     bundle: &PortableBundleV2,
     files_by_path: &BTreeMap<&str, &[u8]>,
     query_ir: &QueryIr,
 ) -> Result<ValidatedCarrierProfiles, WasmAdapterError> {
-    let num_doc: CarrierNumericProfileDoc =
+    let num_doc: NumericProfileCompatDoc =
         parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::NumericProfile)?;
+    let declared_digest = match (num_doc.digest.as_deref(), num_doc.profile_digest.as_deref()) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(WasmAdapterError::new(
+                WasmErrorCode::NumericProfileMismatch,
+                format!("numericProfile digest {a:?} disagrees with profileDigest {b:?}"),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let (numeric_profile, numeric_profile_digest) =
-        verify_numeric_profile_binding(&num_doc.profile, num_doc.digest.as_deref())?;
+        verify_numeric_profile_binding(&num_doc.profile, declared_digest)?;
     if query_ir.numeric_profile != numeric_profile.id() {
         return Err(WasmAdapterError::new(
             WasmErrorCode::NumericProfileMismatch,
@@ -1602,89 +1623,172 @@ pub(crate) fn parse_singleton_role_json<T: serde::de::DeserializeOwned>(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PinnedParleyCutCompatDoc {
+    format: String,
+    inventory: AuthoritativeInventory,
+    manifest: CutManifest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CoverageClaimProofCompatEntry {
+    claim_id: String,
+    witness: ken_compiler::evidence::CoverageWitness,
+    proof: crate::protocol::WasmWitnessProof,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CoverageClaimProofsCompatDoc {
+    format: String,
+    claims: Vec<CoverageClaimProofCompatEntry>,
+}
+
+fn find_pinned_parley_cut_compat(
+    pinned: &BTreeMap<&str, &[u8]>,
+) -> Result<Option<PinnedParleyCutCompatDoc>, WasmAdapterError> {
+    for bytes in pinned.values() {
+        let Ok(JsonValue::Object(obj)) = decode_strict_json(bytes) else {
+            continue;
+        };
+        if obj.get("format").and_then(JsonValue::as_str) == Some("ken.pinned-parley-cut/v1") {
+            let parsed: PinnedParleyCutCompatDoc = serde_json::from_value(JsonValue::Object(obj))
+                .map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("invalid ken.pinned-parley-cut/v1 entry: {e}"),
+                )
+            })?;
+            if parsed.format != "ken.pinned-parley-cut/v1" {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    "unexpected format in pinned parley cut entry",
+                ));
+            }
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn parse_pinned_cut_manifest(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<CutManifest, WasmAdapterError> {
-    let bytes = pinned
-        .get(CARRIER_CUT_MANIFEST_PATH)
-        .copied()
-        .ok_or_else(|| {
+    if let Some(bytes) = pinned.get(CARRIER_CUT_MANIFEST_PATH).copied() {
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "cut manifest not UTF-8")
+        })?;
+        return parse_manifest_json(s).map_err(|e| {
             WasmAdapterError::new(
                 WasmErrorCode::MalformedCarrier,
-                format!("carrier missing pinned input {CARRIER_CUT_MANIFEST_PATH:?}"),
+                format!("invalid cut manifest: {e}"),
             )
-        })?;
-    let s = std::str::from_utf8(bytes).map_err(|_| {
-        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "cut manifest not UTF-8")
-    })?;
-    parse_manifest_json(s).map_err(|e| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("invalid cut manifest: {e}"),
-        )
-    })
+        });
+    }
+    if let Some(compat) = find_pinned_parley_cut_compat(pinned)? {
+        return Ok(compat.manifest);
+    }
+    Err(WasmAdapterError::new(
+        WasmErrorCode::MalformedCarrier,
+        format!("carrier missing pinned input {CARRIER_CUT_MANIFEST_PATH:?}"),
+    ))
 }
 
 pub(crate) fn parse_pinned_inventory(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<AuthoritativeInventory, WasmAdapterError> {
-    let bytes = pinned
-        .get(CARRIER_CUT_INVENTORY_PATH)
-        .copied()
-        .ok_or_else(|| {
+    if let Some(bytes) = pinned.get(CARRIER_CUT_INVENTORY_PATH).copied() {
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "inventory not UTF-8")
+        })?;
+        return parse_authoritative_inventory_json(s).map_err(|e| {
             WasmAdapterError::new(
                 WasmErrorCode::MalformedCarrier,
-                format!("carrier missing pinned input {CARRIER_CUT_INVENTORY_PATH:?}"),
+                format!("invalid authoritative inventory: {e}"),
             )
-        })?;
-    let s = std::str::from_utf8(bytes).map_err(|_| {
-        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "inventory not UTF-8")
-    })?;
-    parse_authoritative_inventory_json(s).map_err(|e| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("invalid authoritative inventory: {e}"),
-        )
-    })
+        });
+    }
+    if let Some(compat) = find_pinned_parley_cut_compat(pinned)? {
+        return Ok(compat.inventory);
+    }
+    Err(WasmAdapterError::new(
+        WasmErrorCode::MalformedCarrier,
+        format!("carrier missing pinned input {CARRIER_CUT_INVENTORY_PATH:?}"),
+    ))
 }
 
 fn parse_pinned_claims(
     pinned: &BTreeMap<&str, &[u8]>,
 ) -> Result<BTreeMap<String, ClaimVerificationInput>, WasmAdapterError> {
-    let bytes = pinned.get(CARRIER_CLAIMS_PATH).copied().ok_or_else(|| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("carrier missing pinned input {CARRIER_CLAIMS_PATH:?}"),
-        )
-    })?;
-    let s = std::str::from_utf8(bytes).map_err(|_| {
-        WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "claims JSON not UTF-8")
-    })?;
-    let strict_val = decode_strict_json(s.as_bytes()).map_err(|e| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("strict JSON error in claims: {e}"),
-        )
-    })?;
-    let wire_map: BTreeMap<String, WasmClaimVerificationInput> = serde_json::from_value(strict_val)
-        .map_err(|e| {
+    if let Some(bytes) = pinned.get(CARRIER_CLAIMS_PATH).copied() {
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            WasmAdapterError::new(WasmErrorCode::MalformedCarrier, "claims JSON not UTF-8")
+        })?;
+        let strict_val = decode_strict_json(s.as_bytes()).map_err(|e| {
             WasmAdapterError::new(
                 WasmErrorCode::MalformedCarrier,
-                format!("invalid claims map: {e}"),
+                format!("strict JSON error in claims: {e}"),
             )
         })?;
-    Ok(wire_map
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                k,
-                ClaimVerificationInput {
-                    witness: v.witness,
-                    proof: v.proof.into(),
-                },
-            )
-        })
-        .collect())
+        let wire_map: BTreeMap<String, WasmClaimVerificationInput> =
+            serde_json::from_value(strict_val).map_err(|e| {
+                WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    format!("invalid claims map: {e}"),
+                )
+            })?;
+        return Ok(wire_map
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    ClaimVerificationInput {
+                        witness: v.witness,
+                        proof: v.proof.into(),
+                    },
+                )
+            })
+            .collect());
+    }
+    for bytes in pinned.values() {
+        let Ok(JsonValue::Object(obj)) = decode_strict_json(bytes) else {
+            continue;
+        };
+        if obj.get("format").and_then(JsonValue::as_str) == Some("ken.coverage-claim-proofs/v1") {
+            let parsed: CoverageClaimProofsCompatDoc =
+                serde_json::from_value(JsonValue::Object(obj)).map_err(|e| {
+                    WasmAdapterError::new(
+                        WasmErrorCode::MalformedCarrier,
+                        format!("invalid ken.coverage-claim-proofs/v1 entry: {e}"),
+                    )
+                })?;
+            if parsed.format != "ken.coverage-claim-proofs/v1" {
+                return Err(WasmAdapterError::new(
+                    WasmErrorCode::MalformedCarrier,
+                    "unexpected format in coverage claim proofs entry",
+                ));
+            }
+            return Ok(parsed
+                .claims
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.claim_id,
+                        ClaimVerificationInput {
+                            witness: c.witness,
+                            proof: c.proof.into(),
+                        },
+                    )
+                })
+                .collect());
+        }
+    }
+    Err(WasmAdapterError::new(
+        WasmErrorCode::MalformedCarrier,
+        format!("carrier missing pinned input {CARRIER_CLAIMS_PATH:?}"),
+    ))
 }
 
 fn parse_pinned_segments(
@@ -1992,7 +2096,7 @@ struct ExpectedLineageRefsDoc {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitmentComparison {
+pub(crate) enum CommitmentComparison {
     NotProvided,
     Matched,
     Mismatch,
@@ -2479,7 +2583,7 @@ fn canonical_expected_rows_digest_hex(
     })
 }
 
-fn compare_expected_result_bytes(
+pub(crate) fn compare_expected_result_bytes(
     bytes: &[u8],
     executed: &ExecutedInvestigation,
     numeric_profile: NumericProfile,
@@ -2573,7 +2677,7 @@ fn compare_expected_result_bytes(
     })
 }
 
-fn compare_expected_lineage_bytes(
+pub(crate) fn compare_expected_lineage_bytes(
     bytes: &[u8],
     executed: &ExecutedInvestigation,
 ) -> Result<CommitmentComparison, WasmAdapterError> {
