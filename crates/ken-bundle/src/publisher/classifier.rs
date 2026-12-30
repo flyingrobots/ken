@@ -110,9 +110,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ken_canon::domain_digest_hex;
 use ken_catalog::{CheckedCatalogPair, EvidenceRole};
-use ken_compiler::{Expr, LiteralValue, QueryIr, QueryNode, validate_ir};
+use ken_compiler::{Expr, LiteralValue, QueryIr, QueryNode, query_ir_digest_hex, validate_ir};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::authority::{
     AuthReason, PublicReleaseStatus, RELEASE_BLOCKED_CODE, ReleaseAuthDecision, ReleaseAuthRequest,
@@ -331,6 +333,7 @@ pub enum DisclosureReason {
 #[must_use]
 pub struct DisclosureDecision {
     verdict: ReleaseVerdict,
+    query_ir_digest: String,
     authority_decision: ReleaseAuthDecision,
     inventory: DisclosureInventory,
     deny_reasons: Vec<DisclosureReason>,
@@ -341,6 +344,13 @@ impl DisclosureDecision {
     /// Final verdict (`Allow`, `Review`, or `Deny`), with `Deny` taking precedence over `Review`.
     pub const fn verdict(&self) -> ReleaseVerdict {
         self.verdict
+    }
+
+    /// Canonical SHA-256 hex digest of the assessed logical `QueryIr` (or domain-separated batch
+    /// query digest for multi-dataset evaluations).
+    #[must_use]
+    pub fn query_ir_digest(&self) -> &str {
+        &self.query_ir_digest
     }
 
     /// Uniform unprivileged external status (`RFC 12` §6).
@@ -575,6 +585,8 @@ impl DisclosureClassifier {
             context,
             &mut budget,
         )?;
+        let query_ir_digest = query_ir_digest_hex(&candidate.query)
+            .map_err(|err| InventoryError::InvalidQueryIr(err.to_string()))?;
         let mut linkage = LinkagePass {
             context,
             associations: &mut parts.associations,
@@ -606,6 +618,7 @@ impl DisclosureClassifier {
             authorizer,
             resolved_policy,
             auth_request,
+            query_ir_digest,
             &parts.referenced_relations,
             inventory,
             &parts.hidden_channel_index,
@@ -636,6 +649,7 @@ impl DisclosureClassifier {
         let mut budget = WorkBudget::new(max_steps);
 
         let mut merged = BatchAccumulator::default();
+        let mut batch_query_digests = BTreeMap::new();
         for candidate in candidates {
             if !merged.seen_ids.insert(candidate.dataset_id.clone()) {
                 return Err(InventoryError::DuplicateDatasetId {
@@ -649,8 +663,18 @@ impl DisclosureClassifier {
                 context,
                 &mut budget,
             )?;
+            let query_digest = query_ir_digest_hex(&candidate.query)
+                .map_err(|err| InventoryError::InvalidQueryIr(err.to_string()))?;
+            batch_query_digests.insert(candidate.dataset_id.clone(), query_digest);
             merged.absorb(&candidate.dataset_id, catalog_pair, parts)?;
         }
+        let batch_query_ir_digest = domain_digest_hex(
+            "ken.disclosure-batch-queries/v1",
+            &json!({
+                "packageId": package_id,
+                "queryIrDigests": batch_query_digests,
+            }),
+        )?;
 
         detect_intra_quasi_and_parent_refs(
             package_id,
@@ -690,6 +714,7 @@ impl DisclosureClassifier {
             authorizer,
             resolved_policy,
             auth_request,
+            batch_query_ir_digest,
             &merged.referenced_relations,
             inventory,
             &merged.hidden_channel_index,
@@ -1914,6 +1939,7 @@ fn finalize_decision(
     authorizer: &ReleaseAuthorizer,
     resolved_policy: Option<&ReleasePolicy>,
     auth_request: &ReleaseAuthRequest,
+    query_ir_digest: String,
     referenced_relations: &BTreeSet<String>,
     inventory: DisclosureInventory,
     hidden_channel_index: &BTreeMap<(String, SourceFieldRef), BTreeSet<DependencyChannel>>,
@@ -1980,6 +2006,7 @@ fn finalize_decision(
 
     DisclosureDecision {
         verdict,
+        query_ir_digest,
         authority_decision,
         inventory,
         deny_reasons: eval.deny_reasons.into_iter().collect(),
