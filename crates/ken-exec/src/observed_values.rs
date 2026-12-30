@@ -22,7 +22,7 @@ use ken_compiler::evidence::{
 use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex};
 
 use crate::exec::{ExecError, Row, Value};
-use crate::receipt::{DerivationReceipt, canonical_result_digest_hex};
+use crate::receipt::{DerivationReceipt, canonical_result_digest_hex, verify_derivation_receipt};
 
 /// Exact first semantic difference observed between two [`ObservedValues`] records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +306,9 @@ pub fn compare_rows_values_and_derivation(
 /// Compares two executed row sets together with their full [`DerivationReceipt`]s, keeping
 /// `ken.observed-values/v1` equivalence strictly separate from receipt/evidence equivalence (`EF05`).
 ///
+/// Verifies both `(left_receipt, left_rows)` and `(right_receipt, right_rows)` via
+/// [`verify_derivation_receipt`] before constructing the comparison.
+///
 /// # Errors
 ///
 /// Returns [`ExecError`] if either row set or receipt fails validation or digesting.
@@ -317,6 +320,9 @@ pub fn compare_receipts_values_and_derivation(
     schema: &[ObservedColumn],
     order_semantics: OrderSemantics,
 ) -> Result<ValuesAndDerivationComparison, ExecError> {
+    verify_derivation_receipt(left_receipt, left_rows)?;
+    verify_derivation_receipt(right_receipt, right_rows)?;
+
     let left_obs = build_observed_values(
         left_rows,
         schema,
