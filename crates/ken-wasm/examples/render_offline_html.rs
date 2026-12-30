@@ -20,6 +20,7 @@ use ken_bundle::{
     BundleLimitsV2, HTML_OFFLINE_READER_SHELL_VERSION, HtmlCarrierProfile, OfflineReaderLimits,
     OfflineReaderShellSpec, decode_carrier_v2, write_offline_html_reader_v2_to_path,
 };
+use ken_canon::domain_digest_hex;
 use ken_compiler::evidence::TypedFieldRef;
 use ken_compiler::{
     AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr, GroupKey,
@@ -33,11 +34,13 @@ use ken_exec::{
 use ken_history::{
     CaptureInput, CutFileSource, capture_manifest, resolve_verified_cut, serialize_manifest_jcs,
 };
-use ken_numeric::{ExactBudget, ExactTracker, NumericProfile, profile_digest_hex};
+use ken_numeric::{
+    EXACT_PROFILE_ID, ExactBudget, ExactTracker, KEN_BINARY64_PROFILE_ID, NumericProfile,
+    profile_digest_hex,
+};
 use ken_wasm::{
     BaselineCarrierInputs, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
-    CarrierResolutionProfileDoc, WasmBaseCatalogSpec, WasmBranchRelationSchema, WasmFieldMeta,
-    WasmLimits, WasmMeasureLaw, WasmRelationMeta, build_baseline_investigation_carrier_v2_base64,
+    CarrierResolutionProfileDoc, WasmLimits, build_baseline_investigation_carrier_v2_base64,
     verify_zero_host_imports,
 };
 use parley_vous_core::memory::MemoryFilesystem;
@@ -48,10 +51,6 @@ use serde_json::json;
 const PR08_FIXTURE_JSON: &str =
     include_str!("../../../fixtures/replay/pr06_offline_html_cases.json");
 const RESOLVER_VERSION: &str = "ken.resolver/v1";
-const BASE_CATALOG_DIGEST: &str =
-    "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a";
-const EVIDENCE_CATALOG_DIGEST: &str =
-    "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,66 +143,97 @@ fn build_grouped_sum_ir(relation: &str, profile: NumericProfile) -> QueryIr {
     }
 }
 
-fn build_base_catalog(relation: &str) -> WasmBaseCatalogSpec {
-    let mut fields = BTreeMap::new();
-    fields.insert(
-        "group".to_owned(),
-        WasmFieldMeta {
-            field_id: "group".to_owned(),
-            quantity_kind: "dimension".to_owned(),
-            unit: "unitless".to_owned(),
-            currency: None,
-            temporal_role: None,
-            law: WasmMeasureLaw::NonAdditive,
-            additive_across: Vec::new(),
+struct CanonicalCatalogPair {
+    base_json: Vec<u8>,
+    evidence_json: Vec<u8>,
+    base_digest: String,
+    branch_schema: BranchRelationSchema,
+}
+
+fn build_canonical_catalog_pair(relation: &str) -> Result<CanonicalCatalogPair, String> {
+    let base_catalog_val = json!({
+        "format": "wesley-data-catalog/v2",
+        "semanticProfile": "ken.semantic/v1",
+        "numericProfiles": [EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID],
+        "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+        "relations": [
+            {
+                "name": relation,
+                "layer": "silver",
+                "grain": ["group"],
+                "fields": [
+                    {
+                        "id": "group",
+                        "physicalType": "String",
+                        "semanticType": {
+                            "quantityKind": "GroupId",
+                            "unit": "dimension",
+                            "currency": null,
+                            "temporalRole": null,
+                            "law": "NON_ADDITIVE",
+                            "additiveAcross": [],
+                            "zeroDenominator": null
+                        }
+                    },
+                    {
+                        "id": "value",
+                        "physicalType": "Int64",
+                        "semanticType": {
+                            "quantityKind": "MetricValue",
+                            "unit": "count",
+                            "currency": null,
+                            "temporalRole": null,
+                            "law": "SUM",
+                            "additiveAcross": ["group"],
+                            "zeroDenominator": null
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+    let base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog_val)
+        .map_err(|e| e.to_string())?;
+    let evidence_catalog_val = json!({
+        "format": "ken.evidence-catalog/v1",
+        "baseCatalogDigest": base_digest,
+        "relations": {
+            relation: {
+                "privacyUnit": null,
+                "fields": {
+                    "group": { "nullable": false, "domain": null, "roles": ["public"] },
+                    "value": { "nullable": false, "domain": null, "roles": ["public"] }
+                }
+            }
         },
-    );
-    fields.insert(
-        "value".to_owned(),
-        WasmFieldMeta {
-            field_id: "value".to_owned(),
-            quantity_kind: "count".to_owned(),
-            unit: "items".to_owned(),
-            currency: None,
-            temporal_role: None,
-            law: WasmMeasureLaw::Sum,
-            additive_across: vec!["group".to_owned()],
-        },
-    );
-    let mut relations = BTreeMap::new();
-    relations.insert(
-        relation.to_owned(),
-        WasmRelationMeta {
-            name: relation.to_owned(),
-            grain: vec!["fact_id".to_owned()],
-            fields,
-        },
-    );
-    WasmBaseCatalogSpec {
-        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
-        evidence_catalog_digest: EVIDENCE_CATALOG_DIGEST.to_owned(),
-        relations,
-        branch_schema: WasmBranchRelationSchema {
-            relation: relation.to_owned(),
-            fact_id_field: None,
-            fields: vec![
-                TypedFieldRef {
-                    field_id: "group".to_owned(),
-                    semantic_type: SemanticType::String,
-                    unit: Some("dimension".to_owned()),
-                    currency: None,
-                    temporal_role: None,
-                },
-                TypedFieldRef {
-                    field_id: "value".to_owned(),
-                    semantic_type: SemanticType::ExactInt,
-                    unit: Some("count".to_owned()),
-                    currency: None,
-                    temporal_role: None,
-                },
-            ],
-        },
-    }
+        "relationships": {}
+    });
+    let branch_schema = BranchRelationSchema {
+        relation: relation.to_owned(),
+        fact_id_field: None,
+        fields: vec![
+            TypedFieldRef {
+                field_id: "group".to_owned(),
+                semantic_type: SemanticType::String,
+                unit: Some("dimension".to_owned()),
+                currency: None,
+                temporal_role: None,
+            },
+            TypedFieldRef {
+                field_id: "value".to_owned(),
+                semantic_type: SemanticType::ExactInt,
+                unit: Some("count".to_owned()),
+                currency: None,
+                temporal_role: None,
+            },
+        ],
+    };
+    Ok(CanonicalCatalogPair {
+        base_json: serde_json::to_vec(&base_catalog_val).map_err(|e| e.to_string())?,
+        evidence_json: serde_json::to_vec(&evidence_catalog_val).map_err(|e| e.to_string())?,
+        base_digest,
+        branch_schema,
+    })
 }
 
 struct MountedCaseCut {
@@ -256,17 +286,21 @@ fn build_synthetic_bundle(
     let profile = NumericProfile::ExactV1;
     let ir = build_grouped_sum_ir(&case.relation, profile);
     let ir_digest = query_ir_digest_hex(&ir).map_err(|e| e.to_string())?;
-    let base_catalog = build_base_catalog(&case.relation);
+    let catalog_pair = build_canonical_catalog_pair(&case.relation)?;
 
-    let schema: BranchRelationSchema = base_catalog.branch_schema.clone().into();
     let ctx = ExecContext::with_scopes([case.relation.clone()]);
     let mut tracker = ExactTracker::new(ExactBudget::default());
-    let silver_rows = decode_silver_rows(&resolved.rows, &schema, &mut tracker, &ctx)
-        .map_err(|e| e.to_string())?;
+    let silver_rows = decode_silver_rows(
+        &resolved.rows,
+        &catalog_pair.branch_schema,
+        &mut tracker,
+        &ctx,
+    )
+    .map_err(|e| e.to_string())?;
     let plan = AdmittedPlan {
         query_ir_digest: ir_digest,
         cut_digest: resolved.cut_id.clone(),
-        catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+        catalog_digest: catalog_pair.base_digest,
         obligations: Vec::new(),
     };
     let provider = BranchCutProvider::for_baseline(&resolved.cut_id, &case.relation, silver_rows);
@@ -302,9 +336,8 @@ fn build_synthetic_bundle(
     });
     let inputs = BaselineCarrierInputs {
         query_ir_json: serde_json::to_vec(&ir).map_err(|e| e.to_string())?,
-        base_catalog_json: serde_json::to_vec(&base_catalog).map_err(|e| e.to_string())?,
-        evidence_catalog_json: br#"{"version":"ken.evidence-catalog/v1","relations":["items"]}"#
-            .to_vec(),
+        base_catalog_json: catalog_pair.base_json,
+        evidence_catalog_json: catalog_pair.evidence_json,
         numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
             profile: profile.id().to_owned(),
             digest: Some(profile_digest),

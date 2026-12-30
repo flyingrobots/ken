@@ -30,8 +30,8 @@ mod ken_t08_contract {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2,
@@ -41,6 +41,7 @@ mod ken_t08_contract {
         decode_html_carrier_v2, export_bundle_v2, extract_carrier_bytes_from_html,
         render_offline_html_reader_v2, write_offline_html_reader_v2_to_path,
     };
+    use ken_canon::domain_digest_hex;
     use ken_compiler::evidence::TypedFieldRef;
     use ken_compiler::{
         AdmittedPlan, AggregateOp, DATA_QUERY_IR_VERSION, DEFAULT_EXECUTION_PROFILE, Expr,
@@ -62,11 +63,11 @@ mod ken_t08_contract {
     use ken_wasm::{
         BaselineCarrierInputs, CarrierExecutionProfileDoc, CarrierNumericProfileDoc,
         CarrierResolutionProfileDoc, ReplayInvestigationRequest, ReplayInvestigationResult,
-        ReplayMatchStatus, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmBaseCatalogSpec,
-        WasmBranchRelationSchema, WasmErrorCode, WasmFieldMeta, WasmLimits, WasmMeasureLaw,
-        WasmOperation, WasmRelationMeta, WasmRequest, WasmRequestBudgetOverrides, WasmResponse,
+        ReplayMatchStatus, WASM_REQUEST_VERSION, WASM_RESPONSE_VERSION, WasmErrorCode, WasmLimits,
+        WasmOperation, WasmRequest, WasmRequestBudgetOverrides, WasmResponse,
         build_baseline_investigation_carrier_v2_base64, decode_base64_bounded,
-        execute_request_bytes, verify_zero_host_imports,
+        execute_request_bytes, replay_investigation_from_carrier_with_cancel_arc,
+        verify_zero_host_imports,
     };
     use parley_vous_core::memory::MemoryFilesystem;
     use parley_vous_core::port::{Access, Filesystem, UnixNanos};
@@ -78,10 +79,6 @@ mod ken_t08_contract {
         include_str!("../../../fixtures/replay/pr06_offline_html_cases.json");
 
     const RESOLVER_VERSION: &str = "ken.resolver/v1";
-    const BASE_CATALOG_DIGEST: &str =
-        "455637dd1f608f22e953bb118bd942638ab03d0c70c004bf9f2e81ed5e9faf9a";
-    const EVIDENCE_CATALOG_DIGEST: &str =
-        "893552da47ee8c7704802bba359bf6db8deaa68e4fb847d31f0d77ff3f1ebe39";
 
     /// Minimal syntactically valid zero-import WebAssembly binary (header only) for
     /// fast native-only renderer contract tests that do not execute WASM.
@@ -535,65 +532,104 @@ mod ken_t08_contract {
         }
     }
 
-    fn build_base_catalog(relation: &str, value_type: SemanticType) -> WasmBaseCatalogSpec {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "group".to_owned(),
-            WasmFieldMeta {
-                field_id: "group".to_owned(),
-                quantity_kind: "dimension".to_owned(),
-                unit: "unitless".to_owned(),
-                currency: None,
-                temporal_role: None,
-                law: WasmMeasureLaw::NonAdditive,
-                additive_across: Vec::new(),
+    struct CanonicalCatalogPair {
+        base_json: Vec<u8>,
+        evidence_json: Vec<u8>,
+        base_digest: String,
+        branch_schema: BranchRelationSchema,
+    }
+
+    fn build_canonical_catalog_pair(
+        relation: &str,
+        value_type: SemanticType,
+    ) -> CanonicalCatalogPair {
+        let value_physical_type = match value_type {
+            SemanticType::Binary64Finite => "Float64",
+            _ => "Int64",
+        };
+        let base_catalog_val = json!({
+            "format": "wesley-data-catalog/v2",
+            "semanticProfile": "ken.semantic/v1",
+            "numericProfiles": [EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID],
+            "lawIds": ["D01", "D02", "D03", "D04", "D05", "D06", "S01"],
+            "relations": [
+                {
+                    "name": relation,
+                    "layer": "silver",
+                    "grain": ["group"],
+                    "fields": [
+                        {
+                            "id": "group",
+                            "physicalType": "String",
+                            "semanticType": {
+                                "quantityKind": "GroupId",
+                                "unit": "dimension",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "NON_ADDITIVE",
+                                "additiveAcross": [],
+                                "zeroDenominator": null
+                            }
+                        },
+                        {
+                            "id": "value",
+                            "physicalType": value_physical_type,
+                            "semanticType": {
+                                "quantityKind": "MetricValue",
+                                "unit": "count",
+                                "currency": null,
+                                "temporalRole": null,
+                                "law": "SUM",
+                                "additiveAcross": ["group"],
+                                "zeroDenominator": null
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let base_digest = domain_digest_hex("wesley-data-catalog/v2", &base_catalog_val)
+            .expect("base catalog digest");
+        let evidence_catalog_val = json!({
+            "format": "ken.evidence-catalog/v1",
+            "baseCatalogDigest": base_digest,
+            "relations": {
+                relation: {
+                    "privacyUnit": null,
+                    "fields": {
+                        "group": { "nullable": false, "domain": null, "roles": ["public"] },
+                        "value": { "nullable": false, "domain": null, "roles": ["public"] }
+                    }
+                }
             },
-        );
-        fields.insert(
-            "value".to_owned(),
-            WasmFieldMeta {
-                field_id: "value".to_owned(),
-                quantity_kind: "count".to_owned(),
-                unit: "items".to_owned(),
-                currency: None,
-                temporal_role: None,
-                law: WasmMeasureLaw::Sum,
-                additive_across: vec!["group".to_owned()],
-            },
-        );
-        let mut relations = BTreeMap::new();
-        relations.insert(
-            relation.to_owned(),
-            WasmRelationMeta {
-                name: relation.to_owned(),
-                grain: vec!["fact_id".to_owned()],
-                fields,
-            },
-        );
-        WasmBaseCatalogSpec {
-            catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
-            evidence_catalog_digest: EVIDENCE_CATALOG_DIGEST.to_owned(),
-            relations,
-            branch_schema: WasmBranchRelationSchema {
-                relation: relation.to_owned(),
-                fact_id_field: None,
-                fields: vec![
-                    TypedFieldRef {
-                        field_id: "group".to_owned(),
-                        semantic_type: SemanticType::String,
-                        unit: Some("dimension".to_owned()),
-                        currency: None,
-                        temporal_role: None,
-                    },
-                    TypedFieldRef {
-                        field_id: "value".to_owned(),
-                        semantic_type: value_type,
-                        unit: Some("count".to_owned()),
-                        currency: None,
-                        temporal_role: None,
-                    },
-                ],
-            },
+            "relationships": {}
+        });
+        let branch_schema = BranchRelationSchema {
+            relation: relation.to_owned(),
+            fact_id_field: None,
+            fields: vec![
+                TypedFieldRef {
+                    field_id: "group".to_owned(),
+                    semantic_type: SemanticType::String,
+                    unit: Some("dimension".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+                TypedFieldRef {
+                    field_id: "value".to_owned(),
+                    semantic_type: value_type,
+                    unit: Some("count".to_owned()),
+                    currency: None,
+                    temporal_role: None,
+                },
+            ],
+        };
+        CanonicalCatalogPair {
+            base_json: serde_json::to_vec(&base_catalog_val).expect("base catalog json"),
+            evidence_json: serde_json::to_vec(&evidence_catalog_val)
+                .expect("evidence catalog json"),
+            base_digest,
+            branch_schema,
         }
     }
 
@@ -648,17 +684,21 @@ mod ken_t08_contract {
         let resolved = resolve_verified_cut(&fs, "/cut", &cut_manifest).expect("resolve baseline");
         let ir = build_grouped_sum_ir(relation, numeric_profile.id(), value_type);
         let ir_digest = query_ir_digest_hex(&ir).expect("ir digest");
-        let base_catalog = build_base_catalog(relation, value_type);
-        let schema: BranchRelationSchema = base_catalog.branch_schema.clone().into();
+        let catalog_pair = build_canonical_catalog_pair(relation, value_type);
         let ctx = ExecContext::with_scopes([relation.to_owned()]);
         let mut tracker = ExactTracker::new(ExactBudget::default());
-        let silver_rows = decode_silver_rows(&resolved.rows, &schema, &mut tracker, &ctx)
-            .expect("decode silver rows");
+        let silver_rows = decode_silver_rows(
+            &resolved.rows,
+            &catalog_pair.branch_schema,
+            &mut tracker,
+            &ctx,
+        )
+        .expect("decode silver rows");
 
         let plan = AdmittedPlan {
             query_ir_digest: ir_digest,
             cut_digest: resolved.cut_id.clone(),
-            catalog_digest: BASE_CATALOG_DIGEST.to_owned(),
+            catalog_digest: catalog_pair.base_digest,
             obligations: Vec::new(),
         };
         let provider = BranchCutProvider::for_baseline(&resolved.cut_id, relation, silver_rows);
@@ -691,25 +731,10 @@ mod ken_t08_contract {
         }
 
         let profile_digest = profile_digest_hex(numeric_profile).expect("profile digest");
-        let coverage_manifest_doc = json!({
-            "format": "ken.coverage-manifest/v1",
-            "namespace": namespace,
-            "cutDigest": resolved.cut_id,
-            "segments": [],
-        });
-        let expected_result_doc = json!({
-            "resultDigest": tamper_expected_result_digest.unwrap_or(&expected_result_digest),
-            "derivationDigest": baseline_receipt.derivation_digest,
-        });
-        let expected_lineage_doc = json!({
-            "lineageRefs": expected_lineage_refs,
-        });
-
         let inputs = BaselineCarrierInputs {
             query_ir_json: serde_json::to_vec(&ir).expect("ir json"),
-            base_catalog_json: serde_json::to_vec(&base_catalog).expect("catalog json"),
-            evidence_catalog_json:
-                br#"{"version":"ken.evidence-catalog/v1","relations":["items"]}"#.to_vec(),
+            base_catalog_json: catalog_pair.base_json,
+            evidence_catalog_json: catalog_pair.evidence_json,
             numeric_profile_json: serde_json::to_vec(&CarrierNumericProfileDoc {
                 profile: numeric_profile.id().to_owned(),
                 digest: Some(profile_digest),
@@ -723,16 +748,26 @@ mod ken_t08_contract {
                 resolver_version: RESOLVER_VERSION.to_owned(),
             })
             .expect("res profile json"),
-            coverage_manifest_json: serde_json::to_vec(&coverage_manifest_doc)
-                .expect("coverage manifest json"),
+            coverage_manifest_json: serde_json::to_vec(&json!({
+                "format": "ken.coverage-manifest/v1",
+                "namespace": namespace,
+                "cutDigest": resolved.cut_id,
+                "segments": [],
+            }))
+            .expect("coverage manifest json"),
             cut_manifest_json: serialize_manifest_jcs(&cut_manifest)
                 .expect("cut manifest jcs")
                 .into_bytes(),
             cut_files,
-            expected_result_json: serde_json::to_vec(&expected_result_doc)
-                .expect("expected result json"),
-            expected_lineage_json: serde_json::to_vec(&expected_lineage_doc)
-                .expect("expected lineage json"),
+            expected_result_json: serde_json::to_vec(&json!({
+                "resultDigest": tamper_expected_result_digest.unwrap_or(&expected_result_digest),
+                "derivationDigest": baseline_receipt.derivation_digest,
+            }))
+            .expect("expected result json"),
+            expected_lineage_json: serde_json::to_vec(&json!({
+                "lineageRefs": expected_lineage_refs,
+            }))
+            .expect("expected lineage json"),
         };
 
         let (artifact_digest, carrier_bytes, carrier_b64) =
@@ -1444,7 +1479,18 @@ mod ken_t08_contract {
                 "cancelled replay must fail with Cancelled, got {cancelled_resp:?}"
             );
 
-            // 2. Cooperative cancellation via request override yields deterministic CANCELLED.
+            // 2. Cooperative cancellation via shared Arc<AtomicBool> (J-3 live signal path).
+            let arc_err = replay_investigation_from_carrier_with_cancel_arc(
+                &ReplayInvestigationRequest {
+                    carrier_base64: built.carrier_b64.clone(),
+                },
+                &WasmLimits::default(),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .expect_err("Arc cancellation must fail with Cancelled");
+            assert_eq!(arc_err.code, WasmErrorCode::Cancelled);
+
+            // 3. Cooperative cancellation via request override yields deterministic CANCELLED.
             let (_, req_cancelled) = invoke_native_replay_investigation(
                 &built.carrier_b64,
                 Some(WasmRequestBudgetOverrides {

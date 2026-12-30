@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use ken_bundle::{
     BundleEntryInputV2, BundleKindV2, BundleRoleV2, EntryAvailabilityV2, ParentRefV2,
@@ -18,12 +18,17 @@ use ken_bundle::{
     export_bundle_v2, verify_bundle_v2,
 };
 use ken_canon::decode_strict_json;
+use ken_catalog::{
+    CatalogV2, MeasureLaw as CatalogMeasureLaw, RelationLayer, TemporalRole as CatalogTemporalRole,
+    load_checked_catalog_pair_json,
+};
 use ken_compiler::containment::{
     ClaimVerificationInput, CoverageSolverConfig, CutBoundSegmentStore, ProofBudget, SegmentRow,
 };
 use ken_compiler::domain::DomainBudget;
 use ken_compiler::evidence::{
     CanonicalValue, CoverageManifest, EvidenceLimits, EvidenceSubject, ObservationKind,
+    TypedFieldRef,
 };
 use ken_compiler::footprint::FootprintLimits;
 use ken_compiler::operations::{
@@ -36,8 +41,9 @@ use ken_compiler::trust::{
     trust_snapshot_digest_hex,
 };
 use ken_compiler::{
-    AdmittedPlan, AudienceGrant, CheckedAuthorization, DEFAULT_EXECUTION_PROFILE, QueryIr,
-    RelationMeta, query_ir_digest_hex,
+    AdmittedPlan, AudienceGrant, CheckedAuthorization, DATA_QUERY_IR_VERSION,
+    DEFAULT_EXECUTION_PROFILE, Expr, FieldMeta, Layer, MeasureLaw, QueryIr, QueryNode,
+    RelationMeta, RelationRef, SemanticType, TemporalRole, query_ir_digest_hex,
 };
 use ken_delta::{
     BranchAttributionRequest, BranchDeltaStrategy, BranchReceiptMetadata,
@@ -47,9 +53,9 @@ use ken_delta::{
 };
 use ken_exec::{
     BranchCutProvider, BranchExecError, BranchExecutionOutcome, BranchRelationSchema,
-    DerivationReceipt, ExecContext, ExecutionMetadata, ParleyBranchRequest,
-    canonical_result_digest_hex, decode_silver_rows, emit_derivation_receipt, execute_with_budget,
-    orchestrate_parley_scenario_branch,
+    DerivationReceipt, ExecContext, ExecutionMetadata, InMemoryCutProvider, ParleyBranchRequest,
+    Row, Value, canonical_result_digest_hex, decode_silver_rows, emit_derivation_receipt,
+    execute_with_budget, orchestrate_parley_scenario_branch,
 };
 use ken_history::{
     AssertionOverlay, AuthoritativeInventory, CutManifest, PARLEY_PROVIDER_KIND, ScanError,
@@ -63,12 +69,13 @@ use parley_vous_core::memory::MemoryFilesystem;
 use parley_vous_core::port::{Access, Filesystem, UnixNanos};
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::CancelSignal;
 use crate::base64::{decode_base64_bounded, encode_base64};
 use crate::profiles::verify_numeric_profile_binding;
 use crate::protocol::{
     InspectCarrierResult, ReplayInvestigationRequest, ReplayInvestigationResult, ReplayMatchStatus,
-    ReplayScenarioRequest, ReplayScenarioResult, WasmAdapterError, WasmBaseCatalogSpec,
-    WasmClaimVerificationInput, WasmDeltaStrategy, WasmErrorCode, WasmLimits,
+    ReplayScenarioRequest, ReplayScenarioResult, WasmAdapterError, WasmClaimVerificationInput,
+    WasmDeltaStrategy, WasmErrorCode, WasmLimits,
 };
 use crate::value_codec::encode_rows_to_wire;
 
@@ -203,10 +210,33 @@ pub fn replay_scenario_from_carrier(
     limits: &WasmLimits,
     cancelled: &AtomicBool,
 ) -> Result<ReplayScenarioResult, WasmAdapterError> {
-    check_cancelled(cancelled)?;
+    let signal = CancelSignal::Borrowed(cancelled);
+    replay_scenario_from_carrier_with_signal(request, limits, &signal)
+}
 
-    let bundle = decode_base64_carrier_v2(&request.carrier_base64, limits)?;
-    let caps = verify_bundle_v2(&bundle, limits.bundle_limits).map_err(|e| {
+/// Executes a full counterfactual scenario replay from a `.ken` v2 carrier purely in memory
+/// with a shared [`Arc<AtomicBool>`] cancellation flag wired directly into [`ExecContext`],
+/// enabling live mid-execution cancellation across history replay and query execution.
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] fail-closed on cancellation, malformed carrier, non-offline
+/// carrier, unknown or mismatched numeric profile, admission refusal, missing history,
+/// baseline mismatch, budget exhaustion, or attribution failure.
+pub fn replay_scenario_from_carrier_with_cancel_arc(
+    request: &ReplayScenarioRequest,
+    limits: &WasmLimits,
+    cancelled: Arc<AtomicBool>,
+) -> Result<ReplayScenarioResult, WasmAdapterError> {
+    let signal = CancelSignal::Shared(cancelled);
+    replay_scenario_from_carrier_with_signal(request, limits, &signal)
+}
+
+fn verify_branch_carrier_envelope(
+    bundle: &PortableBundleV2,
+    limits: &WasmLimits,
+) -> Result<String, WasmAdapterError> {
+    let caps = verify_bundle_v2(bundle, limits.bundle_limits).map_err(|e| {
         WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
             format!("carrier verification failed: {e}"),
@@ -224,7 +254,7 @@ pub fn replay_scenario_from_carrier(
             "scenario replay requires a branch v2 carrier",
         ));
     }
-    let parent_artifact_digest = bundle
+    bundle
         .manifest
         .parent
         .as_ref()
@@ -234,20 +264,31 @@ pub fn replay_scenario_from_carrier(
                 WasmErrorCode::MalformedCarrier,
                 "branch carrier missing parent artifact digest",
             )
-        })?;
+        })
+}
 
-    check_cancelled(cancelled)?;
+pub(crate) fn replay_scenario_from_carrier_with_signal(
+    request: &ReplayScenarioRequest,
+    limits: &WasmLimits,
+    cancel: &CancelSignal<'_>,
+) -> Result<ReplayScenarioResult, WasmAdapterError> {
+    cancel.check()?;
+
+    let bundle = decode_base64_carrier_v2(&request.carrier_base64, limits)?;
+    let parent_artifact_digest = verify_branch_carrier_envelope(&bundle, limits)?;
+
+    cancel.check()?;
     let loaded = load_carrier_inputs(&bundle, limits)?;
-    check_cancelled(cancelled)?;
+    cancel.check()?;
 
     let source_token = run_in_memory_admission(&loaded, request, limits)?;
-    check_cancelled(cancelled)?;
+    cancel.check()?;
 
-    let exec_ctx = make_exec_context(&loaded.overlay, cancelled);
+    let exec_ctx = cancel.to_exec_context([loaded.overlay.relation().to_owned()]);
     let plan = AdmittedPlan {
         query_ir_digest: loaded.query_ir_digest.clone(),
         cut_digest: loaded.cut_id.clone(),
-        catalog_digest: loaded.base_catalog.catalog_digest.clone(),
+        catalog_digest: loaded.base_catalog_digest.clone(),
         obligations: Vec::new(),
     };
 
@@ -271,7 +312,7 @@ pub fn replay_scenario_from_carrier(
 
     let outcome = orchestrate_parley_scenario_branch(&loaded.fs, IN_MEMORY_CUT_ROOT, &branch_req);
     let executed = unwrap_branch_outcome(outcome)?;
-    check_cancelled(cancelled)?;
+    cancel.check()?;
 
     let attribution = run_branch_attribution(
         &executed,
@@ -279,6 +320,7 @@ pub fn replay_scenario_from_carrier(
         &source_token,
         &parent_artifact_digest,
         &request.delta_strategy,
+        &exec_ctx,
         limits,
     )?;
 
@@ -317,7 +359,8 @@ pub fn replay_scenario_from_carrier(
 struct LoadedCarrierInputs {
     query_ir: QueryIr,
     query_ir_digest: String,
-    base_catalog: WasmBaseCatalogSpec,
+    base_catalog_digest: String,
+    evidence_catalog_digest: String,
     relation_catalog: BTreeMap<String, RelationMeta>,
     branch_schema: BranchRelationSchema,
     numeric_profile: NumericProfile,
@@ -386,6 +429,222 @@ fn validate_carrier_profiles(
     })
 }
 
+fn load_verified_catalog_pair(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+    numeric_profile: NumericProfile,
+    relation: &str,
+) -> Result<
+    (
+        String,
+        String,
+        BTreeMap<String, RelationMeta>,
+        BranchRelationSchema,
+    ),
+    WasmAdapterError,
+> {
+    let base_bytes = get_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::BaseCatalog)?;
+    let base_str = std::str::from_utf8(base_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "baseCatalog entry is not valid UTF-8",
+        )
+    })?;
+    let ev_bytes = get_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::EvidenceCatalog)?;
+    let ev_str = std::str::from_utf8(ev_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "evidenceCatalog entry is not valid UTF-8",
+        )
+    })?;
+
+    let checked_pair = load_checked_catalog_pair_json(base_str, ev_str).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("catalog pair verification failed: {e}"),
+        )
+    })?;
+    let base_catalog = checked_pair.base();
+    if !base_catalog
+        .numeric_profiles
+        .iter()
+        .any(|p| p == numeric_profile.id())
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::NumericProfileMismatch,
+            format!(
+                "base catalog does not enable numeric profile {:?}",
+                numeric_profile.id()
+            ),
+        ));
+    }
+
+    let base_catalog_digest = checked_pair.base_digest().to_owned();
+    let evidence_catalog_digest = checked_pair.companion_digest().to_owned();
+    let relation_catalog = catalog_v2_to_relation_meta(base_catalog);
+    let branch_schema = relation_schema_from_catalog(base_catalog, relation)?;
+
+    Ok((
+        base_catalog_digest,
+        evidence_catalog_digest,
+        relation_catalog,
+        branch_schema,
+    ))
+}
+
+fn catalog_v2_to_relation_meta(catalog: &CatalogV2) -> BTreeMap<String, RelationMeta> {
+    let mut out = BTreeMap::new();
+    for rel in &catalog.relations {
+        let mut fields = BTreeMap::new();
+        for f in &rel.fields {
+            let law = match f.semantic_type.law {
+                CatalogMeasureLaw::Sum => MeasureLaw::Sum,
+                CatalogMeasureLaw::NonAdditive => MeasureLaw::NonAdditive,
+                CatalogMeasureLaw::Ratio => MeasureLaw::Ratio,
+            };
+            let temporal_role = f.semantic_type.temporal_role.map(|t| match t {
+                CatalogTemporalRole::EventTime => TemporalRole::EventTime,
+                CatalogTemporalRole::ObservationTime => TemporalRole::ObservationTime,
+            });
+            fields.insert(
+                f.id.clone(),
+                FieldMeta {
+                    field_id: f.id.clone(),
+                    quantity_kind: f.semantic_type.quantity_kind.clone(),
+                    unit: f.semantic_type.unit.clone(),
+                    currency: f.semantic_type.currency.clone(),
+                    temporal_role,
+                    law,
+                    additive_across: f.semantic_type.additive_across.iter().cloned().collect(),
+                },
+            );
+        }
+        out.insert(
+            rel.name.clone(),
+            RelationMeta {
+                name: rel.name.clone(),
+                grain: rel.grain.clone(),
+                fields,
+            },
+        );
+    }
+    out
+}
+
+fn relation_schema_from_catalog(
+    catalog: &CatalogV2,
+    relation: &str,
+) -> Result<BranchRelationSchema, WasmAdapterError> {
+    let rel = catalog
+        .relations
+        .iter()
+        .find(|r| r.name == relation)
+        .ok_or_else(|| {
+            WasmAdapterError::new(
+                WasmErrorCode::MalformedCarrier,
+                format!("relation {relation:?} not found in baseCatalog"),
+            )
+        })?;
+    if rel.layer != RelationLayer::Silver {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "relation {relation:?} must have Silver layer, found {:?}",
+                rel.layer
+            ),
+        ));
+    }
+    let mut fields = Vec::with_capacity(rel.fields.len());
+    let mut fact_id_field = None;
+    for f in &rel.fields {
+        let semantic_type = parse_physical_type(&f.physical_type)?;
+        if f.id == "fact_id" && semantic_type == SemanticType::String {
+            fact_id_field = Some("fact_id".to_owned());
+        }
+        let temporal_role = f.semantic_type.temporal_role.map(|t| match t {
+            CatalogTemporalRole::EventTime => TemporalRole::EventTime,
+            CatalogTemporalRole::ObservationTime => TemporalRole::ObservationTime,
+        });
+        fields.push(TypedFieldRef {
+            field_id: f.id.clone(),
+            semantic_type,
+            unit: Some(f.semantic_type.unit.clone()),
+            currency: f.semantic_type.currency.clone(),
+            temporal_role,
+        });
+    }
+    Ok(BranchRelationSchema {
+        relation: rel.name.clone(),
+        fact_id_field,
+        fields,
+    })
+}
+
+fn parse_physical_type(raw: &str) -> Result<SemanticType, WasmAdapterError> {
+    match raw {
+        "String" | "Text" | "Date" => Ok(SemanticType::String),
+        "Int64" | "ExactInt" | "Integer" => Ok(SemanticType::ExactInt),
+        "Rational" | "ExactRational" => Ok(SemanticType::ExactRational),
+        "Float64" | "Binary64Finite" | "Float" => Ok(SemanticType::Binary64Finite),
+        "Bool" | "Boolean" => Ok(SemanticType::Bool),
+        "Timestamp" => Ok(SemanticType::Timestamp),
+        other => Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("unsupported catalog physicalType {other:?}"),
+        )),
+    }
+}
+
+fn parse_verified_coverage_manifest(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+    base_catalog_digest: &str,
+    evidence_catalog_digest: &str,
+) -> Result<CoverageManifest, WasmAdapterError> {
+    let coverage_manifest: CoverageManifest =
+        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::CoverageManifest)?;
+    if coverage_manifest.subject.catalog_digest != base_catalog_digest {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest catalogDigest {:?} disagrees with computed base catalog digest {base_catalog_digest:?}",
+                coverage_manifest.subject.catalog_digest
+            ),
+        ));
+    }
+    if coverage_manifest.subject.evidence_catalog_digest.as_deref() != Some(evidence_catalog_digest)
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!(
+                "coverage manifest evidenceCatalogDigest {:?} disagrees with computed evidence catalog digest {evidence_catalog_digest:?}",
+                coverage_manifest.subject.evidence_catalog_digest
+            ),
+        ));
+    }
+    Ok(coverage_manifest)
+}
+
+fn parse_carrier_overlay(
+    bundle: &PortableBundleV2,
+    files_by_path: &BTreeMap<&str, &[u8]>,
+) -> Result<AssertionOverlay, WasmAdapterError> {
+    let overlay_bytes =
+        get_singleton_role_bytes(bundle, files_by_path, BundleRoleV2::AssertionOverlay)?;
+    let overlay_str = std::str::from_utf8(overlay_bytes).map_err(|_| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            "assertionOverlay entry is not valid UTF-8",
+        )
+    })?;
+    parse_assertion_overlay_json(overlay_str).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::MalformedCarrier,
+            format!("invalid assertion overlay in carrier: {e}"),
+        )
+    })
+}
+
 fn load_carrier_inputs(
     bundle: &PortableBundleV2,
     limits: &WasmLimits,
@@ -404,35 +663,22 @@ fn load_carrier_inputs(
         )
     })?;
     let profiles = validate_carrier_profiles(bundle, &files_by_path, &query_ir)?;
-
-    let base_catalog: WasmBaseCatalogSpec =
-        parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::BaseCatalog)?;
-    let relation_catalog: BTreeMap<String, RelationMeta> = base_catalog
-        .relations
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone().into()))
-        .collect();
-    let branch_schema: BranchRelationSchema = base_catalog.branch_schema.clone().into();
-
-    let coverage_manifest: CoverageManifest =
-        parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::CoverageManifest)?;
+    let overlay = parse_carrier_overlay(bundle, &files_by_path)?;
+    let (base_catalog_digest, evidence_catalog_digest, relation_catalog, branch_schema) =
+        load_verified_catalog_pair(
+            bundle,
+            &files_by_path,
+            profiles.numeric_profile,
+            overlay.relation(),
+        )?;
+    let coverage_manifest = parse_verified_coverage_manifest(
+        bundle,
+        &files_by_path,
+        &base_catalog_digest,
+        &evidence_catalog_digest,
+    )?;
     let trust_snapshot: TrustSnapshot =
         parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::TrustSnapshot)?;
-
-    let overlay_bytes =
-        get_singleton_role_bytes(bundle, &files_by_path, BundleRoleV2::AssertionOverlay)?;
-    let overlay_str = std::str::from_utf8(overlay_bytes).map_err(|_| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            "assertionOverlay entry is not valid UTF-8",
-        )
-    })?;
-    let overlay = parse_assertion_overlay_json(overlay_str).map_err(|e| {
-        WasmAdapterError::new(
-            WasmErrorCode::MalformedCarrier,
-            format!("invalid assertion overlay in carrier: {e}"),
-        )
-    })?;
     let expected_baseline_receipt: DerivationReceipt =
         parse_singleton_role_json(bundle, &files_by_path, BundleRoleV2::BaselineReceipt)?;
 
@@ -477,7 +723,8 @@ fn load_carrier_inputs(
     Ok(LoadedCarrierInputs {
         query_ir,
         query_ir_digest,
-        base_catalog,
+        base_catalog_digest,
+        evidence_catalog_digest,
         relation_catalog,
         branch_schema,
         numeric_profile: profiles.numeric_profile,
@@ -525,9 +772,23 @@ fn build_in_memory_segment_store(
         .source_history
         .canonical_digest_hex()
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
-    store
-        .register_verified_segment("seg-bronze", &bronze_digest, first_rows)
-        .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let mut bronze_count: usize = 0;
+    for seg in &loaded.coverage_manifest.segments {
+        if seg.layer == Layer::Bronze {
+            store
+                .register_verified_segment(&seg.segment_id, &bronze_digest, first_rows.clone())
+                .map_err(|e| {
+                    WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string())
+                })?;
+            bronze_count = bronze_count.saturating_add(1);
+        }
+    }
+    if bronze_count == 0 {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::RequiresEvidence,
+            "coverage manifest declares no Bronze segment for source history",
+        ));
+    }
     Ok(store)
 }
 
@@ -542,8 +803,8 @@ fn build_source_rehearsal_variant(
         namespace: loaded.overlay.namespace().to_owned(),
         native_cut_digest: loaded.cut_id.clone(),
         resolver_version: loaded.coverage_manifest.subject.resolver_version.clone(),
-        catalog_digest: loaded.base_catalog.catalog_digest.clone(),
-        evidence_catalog_digest: Some(loaded.base_catalog.evidence_catalog_digest.clone()),
+        catalog_digest: loaded.base_catalog_digest.clone(),
+        evidence_catalog_digest: Some(loaded.evidence_catalog_digest.clone()),
         numeric_profile_id: loaded.numeric_profile.id().to_owned(),
         numeric_profile_digest: loaded.numeric_profile_digest.clone(),
         execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
@@ -609,11 +870,9 @@ fn run_in_memory_admission(
 ) -> Result<OperationAdmissionToken, WasmAdapterError> {
     let verifier = build_offline_verifier(&request.verifier_keys)?;
 
-    let catalog_pair = PinnedCatalogPair::new(
-        &loaded.base_catalog.catalog_digest,
-        &loaded.base_catalog.evidence_catalog_digest,
-    )
-    .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
+    let catalog_pair =
+        PinnedCatalogPair::new(&loaded.base_catalog_digest, &loaded.evidence_catalog_digest)
+            .map_err(|e| WasmAdapterError::new(WasmErrorCode::MalformedCarrier, e.to_string()))?;
     let scope_binding = ScopeBinding::new(&request.audience, &request.authorization_scope)
         .map_err(|e| WasmAdapterError::new(WasmErrorCode::AdmissionRefused, e.to_string()))?;
     let eval_time = UtcTimestamp::parse(&request.evaluation_time)
@@ -762,9 +1021,159 @@ fn unwrap_branch_outcome(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonicalFieldValueKey {
+    Null,
+    Bool(bool),
+    String(String),
+    ExactInt(String),
+    ExactRational(String, String),
+    Binary64Finite(u64),
+}
+
+type RowFieldKey = BTreeMap<String, CanonicalFieldValueKey>;
+
+fn row_field_key(row: &Row) -> RowFieldKey {
+    row.fields
+        .iter()
+        .map(|(k, v)| {
+            let key = match v {
+                Value::Null => CanonicalFieldValueKey::Null,
+                Value::Bool(b) => CanonicalFieldValueKey::Bool(*b),
+                Value::String(s) => CanonicalFieldValueKey::String(s.clone()),
+                Value::ExactInt(i) => CanonicalFieldValueKey::ExactInt(i.to_canonical_string()),
+                Value::ExactRational(r) => {
+                    CanonicalFieldValueKey::ExactRational(r.num_string(), r.den_string())
+                }
+                Value::Binary64Finite(f) => {
+                    let normalized = if *f == 0.0 { 0.0 } else { *f };
+                    CanonicalFieldValueKey::Binary64Finite(normalized.to_bits())
+                }
+            };
+            (k.clone(), key)
+        })
+        .collect()
+}
+
+fn contains_group_or_project(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Scan { .. } => false,
+        QueryNode::Group { .. } | QueryNode::Project { .. } => true,
+        QueryNode::Filter { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => contains_group_or_project(input),
+    }
+}
+
+fn collect_query_filters(
+    node: &QueryNode,
+    below_group: bool,
+    pre_group: &mut Vec<Expr>,
+    has_post_filter: &mut bool,
+) {
+    match node {
+        QueryNode::Scan { .. } => {}
+        QueryNode::Filter { input, predicate } => {
+            collect_query_filters(input, below_group, pre_group, has_post_filter);
+            if below_group && !contains_group_or_project(input) {
+                pre_group.push(predicate.clone());
+            } else if contains_group_or_project(input) {
+                *has_post_filter = true;
+            } else {
+                pre_group.push(predicate.clone());
+            }
+        }
+        QueryNode::Group { input, .. } => {
+            collect_query_filters(input, true, pre_group, has_post_filter);
+        }
+        QueryNode::Project { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => {
+            collect_query_filters(input, below_group, pre_group, has_post_filter);
+        }
+    }
+}
+
+fn strategy_accepts_silver_predicate(strategy: &WasmDeltaStrategy) -> bool {
+    matches!(
+        strategy,
+        WasmDeltaStrategy::AdditiveSum { .. }
+            | WasmDeltaStrategy::AdditiveCount { .. }
+            | WasmDeltaStrategy::Avg { .. }
+            | WasmDeltaStrategy::OrderStat { .. }
+            | WasmDeltaStrategy::AdditiveWithRankBoundary { .. }
+    )
+}
+
+fn evaluate_silver_filter_keys(
+    loaded: &LoadedCarrierInputs,
+    executed: &ken_exec::ExecutedBranch,
+    pre_group_filters: &[Expr],
+    exec_ctx: &ExecContext,
+    limits: &WasmLimits,
+) -> Result<BTreeSet<RowFieldKey>, WasmAdapterError> {
+    let relation = loaded.overlay.relation();
+    let mut root = QueryNode::Scan {
+        relation: RelationRef {
+            layer: Layer::Silver,
+            name: relation.to_owned(),
+            schema_digest: None,
+        },
+    };
+    for pred in pre_group_filters {
+        root = QueryNode::Filter {
+            input: Box::new(root),
+            predicate: pred.clone(),
+        };
+    }
+    let filter_ir = QueryIr {
+        version: DATA_QUERY_IR_VERSION.to_owned(),
+        root,
+        parameters: loaded.query_ir.parameters.clone(),
+        numeric_profile: loaded.query_ir.numeric_profile.clone(),
+        execution_profile: loaded.query_ir.execution_profile.clone(),
+    };
+    let filter_ir_digest = query_ir_digest_hex(&filter_ir).map_err(|e| {
+        WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            format!("invalid WHERE filter predicate for branch delta attribution: {e}"),
+        )
+    })?;
+    let filter_plan = AdmittedPlan {
+        query_ir_digest: filter_ir_digest,
+        cut_digest: loaded.cut_id.clone(),
+        catalog_digest: loaded.base_catalog_digest.clone(),
+        obligations: Vec::new(),
+    };
+
+    let mut combined_rows = Vec::with_capacity(
+        executed
+            .baseline_silver_rows
+            .len()
+            .saturating_add(executed.branch_silver_rows.len()),
+    );
+    combined_rows.extend(executed.baseline_silver_rows.iter().cloned());
+    combined_rows.extend(executed.branch_silver_rows.iter().cloned());
+
+    let mut provider = InMemoryCutProvider::new();
+    provider.insert(&loaded.cut_id, relation, combined_rows);
+
+    let matched = execute_with_budget(
+        &filter_plan,
+        &filter_ir,
+        &provider,
+        exec_ctx,
+        limits.exact_budget,
+    )
+    .map_err(WasmAdapterError::from_exec)?;
+
+    Ok(matched.iter().map(row_field_key).collect())
+}
+
 fn build_delta_strategy<'a>(
     strategy_wire: &'a WasmDeltaStrategy,
     grain_refs: &'a [&'a str],
+    predicate: Option<&'a dyn Fn(&Row) -> bool>,
 ) -> BranchDeltaStrategy<'a> {
     match strategy_wire {
         WasmDeltaStrategy::SilverDiffOnly { .. } => BranchDeltaStrategy::SilverDiffOnly {
@@ -778,19 +1187,19 @@ fn build_delta_strategy<'a>(
             grain_fields: grain_refs,
             group_field: group_field.as_str(),
             measure_field: measure_field.as_str(),
-            predicate: None,
+            predicate,
         },
         WasmDeltaStrategy::AdditiveCount { group_field, .. } => {
             BranchDeltaStrategy::AdditiveCount {
                 grain_fields: grain_refs,
                 group_field: group_field.as_str(),
-                predicate: None,
+                predicate,
             }
         }
         WasmDeltaStrategy::Avg { measure_field, .. } => BranchDeltaStrategy::Avg {
             grain_fields: grain_refs,
             measure_field: measure_field.as_str(),
-            predicate: None,
+            predicate,
         },
         WasmDeltaStrategy::OrderStat {
             stat,
@@ -800,7 +1209,7 @@ fn build_delta_strategy<'a>(
             stat: (*stat).into(),
             grain_fields: grain_refs,
             measure_field: measure_field.as_str(),
-            predicate: None,
+            predicate,
         },
         WasmDeltaStrategy::RankBoundary {
             rank_field, limit, ..
@@ -821,7 +1230,7 @@ fn build_delta_strategy<'a>(
             measure_field: measure_field.as_str(),
             rank_field: rank_field.as_str(),
             limit: *limit,
-            predicate: None,
+            predicate,
         },
         WasmDeltaStrategy::Unsupported { measure, reason } => BranchDeltaStrategy::Unsupported {
             measure: measure.as_str(),
@@ -836,6 +1245,7 @@ fn run_branch_attribution(
     source_token: &OperationAdmissionToken,
     parent_artifact_digest: &str,
     strategy_wire: &WasmDeltaStrategy,
+    exec_ctx: &ExecContext,
     limits: &WasmLimits,
 ) -> Result<ken_delta::BranchAttribution, WasmAdapterError> {
     let grain_refs_storage: Vec<&str> = match strategy_wire {
@@ -850,7 +1260,47 @@ fn run_branch_attribution(
         }
         WasmDeltaStrategy::Unsupported { .. } => Vec::new(),
     };
-    let strategy = build_delta_strategy(strategy_wire, &grain_refs_storage);
+
+    let mut pre_group_filters = Vec::new();
+    let mut has_post_filter = false;
+    collect_query_filters(
+        &loaded.query_ir.root,
+        false,
+        &mut pre_group_filters,
+        &mut has_post_filter,
+    );
+    if has_post_filter
+        && !matches!(
+            strategy_wire,
+            WasmDeltaStrategy::SilverDiffOnly { .. } | WasmDeltaStrategy::Unsupported { .. }
+        )
+    {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::AttributionError,
+            "post-group or post-projection filter predicate is unsupported for Silver-row delta decomposition",
+        ));
+    }
+
+    let matching_keys =
+        if !pre_group_filters.is_empty() && strategy_accepts_silver_predicate(strategy_wire) {
+            Some(evaluate_silver_filter_keys(
+                loaded,
+                executed,
+                &pre_group_filters,
+                exec_ctx,
+                limits,
+            )?)
+        } else {
+            None
+        };
+
+    let pred_closure = matching_keys
+        .as_ref()
+        .map(|keys| move |row: &Row| keys.contains(&row_field_key(row)));
+    let predicate_ref: Option<&dyn Fn(&Row) -> bool> =
+        pred_closure.as_ref().map(|f| f as &dyn Fn(&Row) -> bool);
+
+    let strategy = build_delta_strategy(strategy_wire, &grain_refs_storage, predicate_ref);
 
     let metadata = BranchReceiptMetadata {
         invocation_id: "ken-wasm-deterministic".to_owned(),
@@ -865,7 +1315,7 @@ fn run_branch_attribution(
         overlay: &loaded.overlay,
         admission_token: source_token,
         parent_artifact_digest,
-        evidence_catalog_digest: &loaded.base_catalog.evidence_catalog_digest,
+        evidence_catalog_digest: &loaded.evidence_catalog_digest,
         resolution_profile_digest: &loaded.resolution_profile_digest,
         strategy,
         budget: limits.exact_budget,
@@ -880,26 +1330,6 @@ fn run_branch_attribution(
         };
         WasmAdapterError::new(code, e.to_string())
     })
-}
-
-fn make_exec_context(overlay: &AssertionOverlay, cancelled: &AtomicBool) -> ExecContext {
-    let mut ctx = ExecContext::with_scopes([overlay.relation().to_owned()]);
-    if cancelled.load(Ordering::SeqCst) {
-        ctx.cancel();
-    } else {
-        ctx.cancelled = Arc::new(AtomicBool::new(false));
-    }
-    ctx
-}
-
-fn check_cancelled(cancelled: &AtomicBool) -> Result<(), WasmAdapterError> {
-    if cancelled.load(Ordering::SeqCst) {
-        return Err(WasmAdapterError::new(
-            WasmErrorCode::Cancelled,
-            "execution cancelled",
-        ));
-    }
-    Ok(())
 }
 
 fn get_singleton_role_bytes<'a>(
@@ -1113,9 +1543,9 @@ fn mount_in_memory_cut_fs(
 pub struct ScenarioCarrierInputs {
     /// Query IR JSON bytes.
     pub query_ir_json: Vec<u8>,
-    /// Base catalog spec JSON bytes ([`WasmBaseCatalogSpec`]).
+    /// Base catalog JSON bytes (`wesley-data-catalog/v2`).
     pub base_catalog_json: Vec<u8>,
-    /// Evidence catalog JSON bytes.
+    /// Evidence catalog JSON bytes (`ken.evidence-catalog/v1` bound to `base_catalog_json`).
     pub evidence_catalog_json: Vec<u8>,
     /// Numeric profile JSON bytes ([`CarrierNumericProfileDoc`]).
     pub numeric_profile_json: Vec<u8>,
@@ -1326,12 +1756,45 @@ struct ExpectedLineageRefsDoc {
 struct LoadedInvestigationInputs {
     query_ir: QueryIr,
     query_ir_digest: String,
-    base_catalog: WasmBaseCatalogSpec,
+    base_catalog_digest: String,
     branch_schema: BranchRelationSchema,
     numeric_profile: NumericProfile,
     numeric_profile_digest: String,
     fs: MemoryFilesystem,
     cut_manifest: CutManifest,
+}
+
+fn collect_scanned_relations(node: &QueryNode, out: &mut BTreeSet<String>) {
+    match node {
+        QueryNode::Scan { relation } => {
+            out.insert(relation.name.clone());
+        }
+        QueryNode::Filter { input, .. }
+        | QueryNode::Project { input, .. }
+        | QueryNode::Group { input, .. }
+        | QueryNode::Sort { input, .. }
+        | QueryNode::Limit { input, .. } => collect_scanned_relations(input, out),
+    }
+}
+
+fn extract_single_scan_relation(node: &QueryNode) -> Result<String, WasmAdapterError> {
+    let mut relations = BTreeSet::new();
+    collect_scanned_relations(node, &mut relations);
+    if relations.len() != 1 {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::InvalidRequest,
+            format!(
+                "offline investigation query must scan exactly one relation, found {}",
+                relations.len()
+            ),
+        ));
+    }
+    relations.into_iter().next().ok_or_else(|| {
+        WasmAdapterError::new(
+            WasmErrorCode::InvalidRequest,
+            "offline investigation query scans no relation",
+        )
+    })
 }
 
 fn load_investigation_evaluator_inputs(
@@ -1340,6 +1803,15 @@ fn load_investigation_evaluator_inputs(
     limits: &WasmLimits,
 ) -> Result<LoadedInvestigationInputs, WasmAdapterError> {
     let query_ir: QueryIr = parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::Query)?;
+    if query_ir.version != DATA_QUERY_IR_VERSION {
+        return Err(WasmAdapterError::new(
+            WasmErrorCode::InvalidRequest,
+            format!(
+                "unsupported query IR version {:?}; expected {DATA_QUERY_IR_VERSION:?}",
+                query_ir.version
+            ),
+        ));
+    }
     let query_ir_digest = query_ir_digest_hex(&query_ir).map_err(|e| {
         WasmAdapterError::new(
             WasmErrorCode::InvalidRequest,
@@ -1373,9 +1845,9 @@ fn load_investigation_evaluator_inputs(
         ));
     }
 
-    let base_catalog: WasmBaseCatalogSpec =
-        parse_singleton_role_json(bundle, files_by_path, BundleRoleV2::BaseCatalog)?;
-    let branch_schema: BranchRelationSchema = base_catalog.branch_schema.clone().into();
+    let relation = extract_single_scan_relation(&query_ir.root)?;
+    let (base_catalog_digest, _evidence_catalog_digest, _relation_catalog, branch_schema) =
+        load_verified_catalog_pair(bundle, files_by_path, numeric_profile, &relation)?;
 
     let pinned_entries: BTreeMap<&str, &[u8]> = bundle
         .manifest
@@ -1394,7 +1866,7 @@ fn load_investigation_evaluator_inputs(
     Ok(LoadedInvestigationInputs {
         query_ir,
         query_ir_digest,
-        base_catalog,
+        base_catalog_digest,
         branch_schema,
         numeric_profile,
         numeric_profile_digest,
@@ -1406,14 +1878,14 @@ fn load_investigation_evaluator_inputs(
 fn resolve_investigation_cut_cancellable(
     loaded: &LoadedInvestigationInputs,
     limits: &WasmLimits,
-    cancelled: &AtomicBool,
+    cancel: &CancelSignal<'_>,
 ) -> Result<ken_history::ResolvedCut, WasmAdapterError> {
     let (_verified_cut, scanned) = verify_and_scan_cut_with_limit_cancellable(
         &loaded.fs,
         IN_MEMORY_CUT_ROOT,
         &loaded.cut_manifest,
         limits.scenario_budget.max_assertions,
-        || cancelled.load(Ordering::SeqCst),
+        || cancel.is_cancelled(),
     )
     .map_err(|e| match e {
         ScanError::Cancelled => {
@@ -1430,7 +1902,7 @@ fn resolve_investigation_cut_cancellable(
 
     let mut assertions = Vec::with_capacity(scanned.records.len());
     for record in &scanned.records {
-        check_cancelled(cancelled)?;
+        cancel.check()?;
         let assertion = parse_assertion(record).map_err(|e| {
             WasmAdapterError::new(
                 WasmErrorCode::MalformedCarrier,
@@ -1439,7 +1911,7 @@ fn resolve_investigation_cut_cancellable(
         })?;
         assertions.push(assertion);
     }
-    check_cancelled(cancelled)?;
+    cancel.check()?;
     resolve_assertions(&scanned.cut_id, &assertions).map_err(|e| {
         WasmAdapterError::new(
             WasmErrorCode::MalformedCarrier,
@@ -1460,14 +1932,9 @@ fn execute_resolved_investigation(
     resolved: &ken_history::ResolvedCut,
     relation: &str,
     limits: &WasmLimits,
-    cancelled: &AtomicBool,
+    cancel: &CancelSignal<'_>,
 ) -> Result<ExecutedInvestigation, WasmAdapterError> {
-    let mut exec_ctx = ExecContext::with_scopes([relation.to_owned()]);
-    if cancelled.load(Ordering::SeqCst) {
-        exec_ctx.cancel();
-    } else {
-        exec_ctx.cancelled = Arc::new(AtomicBool::new(false));
-    }
+    let exec_ctx = cancel.to_exec_context([relation.to_owned()]);
 
     let mut decode_tracker = ExactTracker::new(limits.exact_budget);
     let silver_rows = decode_silver_rows(
@@ -1483,12 +1950,12 @@ fn execute_resolved_investigation(
         BranchExecError::Exec(exec_err) => WasmAdapterError::from_exec(exec_err),
         other => WasmAdapterError::new(WasmErrorCode::ExecutionError, other.to_string()),
     })?;
-    check_cancelled(cancelled)?;
+    cancel.check()?;
 
     let admitted_plan = AdmittedPlan {
         query_ir_digest: loaded.query_ir_digest.clone(),
         cut_digest: resolved.cut_id.clone(),
-        catalog_digest: loaded.base_catalog.catalog_digest.clone(),
+        catalog_digest: loaded.base_catalog_digest.clone(),
         obligations: Vec::new(),
     };
     let provider = BranchCutProvider::for_baseline(&resolved.cut_id, relation, silver_rows);
@@ -1500,7 +1967,7 @@ fn execute_resolved_investigation(
         limits.exact_budget,
     )
     .map_err(WasmAdapterError::from_exec)?;
-    check_cancelled(cancelled)?;
+    cancel.check()?;
 
     let result_digest =
         canonical_result_digest_hex(&output_rows).map_err(WasmAdapterError::from_exec)?;
@@ -1536,7 +2003,8 @@ fn execute_resolved_investigation(
 /// Evaluates an offline `.ken` v2 investigation carrier strictly in memory with zero
 /// source credentials (`T08`, `RFC 13 §4–§5`, `PR06`):
 /// 1. Verifies `.ken` v2 framing, SHA-256 digests, and `offline_complete == true`.
-/// 2. Extracts ONLY evaluator inputs (withholding expected outputs and receipts).
+/// 2. Verifies the canonical `wesley-data-catalog/v2` + `ken.evidence-catalog/v1` pair
+///    and extracts ONLY evaluator inputs (withholding expected outputs and receipts).
 /// 3. Resolves Parley-vous history with cooperative cancellation support.
 /// 4. Decodes Silver rows and executes the full admitted `QueryIr` (including grouping
 ///    and sorting) under the verified native numeric profile and exact budget.
@@ -1552,7 +2020,33 @@ pub fn replay_investigation_from_carrier(
     limits: &WasmLimits,
     cancelled: &AtomicBool,
 ) -> Result<ReplayInvestigationResult, WasmAdapterError> {
-    check_cancelled(cancelled)?;
+    let signal = CancelSignal::Borrowed(cancelled);
+    replay_investigation_from_carrier_with_signal(request, limits, &signal)
+}
+
+/// Evaluates an offline `.ken` v2 investigation carrier strictly in memory with a shared
+/// [`Arc<AtomicBool>`] cancellation flag wired directly into [`ExecContext`], enabling live
+/// mid-execution cancellation during history resolution, Silver decoding, and query sorting.
+///
+/// # Errors
+///
+/// Returns [`WasmAdapterError`] on cancellation, carrier/catalog verification failure,
+/// profile mismatch, budget exhaustion, or execution failure.
+pub fn replay_investigation_from_carrier_with_cancel_arc(
+    request: &ReplayInvestigationRequest,
+    limits: &WasmLimits,
+    cancelled: Arc<AtomicBool>,
+) -> Result<ReplayInvestigationResult, WasmAdapterError> {
+    let signal = CancelSignal::Shared(cancelled);
+    replay_investigation_from_carrier_with_signal(request, limits, &signal)
+}
+
+pub(crate) fn replay_investigation_from_carrier_with_signal(
+    request: &ReplayInvestigationRequest,
+    limits: &WasmLimits,
+    cancel: &CancelSignal<'_>,
+) -> Result<ReplayInvestigationResult, WasmAdapterError> {
+    cancel.check()?;
 
     let bundle = decode_base64_carrier_v2(&request.carrier_base64, limits)?;
     let caps = verify_bundle_v2(&bundle, limits.bundle_limits).map_err(|e| {
@@ -1575,13 +2069,12 @@ pub fn replay_investigation_from_carrier(
         .collect();
     let loaded = load_investigation_evaluator_inputs(&bundle, &files_by_path, limits)?;
     let relation = loaded.branch_schema.relation.clone();
-    check_cancelled(cancelled)?;
+    cancel.check()?;
 
-    let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancelled)?;
-    check_cancelled(cancelled)?;
+    let resolved = resolve_investigation_cut_cancellable(&loaded, limits, cancel)?;
+    cancel.check()?;
 
-    let executed =
-        execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancelled)?;
+    let executed = execute_resolved_investigation(&loaded, &resolved, &relation, limits, cancel)?;
 
     // Independent post-execution comparison: expected outputs were withheld during evaluation.
     let replay_match = compare_withheld_expected_commitments(
@@ -1688,9 +2181,9 @@ fn compare_withheld_expected_commitments(
 pub struct BaselineCarrierInputs {
     /// Query IR JSON bytes.
     pub query_ir_json: Vec<u8>,
-    /// Base catalog spec JSON bytes ([`WasmBaseCatalogSpec`]).
+    /// Base catalog JSON bytes (`wesley-data-catalog/v2`).
     pub base_catalog_json: Vec<u8>,
-    /// Evidence catalog JSON bytes.
+    /// Evidence catalog JSON bytes (`ken.evidence-catalog/v1` bound to `base_catalog_json`).
     pub evidence_catalog_json: Vec<u8>,
     /// Numeric profile JSON bytes ([`CarrierNumericProfileDoc`]).
     pub numeric_profile_json: Vec<u8>,
