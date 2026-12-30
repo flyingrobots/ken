@@ -1,0 +1,8 @@
+# Optional WebAssembly target aliases for KEN (`T07`, `RFC 13` PR06).
+# Requires the optional `wasm32-unknown-unknown` Rust target:
+#   rustup target add wasm32-unknown-unknown
+# Default native builds, CLI commands, and workspace checks are unaffected.
+
+[alias]
+check-wasm = "check -p ken-wasm --target wasm32-unknown-unknown --locked"
+build-wasm = "build -p ken-wasm --target wasm32-unknown-unknown --release --locked"

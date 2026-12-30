@@ -1,0 +1,78 @@
+{
+  "version": "ken.pr06-wasm-reference-cases/v1",
+  "description": "Pinned PR06 / T07 golden, boundary, numeric-profile, and stress fixture cases for native vs offline WebAssembly execution.",
+  "provider": "parley-vous",
+  "authorityId": "ken.trusted-attester/v1",
+  "audience": "audience:t07-offline-wasm",
+  "evaluationTime": "2026-06-15T12:00:00Z",
+  "expectedProfiles": [
+    {
+      "id": "bunny.exact/v1",
+      "kind": "exact"
+    },
+    {
+      "id": "ken.binary64.finite/v1",
+      "kind": "ieee754-binary64-finite"
+    }
+  ],
+  "baselineRestore10": {
+    "namespace": "pr06-restore-10",
+    "relation": "items",
+    "authorizationScope": "scope:pr06-restore-10",
+    "scenarioId": "scen-pr06-retract-15-restore-10",
+    "files": [
+      {
+        "logicalName": "history/items.jsonl",
+        "source": "history",
+        "lines": [
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":1,\"kind\":\"assert\",\"observed_at\":1000,\"effective_at\":1000,\"payload\":{\"group\":\"g1\",\"value\":10}}",
+          "{\"fact_id\":\"r1\",\"run\":\"run-a\",\"seq\":2,\"kind\":\"assert\",\"observed_at\":2000,\"effective_at\":2000,\"payload\":{\"group\":\"g1\",\"value\":15}}",
+          "{\"fact_id\":\"r2\",\"run\":\"run-a\",\"seq\":3,\"kind\":\"assert\",\"observed_at\":3000,\"effective_at\":3000,\"payload\":{\"group\":\"g2\",\"value\":20}}"
+        ]
+      }
+    ],
+    "targets": [
+      {
+        "factId": "r1",
+        "run": "run-a",
+        "seq": 2
+      }
+    ],
+    "expectedBaselineTotals": {
+      "g1": "15",
+      "g2": "20"
+    },
+    "expectedBranchTotals": {
+      "g1": "10",
+      "g2": "20"
+    }
+  },
+  "numericProbes": {
+    "exactIntAboveSafe": {
+      "inputA": "9007199254740993",
+      "inputB": "2",
+      "expectedSum": "9007199254740995",
+      "jsNarrowedWrongValue": "9007199254740992"
+    },
+    "exactRational": {
+      "values": ["0", "0", "1", "1", "1", "2"],
+      "expectedAvgNum": "5",
+      "expectedAvgDen": "6"
+    },
+    "binary64NegativeZero": {
+      "literal": "-0.0",
+      "expectedNormalized": 0
+    },
+    "binary64NonFiniteLiterals": ["NaN", "Infinity", "-Infinity", "1e309"]
+  },
+  "unknownProfiles": [
+    "bunny.decimal/v1",
+    "ken.float32/v1",
+    "unknown.profile/v99",
+    ""
+  ],
+  "budgetExhaustion": {
+    "maxExactOps": 1
+  },
+  "stressIterations": 32
+}

@@ -1,0 +1,34 @@
+[package]
+name = "ken-wasm"
+description = "WebAssembly cdylib target and tracked linear-memory C-ABI boundary for KEN (T07, RFC 13 PR06)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = "warn"
+
+[dependencies]
+ken-wasm-core = { path = "../ken-wasm-core" }
+
+[dev-dependencies]
+ken-bundle = { path = "../ken-bundle" }
+ken-canon = { path = "../ken-canon" }
+ken-compiler = { path = "../ken-compiler" }
+ken-delta = { path = "../ken-delta" }
+ken-exec = { path = "../ken-exec" }
+ken-history = { path = "../ken-history" }
+ken-numeric = { path = "../ken-numeric" }
+parley-vous-core = "0.4.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
