@@ -28,17 +28,18 @@ mod ken_f06_contract {
         AuthorityKind, AuthorityRef, COVERAGE_MANIFEST_DOMAIN, COVERAGE_WITNESS_DOMAIN,
         CanonicalValue, CompletenessKind, ContentRef, CoverageClaim, CoverageDecisionStatus,
         CoverageManifest, CoverageWitness, DEFAULT_COVERAGE_CHECK_VERSION, EstablishmentKind,
-        EvidenceLimits, EvidenceSubject, FieldEquality, FieldInterval, FieldNullConstraint,
-        NullConstraintKind, ObservationKind, PopulationDomain, SegmentDescriptor, TemporalAxis,
-        TypedFieldRef, WitnessCheckResult, decision_digest_hex, manifest_digest_hex,
-        validate_coverage_decision, witness_digest_hex,
+        EvidenceLimits, EvidenceSubject, FieldEquality, FieldInterval, FieldKeySet,
+        FieldNullConstraint, NullConstraintKind, ObservationKind, PopulationDomain,
+        SegmentDescriptor, TemporalAxis, TypedFieldRef, WitnessCheckResult, decision_digest_hex,
+        manifest_digest_hex, validate_coverage_decision, witness_digest_hex,
     };
     use ken_compiler::footprint::FootprintRequest;
     use ken_compiler::trust::{
-        AuthorityScope, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus, OfflineTrustVerifier,
-        PinnedCatalogPair, ScopeBinding, TRUST_SNAPSHOT_DOMAIN, TrustSnapshot, TrustedAuthority,
-        TrustedKey, UtcTimestamp, WitnessGapReason, WitnessProof, WitnessRejectionReason,
-        WitnessVerificationOutcome, trust_snapshot_digest_hex,
+        AuthorityScope, ExpectedWitnessBinding, FreshnessPolicy, KEN_HMAC_SHA256_ALG, KeyStatus,
+        OfflineTrustVerifier, PinnedCatalogPair, ScopeBinding, TRUST_SNAPSHOT_DOMAIN,
+        TrustSnapshot, TrustedAuthority, TrustedKey, UtcTimestamp, VerificationRequest,
+        WitnessGapReason, WitnessProof, WitnessRejectionReason, WitnessVerificationOutcome,
+        trust_snapshot_digest_hex, verify_coverage_witness,
     };
     use ken_compiler::{
         DEFAULT_EXECUTION_PROFILE, FieldMeta, Layer, MeasureLaw, RelationMeta, SemanticType,
@@ -586,8 +587,8 @@ mod ken_f06_contract {
 
     fn sum_proposal_views(proposal: &CoveragePlanProposal, store: &CutBoundSegmentStore) -> i64 {
         let mut total = 0i64;
-        for req_plan in &proposal.requirement_plans {
-            let rows = evaluate_proposal_rows(proposal, &req_plan.requirement_id, store)
+        for req_plan in proposal.requirement_plans() {
+            let rows = evaluate_proposal_rows(proposal, req_plan.requirement_id(), store)
                 .expect("evaluate proposal rows via cut-bound store");
             for row in rows {
                 if let Some(CanonicalValue::ExactInt(v)) = row.values.get("views") {
@@ -714,10 +715,13 @@ mod ken_f06_contract {
             let proposal = outcome
                 .proposal()
                 .expect("Established outcome must yield a plan proposal");
-            assert_eq!(proposal.selected_alternative_id, "alt-partitioned-coverage");
             assert_eq!(
-                proposal.selected_segment_ids,
-                vec!["seg-gh-ken-days-01-02".to_owned()]
+                proposal.selected_alternative_id(),
+                "alt-partitioned-coverage"
+            );
+            assert_eq!(
+                proposal.selected_segment_ids(),
+                &["seg-gh-ken-days-01-02".to_owned()]
             );
 
             // Compare selected segment IDs against independent calendar bitmap oracle.
@@ -728,7 +732,7 @@ mod ken_f06_contract {
             .expect("bitmap covered");
             let expected_ids: BTreeSet<String> = expected_bitmap.into_values().collect();
             let actual_ids: BTreeSet<String> =
-                proposal.selected_segment_ids.iter().cloned().collect();
+                proposal.selected_segment_ids().iter().cloned().collect();
             assert_eq!(actual_ids, expected_ids);
 
             // Evaluate the established partition via the cut-bound adapter: 240 + 90 = 330.
@@ -854,8 +858,8 @@ mod ken_f06_contract {
             assert_eq!(outcome.status(), CoverageDecisionStatus::Established);
             let proposal = outcome.proposal().expect("proposal");
             assert_eq!(
-                proposal.selected_segment_ids,
-                vec![
+                proposal.selected_segment_ids(),
+                &[
                     "seg-ken-day-03-empty".to_owned(),
                     "seg-ken-days-01-02".to_owned()
                 ]
@@ -1009,7 +1013,7 @@ mod ken_f06_contract {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            assert_eq!(proposal.selected_segment_ids, expected_ids);
+            assert_eq!(proposal.selected_segment_ids(), expected_ids.as_slice());
             assert_eq!(sum_proposal_views(proposal, &bundle.store), 330);
         }
 
@@ -1053,8 +1057,8 @@ mod ken_f06_contract {
             assert_eq!(outcome.status(), CoverageDecisionStatus::Established);
             let proposal = outcome.proposal().expect("proposal");
             assert_eq!(
-                proposal.selected_segment_ids,
-                vec!["seg-full-silver-cut1".to_owned()]
+                proposal.selected_segment_ids(),
+                &["seg-full-silver-cut1".to_owned()]
             );
             // Only flyingrobots/ken rows in [01-01, 01-03) are evaluated -> 330 (not bunny/wesley/parley).
             assert_eq!(sum_proposal_views(proposal, &bundle.store), 330);
@@ -1084,7 +1088,8 @@ mod ken_f06_contract {
                     }
                     if let Some(expected_suppliers) = case.expected_suppliers {
                         assert_eq!(
-                            proposal.selected_segment_ids, expected_suppliers,
+                            proposal.selected_segment_ids(),
+                            expected_suppliers.as_slice(),
                             "case {} selected suppliers mismatch",
                             case.id
                         );
@@ -1257,18 +1262,18 @@ mod ken_f06_contract {
             assert_eq!(outcome.status(), CoverageDecisionStatus::Established);
             let proposal = outcome.proposal().expect("proposal");
             assert_eq!(
-                proposal.selected_segment_ids,
-                vec!["seg-alpha".to_owned()],
+                proposal.selected_segment_ids(),
+                &["seg-alpha".to_owned()],
                 "duplicate compatible interval must select only lowest UTF-8 segment_id"
             );
             assert_eq!(
-                proposal.requirement_plans[0].assignments.len(),
+                proposal.requirement_plans()[0].assignments().len(),
                 1,
                 "single cell must have single supplier"
             );
             assert_eq!(
-                proposal.requirement_plans[0].assignments[0].redundant_segment_ids,
-                vec!["seg-zeta".to_owned()]
+                proposal.requirement_plans()[0].assignments()[0].redundant_segment_ids(),
+                &["seg-zeta".to_owned()]
             );
             // Must NOT double-count into 660!
             assert_eq!(sum_proposal_views(proposal, &bundle.store), 330);
@@ -1324,22 +1329,23 @@ mod ken_f06_contract {
 
             assert_eq!(outcome.status(), CoverageDecisionStatus::Established);
             let proposal = outcome.proposal().expect("proposal");
-            let assignments = &proposal.requirement_plans[0].assignments;
+            let assignments = proposal.requirement_plans()[0].assignments();
             assert_eq!(
                 assignments.len(),
                 3,
                 "must partition at all endpoints into 3 disjoint cells"
             );
-            assert_eq!(assignments[0].supplier_segment_id, "seg-b-days12");
+            assert_eq!(assignments[0].supplier_segment_id(), "seg-b-days12");
             assert_eq!(
-                assignments[1].supplier_segment_id, "seg-a-days23",
+                assignments[1].supplier_segment_id(),
+                "seg-a-days23",
                 "overlap cell [01-02, 01-03) must pick canonical lowest UTF-8 segment_id"
             );
             assert_eq!(
-                assignments[1].redundant_segment_ids,
-                vec!["seg-b-days12".to_owned()]
+                assignments[1].redundant_segment_ids(),
+                &["seg-b-days12".to_owned()]
             );
-            assert_eq!(assignments[2].supplier_segment_id, "seg-a-days23");
+            assert_eq!(assignments[2].supplier_segment_id(), "seg-a-days23");
             // 240 + 90 + 70 = 400 (NOT double-counted 490!).
             assert_eq!(sum_proposal_views(proposal, &bundle.store), 400);
         }
@@ -2292,7 +2298,7 @@ mod ken_f06_contract {
                             .collect::<BTreeSet<_>>()
                             .into_iter()
                             .collect();
-                        assert_eq!(proposal.selected_segment_ids, expected_ids);
+                        assert_eq!(proposal.selected_segment_ids(), expected_ids.as_slice());
                     }
                     Err(missing_days) => {
                         assert_eq!(outcome.status(), CoverageDecisionStatus::RequiresEvidence);
@@ -2407,7 +2413,7 @@ mod ken_f06_contract {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    assert_eq!(proposal.selected_segment_ids, expected_ids);
+                    assert_eq!(proposal.selected_segment_ids(), expected_ids.as_slice());
                 } else {
                     gap_count += 1;
                     assert_eq!(outcome.status(), CoverageDecisionStatus::RequiresEvidence);
@@ -2793,6 +2799,1009 @@ mod ken_f06_contract {
             );
             assert_eq!(outcome.status(), CoverageDecisionStatus::Rejected);
             assert!(outcome.proposal().is_none());
+        }
+
+        fn day_event_axis() -> TemporalAxis {
+            TemporalAxis {
+                field_id: "day".to_owned(),
+                temporal_role: TemporalRole::EventTime,
+            }
+        }
+
+        fn solver_config(trust_digest: &str) -> CoverageSolverConfig {
+            CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: trust_digest.to_owned(),
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            }
+        }
+
+        fn assert_d1_dense_after_split(
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+            subject: &EvidenceSubject,
+        ) {
+            let dense_sql = "\
+                SELECT repo, SUM(views) AS views \
+                FROM gh_profile_repo_daily \
+                WHERE repo >= 'a' AND repo < 'z' \
+                  AND day >= '2026-01-01' AND day < '2026-01-02' \
+                GROUP BY repo";
+            let dense_norm = normalize_sql(dense_sql, subject);
+            let make_repo_row = |repo: &str, views: i64| {
+                let mut row = ken_row("2026-01-01", views);
+                row.values
+                    .insert("repo".to_owned(), CanonicalValue::String(repo.to_owned()));
+                row
+            };
+            let day_iv = FieldInterval {
+                field_id: "day".to_owned(),
+                lower_inclusive: Some(CanonicalValue::String("2026-01-01".to_owned())),
+                upper_exclusive: Some(CanonicalValue::String("2026-01-02".to_owned())),
+            };
+            let dom_k = PopulationDomain {
+                equalities: vec![FieldEquality {
+                    field_id: "repo".to_owned(),
+                    value: CanonicalValue::String("k".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![day_iv.clone()],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+                unrestricted: false,
+            };
+            let dom_a_z = PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![
+                    day_iv,
+                    FieldInterval {
+                        field_id: "repo".to_owned(),
+                        lower_inclusive: Some(CanonicalValue::String("a".to_owned())),
+                        upper_exclusive: Some(CanonicalValue::String("z".to_owned())),
+                    },
+                ],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+                unrestricted: false,
+            };
+            let dense_bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![
+                    SegmentSpecInput {
+                        segment_id: "seg-a".to_owned(),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain: dom_k,
+                        temporal_axis: Some(day_event_axis()),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![make_repo_row("k", 100)],
+                    },
+                    SegmentSpecInput {
+                        segment_id: "seg-b".to_owned(),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain: dom_a_z,
+                        temporal_axis: Some(day_event_axis()),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![
+                            make_repo_row("b", 10),
+                            make_repo_row("k", 100),
+                            make_repo_row("m", 20),
+                        ],
+                    },
+                ],
+            );
+            let dense_outcome = run_end_to_end(
+                &dense_norm,
+                &dense_bundle,
+                snapshot,
+                snap_digest,
+                verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(dense_outcome.status(), CoverageDecisionStatus::Established);
+            let dense_proposal = dense_outcome.proposal().expect("dense proposal");
+            let dense_rows = evaluate_proposal_rows(
+                dense_proposal,
+                dense_proposal.requirement_plans()[0].requirement_id(),
+                &dense_bundle.store,
+            )
+            .expect("evaluate dense proposal rows");
+            let k_count = dense_rows
+                .iter()
+                .filter(|r| r.values.get("repo") == Some(&CanonicalValue::String("k".to_owned())))
+                .count();
+            assert_eq!(k_count, 1, "dense point repo=\"k\" must be emitted once");
+            assert_eq!(sum_proposal_views(dense_proposal, &dense_bundle.store), 130);
+        }
+
+        fn build_bool_flag_catalog_and_fields()
+        -> (BTreeMap<String, RelationMeta>, Vec<TypedFieldRef>) {
+            let mut bool_catalog = gh_profile_catalog();
+            bool_catalog
+                .get_mut("gh_profile_repo_daily")
+                .expect("relation")
+                .fields
+                .insert(
+                    "flag".to_owned(),
+                    FieldMeta {
+                        field_id: "flag".to_owned(),
+                        quantity_kind: "Boolean".to_owned(),
+                        unit: "bool".to_owned(),
+                        currency: None,
+                        temporal_role: None,
+                        law: MeasureLaw::NonAdditive,
+                        additive_across: BTreeSet::new(),
+                    },
+                );
+            let mut fields_with_flag = silver_repo_daily_fields();
+            fields_with_flag.push(TypedFieldRef {
+                field_id: "flag".to_owned(),
+                semantic_type: SemanticType::Bool,
+                unit: Some("bool".to_owned()),
+                currency: None,
+                temporal_role: None,
+            });
+            fields_with_flag.sort_by(|a, b| a.field_id.as_bytes().cmp(b.field_id.as_bytes()));
+            (bool_catalog, fields_with_flag)
+        }
+
+        fn assert_d1_bool_null_nonnull_split(
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+            subject: &EvidenceSubject,
+        ) {
+            let (bool_catalog, fields_with_flag) = build_bool_flag_catalog_and_fields();
+            let ir = parse_sql_to_ir(RFC10_TWO_DAY_KEN_SQL).expect("parse SQL");
+            let req =
+                FootprintRequest::query(subject, &bool_catalog, vec![ObservationKind::Values]);
+            let bool_norm =
+                solve_query_demand(&ir, &req, &DomainBudget::DEFAULT).expect("normalize");
+            let flag_dom = |constraint: NullConstraintKind| {
+                let mut d = ken_day_domain("2026-01-01", "2026-01-03");
+                d.null_constraints.push(FieldNullConstraint {
+                    field_id: "flag".to_owned(),
+                    constraint,
+                });
+                d
+            };
+            let flag_row = |day: &str, views: i64, flag: CanonicalValue| {
+                let mut row = ken_row(day, views);
+                row.values.insert("flag".to_owned(), flag);
+                row
+            };
+            let bool_bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![
+                    SegmentSpecInput {
+                        segment_id: "seg-null".to_owned(),
+                        layer: Layer::Silver,
+                        fields: fields_with_flag.clone(),
+                        domain: flag_dom(NullConstraintKind::IsNull),
+                        temporal_axis: Some(day_event_axis()),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![flag_row("2026-01-01", 5, CanonicalValue::Null)],
+                    },
+                    SegmentSpecInput {
+                        segment_id: "seg-nonnull".to_owned(),
+                        layer: Layer::Silver,
+                        fields: fields_with_flag,
+                        domain: flag_dom(NullConstraintKind::IsNotNull),
+                        temporal_axis: Some(day_event_axis()),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![
+                            flag_row("2026-01-01", 10, CanonicalValue::Bool(false)),
+                            flag_row("2026-01-02", 40, CanonicalValue::Bool(true)),
+                        ],
+                    },
+                ],
+            );
+            let pair = catalog_pair();
+            let scope = scope_binding();
+            let config = solver_config(snap_digest);
+            let bool_outcome = verify_and_solve_coverage(
+                &VerifyAndSolveRequest {
+                    footprint: &bool_norm.footprint,
+                    manifest: &bool_bundle.manifest,
+                    claim_inputs: &bool_bundle.claims,
+                    trust_snapshot: snapshot,
+                    catalog_pair: &pair,
+                    audience: AUDIENCE_INTERNAL,
+                    scope_binding: Some(&scope),
+                    evaluation_time: UtcTimestamp::parse(EVAL_TIME).expect("eval time"),
+                    live_revocation_verified: false,
+                    catalog: &bool_catalog,
+                    config: &config,
+                },
+                verifier,
+                &bool_bundle.store,
+            )
+            .expect("bool solve");
+            assert_eq!(bool_outcome.status(), CoverageDecisionStatus::Established);
+            let bool_proposal = bool_outcome.proposal().expect("bool proposal");
+            let nonnull_dom = bool_proposal.requirement_plans()[0]
+                .assignments()
+                .iter()
+                .find(|a| a.supplier_segment_id() == "seg-nonnull")
+                .expect("seg-nonnull assignment")
+                .cell_domain();
+            assert!(
+                nonnull_dom
+                    .null_constraints
+                    .iter()
+                    .any(|nc| nc.field_id == "flag"
+                        && nc.constraint == NullConstraintKind::IsNotNull)
+            );
+            assert!(nonnull_dom.intervals.iter().all(|iv| iv.field_id != "flag"));
+            let bool_rows = evaluate_proposal_rows(
+                bool_proposal,
+                bool_proposal.requirement_plans()[0].requirement_id(),
+                &bool_bundle.store,
+            )
+            .expect("evaluate bool rows");
+            assert!(
+                bool_rows
+                    .iter()
+                    .any(|r| r.values.get("flag") == Some(&CanonicalValue::Bool(true)))
+            );
+            assert_eq!(sum_proposal_views(bool_proposal, &bool_bundle.store), 55);
+        }
+
+        fn assert_d1_calendar_max_day(
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+            subject: &EvidenceSubject,
+        ) {
+            let max_day_sql = "\
+                SELECT repo, SUM(views) AS views \
+                FROM gh_profile_repo_daily \
+                WHERE repo = 'flyingrobots/ken' \
+                  AND day >= '9999-12-30' \
+                GROUP BY repo";
+            let max_day_norm = normalize_sql(max_day_sql, subject);
+            let eq_day = |day: &str| PopulationDomain {
+                equalities: vec![
+                    FieldEquality {
+                        field_id: "day".to_owned(),
+                        value: CanonicalValue::String(day.to_owned()),
+                    },
+                    FieldEquality {
+                        field_id: "repo".to_owned(),
+                        value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                    },
+                ],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::EventTime),
+                unrestricted: false,
+            };
+            let day_axis = Some(TemporalAxis {
+                field_id: "day".to_owned(),
+                temporal_role: TemporalRole::EventTime,
+            });
+            let max_day_bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![
+                    SegmentSpecInput {
+                        segment_id: "seg-9999-12-30".to_owned(),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain: eq_day("9999-12-30"),
+                        temporal_axis: day_axis.clone(),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![ken_row("9999-12-30", 11)],
+                    },
+                    SegmentSpecInput {
+                        segment_id: "seg-9999-12-31".to_owned(),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain: eq_day("9999-12-31"),
+                        temporal_axis: day_axis,
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![ken_row("9999-12-31", 22)],
+                    },
+                ],
+            );
+            let max_day_outcome = run_end_to_end(
+                &max_day_norm,
+                &max_day_bundle,
+                snapshot,
+                snap_digest,
+                verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(
+                max_day_outcome.status(),
+                CoverageDecisionStatus::Established,
+                "CalendarDay max bound 9999-12-31 must not leave a phantom gap"
+            );
+            let max_day_proposal = max_day_outcome.proposal().expect("max day proposal");
+            assert_eq!(
+                sum_proposal_views(max_day_proposal, &max_day_bundle.store),
+                33
+            );
+        }
+
+        #[test]
+        fn d1_dense_after_split_never_double_counts_and_bool_or_max_day_never_drops_rows() {
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            assert_d1_dense_after_split(&snapshot, &snap_digest, &verifier, &subject);
+            assert_d1_bool_null_nonnull_split(&snapshot, &snap_digest, &verifier, &subject);
+            assert_d1_calendar_max_day(&snapshot, &snap_digest, &verifier, &subject);
+        }
+
+        fn d2_malformed_domain_cases() -> Vec<(&'static str, PopulationDomain)> {
+            let empty_dom = || PopulationDomain {
+                equalities: vec![],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+                unrestricted: false,
+            };
+            let eq_dom = |field: &str, value: CanonicalValue| PopulationDomain {
+                equalities: vec![FieldEquality {
+                    field_id: field.to_owned(),
+                    value,
+                }],
+                ..empty_dom()
+            };
+            let ks_dom = |field: &str, values: Vec<CanonicalValue>| PopulationDomain {
+                key_sets: vec![FieldKeySet {
+                    field_id: field.to_owned(),
+                    values,
+                }],
+                ..empty_dom()
+            };
+            vec![
+                ("empty-non-unrestricted", empty_dom()),
+                ("null-equality", eq_dom("repo", CanonicalValue::Null)),
+                (
+                    "null-key-set-member",
+                    ks_dom(
+                        "repo",
+                        vec![
+                            CanonicalValue::String("flyingrobots/ken".to_owned()),
+                            CanonicalValue::Null,
+                        ],
+                    ),
+                ),
+                (
+                    "mismatched-equality-type",
+                    eq_dom(
+                        "repo",
+                        CanonicalValue::ExactInt(ExactInt::parse("42").expect("int")),
+                    ),
+                ),
+                (
+                    "mixed-key-set-types",
+                    ks_dom(
+                        "repo",
+                        vec![
+                            CanonicalValue::String("flyingrobots/ken".to_owned()),
+                            CanonicalValue::ExactInt(ExactInt::parse("7").expect("int")),
+                        ],
+                    ),
+                ),
+                (
+                    "mismatched-unprojected-field-type",
+                    eq_dom("clones", CanonicalValue::String("not-a-count".to_owned())),
+                ),
+                (
+                    "non-iso-calendar-day",
+                    ken_day_domain("2026-13-45", "2026-99-99"),
+                ),
+                (
+                    "inverted-interval",
+                    ken_day_domain("2026-01-03", "2026-01-01"),
+                ),
+                (
+                    "contradictory-merged-axis",
+                    PopulationDomain {
+                        equalities: vec![FieldEquality {
+                            field_id: "day".to_owned(),
+                            value: CanonicalValue::String("2026-01-01".to_owned()),
+                        }],
+                        intervals: vec![FieldInterval {
+                            field_id: "day".to_owned(),
+                            lower_inclusive: Some(CanonicalValue::String("2026-01-02".to_owned())),
+                            upper_exclusive: Some(CanonicalValue::String("2026-01-03".to_owned())),
+                        }],
+                        temporal_role: Some(TemporalRole::EventTime),
+                        ..empty_dom()
+                    },
+                ),
+            ]
+        }
+
+        #[test]
+        fn d2_rejects_empty_non_unrestricted_segment_domain_null_members_and_type_mismatches() {
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let norm = normalize_sql(RFC10_TWO_DAY_KEN_SQL, &subject);
+
+            for (label, domain) in d2_malformed_domain_cases() {
+                let temporal_axis = domain.temporal_role.map(|role| TemporalAxis {
+                    field_id: "day".to_owned(),
+                    temporal_role: role,
+                });
+                let bundle = build_attested_bundle(
+                    &subject,
+                    &snap_digest,
+                    vec![SegmentSpecInput {
+                        segment_id: format!("seg-{label}"),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain,
+                        temporal_axis,
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                    }],
+                );
+                let outcome = run_end_to_end(
+                    &norm,
+                    &bundle,
+                    &snapshot,
+                    &snap_digest,
+                    &verifier,
+                    ProofBudget::DEFAULT,
+                );
+                assert_eq!(
+                    outcome.status(),
+                    CoverageDecisionStatus::Rejected,
+                    "case {label} must reject as MalformedSegmentDomain"
+                );
+                assert!(
+                    outcome.rejections().iter().any(|r| matches!(
+                        r.kind,
+                        CoverageRejectionKind::MalformedSegmentDomain { .. }
+                    )),
+                    "case {label} expected MalformedSegmentDomain, got {:?}",
+                    outcome.rejections()
+                );
+            }
+
+            let mut null_iv_bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-null-iv".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: ken_day_domain("2026-01-01", "2026-01-03"),
+                    temporal_axis: Some(TemporalAxis {
+                        field_id: "day".to_owned(),
+                        temporal_role: TemporalRole::EventTime,
+                    }),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                }],
+            );
+            null_iv_bundle.manifest.segments[0].domain.intervals[0].lower_inclusive =
+                Some(CanonicalValue::Null);
+            let catalog = gh_profile_catalog();
+            let config = CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: snap_digest,
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            };
+            assert!(
+                solve_coverage(
+                    &norm.footprint,
+                    &null_iv_bundle.manifest,
+                    &[],
+                    &catalog,
+                    &null_iv_bundle.store,
+                    &config,
+                )
+                .is_err(),
+                "NULL interval bound must be rejected"
+            );
+        }
+
+        fn mint_verified_witness(
+            witness: &CoverageWitness,
+            expected: &ExpectedWitnessBinding,
+            proof: &WitnessProof,
+            snapshot: &TrustSnapshot,
+            verifier: &OfflineTrustVerifier,
+        ) -> WitnessVerificationOutcome {
+            let outcome = verify_coverage_witness(
+                &VerificationRequest {
+                    witness,
+                    expected,
+                    proof,
+                    trust_snapshot: snapshot,
+                    evaluation_time: UtcTimestamp::parse(EVAL_TIME).expect("eval time"),
+                    live_revocation_verified: false,
+                    limits: &EvidenceLimits::DEFAULT,
+                },
+                verifier,
+            );
+            assert!(matches!(
+                outcome,
+                WitnessVerificationOutcome::Established(_)
+            ));
+            outcome
+        }
+
+        fn assert_d3_asymmetric_temporal_axis(
+            norm: &DomainNormalization,
+            subject: &EvidenceSubject,
+            base_bundle: &BuiltManifestBundle,
+            valid_checked: &WitnessVerificationOutcome,
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+        ) {
+            let catalog = gh_profile_catalog();
+            let matching_config = solver_config(snap_digest);
+            let no_role_domain = PopulationDomain {
+                equalities: vec![FieldEquality {
+                    field_id: "repo".to_owned(),
+                    value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![],
+                null_constraints: vec![],
+                temporal_role: None,
+                unrestricted: false,
+            };
+            let no_role_bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-no-role".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: no_role_domain.clone(),
+                    temporal_axis: None,
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                }],
+            );
+            let nr_seg = &no_role_bundle.manifest.segments[0];
+            let nr_claim = &no_role_bundle.manifest.coverage_claims[0];
+            let nr_input = &no_role_bundle.claims[&nr_claim.claim_id];
+            let ContentRef::Local { content_digest, .. } = &nr_seg.content_ref else {
+                panic!("expected local content ref");
+            };
+            let none_axis_expected = ExpectedWitnessBinding {
+                subject: subject.clone(),
+                catalog_pair: catalog_pair(),
+                layer: nr_seg.layer,
+                relation: nr_seg.relation.clone(),
+                claim_kind: nr_seg.completeness_kind,
+                temporal_axis: None,
+                verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                audience: AUDIENCE_INTERNAL.to_owned(),
+                scope_binding: Some(scope_binding()),
+                domain: Some(no_role_domain),
+                covered_content_digests: vec![content_digest.clone()],
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+            };
+            let checked_none_axis = mint_verified_witness(
+                &nr_input.witness,
+                &none_axis_expected,
+                &nr_input.proof,
+                snapshot,
+                verifier,
+            );
+            let mut manifest_with_axis = no_role_bundle.manifest.clone();
+            manifest_with_axis.segments[0].temporal_axis = Some(day_event_axis());
+            manifest_with_axis.manifest_digest = None;
+            manifest_with_axis.manifest_digest =
+                Some(manifest_digest_hex(&manifest_with_axis).expect("rehash"));
+            let some_vs_none = solve_coverage(
+                &norm.footprint,
+                &manifest_with_axis,
+                &[VerifiedSegmentClaim {
+                    claim_id: nr_claim.claim_id.clone(),
+                    segment_id: nr_seg.segment_id.clone(),
+                    verification: checked_none_axis,
+                }],
+                &catalog,
+                &no_role_bundle.store,
+                &matching_config,
+            )
+            .expect("solve");
+            assert_eq!(some_vs_none.status(), CoverageDecisionStatus::Rejected);
+
+            let mut manifest_no_axis = base_bundle.manifest.clone();
+            manifest_no_axis.segments[0].temporal_axis = None;
+            manifest_no_axis.manifest_digest = None;
+            manifest_no_axis.manifest_digest =
+                Some(manifest_digest_hex(&manifest_no_axis).expect("rehash"));
+            let none_vs_some = solve_coverage(
+                &norm.footprint,
+                &manifest_no_axis,
+                &[VerifiedSegmentClaim {
+                    claim_id: base_bundle.manifest.coverage_claims[0].claim_id.clone(),
+                    segment_id: base_bundle.manifest.segments[0].segment_id.clone(),
+                    verification: valid_checked.clone(),
+                }],
+                &catalog,
+                &base_bundle.store,
+                &matching_config,
+            )
+            .expect("solve");
+            assert_eq!(none_vs_some.status(), CoverageDecisionStatus::Rejected);
+        }
+
+        fn assert_d3_verifier_profile_and_kind(
+            norm: &DomainNormalization,
+            base_bundle: &BuiltManifestBundle,
+            valid_expected: &ExpectedWitnessBinding,
+            valid_checked: &WitnessVerificationOutcome,
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+        ) {
+            let catalog = gh_profile_catalog();
+            let seg = &base_bundle.manifest.segments[0];
+            let claim = &base_bundle.manifest.coverage_claims[0];
+            let claim_input = &base_bundle.claims[&claim.claim_id];
+
+            let mut v2_snapshot = snapshot.clone();
+            v2_snapshot.authorities[0]
+                .scope
+                .allowed_verifier_profiles
+                .push("ken.verifier/v2".to_owned());
+            v2_snapshot.snapshot_digest = None;
+            let v2_digest = trust_snapshot_digest_hex(&v2_snapshot).expect("v2 digest");
+            v2_snapshot.snapshot_digest = Some(v2_digest.clone());
+            let mut wit_v2 = claim_input.witness.clone();
+            "ken.verifier/v2".clone_into(&mut wit_v2.authority_ref.verifier_profile_id);
+            wit_v2.authority_ref.trust_snapshot_digest = Some(v2_digest.clone());
+            wit_v2.witness_digest = None;
+            let wit_v2_digest = witness_digest_hex(&wit_v2).expect("wit v2 digest");
+            wit_v2.witness_digest = Some(wit_v2_digest.clone());
+            let proof_v2 = OfflineTrustVerifier::sign_attestation(
+                &wit_v2,
+                &v2_digest,
+                AUDIENCE_INTERNAL,
+                ACTIVE_KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                ACTIVE_SECRET_HEX,
+            )
+            .expect("sign v2");
+            let mut expected_v2 = valid_expected.clone();
+            "ken.verifier/v2".clone_into(&mut expected_v2.verifier_profile_id);
+            let checked_v2 = mint_verified_witness(
+                &wit_v2,
+                &expected_v2,
+                &WitnessProof::Attestation(proof_v2),
+                &v2_snapshot,
+                verifier,
+            );
+            let mut manifest_v1_profile = base_bundle.manifest.clone();
+            manifest_v1_profile.coverage_claims[0].witness_digest = Some(wit_v2_digest);
+            manifest_v1_profile.manifest_digest = None;
+            manifest_v1_profile.manifest_digest =
+                Some(manifest_digest_hex(&manifest_v1_profile).expect("rehash"));
+            let config_v2 = CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: v2_digest,
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            };
+            let wrong_profile = solve_coverage(
+                &norm.footprint,
+                &manifest_v1_profile,
+                &[VerifiedSegmentClaim {
+                    claim_id: claim.claim_id.clone(),
+                    segment_id: seg.segment_id.clone(),
+                    verification: checked_v2,
+                }],
+                &catalog,
+                &base_bundle.store,
+                &config_v2,
+            )
+            .expect("solve");
+            assert_eq!(wrong_profile.status(), CoverageDecisionStatus::Rejected);
+
+            let mut manifest_reconstructed = base_bundle.manifest.clone();
+            manifest_reconstructed.coverage_claims[0].establishment_kind =
+                EstablishmentKind::Reconstructed;
+            manifest_reconstructed.manifest_digest = None;
+            manifest_reconstructed.manifest_digest =
+                Some(manifest_digest_hex(&manifest_reconstructed).expect("rehash"));
+            let matching_config = CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: snap_digest.to_owned(),
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            };
+            let wrong_kind = solve_coverage(
+                &norm.footprint,
+                &manifest_reconstructed,
+                &[VerifiedSegmentClaim {
+                    claim_id: claim.claim_id.clone(),
+                    segment_id: seg.segment_id.clone(),
+                    verification: valid_checked.clone(),
+                }],
+                &catalog,
+                &base_bundle.store,
+                &matching_config,
+            )
+            .expect("solve");
+            assert_eq!(wrong_kind.status(), CoverageDecisionStatus::Rejected);
+        }
+
+        fn assert_d3_unestablished_rejected_witness(
+            norm: &DomainNormalization,
+            subject: &EvidenceSubject,
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+        ) {
+            let catalog = gh_profile_catalog();
+            let matching_config = CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: snap_digest.to_owned(),
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            };
+            let mut unest_bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-unest-revoked".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: ken_day_domain("2026-01-01", "2026-01-03"),
+                    temporal_axis: Some(TemporalAxis {
+                        field_id: "day".to_owned(),
+                        temporal_role: TemporalRole::EventTime,
+                    }),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                }],
+            );
+            unest_bundle.manifest.coverage_claims[0].establishment_kind =
+                EstablishmentKind::Unestablished;
+            unest_bundle.manifest.manifest_digest = None;
+            unest_bundle.manifest.manifest_digest =
+                Some(manifest_digest_hex(&unest_bundle.manifest).expect("rehash"));
+            let unest_input = unest_bundle
+                .claims
+                .get_mut("claim-seg-unest-revoked")
+                .expect("claim input");
+            let revoked_proof = OfflineTrustVerifier::sign_attestation(
+                &unest_input.witness,
+                snap_digest,
+                AUDIENCE_INTERNAL,
+                REVOKED_KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                REVOKED_SECRET_HEX,
+            )
+            .expect("sign with revoked key");
+            unest_input.proof = WitnessProof::Attestation(revoked_proof);
+
+            let unest_e2e = run_end_to_end(
+                norm,
+                &unest_bundle,
+                snapshot,
+                snap_digest,
+                verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(unest_e2e.status(), CoverageDecisionStatus::Rejected);
+            assert!(
+                unest_e2e
+                    .rejections()
+                    .iter()
+                    .any(|r| matches!(r.kind, CoverageRejectionKind::RejectedWitness { .. }))
+            );
+
+            let unest_direct = solve_coverage(
+                &norm.footprint,
+                &unest_bundle.manifest,
+                &[VerifiedSegmentClaim {
+                    claim_id: "claim-seg-unest-revoked".to_owned(),
+                    segment_id: "seg-unest-revoked".to_owned(),
+                    verification: WitnessVerificationOutcome::Rejected {
+                        reasons: vec![WitnessRejectionReason::KeyRevoked {
+                            key_id: REVOKED_KEY_ID.to_owned(),
+                        }],
+                    },
+                }],
+                &catalog,
+                &unest_bundle.store,
+                &matching_config,
+            )
+            .expect("solve");
+            assert_eq!(unest_direct.status(), CoverageDecisionStatus::Rejected);
+            assert!(
+                unest_direct
+                    .rejections()
+                    .iter()
+                    .any(|r| matches!(r.kind, CoverageRejectionKind::RejectedWitness { .. }))
+            );
+        }
+
+        fn assert_d3_trust_profile_mismatch(
+            norm: &DomainNormalization,
+            subject: &EvidenceSubject,
+            base_bundle: &BuiltManifestBundle,
+            valid_checked: &WitnessVerificationOutcome,
+            snapshot: &TrustSnapshot,
+            snap_digest: &str,
+            verifier: &OfflineTrustVerifier,
+        ) {
+            let catalog = gh_profile_catalog();
+            let pair = catalog_pair();
+            let scope = scope_binding();
+            let wrong_trust_config = CoverageSolverConfig {
+                admission_policy_digest: ADMISSION_POLICY_DIGEST.to_owned(),
+                trust_profile_digest: "9".repeat(64),
+                proof_budget: ProofBudget::DEFAULT,
+                evidence_limits: EvidenceLimits::DEFAULT,
+            };
+            let eval_time = UtcTimestamp::parse(EVAL_TIME).expect("eval time");
+            let wrong_trust_e2e = verify_and_solve_coverage(
+                &VerifyAndSolveRequest {
+                    footprint: &norm.footprint,
+                    manifest: &base_bundle.manifest,
+                    claim_inputs: &base_bundle.claims,
+                    trust_snapshot: snapshot,
+                    catalog_pair: &pair,
+                    audience: AUDIENCE_INTERNAL,
+                    scope_binding: Some(&scope),
+                    evaluation_time: eval_time,
+                    live_revocation_verified: false,
+                    catalog: &catalog,
+                    config: &wrong_trust_config,
+                },
+                verifier,
+                &base_bundle.store,
+            )
+            .expect("solve");
+            assert_eq!(wrong_trust_e2e.status(), CoverageDecisionStatus::Rejected);
+
+            let empty_bundle = build_attested_bundle(subject, snap_digest, vec![]);
+            let empty_wrong_trust = verify_and_solve_coverage(
+                &VerifyAndSolveRequest {
+                    footprint: &norm.footprint,
+                    manifest: &empty_bundle.manifest,
+                    claim_inputs: &empty_bundle.claims,
+                    trust_snapshot: snapshot,
+                    catalog_pair: &pair,
+                    audience: AUDIENCE_INTERNAL,
+                    scope_binding: Some(&scope),
+                    evaluation_time: eval_time,
+                    live_revocation_verified: false,
+                    catalog: &catalog,
+                    config: &wrong_trust_config,
+                },
+                verifier,
+                &empty_bundle.store,
+            )
+            .expect("solve");
+            assert_eq!(empty_wrong_trust.status(), CoverageDecisionStatus::Rejected);
+
+            let seg = &base_bundle.manifest.segments[0];
+            let claim = &base_bundle.manifest.coverage_claims[0];
+            let direct_wrong_trust = solve_coverage(
+                &norm.footprint,
+                &base_bundle.manifest,
+                &[VerifiedSegmentClaim {
+                    claim_id: claim.claim_id.clone(),
+                    segment_id: seg.segment_id.clone(),
+                    verification: valid_checked.clone(),
+                }],
+                &catalog,
+                &base_bundle.store,
+                &wrong_trust_config,
+            )
+            .expect("solve");
+            assert_eq!(
+                direct_wrong_trust.status(),
+                CoverageDecisionStatus::Rejected
+            );
+            assert!(direct_wrong_trust.rejections().iter().any(|r| matches!(
+                r.kind,
+                CoverageRejectionKind::WitnessSegmentBindingMismatch { .. }
+            )));
+        }
+
+        #[test]
+        fn d3_enforces_trust_profile_exact_temporal_axis_verifier_profile_kind_and_unestablished_rejection()
+         {
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let norm = normalize_sql(RFC10_TWO_DAY_KEN_SQL, &subject);
+            let base_bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-days-01-02".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: ken_day_domain("2026-01-01", "2026-01-03"),
+                    temporal_axis: Some(TemporalAxis {
+                        field_id: "day".to_owned(),
+                        temporal_role: TemporalRole::EventTime,
+                    }),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                }],
+            );
+            let seg = &base_bundle.manifest.segments[0];
+            let claim = &base_bundle.manifest.coverage_claims[0];
+            let claim_input = &base_bundle.claims[&claim.claim_id];
+            let ContentRef::Local { content_digest, .. } = &seg.content_ref else {
+                panic!("expected local content ref");
+            };
+            let valid_expected = ExpectedWitnessBinding {
+                subject: subject.clone(),
+                catalog_pair: catalog_pair(),
+                layer: seg.layer,
+                relation: seg.relation.clone(),
+                claim_kind: seg.completeness_kind,
+                temporal_axis: seg.temporal_axis.clone(),
+                verifier_profile_id: VERIFIER_PROFILE_ID.to_owned(),
+                audience: AUDIENCE_INTERNAL.to_owned(),
+                scope_binding: Some(scope_binding()),
+                domain: Some(seg.domain.clone()),
+                covered_content_digests: vec![content_digest.clone()],
+                instantiated_requirement_digest: None,
+                derivation_digest: None,
+            };
+            let valid_checked = mint_verified_witness(
+                &claim_input.witness,
+                &valid_expected,
+                &claim_input.proof,
+                &snapshot,
+                &verifier,
+            );
+
+            assert_d3_trust_profile_mismatch(
+                &norm,
+                &subject,
+                &base_bundle,
+                &valid_checked,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+            );
+            assert_d3_asymmetric_temporal_axis(
+                &norm,
+                &subject,
+                &base_bundle,
+                &valid_checked,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+            );
+            assert_d3_verifier_profile_and_kind(
+                &norm,
+                &base_bundle,
+                &valid_expected,
+                &valid_checked,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+            );
+            assert_d3_unestablished_rejected_witness(
+                &norm,
+                &subject,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+            );
         }
     }
 }

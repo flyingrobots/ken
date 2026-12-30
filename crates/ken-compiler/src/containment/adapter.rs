@@ -310,9 +310,9 @@ pub fn evaluate_proposal_rows(
     adapter: &dyn SegmentContentAdapter,
 ) -> Result<Vec<SegmentRow>, ContainmentError> {
     let Some(plan) = proposal
-        .requirement_plans
+        .requirement_plans()
         .iter()
-        .find(|p| p.requirement_id == requirement_id)
+        .find(|p| p.requirement_id() == requirement_id)
     else {
         return Err(ContainmentError::EvaluationFailed {
             segment_id: "<none>".to_owned(),
@@ -321,21 +321,21 @@ pub fn evaluate_proposal_rows(
     };
 
     let mut out = Vec::new();
-    for assignment in &plan.assignments {
+    for assignment in plan.assignments() {
         let query = SegmentContentQuery {
-            subject: &proposal.subject,
-            segment_id: &assignment.supplier_segment_id,
-            expected_content_digest: &assignment.supplier_content_digest,
-            cell_domain: &assignment.cell_domain,
-            atomic_cell: None,
+            subject: proposal.subject(),
+            segment_id: assignment.supplier_segment_id(),
+            expected_content_digest: assignment.supplier_content_digest(),
+            cell_domain: assignment.cell_domain(),
+            atomic_cell: Some(assignment.atomic_cell()),
         };
         match adapter.fetch_cell_rows(&query) {
             SegmentContentResult::Rows(rows) => {
-                if assignment.supplier_completeness_kind == CompletenessKind::EmptyCompleteRange
+                if assignment.supplier_completeness_kind() == CompletenessKind::EmptyCompleteRange
                     && !rows.is_empty()
                 {
                     return Err(ContainmentError::EvaluationFailed {
-                        segment_id: assignment.supplier_segment_id.clone(),
+                        segment_id: assignment.supplier_segment_id().to_owned(),
                         reason: format!("EmptyCompleteRange supplier yielded {} rows", rows.len()),
                     });
                 }
@@ -343,7 +343,7 @@ pub fn evaluate_proposal_rows(
             }
             SegmentContentResult::Unavailable { detail } => {
                 return Err(ContainmentError::EvaluationFailed {
-                    segment_id: assignment.supplier_segment_id.clone(),
+                    segment_id: assignment.supplier_segment_id().to_owned(),
                     reason: format!("segment content unavailable: {detail}"),
                 });
             }
@@ -352,7 +352,7 @@ pub fn evaluate_proposal_rows(
                 bound_cut_digest,
             } => {
                 return Err(ContainmentError::EvaluationFailed {
-                    segment_id: assignment.supplier_segment_id.clone(),
+                    segment_id: assignment.supplier_segment_id().to_owned(),
                     reason: format!(
                         "cut mismatch: proposal expects {expected_cut_digest}, adapter bound to {bound_cut_digest}"
                     ),
@@ -363,7 +363,7 @@ pub fn evaluate_proposal_rows(
                 observed_digest,
             } => {
                 return Err(ContainmentError::EvaluationFailed {
-                    segment_id: assignment.supplier_segment_id.clone(),
+                    segment_id: assignment.supplier_segment_id().to_owned(),
                     reason: format!(
                         "content digest mismatch: expected {expected_digest}, observed {observed_digest}"
                     ),
