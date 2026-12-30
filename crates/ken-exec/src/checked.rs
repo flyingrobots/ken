@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ken_canon::domain_digest_hex;
-use ken_compiler::evidence::ObservationKind;
+use ken_compiler::evidence::{ObservationKind, OperationKind};
 use ken_compiler::trust::{PinnedCatalogPair, UtcTimestamp, WindowStatus};
 use ken_compiler::{
     AccessDenialKind, AudienceGrant, CheckedAuthorization, CheckedExecutionContext,
@@ -354,6 +354,14 @@ pub fn verify_checked_execution_receipt(
 fn revalidate_before_scan(request: &CheckedDispatchRequest<'_>) -> Result<(), CheckedExecError> {
     if request.exec_ctx.is_cancelled() {
         return Err(CheckedExecError::Cancelled);
+    }
+
+    if request.checked.operation() != OperationKind::Query {
+        return Err(CheckedExecError::ContractMismatch {
+            field: "operation",
+            expected: format!("{:?}", OperationKind::Query),
+            observed: format!("{:?}", request.checked.operation()),
+        });
     }
 
     revalidate_authorization_and_scopes(request)?;

@@ -1,0 +1,218 @@
+{
+  "format": "ken.test-fixture.f08-operation-matrix/v1",
+  "probe": "EF07",
+  "issue": "flyingrobots/ken#90",
+  "description": "Historical and resolved-only operation matrix fixture for F08 (EF07): demonstrates that the same Silver-only gh_profile_repo_daily cut establishes a value total (330 views) while requesting additional evidence for WHY, per-grain EXPLAIN DELTA without an earlier population, and counterfactual source retraction; also tests equal-totals with different lineage (E19), source-role permutations and omissions, redacted evidence non-absence, and value-only token reuse rejection.",
+  "catalog": "fixtures/gh-profile/catalog_v2.json",
+  "frozenCut": "fixtures/gh-profile/frozen_cut.json",
+  "query": {
+    "sql": "SELECT repo, SUM(views) AS views FROM gh_profile_repo_daily WHERE repo = 'flyingrobots/ken' AND day >= '2026-01-01' AND day < '2026-01-03' GROUP BY repo",
+    "relation": "gh_profile_repo_daily",
+    "grain": ["day", "repo"],
+    "expectedViewsSum": 330
+  },
+  "silverOnlyFixture": {
+    "cutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "rows": [
+      {
+        "day": "2026-01-01",
+        "repo": "flyingrobots/ken",
+        "views": 240,
+        "evidenceRefs": ["ev-gh-003"]
+      },
+      {
+        "day": "2026-01-02",
+        "repo": "flyingrobots/ken",
+        "views": 90,
+        "evidenceRefs": ["ev-gh-004"]
+      }
+    ],
+    "expectedMatrix": [
+      {
+        "operation": "query",
+        "expectedStatus": "established",
+        "expectedScans": 1,
+        "expectedViewsSum": 330
+      },
+      {
+        "operation": "why",
+        "expectedStatus": "requiresEvidence",
+        "expectedReasonCode": "MISSING_RESOLUTION_HISTORY",
+        "expectedScans": 0
+      },
+      {
+        "operation": "explainDelta",
+        "expectedStatus": "requiresEvidence",
+        "expectedReasonCode": "MISSING_BEFORE_POPULATION",
+        "expectedScans": 0
+      },
+      {
+        "operation": "sourceRehearsal",
+        "expectedStatus": "requiresEvidence",
+        "expectedReasonCode": "MISSING_RESOLUTION_HISTORY",
+        "expectedScans": 0
+      }
+    ]
+  },
+  "bronzeHistoryFixture": {
+    "cutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "whySelector": {
+      "relation": "gh_profile_repo_daily",
+      "factIds": ["fact:ken:2026-01-02"],
+      "grainKeys": {
+        "day": "2026-01-02",
+        "repo": "flyingrobots/ken"
+      },
+      "explanationVersion": "ken.why/v1"
+    },
+    "rehearsalScenario": {
+      "scenarioId": "retract-ken-2026-01-02-correction",
+      "scenarioDigest": "9191919191919191919191919191919191919191919191919191919191919191",
+      "explanationVersion": "ken.source-rehearsal/v1",
+      "targets": [
+        {
+          "factId": "fact:ken:2026-01-02",
+          "run": "run-a",
+          "seq": 2
+        }
+      ],
+      "competingFactIds": [
+        "fact:ken:2026-01-01",
+        "fact:ken:2026-01-02-tombstoned"
+      ]
+    },
+    "sourceRoles": [
+      {
+        "factId": "fact:ken:2026-01-02",
+        "role": "winning",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-a", "seq": 2 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-02",
+        "role": "considered",
+        "state": "complete",
+        "assertionIds": [
+          { "run": "run-a", "seq": 1 },
+          { "run": "run-a", "seq": 2 }
+        ]
+      },
+      {
+        "factId": "fact:ken:2026-01-02",
+        "role": "excluded",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-a", "seq": 1 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-02",
+        "role": "retracted",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-b", "seq": 1 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-02",
+        "role": "tombstoned",
+        "state": "complete",
+        "assertionIds": []
+      },
+      {
+        "factId": "fact:ken:2026-01-01",
+        "role": "winning",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-a", "seq": 10 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-01",
+        "role": "considered",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-a", "seq": 10 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-01",
+        "role": "excluded",
+        "state": "complete",
+        "assertionIds": []
+      },
+      {
+        "factId": "fact:ken:2026-01-01",
+        "role": "retracted",
+        "state": "complete",
+        "assertionIds": []
+      },
+      {
+        "factId": "fact:ken:2026-01-01",
+        "role": "tombstoned",
+        "state": "complete",
+        "assertionIds": []
+      },
+      {
+        "factId": "fact:ken:2026-01-02-tombstoned",
+        "role": "winning",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-c", "seq": 2 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-02-tombstoned",
+        "role": "considered",
+        "state": "complete",
+        "assertionIds": [
+          { "run": "run-c", "seq": 1 },
+          { "run": "run-c", "seq": 2 }
+        ]
+      },
+      {
+        "factId": "fact:ken:2026-01-02-tombstoned",
+        "role": "excluded",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-c", "seq": 1 }]
+      },
+      {
+        "factId": "fact:ken:2026-01-02-tombstoned",
+        "role": "retracted",
+        "state": "complete",
+        "assertionIds": []
+      },
+      {
+        "factId": "fact:ken:2026-01-02-tombstoned",
+        "role": "tombstoned",
+        "state": "complete",
+        "assertionIds": [{ "run": "run-c", "seq": 2 }]
+      }
+    ]
+  },
+  "equalTotalsDifferentLineage": {
+    "beforeCutDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "afterCutDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "expectedTotal": 330,
+    "beforeRows": [
+      {
+        "day": "2026-01-01",
+        "repo": "flyingrobots/ken",
+        "views": 240,
+        "evidenceRefs": ["ev-gh-003"]
+      },
+      {
+        "day": "2026-01-02",
+        "repo": "flyingrobots/ken",
+        "views": 90,
+        "evidenceRefs": ["ev-gh-004-v1"]
+      }
+    ],
+    "afterRows": [
+      {
+        "day": "2026-01-01",
+        "repo": "flyingrobots/ken",
+        "views": 240,
+        "evidenceRefs": ["ev-gh-003"]
+      },
+      {
+        "day": "2026-01-02",
+        "repo": "flyingrobots/ken",
+        "views": 90,
+        "evidenceRefs": ["ev-gh-004-v2"]
+      }
+    ],
+    "expectedTransitionGrain": "day=2026-01-02|repo=flyingrobots/ken",
+    "expectedTransitionKind": "changed_evidence_only"
+  }
+}

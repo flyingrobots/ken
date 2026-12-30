@@ -43,6 +43,7 @@ pub mod footprint;
 pub mod ir;
 pub mod ir_v2;
 pub mod join_typecheck;
+pub mod operations;
 pub mod sql;
 pub mod trust;
 pub mod typecheck;
@@ -100,6 +101,19 @@ pub use join_typecheck::{
     ResolvedJoinKeyPair, TypedJoinPlan, admit_join_static, admit_join_static_json,
     enter_coverage_analysis_if_typed, execution_gate_status, run_join_if_admitted,
     typecheck_query_ir_v2, typecheck_query_ir_v2_json,
+};
+pub use operations::{
+    DEFAULT_DELTA_EXPLANATION_VERSION, DEFAULT_SOURCE_REHEARSAL_VERSION,
+    DEFAULT_WHY_EXPLANATION_VERSION, DELTA_COMPARISON_SPEC_DOMAIN, DeltaComparisonSpec,
+    DeltaSubjectSlot, NativeAssertionRef, OPERATION_ADMISSION_TOKEN_DOMAIN,
+    OPERATION_BINDING_DOMAIN, OperationAdmissionOutcome, OperationAdmissionRequest,
+    OperationAdmissionToken, OperationCoverageMatrix, OperationError, OperationEvidenceBundle,
+    OperationFootprintAnalysis, OperationFootprintVariant, OperationMatrixEntry,
+    OperationRefusalReason, SOURCE_HISTORY_INVENTORY_DOMAIN, SOURCE_REHEARSAL_SPEC_DOMAIN,
+    SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec, SourceRetractionTarget,
+    SourceRoleCoverageState, SourceRoleEntry, SubjectEvidenceInput, WHY_SELECTOR_DOMAIN,
+    WhySelector, admit_operation, check_delta_subject_compatibility, derive_operation_footprint,
+    evaluate_operation_matrix,
 };
 pub use sql::{SqlError, parse_sql_to_ir, parse_sql_to_ir_with_profile};
 pub use typecheck::{

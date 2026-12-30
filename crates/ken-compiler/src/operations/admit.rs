@@ -1,0 +1,1874 @@
+//! Operation-specific checked admission, independent per-operation refusals, and
+//! isolated admission tokens preventing value-only token reuse (`F08`: `EF07`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ken_canon::domain_digest_hex;
+use ken_numeric::{EXACT_PROFILE_ID, KEN_BINARY64_PROFILE_ID, NumericProfile, profile_digest_hex};
+use serde_json::json;
+
+use crate::admit::{
+    AccessDenialKind, AdmissionOutcome, AudienceGrant, CheckedAdmissionOutcome,
+    CheckedAdmissionRequest, CheckedAuthorization, CheckedExecutionContext, CheckedRefusalReason,
+    ConsumerDiagnostic, DiagnosticDisclosurePolicy, ObligationEvidence, admit_checked_query,
+    admit_query,
+};
+use crate::containment::{
+    ClaimVerificationInput, CoverageGap, CoverageGapKind, CoverageRejection, CoverageSolveOutcome,
+    CoverageSolverConfig, SegmentContentAdapter, VerifyAndSolveRequest, verify_and_solve_coverage,
+};
+use crate::domain::DomainBudget;
+use crate::evidence::{
+    CoverageDecision, CoverageDecisionStatus, CoverageManifest, EvidenceSubject, ObservationKind,
+    OperationKind,
+};
+use crate::footprint::FootprintLimits;
+use crate::ir::{QueryIr, SemanticType, query_ir_digest_hex};
+use crate::operations::spec::{
+    DeltaComparisonSpec, DeltaSubjectSlot, OperationError, OperationFootprintAnalysis,
+    OperationFootprintVariant, SourceHistoryInventory, SourceHistoryRole, SourceRehearsalSpec,
+    SourceRoleCoverageState, derive_operation_footprint,
+};
+use crate::trust::{
+    EvidenceVerifier, FreshnessPolicy, PinnedCatalogPair, ScopeBinding, TrustSnapshot,
+    UtcTimestamp, WindowStatus, trust_snapshot_digest_hex, validate_trust_snapshot,
+};
+use crate::typecheck::RelationMeta;
+
+/// Canonical digest domain for private operation-scoped admission tokens (`F08`).
+pub const OPERATION_ADMISSION_TOKEN_DOMAIN: &str = "ken.operation-admission-token/v1";
+
+/// Verified manifest, claim proofs, and cut-bound content adapter for a single subject.
+#[derive(Clone, Copy)]
+pub struct SubjectEvidenceInput<'a> {
+    /// Candidate `ken.coverage-manifest/v1` record for this subject.
+    pub manifest: &'a CoverageManifest,
+    /// Map from `claim_id` to candidate witness and proof.
+    pub claim_inputs: &'a BTreeMap<String, ClaimVerificationInput>,
+    /// Cut-bound content adapter for this subject's segments.
+    pub content_adapter: &'a dyn SegmentContentAdapter,
+}
+
+/// Operation-aligned evidence inputs passed to pure checked operation admission (`F08`).
+#[derive(Clone, Copy)]
+pub enum OperationEvidenceBundle<'a> {
+    /// Single-subject manifest, claims, cut-bound adapter, and optional Bronze role inventory.
+    SingleSubject {
+        /// Candidate `ken.coverage-manifest/v1` record.
+        manifest: &'a CoverageManifest,
+        /// Map from `claim_id` to candidate witness and proof.
+        claim_inputs: &'a BTreeMap<String, ClaimVerificationInput>,
+        /// Cut-bound segment content adapter.
+        content_adapter: &'a dyn SegmentContentAdapter,
+        /// Verified Bronze source-history role inventory (required for `Why` & `SourceRehearsal`).
+        source_history: Option<&'a SourceHistoryInventory>,
+    },
+    /// Ordered two-subject evidence pair for `EXPLAIN DELTA` (`before` then `after`).
+    OrderedPair {
+        /// Evidence for `DeltaSubjectSlot::Before` (`None` when earlier population is unavailable).
+        before: Option<SubjectEvidenceInput<'a>>,
+        /// Evidence for `DeltaSubjectSlot::After` (`None` when later population is unavailable).
+        after: Option<SubjectEvidenceInput<'a>>,
+        /// Optional observation that aggregate totals agreed — NEVER discharges per-grain delta.
+        observed_values_equal: Option<bool>,
+    },
+}
+
+/// Scoped refusal reason retained independently per operation (`F08`: `EF07`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OperationRefusalReason {
+    /// Operation variant specification failed static validation.
+    InvalidOperationSpec {
+        /// Actionable diagnostic detail.
+        detail: String,
+    },
+    /// Two ordered subjects in `EXPLAIN DELTA` had incompatible contracts.
+    IncompatibleDeltaContract {
+        /// Exact contract field that disagreed.
+        field: &'static str,
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Audience grant, scope binding, relation allowlist, or observation permission denied access.
+    AccessDenied {
+        /// Structured denial classification.
+        reason: AccessDenialKind,
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Underlying F07 single-subject checked query admission refused.
+    CheckedAdmissionRefused {
+        /// Underlying typed refusal reason.
+        reason: CheckedRefusalReason,
+    },
+    /// Required Bronze `ResolutionHistory` coverage was absent (e.g. Silver-only input).
+    MissingResolutionHistory {
+        /// Relation lacking Bronze resolution history.
+        relation: String,
+        /// Actionable detail.
+        detail: String,
+    },
+    /// One required resolution testimony role was missing for a target/competing fact.
+    MissingSourceHistoryRole {
+        /// Fact identifier lacking the role.
+        fact_id: String,
+        /// Missing resolution testimony role.
+        role: SourceHistoryRole,
+        /// Actionable detail.
+        detail: String,
+    },
+    /// A declared source retraction target `(fact_id, run, seq)` was absent from complete history.
+    MissingRetractionTarget {
+        /// Logical fact identifier.
+        fact_id: String,
+        /// Native run identifier.
+        run: String,
+        /// Native sequence number.
+        seq: u64,
+        /// Actionable detail.
+        detail: String,
+    },
+    /// Source testimony for `(fact_id, role)` is redacted and can never silently establish absence.
+    RedactedEvidenceUnavailable {
+        /// Fact identifier whose testimony is redacted.
+        fact_id: String,
+        /// Redacted resolution role.
+        role: SourceHistoryRole,
+        /// Internal detail (withheld under `DiagnosticDisclosurePolicy::RedactedGeneric`).
+        detail: String,
+    },
+    /// One side of a two-subject `EXPLAIN DELTA` lacked an available population entirely.
+    MissingDeltaPopulation {
+        /// Missing ordered subject slot (`Before` or `After`).
+        slot: DeltaSubjectSlot,
+        /// `true` when equal aggregate totals were reported (which still cannot substitute for both sides).
+        aggregate_totals_equal: bool,
+        /// Actionable detail.
+        detail: String,
+    },
+    /// One side of an `EXPLAIN DELTA` failed coverage containment with missing evidence gaps.
+    DeltaSideRequiresEvidence {
+        /// Ordered subject slot that lacked coverage.
+        slot: DeltaSubjectSlot,
+        /// Canonical `ken.coverage-decision/v1` digest for that side.
+        decision_digest: String,
+        /// Explicit missing coverage gaps for that side.
+        gaps: Vec<CoverageGap>,
+    },
+    /// One side of an `EXPLAIN DELTA` was rejected by witness/containment verification.
+    DeltaSideRejected {
+        /// Ordered subject slot that was rejected.
+        slot: DeltaSubjectSlot,
+        /// Canonical `ken.coverage-decision/v1` digest for that side.
+        decision_digest: String,
+        /// Explicit rejection diagnostics for that side.
+        rejections: Vec<CoverageRejection>,
+    },
+    /// Operation token mismatch (including flagging a value-only token passed to source replay).
+    OperationTokenMismatch {
+        /// Required operation discriminant.
+        expected: OperationKind,
+        /// Observed operation discriminant on the supplied token.
+        observed: OperationKind,
+        /// Actionable detail.
+        detail: String,
+    },
+}
+
+impl OperationRefusalReason {
+    /// Returns the stable machine-readable reason code for this refusal.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidOperationSpec { .. } => "INVALID_OPERATION_SPEC",
+            Self::IncompatibleDeltaContract { .. } => "INCOMPATIBLE_DELTA_CONTRACT",
+            Self::AccessDenied { .. } => "ACCESS_DENIED",
+            Self::CheckedAdmissionRefused { reason } => reason.code(),
+            Self::MissingResolutionHistory { .. } => "MISSING_RESOLUTION_HISTORY",
+            Self::MissingSourceHistoryRole { .. } => "MISSING_SOURCE_HISTORY_ROLE",
+            Self::MissingRetractionTarget { .. } => "MISSING_RETRACTION_TARGET",
+            Self::RedactedEvidenceUnavailable { .. } => "REDACTED_EVIDENCE_UNAVAILABLE",
+            Self::MissingDeltaPopulation {
+                slot: DeltaSubjectSlot::Before,
+                ..
+            } => "MISSING_BEFORE_POPULATION",
+            Self::MissingDeltaPopulation {
+                slot: DeltaSubjectSlot::After,
+                ..
+            } => "MISSING_AFTER_POPULATION",
+            Self::DeltaSideRequiresEvidence { .. } => "DELTA_SIDE_REQUIRES_EVIDENCE",
+            Self::DeltaSideRejected { .. } => "DELTA_SIDE_REJECTED",
+            Self::OperationTokenMismatch {
+                expected: OperationKind::SourceRehearsal,
+                observed: OperationKind::Query,
+                ..
+            } => "VALUE_ONLY_TOKEN_REJECTED_FOR_SOURCE_REPLAY",
+            Self::OperationTokenMismatch { .. } => "OPERATION_TOKEN_MISMATCH",
+        }
+    }
+
+    /// Formats a consumer-facing diagnostic obeying `policy` (`EF07`, `EF10`).
+    ///
+    /// Under [`DiagnosticDisclosurePolicy::RedactedGeneric`], private fact IDs, relation names,
+    /// subjects, cut digests, and hidden counts never leave the boundary.
+    #[must_use]
+    pub fn to_consumer_diagnostic(&self, policy: DiagnosticDisclosurePolicy) -> ConsumerDiagnostic {
+        match policy {
+            DiagnosticDisclosurePolicy::RedactedGeneric => {
+                ConsumerDiagnostic::redacted_unavailable()
+            }
+            DiagnosticDisclosurePolicy::FullInternal => {
+                let message = match self {
+                    Self::InvalidOperationSpec { detail }
+                    | Self::MissingResolutionHistory { detail, .. }
+                    | Self::MissingSourceHistoryRole { detail, .. }
+                    | Self::MissingRetractionTarget { detail, .. }
+                    | Self::RedactedEvidenceUnavailable { detail, .. }
+                    | Self::MissingDeltaPopulation { detail, .. }
+                    | Self::OperationTokenMismatch { detail, .. } => detail.clone(),
+                    Self::IncompatibleDeltaContract { field, detail } => {
+                        format!("incompatible delta contract on {field}: {detail}")
+                    }
+                    Self::AccessDenied { reason, detail } => {
+                        format!("access denied ({reason:?}): {detail}")
+                    }
+                    Self::CheckedAdmissionRefused { reason } => {
+                        reason.to_consumer_diagnostic(policy).message
+                    }
+                    Self::DeltaSideRequiresEvidence {
+                        slot,
+                        decision_digest,
+                        gaps,
+                    } => format!(
+                        "delta {slot:?} side requires evidence (decision {decision_digest}, {} gap(s))",
+                        gaps.len()
+                    ),
+                    Self::DeltaSideRejected {
+                        slot,
+                        decision_digest,
+                        rejections,
+                    } => format!(
+                        "delta {slot:?} side rejected (decision {decision_digest}, {} rejection(s))",
+                        rejections.len()
+                    ),
+                };
+                ConsumerDiagnostic::internal(self.code(), message)
+            }
+        }
+    }
+}
+
+/// Private, unforgeable operation-scoped admission token (`F08`: `EF07`).
+///
+/// Every field is private, no public constructor or `Deserialize` implementation exists,
+/// and tokens are strictly bound to their exact [`OperationKind`], ordered subjects,
+/// footprint digest, explanation version, selector digest, and scenario digest.
+///
+/// Attempting to construct an `OperationAdmissionToken` outside `ken_compiler::operations::admit`
+/// fails to compile:
+///
+/// ```compile_fail
+/// use ken_compiler::operations::OperationAdmissionToken;
+///
+/// let _forged = OperationAdmissionToken {
+///     binding_digest: String::new(),
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct OperationAdmissionToken {
+    binding_digest: String,
+    operation: OperationKind,
+    query_ir_digest: String,
+    footprint_digest: String,
+    operation_binding_digest: String,
+    ordered_subjects: Vec<EvidenceSubject>,
+    requested_observations: Vec<ObservationKind>,
+    explanation_version: Option<String>,
+    selector_digest: Option<String>,
+    scenario_digest: Option<String>,
+    delta_grain_fields: Vec<String>,
+    source_history_digest: Option<String>,
+    decision_digests: Vec<String>,
+    accepted_witness_digests: Vec<String>,
+    checked_context: Option<Box<CheckedExecutionContext>>,
+}
+
+impl OperationAdmissionToken {
+    /// Canonical lowercase 64-hex `ken.operation-admission-token/v1` binding digest.
+    #[must_use]
+    pub fn binding_digest(&self) -> &str {
+        &self.binding_digest
+    }
+
+    /// Exact [`OperationKind`] authorized by this token.
+    #[must_use]
+    pub const fn operation(&self) -> OperationKind {
+        self.operation
+    }
+
+    /// Canonical `data-query-ir/v1` digest bound by this token.
+    #[must_use]
+    pub fn query_ir_digest(&self) -> &str {
+        &self.query_ir_digest
+    }
+
+    /// Canonical `ken.evidence-footprint/v1` digest bound by this token.
+    #[must_use]
+    pub fn footprint_digest(&self) -> &str {
+        &self.footprint_digest
+    }
+
+    /// Canonical `ken.operation-binding/v1` digest bound by this token.
+    #[must_use]
+    pub fn operation_binding_digest(&self) -> &str {
+        &self.operation_binding_digest
+    }
+
+    /// Ordered semantic subjects bound by this token (`[subject]` or `[before, after]`).
+    #[must_use]
+    pub fn ordered_subjects(&self) -> &[EvidenceSubject] {
+        &self.ordered_subjects
+    }
+
+    /// Canonical ordered requested observations bound by this token.
+    #[must_use]
+    pub fn requested_observations(&self) -> &[ObservationKind] {
+        &self.requested_observations
+    }
+
+    /// Explanation version bound by `WHY`, `EXPLAIN DELTA`, or `SourceRehearsal`.
+    #[must_use]
+    pub fn explanation_version(&self) -> Option<&str> {
+        self.explanation_version.as_deref()
+    }
+
+    /// Canonical `ken.why-selector/v1` digest when bound.
+    #[must_use]
+    pub fn selector_digest(&self) -> Option<&str> {
+        self.selector_digest.as_deref()
+    }
+
+    /// Canonical `ken.assertion-overlay/v1` scenario digest when `operation == SourceRehearsal`.
+    #[must_use]
+    pub fn scenario_digest(&self) -> Option<&str> {
+        self.scenario_digest.as_deref()
+    }
+
+    /// Ordered grain fields bound when `operation == ExplainDelta`.
+    #[must_use]
+    pub fn delta_grain_fields(&self) -> &[String] {
+        &self.delta_grain_fields
+    }
+
+    /// Canonical `ken.source-history-inventory/v1` digest bound for `WHY` / `SourceRehearsal`.
+    #[must_use]
+    pub fn source_history_digest(&self) -> Option<&str> {
+        self.source_history_digest.as_deref()
+    }
+
+    /// Canonical `ken.coverage-decision/v1` digest(s) discharging this operation
+    /// (length 1 for single-subject operations; length 2 `[before, after]` for `ExplainDelta`).
+    #[must_use]
+    pub fn decision_digests(&self) -> &[String] {
+        &self.decision_digests
+    }
+
+    /// Canonical UTF-8 sorted unique accepted witness digests discharging this operation.
+    #[must_use]
+    pub fn accepted_witness_digests(&self) -> &[String] {
+        &self.accepted_witness_digests
+    }
+
+    /// Borrows the F07 [`CheckedExecutionContext`] **exclusively** when `operation == OperationKind::Query`.
+    ///
+    /// Non-query operations (`Why`, `ExplainDelta`, `SourceRehearsal`) always return `None`
+    /// so a value-only execution token is never shared across operations.
+    #[must_use]
+    pub fn checked_context(&self) -> Option<&CheckedExecutionContext> {
+        if self.operation == OperationKind::Query {
+            self.checked_context.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Verifies that this token authorizes `expected` and refuses cross-operation reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationRefusalReason::OperationTokenMismatch`] if `self.operation != expected`.
+    pub fn verify_for_operation(
+        &self,
+        expected: OperationKind,
+    ) -> Result<(), OperationRefusalReason> {
+        if self.operation != expected {
+            return Err(OperationRefusalReason::OperationTokenMismatch {
+                expected,
+                observed: self.operation,
+                detail: format!(
+                    "token bound to {:?} cannot authorize {:?}",
+                    self.operation, expected
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies that this token specifically authorizes `OperationKind::SourceRehearsal`
+    /// for `expected_scenario_digest` and rejects any value-only or mismatched token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationRefusalReason::OperationTokenMismatch`] or
+    /// [`OperationRefusalReason::InvalidOperationSpec`] on any mismatch.
+    pub fn verify_for_source_rehearsal(
+        &self,
+        expected_scenario_digest: &str,
+    ) -> Result<(), OperationRefusalReason> {
+        self.verify_for_operation(OperationKind::SourceRehearsal)?;
+        if self.scenario_digest.as_deref() != Some(expected_scenario_digest) {
+            return Err(OperationRefusalReason::InvalidOperationSpec {
+                detail: format!(
+                    "source rehearsal token scenario digest {:?} disagreed with expected {:?}",
+                    self.scenario_digest, expected_scenario_digest
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies that two tokens do not illegally share a binding digest across distinct operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationRefusalReason::OperationTokenMismatch`] if the two tokens share a
+    /// binding digest across different operations.
+    pub fn verify_not_shared_with(&self, other: &Self) -> Result<(), OperationRefusalReason> {
+        if self.operation != other.operation && self.binding_digest == other.binding_digest {
+            return Err(OperationRefusalReason::OperationTokenMismatch {
+                expected: other.operation,
+                observed: self.operation,
+                detail: format!(
+                    "operations {:?} and {:?} illegally share admission token {}",
+                    self.operation, other.operation, self.binding_digest
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Explicitly flags any attempt to supply a value-only [`CheckedExecutionContext`]
+    /// to a non-`Query` operation (such as `SourceRehearsal`, `Why`, or `ExplainDelta`).
+    #[must_use]
+    pub fn reject_value_token_for_operation(
+        value_ctx: &CheckedExecutionContext,
+        target_op: OperationKind,
+    ) -> OperationRefusalReason {
+        OperationRefusalReason::OperationTokenMismatch {
+            expected: target_op,
+            observed: value_ctx.operation(),
+            detail: format!(
+                "value-only execution context {} ({:?}) cannot authorize {:?}",
+                value_ctx.binding_digest(),
+                value_ctx.operation(),
+                target_op
+            ),
+        }
+    }
+}
+
+/// Independent admission outcome for one analytical operation (`F08`: `EF07`).
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum OperationAdmissionOutcome {
+    /// Operation passed all static, authorization, witness, containment, and source-role checks.
+    Admitted(Box<OperationAdmissionToken>),
+    /// Operation requires additional verified evidence (zero provider scans performed).
+    RequiresEvidence {
+        /// Operation that requested evidence.
+        operation: OperationKind,
+        /// Scoped refusal reason.
+        reason: OperationRefusalReason,
+        /// Optional underlying `ken.coverage-decision/v1` record.
+        decision: Option<CoverageDecision>,
+        /// Optional canonical digest of `decision`.
+        decision_digest: Option<String>,
+        /// Diagnostic disclosure policy governing consumer messages.
+        disclosure_policy: DiagnosticDisclosurePolicy,
+    },
+    /// Operation was rejected statically or due to invalid/contradictory coverage.
+    Rejected {
+        /// Operation that was rejected.
+        operation: OperationKind,
+        /// Scoped refusal reason.
+        reason: OperationRefusalReason,
+        /// Optional underlying `ken.coverage-decision/v1` record.
+        decision: Option<CoverageDecision>,
+        /// Optional canonical digest of `decision`.
+        decision_digest: Option<String>,
+        /// Diagnostic disclosure policy governing consumer messages.
+        disclosure_policy: DiagnosticDisclosurePolicy,
+    },
+}
+
+impl OperationAdmissionOutcome {
+    /// Returns the RFC 10 [`CoverageDecisionStatus`] verdict.
+    #[must_use]
+    pub const fn status(&self) -> CoverageDecisionStatus {
+        match self {
+            Self::Admitted(_) => CoverageDecisionStatus::Established,
+            Self::RequiresEvidence { .. } => CoverageDecisionStatus::RequiresEvidence,
+            Self::Rejected { .. } => CoverageDecisionStatus::Rejected,
+        }
+    }
+
+    /// Returns the [`OperationKind`] evaluated by this outcome.
+    #[must_use]
+    pub const fn operation(&self) -> OperationKind {
+        match self {
+            Self::Admitted(tok) => tok.operation(),
+            Self::RequiresEvidence { operation, .. } | Self::Rejected { operation, .. } => {
+                *operation
+            }
+        }
+    }
+
+    /// Borrows the private [`OperationAdmissionToken`] iff admission succeeded.
+    #[must_use]
+    pub fn as_admitted(&self) -> Option<&OperationAdmissionToken> {
+        match self {
+            Self::Admitted(tok) => Some(tok.as_ref()),
+            Self::RequiresEvidence { .. } | Self::Rejected { .. } => None,
+        }
+    }
+
+    /// Borrows the scoped refusal reason iff admission did not succeed.
+    #[must_use]
+    pub const fn reason(&self) -> Option<&OperationRefusalReason> {
+        match self {
+            Self::Admitted(_) => None,
+            Self::RequiresEvidence { reason, .. } | Self::Rejected { reason, .. } => Some(reason),
+        }
+    }
+
+    /// Borrows the primary canonical `ken.coverage-decision/v1` digest when available.
+    #[must_use]
+    pub fn decision_digest(&self) -> Option<&str> {
+        match self {
+            Self::Admitted(tok) => tok.decision_digests().first().map(String::as_str),
+            Self::RequiresEvidence {
+                decision_digest, ..
+            }
+            | Self::Rejected {
+                decision_digest, ..
+            } => decision_digest.as_deref(),
+        }
+    }
+
+    /// Formats a consumer-facing diagnostic obeying [`DiagnosticDisclosurePolicy`].
+    #[must_use]
+    pub fn consumer_diagnostic(&self) -> ConsumerDiagnostic {
+        match self {
+            Self::Admitted(tok) => {
+                ConsumerDiagnostic::internal("ADMITTED", tok.binding_digest().to_owned())
+            }
+            Self::RequiresEvidence {
+                reason,
+                disclosure_policy,
+                ..
+            }
+            | Self::Rejected {
+                reason,
+                disclosure_policy,
+                ..
+            } => reason.to_consumer_diagnostic(*disclosure_policy),
+        }
+    }
+}
+
+/// Complete pure-admission request for one F08 operation variant (`EF07`).
+#[derive(Clone, Copy)]
+pub struct OperationAdmissionRequest<'a> {
+    /// Typed `data-query-ir/v1` plan associated with the operation.
+    pub ir: &'a QueryIr,
+    /// Concrete operation variant (`ValueQuery`, `Why`, `ExplainDelta`, `SourceRehearsal`).
+    pub variant: &'a OperationFootprintVariant,
+    /// Semantic relation catalog keyed by relation name.
+    pub catalog: &'a BTreeMap<String, RelationMeta>,
+    /// Pinned base + companion catalog digest pair.
+    pub catalog_pair: &'a PinnedCatalogPair,
+    /// Optional explicit `(relation_name, field_id) -> SemanticType` overrides.
+    pub field_types: &'a BTreeMap<(String, String), SemanticType>,
+    /// Operation-aligned coverage manifests, claims, cut-bound adapters, and source history.
+    pub evidence: OperationEvidenceBundle<'a>,
+    /// Pinned offline trust snapshot.
+    pub trust_snapshot: &'a TrustSnapshot,
+    /// Audience grant, scope binding, authorized relations, and disclosure policy.
+    pub authorization: &'a CheckedAuthorization,
+    /// Explicit injected UTC evaluation timestamp.
+    pub evaluation_time: UtcTimestamp,
+    /// Whether live revocation freshness was separately confirmed.
+    pub live_revocation_verified: bool,
+    /// Optional cut- and catalog-bound S05 disjointness evidence.
+    pub disjointness_evidence: &'a [ObligationEvidence],
+    /// Measure fields requiring S05 disjointness obligations.
+    pub required_disjointness_fields: &'a BTreeSet<String>,
+    /// Static footprint analysis limits.
+    pub footprint_limits: FootprintLimits,
+    /// Static predicate domain normalization budget.
+    pub domain_budget: DomainBudget,
+    /// F06 containment solver configuration.
+    pub solver_config: &'a CoverageSolverConfig,
+}
+
+/// Single entry inside an [`OperationCoverageMatrix`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationMatrixEntry {
+    /// Operation evaluated.
+    pub operation: OperationKind,
+    /// Independent admission outcome for this operation.
+    pub outcome: OperationAdmissionOutcome,
+}
+
+/// Independent operation-by-evidence coverage matrix (`EF07`).
+///
+/// Retains an independent verdict and refusal per operation rather than collapsing
+/// distinct observations behind one artifact-wide badge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationCoverageMatrix {
+    /// Ordered independent admission outcomes in submission order.
+    pub entries: Vec<OperationMatrixEntry>,
+}
+
+impl OperationCoverageMatrix {
+    /// Looks up the first matrix entry for `operation`.
+    #[must_use]
+    pub fn entry_for(&self, operation: OperationKind) -> Option<&OperationMatrixEntry> {
+        self.entries.iter().find(|e| e.operation == operation)
+    }
+
+    /// Verifies that no two admitted entries for distinct operations share an admission token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationRefusalReason::OperationTokenMismatch`] if a shared token is detected.
+    pub fn verify_distinct_admitted_tokens(&self) -> Result<(), OperationRefusalReason> {
+        let admitted: Vec<&OperationAdmissionToken> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.outcome.as_admitted())
+            .collect();
+        for (idx, left) in admitted.iter().enumerate() {
+            for right in admitted.iter().skip(idx.saturating_add(1)) {
+                left.verify_not_shared_with(right)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluates a slice of independent [`OperationAdmissionRequest`]s and returns an
+/// [`OperationCoverageMatrix`] retaining every operation's verdict independently.
+#[must_use]
+pub fn evaluate_operation_matrix(
+    requests: &[OperationAdmissionRequest<'_>],
+    verifier: &dyn EvidenceVerifier,
+) -> OperationCoverageMatrix {
+    let entries = requests
+        .iter()
+        .map(|req| {
+            let outcome = admit_operation(req, verifier);
+            OperationMatrixEntry {
+                operation: req.variant.operation_kind(),
+                outcome,
+            }
+        })
+        .collect();
+    OperationCoverageMatrix { entries }
+}
+
+/// Pure checked admission for any F08 operation variant (`ValueQuery`, `Why`,
+/// `ExplainDelta`, `SourceRehearsal`) without touching any `CutProvider` (`EF07`).
+pub fn admit_operation(
+    request: &OperationAdmissionRequest<'_>,
+    verifier: &dyn EvidenceVerifier,
+) -> OperationAdmissionOutcome {
+    let op = request.variant.operation_kind();
+    let policy = request.authorization.disclosure_policy;
+
+    let analysis = match derive_operation_footprint(
+        request.ir,
+        request.variant,
+        request.catalog,
+        request.field_types,
+        request.footprint_limits,
+        request.domain_budget,
+    ) {
+        Ok(a) => a,
+        Err(OperationError::IncompatibleDeltaContract { field, detail }) => {
+            return rejected_op(
+                op,
+                OperationRefusalReason::IncompatibleDeltaContract { field, detail },
+                None,
+                None,
+                policy,
+            );
+        }
+        Err(err) => {
+            return rejected_op(
+                op,
+                OperationRefusalReason::InvalidOperationSpec {
+                    detail: err.to_string(),
+                },
+                None,
+                None,
+                policy,
+            );
+        }
+    };
+
+    match request.variant {
+        OperationFootprintVariant::ValueQuery {
+            subject,
+            requested_observations,
+        } => admit_value_query(
+            request,
+            &analysis,
+            subject,
+            requested_observations,
+            verifier,
+        ),
+        OperationFootprintVariant::Why { subject, .. } => {
+            admit_history_operation(request, &analysis, subject, None, verifier)
+        }
+        OperationFootprintVariant::ExplainDelta { spec } => {
+            admit_explain_delta_operation(request, &analysis, spec, verifier)
+        }
+        OperationFootprintVariant::SourceRehearsal { spec } => admit_history_operation(
+            request,
+            &analysis,
+            &spec.baseline_subject,
+            Some(spec),
+            verifier,
+        ),
+    }
+}
+
+fn admit_value_query(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    requested_observations: &[ObservationKind],
+    verifier: &dyn EvidenceVerifier,
+) -> OperationAdmissionOutcome {
+    let policy = request.authorization.disclosure_policy;
+    let OperationEvidenceBundle::SingleSubject {
+        manifest,
+        claim_inputs,
+        content_adapter,
+        ..
+    } = request.evidence
+    else {
+        return rejected_op(
+            OperationKind::Query,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: "ValueQuery requires OperationEvidenceBundle::SingleSubject".to_owned(),
+            },
+            None,
+            None,
+            policy,
+        );
+    };
+
+    let checked_req = CheckedAdmissionRequest {
+        ir: request.ir,
+        operation: OperationKind::Query,
+        requested_observations,
+        subject,
+        catalog: request.catalog,
+        catalog_pair: request.catalog_pair,
+        field_types: request.field_types,
+        manifest,
+        claim_inputs,
+        trust_snapshot: request.trust_snapshot,
+        authorization: request.authorization,
+        evaluation_time: request.evaluation_time,
+        live_revocation_verified: request.live_revocation_verified,
+        disjointness_evidence: request.disjointness_evidence,
+        required_disjointness_fields: request.required_disjointness_fields,
+        footprint_limits: request.footprint_limits,
+        domain_budget: request.domain_budget,
+        solver_config: request.solver_config,
+    };
+
+    match admit_checked_query(&checked_req, verifier, content_adapter) {
+        CheckedAdmissionOutcome::Admitted(ctx) => {
+            let decision_digests = vec![ctx.decision_digest().to_owned()];
+            let witness_digests = ctx.accepted_witness_digests().to_vec();
+            let query_ir_digest = ctx.query_ir_digest().to_owned();
+            mint_token(
+                analysis,
+                query_ir_digest,
+                vec![subject.clone()],
+                Vec::new(),
+                None,
+                decision_digests,
+                witness_digests,
+                Some(ctx),
+                policy,
+            )
+        }
+        CheckedAdmissionOutcome::RequiresEvidence {
+            reason,
+            decision,
+            decision_digest,
+            disclosure_policy,
+        } => OperationAdmissionOutcome::RequiresEvidence {
+            operation: OperationKind::Query,
+            reason: OperationRefusalReason::CheckedAdmissionRefused { reason },
+            decision,
+            decision_digest,
+            disclosure_policy,
+        },
+        CheckedAdmissionOutcome::Rejected {
+            reason,
+            decision,
+            decision_digest,
+            disclosure_policy,
+        } => OperationAdmissionOutcome::Rejected {
+            operation: OperationKind::Query,
+            reason: OperationRefusalReason::CheckedAdmissionRefused { reason },
+            decision,
+            decision_digest,
+            disclosure_policy,
+        },
+    }
+}
+
+fn admit_history_operation(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    rehearsal_spec: Option<&SourceRehearsalSpec>,
+    verifier: &dyn EvidenceVerifier,
+) -> OperationAdmissionOutcome {
+    let op = analysis.operation;
+    let policy = request.authorization.disclosure_policy;
+
+    let OperationEvidenceBundle::SingleSubject {
+        manifest,
+        claim_inputs,
+        content_adapter,
+        source_history,
+    } = request.evidence
+    else {
+        return rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: format!("{op:?} requires OperationEvidenceBundle::SingleSubject"),
+            },
+            None,
+            None,
+            policy,
+        );
+    };
+
+    let (scope_binding, validated_snapshot) =
+        match check_common_auth_and_trust(request, analysis, subject) {
+            Ok(v) => v,
+            Err(outcome) => return *outcome,
+        };
+
+    let solve_req = VerifyAndSolveRequest {
+        footprint: &analysis.footprint,
+        manifest,
+        claim_inputs,
+        trust_snapshot: &validated_snapshot,
+        catalog_pair: request.catalog_pair,
+        audience: &request.authorization.audience,
+        scope_binding: Some(&scope_binding),
+        evaluation_time: request.evaluation_time,
+        live_revocation_verified: request.live_revocation_verified,
+        catalog: request.catalog,
+        config: request.solver_config,
+    };
+
+    let solve_outcome = match verify_and_solve_coverage(&solve_req, verifier, content_adapter) {
+        Ok(o) => o,
+        Err(err) => {
+            return rejected_op(
+                op,
+                OperationRefusalReason::InvalidOperationSpec {
+                    detail: err.to_string(),
+                },
+                None,
+                None,
+                policy,
+            );
+        }
+    };
+
+    finalize_history_solve_outcome(
+        request,
+        analysis,
+        subject,
+        rehearsal_spec,
+        source_history,
+        solve_outcome,
+    )
+}
+
+fn finalize_history_solve_outcome(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    rehearsal_spec: Option<&SourceRehearsalSpec>,
+    source_history: Option<&SourceHistoryInventory>,
+    solve_outcome: CoverageSolveOutcome,
+) -> OperationAdmissionOutcome {
+    let op = analysis.operation;
+    let policy = request.authorization.disclosure_policy;
+    match solve_outcome {
+        CoverageSolveOutcome::RequiresEvidence {
+            decision,
+            decision_digest,
+            gaps,
+            ..
+        } => {
+            let reason = if gaps
+                .iter()
+                .any(|g| matches!(g.kind, CoverageGapKind::MissingResolutionHistory))
+            {
+                let rel = gaps
+                    .first()
+                    .map_or_else(|| "unknown".to_owned(), |g| g.relation.clone());
+                OperationRefusalReason::MissingResolutionHistory {
+                    relation: rel,
+                    detail: format!(
+                        "{op:?} requires verified Bronze ResolutionHistory coverage (Silver-only coverage cannot discharge)"
+                    ),
+                }
+            } else {
+                OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::CoverageRequiresEvidence {
+                        decision_digest: decision_digest.clone(),
+                        gaps,
+                    },
+                }
+            };
+            requires_evidence_op(op, reason, Some(decision), Some(decision_digest), policy)
+        }
+        CoverageSolveOutcome::Rejected {
+            decision,
+            decision_digest,
+            rejections,
+            ..
+        } => rejected_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::CoverageRejected {
+                    decision_digest: decision_digest.clone(),
+                    rejections,
+                },
+            },
+            Some(decision),
+            Some(decision_digest),
+            policy,
+        ),
+        CoverageSolveOutcome::Established {
+            decision,
+            decision_digest,
+            proposal,
+            ..
+        } => admit_established_history_with_inventory(
+            request,
+            analysis,
+            subject,
+            rehearsal_spec,
+            source_history,
+            decision,
+            decision_digest,
+            proposal.accepted_witness_digests,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private finalizer binding verified Bronze decision, inventory, and witnesses"
+)]
+fn admit_established_history_with_inventory(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    rehearsal_spec: Option<&SourceRehearsalSpec>,
+    source_history: Option<&SourceHistoryInventory>,
+    decision: CoverageDecision,
+    decision_digest: String,
+    accepted_witness_digests: Vec<String>,
+) -> OperationAdmissionOutcome {
+    let op = analysis.operation;
+    let policy = request.authorization.disclosure_policy;
+    let Some(inventory) = source_history else {
+        let rel = analysis
+            .footprint
+            .requirements
+            .first()
+            .map_or_else(|| "unknown".to_owned(), |r| r.relation.clone());
+        return requires_evidence_op(
+            op,
+            OperationRefusalReason::MissingResolutionHistory {
+                relation: rel,
+                detail: format!(
+                    "{op:?} requires verified per-role source-history inventory (winning, considered, excluded, retracted, tombstoned)"
+                ),
+            },
+            Some(decision),
+            Some(decision_digest),
+            policy,
+        );
+    };
+
+    let history_digest =
+        match verify_source_history_inventory(analysis, subject, inventory, rehearsal_spec) {
+            Ok(digest) => digest,
+            Err((is_rejected, reason)) => {
+                return if is_rejected {
+                    rejected_op(op, reason, Some(decision), Some(decision_digest), policy)
+                } else {
+                    requires_evidence_op(op, reason, Some(decision), Some(decision_digest), policy)
+                };
+            }
+        };
+
+    let query_ir_digest = match query_ir_digest_hex(request.ir) {
+        Ok(d) => d,
+        Err(err) => {
+            return rejected_op(
+                op,
+                OperationRefusalReason::InvalidOperationSpec {
+                    detail: err.to_string(),
+                },
+                None,
+                None,
+                policy,
+            );
+        }
+    };
+
+    mint_token(
+        analysis,
+        query_ir_digest,
+        vec![subject.clone()],
+        Vec::new(),
+        Some(history_digest),
+        vec![decision_digest],
+        accepted_witness_digests,
+        None,
+        policy,
+    )
+}
+
+fn admit_explain_delta_operation(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    spec: &DeltaComparisonSpec,
+    verifier: &dyn EvidenceVerifier,
+) -> OperationAdmissionOutcome {
+    let op = OperationKind::ExplainDelta;
+    let policy = request.authorization.disclosure_policy;
+
+    let OperationEvidenceBundle::OrderedPair {
+        before,
+        after,
+        observed_values_equal,
+    } = request.evidence
+    else {
+        return rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: "ExplainDelta requires OperationEvidenceBundle::OrderedPair".to_owned(),
+            },
+            None,
+            None,
+            policy,
+        );
+    };
+
+    let (scope_binding, validated_snapshot) =
+        match check_common_auth_and_trust(request, analysis, &spec.before_subject) {
+            Ok(v) => v,
+            Err(outcome) => return *outcome,
+        };
+    if let Err(outcome) = check_common_auth_and_trust(request, analysis, &spec.after_subject) {
+        return *outcome;
+    }
+
+    let agg_equal = observed_values_equal.unwrap_or(false);
+    let (before_input, after_input) =
+        match require_both_delta_populations(before, after, agg_equal, policy) {
+            Ok(pair) => pair,
+            Err(outcome) => return *outcome,
+        };
+
+    let (Some(before_fp), Some(after_fp)) = (&analysis.before_footprint, &analysis.after_footprint)
+    else {
+        return rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: "ExplainDelta analysis missing per-side sub-footprints".to_owned(),
+            },
+            None,
+            None,
+            policy,
+        );
+    };
+
+    let (before_decision_digest, before_witnesses) = match solve_delta_side(
+        DeltaSubjectSlot::Before,
+        before_fp,
+        before_input,
+        &validated_snapshot,
+        &scope_binding,
+        request,
+        verifier,
+    ) {
+        Ok(res) => res,
+        Err(outcome) => return *outcome,
+    };
+
+    let (after_decision_digest, after_witnesses) = match solve_delta_side(
+        DeltaSubjectSlot::After,
+        after_fp,
+        after_input,
+        &validated_snapshot,
+        &scope_binding,
+        request,
+        verifier,
+    ) {
+        Ok(res) => res,
+        Err(outcome) => return *outcome,
+    };
+
+    let query_ir_digest = match query_ir_digest_hex(request.ir) {
+        Ok(d) => d,
+        Err(err) => {
+            return rejected_op(
+                op,
+                OperationRefusalReason::InvalidOperationSpec {
+                    detail: err.to_string(),
+                },
+                None,
+                None,
+                policy,
+            );
+        }
+    };
+
+    let mut all_witnesses: BTreeSet<String> = before_witnesses.into_iter().collect();
+    all_witnesses.extend(after_witnesses);
+
+    mint_token(
+        analysis,
+        query_ir_digest,
+        vec![spec.before_subject.clone(), spec.after_subject.clone()],
+        spec.grain_fields.clone(),
+        None,
+        vec![before_decision_digest, after_decision_digest],
+        all_witnesses.into_iter().collect(),
+        None,
+        policy,
+    )
+}
+
+fn require_both_delta_populations<'a>(
+    before: Option<SubjectEvidenceInput<'a>>,
+    after: Option<SubjectEvidenceInput<'a>>,
+    agg_equal: bool,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<(SubjectEvidenceInput<'a>, SubjectEvidenceInput<'a>), Box<OperationAdmissionOutcome>> {
+    let Some(before_input) = before else {
+        return Err(Box::new(requires_evidence_op(
+            OperationKind::ExplainDelta,
+            OperationRefusalReason::MissingDeltaPopulation {
+                slot: DeltaSubjectSlot::Before,
+                aggregate_totals_equal: agg_equal,
+                detail: missing_delta_pop_message("before", agg_equal),
+            },
+            None,
+            None,
+            policy,
+        )));
+    };
+    let Some(after_input) = after else {
+        return Err(Box::new(requires_evidence_op(
+            OperationKind::ExplainDelta,
+            OperationRefusalReason::MissingDeltaPopulation {
+                slot: DeltaSubjectSlot::After,
+                aggregate_totals_equal: agg_equal,
+                detail: missing_delta_pop_message("after", agg_equal),
+            },
+            None,
+            None,
+            policy,
+        )));
+    };
+    Ok((before_input, after_input))
+}
+
+fn missing_delta_pop_message(side: &str, agg_equal: bool) -> String {
+    if agg_equal {
+        format!(
+            "per-grain EXPLAIN DELTA requires verified {side} population even when aggregate totals are equal"
+        )
+    } else {
+        format!("per-grain EXPLAIN DELTA requires verified {side} population")
+    }
+}
+
+fn solve_delta_side(
+    slot: DeltaSubjectSlot,
+    side_fp: &crate::evidence::EvidenceFootprint,
+    side_input: SubjectEvidenceInput<'_>,
+    validated_snapshot: &TrustSnapshot,
+    scope_binding: &ScopeBinding,
+    request: &OperationAdmissionRequest<'_>,
+    verifier: &dyn EvidenceVerifier,
+) -> Result<(String, Vec<String>), Box<OperationAdmissionOutcome>> {
+    let policy = request.authorization.disclosure_policy;
+    let solve_req = VerifyAndSolveRequest {
+        footprint: side_fp,
+        manifest: side_input.manifest,
+        claim_inputs: side_input.claim_inputs,
+        trust_snapshot: validated_snapshot,
+        catalog_pair: request.catalog_pair,
+        audience: &request.authorization.audience,
+        scope_binding: Some(scope_binding),
+        evaluation_time: request.evaluation_time,
+        live_revocation_verified: request.live_revocation_verified,
+        catalog: request.catalog,
+        config: request.solver_config,
+    };
+
+    let outcome = verify_and_solve_coverage(&solve_req, verifier, side_input.content_adapter)
+        .map_err(|err| {
+            Box::new(rejected_op(
+                OperationKind::ExplainDelta,
+                OperationRefusalReason::InvalidOperationSpec {
+                    detail: err.to_string(),
+                },
+                None,
+                None,
+                policy,
+            ))
+        })?;
+
+    match outcome {
+        CoverageSolveOutcome::Established {
+            decision_digest,
+            proposal,
+            ..
+        } => Ok((decision_digest, proposal.accepted_witness_digests)),
+        CoverageSolveOutcome::RequiresEvidence {
+            decision,
+            decision_digest,
+            gaps,
+            ..
+        } => Err(Box::new(requires_evidence_op(
+            OperationKind::ExplainDelta,
+            OperationRefusalReason::DeltaSideRequiresEvidence {
+                slot,
+                decision_digest: decision_digest.clone(),
+                gaps,
+            },
+            Some(decision),
+            Some(decision_digest),
+            policy,
+        ))),
+        CoverageSolveOutcome::Rejected {
+            decision,
+            decision_digest,
+            rejections,
+            ..
+        } => Err(Box::new(rejected_op(
+            OperationKind::ExplainDelta,
+            OperationRefusalReason::DeltaSideRejected {
+                slot,
+                decision_digest: decision_digest.clone(),
+                rejections,
+            },
+            Some(decision),
+            Some(decision_digest),
+            policy,
+        ))),
+    }
+}
+
+fn verify_source_history_inventory(
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    inventory: &SourceHistoryInventory,
+    rehearsal_spec: Option<&SourceRehearsalSpec>,
+) -> Result<String, (bool, OperationRefusalReason)> {
+    let canonical = inventory.canonicalize().map_err(|err| {
+        (
+            true,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+        )
+    })?;
+
+    let expected_rel = analysis
+        .footprint
+        .requirements
+        .first()
+        .map_or("", |r| r.relation.as_str());
+    if canonical.relation != expected_rel || canonical.cut_digest != subject.native_cut_digest {
+        return Err((
+            true,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: format!(
+                    "source history inventory ({}, {}) disagreed with bound subject ({}, {})",
+                    canonical.relation,
+                    canonical.cut_digest,
+                    expected_rel,
+                    subject.native_cut_digest
+                ),
+            },
+        ));
+    }
+
+    let fact_ids = collect_required_history_facts(analysis, &canonical, expected_rel)?;
+    verify_fact_roles(&canonical, &fact_ids, &analysis.required_source_roles)?;
+
+    if let Some(spec) = rehearsal_spec {
+        for target in &spec.targets {
+            if !canonical.contains_complete_assertion(&target.fact_id, &target.run, target.seq) {
+                return Err((
+                    false,
+                    OperationRefusalReason::MissingRetractionTarget {
+                        fact_id: target.fact_id.clone(),
+                        run: target.run.clone(),
+                        seq: target.seq,
+                        detail: format!(
+                            "retraction target ({}, {}, {}) is absent from complete source history",
+                            target.fact_id, target.run, target.seq
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+
+    canonical.canonical_digest_hex().map_err(|err| {
+        (
+            true,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+        )
+    })
+}
+
+fn collect_required_history_facts<'a>(
+    analysis: &'a OperationFootprintAnalysis,
+    canonical: &'a SourceHistoryInventory,
+    expected_rel: &str,
+) -> Result<Vec<&'a str>, (bool, OperationRefusalReason)> {
+    let fact_ids: Vec<&str> = if analysis.required_fact_ids.is_empty() {
+        let unique: BTreeSet<&str> = canonical
+            .entries
+            .iter()
+            .map(|e| e.fact_id.as_str())
+            .collect();
+        unique.into_iter().collect()
+    } else {
+        analysis
+            .required_fact_ids
+            .iter()
+            .map(String::as_str)
+            .collect()
+    };
+    if fact_ids.is_empty() {
+        return Err((
+            false,
+            OperationRefusalReason::MissingResolutionHistory {
+                relation: expected_rel.to_owned(),
+                detail:
+                    "source history inventory contains no resolution records for selected facts"
+                        .to_owned(),
+            },
+        ));
+    }
+    Ok(fact_ids)
+}
+
+fn verify_fact_roles(
+    canonical: &SourceHistoryInventory,
+    fact_ids: &[&str],
+    required_roles: &[SourceHistoryRole],
+) -> Result<(), (bool, OperationRefusalReason)> {
+    for &fact_id in fact_ids {
+        for &role in required_roles {
+            match canonical.role_entry(fact_id, role) {
+                None
+                | Some(crate::operations::spec::SourceRoleEntry {
+                    state: SourceRoleCoverageState::Missing,
+                    ..
+                }) => {
+                    return Err((
+                        false,
+                        OperationRefusalReason::MissingSourceHistoryRole {
+                            fact_id: fact_id.to_owned(),
+                            role,
+                            detail: format!(
+                                "source history role {role:?} is missing for fact {fact_id:?}"
+                            ),
+                        },
+                    ));
+                }
+                Some(crate::operations::spec::SourceRoleEntry {
+                    state: SourceRoleCoverageState::Redacted,
+                    ..
+                }) => {
+                    return Err((
+                        false,
+                        OperationRefusalReason::RedactedEvidenceUnavailable {
+                            fact_id: fact_id.to_owned(),
+                            role,
+                            detail: format!(
+                                "source history role {role:?} for fact {fact_id:?} is redacted and cannot establish absence"
+                            ),
+                        },
+                    ));
+                }
+                Some(crate::operations::spec::SourceRoleEntry {
+                    state: SourceRoleCoverageState::Complete,
+                    ..
+                }) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_common_auth_and_trust(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+) -> Result<(ScopeBinding, TrustSnapshot), Box<OperationAdmissionOutcome>> {
+    let op = analysis.operation;
+    let policy = request.authorization.disclosure_policy;
+    let scope_binding = check_operation_authorization(request, analysis, subject, op, policy)?;
+    let validated_snapshot = check_operation_trust_snapshot(request, op, policy)?;
+    check_subject_contract_bindings(request, op, subject, policy)?;
+    check_operation_disjointness_obligations(request, op, subject, policy)?;
+    Ok((scope_binding, validated_snapshot))
+}
+
+fn check_operation_authorization(
+    request: &OperationAdmissionRequest<'_>,
+    analysis: &OperationFootprintAnalysis,
+    subject: &EvidenceSubject,
+    op: OperationKind,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<ScopeBinding, Box<OperationAdmissionOutcome>> {
+    if request.authorization.grant != AudienceGrant::Entitled {
+        return Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::AccessDenied {
+                reason: AccessDenialKind::AudienceNotEntitled,
+                detail: format!(
+                    "audience {:?} is not entitled to execute {op:?}",
+                    request.authorization.audience
+                ),
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+
+    let scope_binding = request.authorization.scope_binding().map_err(|err| {
+        Box::new(rejected_op(
+            op,
+            OperationRefusalReason::AccessDenied {
+                reason: AccessDenialKind::ScopeBindingMismatch,
+                detail: err.to_string(),
+            },
+            None,
+            None,
+            policy,
+        ))
+    })?;
+    if scope_binding.scope_digest() != subject.scope_digest {
+        return Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::AccessDenied {
+                reason: AccessDenialKind::ScopeBindingMismatch,
+                detail: "authorization scope digest disagreed with subject.scopeDigest".to_owned(),
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+
+    for obs in &analysis.footprint.requested_observations {
+        if !request.authorization.permitted_observations.contains(obs) {
+            return Err(Box::new(rejected_op(
+                op,
+                OperationRefusalReason::AccessDenied {
+                    reason: AccessDenialKind::ObservationNotPermitted,
+                    detail: format!(
+                        "observation {obs:?} is not permitted for audience {:?}",
+                        request.authorization.audience
+                    ),
+                },
+                None,
+                None,
+                policy,
+            )));
+        }
+    }
+
+    for req in &analysis.footprint.requirements {
+        if !request
+            .authorization
+            .authorized_relations
+            .contains(&req.relation)
+        {
+            return Err(Box::new(rejected_op(
+                op,
+                OperationRefusalReason::AccessDenied {
+                    reason: AccessDenialKind::RelationScopeDenied,
+                    detail: format!(
+                        "relation {:?} is not authorized in execution scope",
+                        req.relation
+                    ),
+                },
+                None,
+                None,
+                policy,
+            )));
+        }
+    }
+    Ok(scope_binding)
+}
+
+fn check_operation_trust_snapshot(
+    request: &OperationAdmissionRequest<'_>,
+    op: OperationKind,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<TrustSnapshot, Box<OperationAdmissionOutcome>> {
+    let validated_snapshot = validate_trust_snapshot(
+        request.trust_snapshot,
+        &request.solver_config.evidence_limits,
+    )
+    .map_err(|err| {
+        Box::new(rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+            None,
+            None,
+            policy,
+        ))
+    })?;
+    let snap_digest = trust_snapshot_digest_hex(&validated_snapshot).map_err(|err| {
+        Box::new(rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+            None,
+            None,
+            policy,
+        ))
+    })?;
+    if request.solver_config.trust_profile_digest != snap_digest {
+        return Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: "solver_config.trust_profile_digest disagreed with trust snapshot"
+                    .to_owned(),
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+    let snapshot_window = validated_snapshot.validity_window().map_err(|err| {
+        Box::new(rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+            None,
+            None,
+            policy,
+        ))
+    })?;
+    if snapshot_window.status_at(request.evaluation_time) != WindowStatus::Active {
+        return Err(Box::new(requires_evidence_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ValidityWindowExpired {
+                    detail: format!(
+                        "trust snapshot validity window [{}, {}) is not active at {}",
+                        snapshot_window.valid_from(),
+                        snapshot_window.valid_until(),
+                        request.evaluation_time
+                    ),
+                },
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+    if validated_snapshot.freshness_policy == FreshnessPolicy::RequireLiveRevocation
+        && !request.live_revocation_verified
+    {
+        return Err(Box::new(requires_evidence_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ValidityWindowExpired {
+                    detail: "live revocation freshness is required by trust snapshot policy"
+                        .to_owned(),
+                },
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+    Ok(validated_snapshot)
+}
+
+fn check_subject_contract_bindings(
+    request: &OperationAdmissionRequest<'_>,
+    op: OperationKind,
+    subject: &EvidenceSubject,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<(), Box<OperationAdmissionOutcome>> {
+    if subject.catalog_digest != request.catalog_pair.base_catalog_digest() {
+        return Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ContractBindingMismatch {
+                    field: "catalogDigest",
+                    detail: "subject.catalogDigest disagreed with pinned base catalog digest"
+                        .to_owned(),
+                },
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+    if subject.evidence_catalog_digest.as_deref()
+        != Some(request.catalog_pair.evidence_catalog_digest())
+    {
+        return Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ContractBindingMismatch {
+                    field: "evidenceCatalogDigest",
+                    detail: "subject.evidenceCatalogDigest disagreed with pinned companion digest"
+                        .to_owned(),
+                },
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+    let profile = match request.ir.numeric_profile.as_str() {
+        EXACT_PROFILE_ID => NumericProfile::ExactV1,
+        KEN_BINARY64_PROFILE_ID => NumericProfile::Binary64FiniteV1,
+        other => {
+            return Err(Box::new(rejected_op(
+                op,
+                OperationRefusalReason::CheckedAdmissionRefused {
+                    reason: CheckedRefusalReason::ContractBindingMismatch {
+                        field: "numericProfileId",
+                        detail: format!("unsupported numeric profile {other:?}"),
+                    },
+                },
+                None,
+                None,
+                policy,
+            )));
+        }
+    };
+    let expected_numeric_digest = profile_digest_hex(profile).map_err(|err| {
+        Box::new(rejected_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ContractBindingMismatch {
+                    field: "numericProfileDigest",
+                    detail: err.to_string(),
+                },
+            },
+            None,
+            None,
+            policy,
+        ))
+    })?;
+    if subject.numeric_profile_digest != expected_numeric_digest {
+        return Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::ContractBindingMismatch {
+                    field: "numericProfileDigest",
+                    detail: "subject.numericProfileDigest disagreed with canonical profile digest"
+                        .to_owned(),
+                },
+            },
+            None,
+            None,
+            policy,
+        )));
+    }
+    Ok(())
+}
+
+fn check_operation_disjointness_obligations(
+    request: &OperationAdmissionRequest<'_>,
+    op: OperationKind,
+    subject: &EvidenceSubject,
+    policy: DiagnosticDisclosurePolicy,
+) -> Result<(), Box<OperationAdmissionOutcome>> {
+    if request.required_disjointness_fields.is_empty() {
+        return Ok(());
+    }
+    match admit_query(
+        request.ir,
+        request.catalog,
+        &subject.native_cut_digest,
+        &subject.catalog_digest,
+        request.disjointness_evidence,
+        request.required_disjointness_fields,
+    ) {
+        Ok(AdmissionOutcome::Admitted(_)) => Ok(()),
+        Ok(AdmissionOutcome::Refused { obligations, .. }) => Err(Box::new(requires_evidence_op(
+            op,
+            OperationRefusalReason::CheckedAdmissionRefused {
+                reason: CheckedRefusalReason::OpenDisjointnessObligations { obligations },
+            },
+            None,
+            None,
+            policy,
+        ))),
+        Err(err) => Err(Box::new(rejected_op(
+            op,
+            OperationRefusalReason::InvalidOperationSpec {
+                detail: err.to_string(),
+            },
+            None,
+            None,
+            policy,
+        ))),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private operation-token minting helper assembling immutable verified bindings"
+)]
+fn mint_token(
+    analysis: &OperationFootprintAnalysis,
+    query_ir_digest: String,
+    ordered_subjects: Vec<EvidenceSubject>,
+    delta_grain_fields: Vec<String>,
+    source_history_digest: Option<String>,
+    decision_digests: Vec<String>,
+    accepted_witness_digests: Vec<String>,
+    checked_context: Option<Box<CheckedExecutionContext>>,
+    policy: DiagnosticDisclosurePolicy,
+) -> OperationAdmissionOutcome {
+    let payload = json!({
+        "acceptedWitnessDigests": accepted_witness_digests,
+        "decisionDigests": decision_digests,
+        "deltaGrainFields": delta_grain_fields,
+        "explanationVersion": analysis.explanation_version,
+        "footprintDigest": analysis.footprint_digest,
+        "format": OPERATION_ADMISSION_TOKEN_DOMAIN,
+        "operation": analysis.operation,
+        "operationBindingDigest": analysis.operation_binding_digest,
+        "orderedSubjects": ordered_subjects,
+        "queryIrDigest": query_ir_digest,
+        "requestedObservations": analysis.footprint.requested_observations,
+        "scenarioDigest": analysis.scenario_digest,
+        "selectorDigest": analysis.selector_digest,
+        "sourceHistoryDigest": source_history_digest,
+    });
+    let binding_digest = match domain_digest_hex(OPERATION_ADMISSION_TOKEN_DOMAIN, &payload) {
+        Ok(d) => d,
+        Err(err) => {
+            return rejected_op(
+                analysis.operation,
+                OperationRefusalReason::InvalidOperationSpec {
+                    detail: err.to_string(),
+                },
+                None,
+                None,
+                policy,
+            );
+        }
+    };
+
+    OperationAdmissionOutcome::Admitted(Box::new(OperationAdmissionToken {
+        binding_digest,
+        operation: analysis.operation,
+        query_ir_digest,
+        footprint_digest: analysis.footprint_digest.clone(),
+        operation_binding_digest: analysis.operation_binding_digest.clone(),
+        ordered_subjects,
+        requested_observations: analysis.footprint.requested_observations.clone(),
+        explanation_version: analysis.explanation_version.clone(),
+        selector_digest: analysis.selector_digest.clone(),
+        scenario_digest: analysis.scenario_digest.clone(),
+        delta_grain_fields,
+        source_history_digest,
+        decision_digests,
+        accepted_witness_digests,
+        checked_context,
+    }))
+}
+
+fn rejected_op(
+    operation: OperationKind,
+    reason: OperationRefusalReason,
+    decision: Option<CoverageDecision>,
+    decision_digest: Option<String>,
+    disclosure_policy: DiagnosticDisclosurePolicy,
+) -> OperationAdmissionOutcome {
+    OperationAdmissionOutcome::Rejected {
+        operation,
+        reason,
+        decision,
+        decision_digest,
+        disclosure_policy,
+    }
+}
+
+fn requires_evidence_op(
+    operation: OperationKind,
+    reason: OperationRefusalReason,
+    decision: Option<CoverageDecision>,
+    decision_digest: Option<String>,
+    disclosure_policy: DiagnosticDisclosurePolicy,
+) -> OperationAdmissionOutcome {
+    OperationAdmissionOutcome::RequiresEvidence {
+        operation,
+        reason,
+        decision,
+        decision_digest,
+        disclosure_policy,
+    }
+}
