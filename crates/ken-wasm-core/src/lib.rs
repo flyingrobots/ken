@@ -37,7 +37,10 @@ pub mod profiles;
 pub mod protocol;
 pub mod value_codec;
 
-pub use adapter::{execute_request_bytes, execute_request_bytes_with_limits};
+pub use adapter::{
+    execute_request_bytes, execute_request_bytes_with_cancel_arc,
+    execute_request_bytes_with_limits, execute_request_bytes_with_limits_and_cancel_arc,
+};
 pub use base64::{decode_base64_bounded, encode_base64};
 pub use carrier_replay::{
     CARRIER_CLAIMS_PATH, CARRIER_CUT_FILES_PREFIX, CARRIER_CUT_INVENTORY_PATH,
@@ -45,6 +48,7 @@ pub use carrier_replay::{
     CarrierNumericProfileDoc, CarrierResolutionProfileDoc, CarrierSegmentRowsDoc,
     ScenarioCarrierInputs, build_scenario_carrier_v2_base64, decode_base64_carrier_v2,
     inspect_carrier_in_memory, replay_scenario_from_carrier,
+    replay_scenario_from_carrier_with_cancel_arc,
 };
 pub use inspect::{
     WASM_BINARY_MAGIC, WASM_BINARY_VERSION, WasmExport, WasmExportKind, WasmImport, WasmImportKind,

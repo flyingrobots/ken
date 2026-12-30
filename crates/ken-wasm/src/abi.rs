@@ -111,6 +111,7 @@ impl AllocationTable {
 }
 
 static ALLOC_TABLE: OnceLock<Mutex<AllocationTable>> = OnceLock::new();
+static ROUNDTRIP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 
 fn lock_table() -> std::sync::MutexGuard<'static, AllocationTable> {
@@ -118,6 +119,22 @@ fn lock_table() -> std::sync::MutexGuard<'static, AllocationTable> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_roundtrip() -> std::sync::MutexGuard<'static, ()> {
+    let mutex = ROUNDTRIP_LOCK.get_or_init(|| Mutex::new(()));
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+struct CancelResetGuard;
+
+impl Drop for CancelResetGuard {
+    fn drop(&mut self) {
+        ken_wasm_set_cancelled(0);
     }
 }
 
@@ -327,14 +344,19 @@ pub extern "C" fn ken_wasm_reset_peak_live_bytes() {
 /// Safe Rust wrapper exercising the exact C-ABI allocation, execution, readback, and
 /// deallocation lifecycle in native tests and verification harnesses.
 ///
+/// Serializes the process-global cancellation flag lifecycle (`set -> execute -> clear`)
+/// across concurrent native callers so simultaneous `cancelled=true` and `cancelled=false`
+/// roundtrips never interfere.
+///
 /// # Errors
 ///
 /// Returns an error status code if allocation, execution, or deallocation fails.
 pub fn safe_abi_roundtrip(req_bytes: &[u8], cancelled: bool) -> Result<Vec<u8>, u32> {
+    let roundtrip_guard = lock_roundtrip();
+    let cancel_reset = CancelResetGuard;
     ken_wasm_set_cancelled(u32::from(cancelled));
     let ptr = ken_wasm_alloc(req_bytes.len());
     if ptr.is_null() {
-        ken_wasm_set_cancelled(0);
         return Err(ABI_ERR_UNKNOWN_BUFFER);
     }
 
@@ -346,7 +368,8 @@ pub fn safe_abi_roundtrip(req_bytes: &[u8], cancelled: bool) -> Result<Vec<u8>, 
 
     let handle = ken_wasm_execute(ptr.cast_const(), req_bytes.len());
     let dealloc_rc = ken_wasm_dealloc(ptr, req_bytes.len());
-    ken_wasm_set_cancelled(0);
+    drop(cancel_reset);
+    drop(roundtrip_guard);
 
     if handle == 0 {
         return Err(ABI_ERR_UNKNOWN_BUFFER);
