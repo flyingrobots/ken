@@ -160,25 +160,67 @@ impl Default for OfflineReaderShellSpec {
 
 /// Bounded resource limits enforced before encoding or allocation when rendering an
 /// offline executable HTML investigation reader (`T08`, `PR06`).
+///
+/// [`OfflineReaderLimits::default`] raises both [`Self::max_document_bytes`] and
+/// `self.html.max_document_bytes` to 128 MiB (above [`HtmlCarrierLimits::default`]'s
+/// 104 MiB) to accommodate up to 24 MiB of base64-encoded WebAssembly alongside a
+/// full `.ken` v2 carrier, while keeping `limits.html` self-consistent for
+/// [`crate::html::extract_carrier_bytes_from_html`].
+///
+/// [`render_offline_html_reader_v2`] always enforces the component-wise minimum
+/// [`Self::effective_max_document_bytes`] (`min(self.max_document_bytes,
+/// self.html.max_document_bytes)`), so tightening either field fails closed before
+/// allocation and guarantees that any rendered document fits within
+/// `self.html.max_document_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OfflineReaderLimits {
     /// Underlying `T06` HTML carrier and v2 bundle limits.
+    ///
+    /// In [`OfflineReaderLimits::default`], `html.max_document_bytes` is raised to
+    /// 128 MiB to match [`Self::max_document_bytes`]. Rendering always enforces
+    /// `min(self.max_document_bytes, self.html.max_document_bytes)` via
+    /// [`Self::effective_max_document_bytes`].
     pub html: HtmlCarrierLimits,
     /// Maximum raw byte size of the embedded compiled `.wasm` binary (default 16 MiB).
     pub max_wasm_bytes: usize,
     /// Maximum base64-encoded byte size of the embedded `.wasm` binary (default 24 MiB).
     pub max_encoded_wasm_bytes: usize,
     /// Maximum total rendered HTML document byte size (default 128 MiB).
+    ///
+    /// Combined with `self.html.max_document_bytes` via component-wise minimum in
+    /// [`Self::effective_max_document_bytes`].
     pub max_document_bytes: usize,
 }
 
 impl Default for OfflineReaderLimits {
     fn default() -> Self {
+        const DEFAULT_READER_MAX_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
         Self {
-            html: HtmlCarrierLimits::default(),
+            html: HtmlCarrierLimits {
+                max_document_bytes: DEFAULT_READER_MAX_DOCUMENT_BYTES,
+                ..HtmlCarrierLimits::default()
+            },
             max_wasm_bytes: 16 * 1024 * 1024,
             max_encoded_wasm_bytes: 24 * 1024 * 1024,
-            max_document_bytes: 128 * 1024 * 1024,
+            max_document_bytes: DEFAULT_READER_MAX_DOCUMENT_BYTES,
+        }
+    }
+}
+
+impl OfflineReaderLimits {
+    /// Returns the effective rendered HTML document byte limit
+    /// (`min(self.max_document_bytes, self.html.max_document_bytes)`).
+    ///
+    /// Enforcing the component-wise minimum guarantees that lowering either
+    /// [`Self::max_document_bytes`] or `self.html.max_document_bytes` fails closed
+    /// and that every rendered document fits within `self.html.max_document_bytes`
+    /// for data-only extraction.
+    #[must_use]
+    pub const fn effective_max_document_bytes(&self) -> usize {
+        if self.max_document_bytes < self.html.max_document_bytes {
+            self.max_document_bytes
+        } else {
+            self.html.max_document_bytes
         }
     }
 }
@@ -275,6 +317,8 @@ pub fn render_offline_html_reader_v2(
         "default-src 'none'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src '{style_sha256_integrity}'; script-src '{script_sha256_integrity}' 'wasm-unsafe-eval'; worker-src blob:"
     );
 
+    let effective_max_document_bytes = limits.effective_max_document_bytes();
+
     let layout = ReaderShellLayout::measure_and_validate(
         profile,
         shell,
@@ -284,7 +328,7 @@ pub fn render_offline_html_reader_v2(
         encoded_carrier_len,
         encoded_wasm_len,
         limits.html.max_tag_bytes,
-        limits.max_document_bytes,
+        effective_max_document_bytes,
     )?;
 
     let encoded_carrier =
@@ -307,13 +351,13 @@ pub fn render_offline_html_reader_v2(
         .and_then(|n| n.checked_add(suffix.len()))
         .ok_or(HtmlCarrierError::LimitExceeded {
             kind: "html_document_bytes",
-            limit: limits.max_document_bytes,
+            limit: effective_max_document_bytes,
             actual: usize::MAX,
         })?;
-    if total_len > limits.max_document_bytes {
+    if total_len > effective_max_document_bytes {
         return Err(HtmlCarrierError::LimitExceeded {
             kind: "html_document_bytes",
-            limit: limits.max_document_bytes,
+            limit: effective_max_document_bytes,
             actual: total_len,
         });
     }
@@ -1115,5 +1159,197 @@ mod tests {
             ),
             "huge title must fail closed on max_document_bytes before allocation, got {err_huge:?}"
         );
+    }
+
+    #[test]
+    fn html_f3_on_compiled_guards_post_message_and_fields_uses_has_own_property() {
+        let compiled_start = READER_JS
+            .find("function onCompiled(wasmModule) {")
+            .unwrap_or_else(|| panic!("onCompiled callback missing from reader.js"));
+        let compile_err_offset = READER_JS[compiled_start..]
+            .find("function onCompileError(")
+            .unwrap_or_else(|| panic!("onCompileError callback missing from reader.js"));
+        let on_compiled_body = &READER_JS[compiled_start..compiled_start + compile_err_offset];
+
+        let try_pos = on_compiled_body
+            .find("try {")
+            .unwrap_or_else(|| panic!("onCompiled must wrap worker.postMessage in try/catch"));
+        let post_pos = on_compiled_body
+            .find("worker.postMessage(")
+            .unwrap_or_else(|| panic!("onCompiled must call worker.postMessage"));
+        let catch_pos = on_compiled_body
+            .find("} catch (postErr) {")
+            .unwrap_or_else(|| panic!("onCompiled must catch synchronous postMessage errors"));
+        let unavailable_pos = on_compiled_body[catch_pos..]
+            .find("enterUnavailable(")
+            .unwrap_or_else(|| {
+                panic!("onCompiled catch block must transition immediately via enterUnavailable")
+            });
+
+        assert!(
+            try_pos < post_pos && post_pos < catch_pos,
+            "worker.postMessage must be inside try/catch in onCompiled"
+        );
+        assert!(
+            on_compiled_body[catch_pos + unavailable_pos..]
+                .contains("failed to dispatch WASM module to worker: "),
+            "onCompiled catch block must report dispatch failure reason"
+        );
+
+        assert!(
+            READER_JS.contains("Object.prototype.hasOwnProperty.call(fields, cols[c])"),
+            "renderRecomputedRows must guard field access with Object.prototype.hasOwnProperty.call"
+        );
+        assert!(
+            !READER_JS.contains("formatExactWireValue(fields[cols[c]])"),
+            "unguarded formatExactWireValue(fields[cols[c]]) must not remain in reader.js"
+        );
+    }
+
+    #[test]
+    fn html_f4_cr1_effective_max_document_bytes_componentwise_min_semantics() {
+        let default_limits = OfflineReaderLimits::default();
+        assert_eq!(
+            default_limits.max_document_bytes,
+            128 * 1024 * 1024,
+            "default OfflineReaderLimits::max_document_bytes must stay 128 MiB"
+        );
+        assert_eq!(
+            default_limits.html.max_document_bytes,
+            128 * 1024 * 1024,
+            "default OfflineReaderLimits::html.max_document_bytes must match 128 MiB for self-consistent extraction"
+        );
+        assert_eq!(
+            default_limits.effective_max_document_bytes(),
+            128 * 1024 * 1024
+        );
+
+        // Raising only html.max_document_bytes does not weaken OfflineReaderLimits::max_document_bytes.
+        let mut raised_html = OfflineReaderLimits::default();
+        raised_html.html.max_document_bytes = 256 * 1024 * 1024;
+        assert_eq!(
+            raised_html.effective_max_document_bytes(),
+            128 * 1024 * 1024
+        );
+
+        // Raising only OfflineReaderLimits::max_document_bytes does not bypass html.max_document_bytes.
+        let raised_reader_only = OfflineReaderLimits {
+            max_document_bytes: 200 * 1024 * 1024,
+            ..OfflineReaderLimits::default()
+        };
+        assert_eq!(
+            raised_reader_only.effective_max_document_bytes(),
+            128 * 1024 * 1024
+        );
+
+        // Raising both honors the raised cap.
+        let mut raised_both = OfflineReaderLimits {
+            max_document_bytes: 200 * 1024 * 1024,
+            ..OfflineReaderLimits::default()
+        };
+        raised_both.html.max_document_bytes = 200 * 1024 * 1024;
+        assert_eq!(
+            raised_both.effective_max_document_bytes(),
+            200 * 1024 * 1024
+        );
+
+        // Passing standard HtmlCarrierLimits::default() (104 MiB) is honored as the tighter cap.
+        let with_t06_default_html = OfflineReaderLimits {
+            html: HtmlCarrierLimits::default(),
+            ..OfflineReaderLimits::default()
+        };
+        assert_eq!(
+            with_t06_default_html.effective_max_document_bytes(),
+            HtmlCarrierLimits::default().max_document_bytes
+        );
+    }
+
+    #[test]
+    fn html_f4_cr1_lowering_html_max_document_bytes_fails_closed_and_roundtrips() {
+        let bundle = sample_baseline_bundle();
+        let baseline = match render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &OfflineReaderShellSpec::default(),
+            MINIMAL_VALID_WASM,
+            OfflineReaderLimits::default(),
+        ) {
+            Ok(doc) => doc,
+            Err(err) => panic!("baseline render failed: {err}"),
+        };
+        let exact_len = baseline.html_bytes.len();
+
+        let mut tightened_html_exact = OfflineReaderLimits::default();
+        tightened_html_exact.html.max_document_bytes = exact_len;
+        let doc_exact = match render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &OfflineReaderShellSpec::default(),
+            MINIMAL_VALID_WASM,
+            tightened_html_exact,
+        ) {
+            Ok(doc) => doc,
+            Err(err) => {
+                panic!("tightened html.max_document_bytes == exact_len must succeed: {err}")
+            }
+        };
+        let extracted = extract_carrier_bytes_from_html(
+            &doc_exact.html_bytes,
+            HtmlCarrierProfile::V1,
+            tightened_html_exact.html,
+        );
+        assert!(
+            extracted.is_ok(),
+            "rendered document must extract cleanly under the same limits.html, got {extracted:?}"
+        );
+
+        let mut tightened_html_under = OfflineReaderLimits::default();
+        tightened_html_under.html.max_document_bytes = exact_len.saturating_sub(1);
+        let err_under = render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &OfflineReaderShellSpec::default(),
+            MINIMAL_VALID_WASM,
+            tightened_html_under,
+        );
+        assert!(
+            matches!(
+                err_under,
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_document_bytes",
+                    limit,
+                    actual,
+                }) if limit == exact_len - 1 && actual == exact_len
+            ),
+            "lowering only limits.html.max_document_bytes must fail closed in render_offline_html_reader_v2, got {err_under:?}"
+        );
+
+        let mut tightened_html_one = OfflineReaderLimits::default();
+        tightened_html_one.html.max_document_bytes = 1;
+        let err_one = render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &OfflineReaderShellSpec::default(),
+            MINIMAL_VALID_WASM,
+            tightened_html_one,
+        );
+        assert!(
+            matches!(
+                err_one,
+                Err(HtmlCarrierError::LimitExceeded {
+                    kind: "html_document_bytes",
+                    limit: 1,
+                    ..
+                })
+            ),
+            "lowering only limits.html.max_document_bytes to 1 must fail closed, got {err_one:?}"
+        );
+
+        let mut both_tightened = OfflineReaderLimits {
+            max_document_bytes: exact_len - 1,
+            ..OfflineReaderLimits::default()
+        };
+        both_tightened.html.max_document_bytes = exact_len;
+        assert_eq!(both_tightened.effective_max_document_bytes(), exact_len - 1);
     }
 }
