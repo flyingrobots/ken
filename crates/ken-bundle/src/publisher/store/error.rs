@@ -233,6 +233,20 @@ pub enum StoreError {
         /// Observed POSIX permission mode bits.
         mode: u32,
     },
+    /// Encountered a symbolic link or unexpected file type inside the restricted store tree.
+    #[error("disallowed file type at restricted store path {}: {detail}", path.display())]
+    DisallowedFileType {
+        /// Affected restricted path.
+        path: PathBuf,
+        /// Specific file-type violation detail.
+        detail: String,
+    },
+    /// Pre-evaluated snapshot belonged to a different store or did not match the submitted candidate.
+    #[error("preflight binding mismatch: {detail}")]
+    PreflightBindingMismatch {
+        /// Specific store or candidate binding disagreement.
+        detail: String,
+    },
     /// Publication has not been enabled (or has been disabled during rollback).
     #[error("publication is disabled on this store; enable publication after restricted setup")]
     PublicationDisabled,

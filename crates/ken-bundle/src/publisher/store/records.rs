@@ -49,6 +49,9 @@ pub const STORE_STATE_DOMAIN: &str = "ken.publisher-store-state/v1";
 /// Domain separator for canonical policy registry state digests.
 pub const POLICY_REGISTRY_DOMAIN: &str = "ken.publisher-policy-registry/v1";
 
+/// Domain separator for canonical preflight candidate binding digests.
+pub(crate) const PREFLIGHT_CANDIDATE_DOMAIN: &str = "ken.publisher-preflight-candidate/v1";
+
 /// Bounded size and lock-wait limits enforced by [`super::PublisherStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreLimits {
@@ -855,12 +858,15 @@ impl StoreSnapshot {
     }
 }
 
-/// Pre-evaluated release outcome bound to the exact store snapshot versions it read (`U09`, `U11`).
+/// Pre-evaluated release outcome bound to the exact store snapshot versions and
+/// candidate inputs it evaluated (`U09`, `U11`).
 ///
 /// Evaluated outside the writer lock and validated inside a serializable commit transaction.
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct SnapshotPreflight {
+    pub(crate) store_id: String,
+    pub(crate) candidate_binding_digest: String,
     pub(crate) base_generation: u64,
     pub(crate) policy_generation: u64,
     pub(crate) policy_registry_digest: String,
@@ -870,6 +876,18 @@ pub struct SnapshotPreflight {
 }
 
 impl SnapshotPreflight {
+    /// Store instance identifier bound by this preflight.
+    #[must_use]
+    pub fn store_id(&self) -> &str {
+        &self.store_id
+    }
+
+    /// Canonical SHA-256 hex digest binding every field of the pre-evaluated candidate input.
+    #[must_use]
+    pub fn candidate_binding_digest(&self) -> &str {
+        &self.candidate_binding_digest
+    }
+
     /// Store generation against which this preflight was evaluated.
     #[must_use]
     pub const fn base_generation(&self) -> u64 {

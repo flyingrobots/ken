@@ -14,20 +14,23 @@ use ken_canon::{canonicalize_value_jcs, decode_strict_json, domain_digest_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
+use crate::v2::sha256_hex;
+
 use super::super::authority::{
     AuthReason, QueryAccessState, ReleaseVerdict, TrustedPolicyRegistry,
 };
 use super::super::classifier::{DisclosureReason, PriorReleaseSummary};
 use super::super::decision::record::ReleaseDecisionParts;
 use super::super::decision::{
-    AuthorizationSnapshotBinding, DecisionPhase, DecisionReason, PriorExposureModeling,
-    PriorExposureWitness, ProjectedIdentitiesBinding, ProtectedWitnessStore,
-    ReleaseCoverageBinding, ReleaseDecision, SourceIdentitiesBinding, StagedSubjectBinding,
+    AuthorizationSnapshotBinding, BranchValueBasis, CandidateCellPayload, DecisionPhase,
+    DecisionReason, PriorExposureModeling, PriorExposureWitness, ProjectedIdentitiesBinding,
+    ProtectedWitnessStore, ReleaseCoverageBinding, ReleaseDecision, SourceIdentitiesBinding,
+    StagedCandidateInput, StagedSubjectBinding,
 };
 use super::super::history::{
     AudienceRecord, DomainHeadBinding, DomainWatermark, ExposureKind, HistoryResolutionReason,
-    LedgerPartition, OverlapEdge, OverlapIndex, OverlapIndexSpec, PartitionRestoreState,
-    PriorExposureRecord, ProtectedHistoryLedger, WitnessAvailability,
+    HistoryWatermarkCheck, LedgerPartition, OverlapEdge, OverlapIndex, OverlapIndexSpec,
+    PartitionRestoreState, PriorExposureRecord, ProtectedHistoryLedger, WitnessAvailability,
 };
 use super::super::policy::{ReleaseMode, parse_release_policy_bytes};
 use super::super::residual_classes::KnownUnitDisclosure;
@@ -36,12 +39,13 @@ use super::super::staging::{
 };
 use super::super::unit_resolution::{
     CheckedCellContributions, ExactContributionBounds, ProtectedUnitKey, ProtectionUnitSpec,
-    UnitKeyValue,
+    UnitKeyValue, UnitResolutionReason,
 };
 use super::error::StoreError;
 use super::records::{
-    CommittedDecisionEntry, CommittedRequestBinding, DeliveryIntentRecord, DeliveryIntentState,
-    POLICY_REGISTRY_DOMAIN, PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC,
+    CommitCandidateInput, CommittedDecisionEntry, CommittedRequestBinding, DeliveryIntentRecord,
+    DeliveryIntentState, POLICY_REGISTRY_DOMAIN, PREFLIGHT_CANDIDATE_DOMAIN,
+    PUBLISHER_STORE_FORMAT_VERSION, PUBLISHER_STORE_MAGIC,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -855,8 +859,8 @@ fn decode_known_unit(
     })
 }
 
-fn encode_witness(wit: &PriorExposureWitness) -> StoredWitness {
-    let modeling = match wit.modeling() {
+fn encode_exposure_modeling(modeling: &PriorExposureModeling) -> StoredExposureModeling {
+    match modeling {
         PriorExposureModeling::RestrictedCells { cells, known_units } => {
             StoredExposureModeling::RestrictedCells {
                 cells: cells.iter().map(encode_checked_cell).collect(),
@@ -877,7 +881,11 @@ fn encode_witness(wit: &PriorExposureWitness) -> StoredWitness {
             attestation_id: attestation_id.clone(),
             attested_by: attested_by.clone(),
         },
-    };
+    }
+}
+
+fn encode_witness(wit: &PriorExposureWitness) -> StoredWitness {
+    let modeling = encode_exposure_modeling(wit.modeling());
     StoredWitness {
         witness_id: wit.witness_id().to_owned(),
         exposure_id: wit.exposure_id().to_owned(),
@@ -1655,6 +1663,17 @@ impl OwnedStagingBlockReason {
                     "total_decoded_bytes" => "total_decoded_bytes",
                     "encoded_payload_bytes" => "encoded_payload_bytes",
                     "wasm_bytes" => "wasm_bytes",
+                    "carrier_bytes" => "carrier_bytes",
+                    "entries" => "entries",
+                    "entry_bytes" => "entry_bytes",
+                    "manifest_bytes" => "manifest_bytes",
+                    "parent_depth" => "parent_depth",
+                    "path_bytes" => "path_bytes",
+                    "total_bytes" => "total_bytes",
+                    "decoded_payload_bytes" => "decoded_payload_bytes",
+                    "html_document_bytes" => "html_document_bytes",
+                    "html_tag_attributes" => "html_tag_attributes",
+                    "html_tag_bytes" => "html_tag_bytes",
                     other => {
                         return Err(StoreError::CorruptedRecord {
                             path: path.to_path_buf(),
@@ -2184,4 +2203,285 @@ fn decode_delivery_intent(
         state: stored.state,
     };
     Ok(intent)
+}
+
+/// Computes the canonical SHA-256 hex digest binding every evaluation- and commit-relevant
+/// field of [`CommitCandidateInput`] to a [`super::records::SnapshotPreflight`].
+pub(crate) fn compute_candidate_binding_digest(
+    candidate: &CommitCandidateInput<'_>,
+) -> Result<String, StoreError> {
+    let queries_json: Result<Vec<JsonValue>, StoreError> = candidate
+        .candidate_queries
+        .iter()
+        .map(|spec| {
+            let query_val =
+                serde_json::to_value(&spec.query).map_err(|e| StoreError::CorruptedRecord {
+                    path: Path::new("<preflight-candidate>").to_path_buf(),
+                    detail: format!(
+                        "failed to serialize candidate QueryIr for preflight binding: {e}"
+                    ),
+                })?;
+            Ok(json!({
+                "datasetId": spec.dataset_id,
+                "query": query_val,
+                "hiddenJoins": spec.hidden_joins,
+                "extraSurfaces": spec.extra_surfaces,
+                "stableReferences": spec.stable_references,
+            }))
+        })
+        .collect();
+
+    let payload = json!({
+        "requestId": candidate.request_id,
+        "packageId": candidate.package_id,
+        "artifactName": candidate.artifact_name,
+        "authRequest": encode_auth_request_for_binding(candidate.auth_request),
+        "catalogPair": {
+            "baseDigest": candidate.catalog_pair.base_digest(),
+            "companionDigest": candidate.catalog_pair.companion_digest(),
+        },
+        "candidateQueries": queries_json?,
+        "auxiliaryAssociations": candidate.auxiliary_associations,
+        "trustedAssociationLabels": candidate.trusted_association_labels,
+        "coverage": candidate.coverage,
+        "sourceCutDigests": candidate.source_cut_digests,
+        "parentArtifactDigest": candidate.parent_artifact_digest,
+        "scenarioDigest": candidate.scenario_digest,
+        "overlayDigest": candidate.overlay_digest,
+        "branchReceiptDigest": candidate.branch_receipt_digest,
+        "stagedProjection": candidate.staged_projection.map(|proj| json!({
+            "projectedClaimDigest": proj.projected_claim().claim_digest,
+            "projectedBytesDigest": proj.projected_bytes_digest(),
+            "projectionInventoryDigest": proj.byte_inventory().inventory_digest,
+            "privateDerivationMappingDigest": proj.private_mapping().mapping_digest(),
+        })),
+        "historyRequest": encode_history_request_for_binding(candidate.history_request),
+        "stagedCandidate": encode_staged_candidate_for_binding(candidate.staged_candidate),
+        "restrictedComposition": candidate.restricted_composition.map(encode_restricted_composition_for_binding),
+        "crossPolicyComparison": candidate.cross_policy_comparison.map(|cmp| json!({
+            "comparedPolicyId": cmp.compared_policy_id,
+            "comparedPolicyRevision": cmp.compared_policy_revision,
+            "comparisonPermissionId": cmp.comparison_permission_id,
+        })),
+        "nonRestrictedWitness": candidate.non_restricted_witness.as_ref().map(encode_exposure_modeling),
+    });
+    Ok(domain_digest_hex(PREFLIGHT_CANDIDATE_DOMAIN, &payload)?)
+}
+
+fn encode_auth_request_for_binding(
+    auth: &super::super::authority::ReleaseAuthRequest,
+) -> JsonValue {
+    json!({
+        "policyId": auth.policy_id,
+        "policyRevision": auth.policy_revision,
+        "principal": auth.principal,
+        "audience": auth.audience,
+        "purpose": auth.purpose,
+        "destination": auth.destination,
+        "operation": auth.operation,
+        "catalogPair": auth.catalog_pair,
+        "providerNamespace": auth.provider_namespace,
+        "scope": auth.scope,
+        "mode": auth.mode,
+        "requestedFields": auth.requested_fields,
+        "requestedRelationships": auth.requested_relationships,
+        "requestedTransformations": auth.requested_transformations,
+        "outputShape": auth.output_shape,
+        "template": auth.template,
+        "distributionConditions": auth.distribution_conditions,
+        "evaluatedAtEpochSecs": auth.evaluated_at_epoch_secs,
+        "queryAccess": auth.query_access,
+        "sessionExport": auth.session_export,
+        "overlapResolution": auth.overlap_resolution,
+        "historyAvailability": auth.history_availability,
+        "activeReviewTriggers": auth.active_review_triggers,
+    })
+}
+
+fn encode_history_request_for_binding(
+    hreq: &super::super::history::HistoryQueryRequest,
+) -> JsonValue {
+    let watermark_check = match &hreq.watermark_check {
+        HistoryWatermarkCheck::LedgerOnly => json!({ "kind": "ledger_only" }),
+        HistoryWatermarkCheck::AtLeastSnapshot(desc) => json!({
+            "kind": "at_least_snapshot",
+            "snapshotDigest": desc.snapshot_digest(),
+        }),
+        HistoryWatermarkCheck::RequireWatermarks(wms) => json!({
+            "kind": "require_watermarks",
+            "watermarks": wms,
+        }),
+    };
+    json!({
+        "targetAudience": hreq.target_audience,
+        "policyId": hreq.policy_id,
+        "policyRevision": hreq.policy_revision,
+        "candidateCompositionDomain": hreq.candidate_composition_domain,
+        "candidateArtifactName": hreq.candidate_artifact_name,
+        "limits": hreq.limits,
+        "watermarkCheck": watermark_check,
+    })
+}
+
+fn encode_staged_candidate_for_binding(staged: StagedCandidateInput<'_>) -> JsonValue {
+    match staged {
+        StagedCandidateInput::Staged(cand) => json!({
+            "kind": "staged",
+            "candidateDigest": cand.candidate_digest(),
+            "finalByteDigest": sha256_hex(cand.staged_bytes()),
+            "finalByteLen": cand.staged_bytes().len(),
+        }),
+        StagedCandidateInput::Blocked(outcome) => json!({
+            "kind": "blocked",
+            "verdict": outcome.verdict(),
+            "denyReasons": outcome
+                .deny_reasons()
+                .iter()
+                .map(OwnedStagingBlockReason::from_reason)
+                .collect::<Vec<_>>(),
+            "reviewReasons": outcome
+                .review_reasons()
+                .iter()
+                .map(OwnedStagingBlockReason::from_reason)
+                .collect::<Vec<_>>(),
+        }),
+        StagedCandidateInput::NotReached => json!({ "kind": "not_reached" }),
+    }
+}
+
+fn encode_restricted_composition_for_binding(
+    comp: &super::super::decision::RestrictedCompositionInput,
+) -> JsonValue {
+    let cells: Vec<JsonValue> = comp
+        .candidate_cells
+        .iter()
+        .map(|cell| {
+            let value_basis = match &cell.value_basis {
+                BranchValueBasis::FrozenContributions => json!({ "kind": "frozen_contributions" }),
+                BranchValueBasis::RestoredEarlierWinner {
+                    scenario_id,
+                    detail,
+                } => json!({
+                    "kind": "restored_earlier_winner",
+                    "scenarioId": scenario_id,
+                    "detail": detail,
+                }),
+                BranchValueBasis::CrossCutComparison {
+                    source_cut_digest,
+                    equivalence_proof,
+                } => json!({
+                    "kind": "cross_cut_comparison",
+                    "sourceCutDigest": source_cut_digest,
+                    "equivalenceProof": equivalence_proof.as_ref().map(|p| json!({
+                        "proofId": p.proof_id,
+                        "attestedBy": p.attested_by,
+                        "canonicalCutDigest": p.canonical_cut_digest,
+                        "equivalentCutDigest": p.equivalent_cut_digest,
+                        "measureName": p.measure_name,
+                        "timeBasis": p.time_basis,
+                        "unitSpec": p.unit_spec,
+                    })),
+                }),
+            };
+            let payload = match &cell.payload {
+                CandidateCellPayload::Checked(checked) => json!({
+                    "kind": "checked",
+                    "cell": encode_checked_cell(checked),
+                }),
+                CandidateCellPayload::BlockedResolution {
+                    cell_id,
+                    verdict,
+                    reasons,
+                } => json!({
+                    "kind": "blocked_resolution",
+                    "cellId": cell_id,
+                    "verdict": verdict,
+                    "reasons": reasons
+                        .iter()
+                        .map(encode_unit_resolution_reason_for_binding)
+                        .collect::<Vec<_>>(),
+                }),
+            };
+            json!({
+                "componentId": cell.component_id,
+                "role": cell.role,
+                "valueBasis": value_basis,
+                "payload": payload,
+            })
+        })
+        .collect();
+    let known_units: Vec<StoredKnownUnit> = comp
+        .additional_known_units
+        .iter()
+        .map(encode_known_unit)
+        .collect();
+    json!({
+        "cutDigest": comp.cut_digest,
+        "measureName": comp.measure_name,
+        "timeBasis": comp.time_basis,
+        "unitSpec": comp.unit_spec,
+        "candidateCells": cells,
+        "additionalKnownUnits": known_units,
+    })
+}
+
+fn encode_unit_resolution_reason_for_binding(reason: &UnitResolutionReason) -> JsonValue {
+    match reason {
+        UnitResolutionReason::MissingUnitKey { field_id } => json!({
+            "kind": "missing_unit_key",
+            "fieldId": field_id,
+        }),
+        UnitResolutionReason::UnresolvedUnitMapping { detail } => json!({
+            "kind": "unresolved_unit_mapping",
+            "detail": detail,
+        }),
+        UnitResolutionReason::KnownFanout { detail } => json!({
+            "kind": "known_fanout",
+            "detail": detail,
+        }),
+        UnitResolutionReason::DuplicateGrainFanout { duplicate_count } => json!({
+            "kind": "duplicate_grain_fanout",
+            "duplicateCount": duplicate_count,
+        }),
+        UnitResolutionReason::DuplicateUnitContribution { duplicate_count } => json!({
+            "kind": "duplicate_unit_contribution",
+            "duplicateCount": duplicate_count,
+        }),
+        UnitResolutionReason::InvalidPreaggregationCertificate { detail } => json!({
+            "kind": "invalid_preaggregation_certificate",
+            "detail": detail,
+        }),
+        UnitResolutionReason::ContributionOutOfRange {
+            min_minor_units,
+            max_minor_units,
+            violating_unit_count,
+        } => json!({
+            "kind": "contribution_out_of_range",
+            "minMinorUnits": min_minor_units.to_string(),
+            "maxMinorUnits": max_minor_units.to_string(),
+            "violatingUnitCount": violating_unit_count,
+        }),
+        UnitResolutionReason::InsufficientDistinctUnits {
+            observed_distinct_units,
+            min_required_units,
+        } => json!({
+            "kind": "insufficient_distinct_units",
+            "observedDistinctUnits": observed_distinct_units,
+            "minRequiredUnits": min_required_units,
+        }),
+        UnitResolutionReason::WorkBudgetExceeded {
+            limit,
+            observed,
+            max,
+        } => json!({
+            "kind": "work_budget_exceeded",
+            "limit": limit,
+            "observed": observed,
+            "max": max,
+        }),
+        UnitResolutionReason::ArithmeticOverflow { context } => json!({
+            "kind": "arithmetic_overflow",
+            "context": context,
+        }),
+    }
 }

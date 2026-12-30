@@ -26,13 +26,15 @@ use super::super::history::{
 use super::super::policy::{ReleaseMode, ReleasePolicy};
 use super::super::staging::StagedPublicationCandidate;
 use super::codec::{
-    DecodedStoreState, HeadPayload, StatePayload, TxPayload, compute_policy_registry_digest,
-    decode_envelope, decode_state_payload, encode_envelope, encode_state_payload,
+    DecodedStoreState, HeadPayload, StatePayload, TxPayload, compute_candidate_binding_digest,
+    compute_policy_registry_digest, decode_envelope, decode_state_payload, encode_envelope,
+    encode_state_payload,
 };
 use super::error::{SnapshotConflictReason, StoreError};
 use super::fs_ops::{
     StoreLockGuard, create_restricted_dir, list_sorted_filenames, read_bounded_file,
-    sync_directory, verify_restricted_permissions, write_atomic_file_synced, write_file_synced,
+    remove_stale_lock_file, sync_directory, verify_restricted_permissions,
+    write_atomic_file_synced, write_file_synced,
 };
 use super::integrity::{state_filename, tx_filename, verify_store_integrity};
 use super::records::{
@@ -69,9 +71,7 @@ impl PublisherStore {
     pub fn initialize(root: impl AsRef<Path>, config: StoreInitConfig) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         validate_store_id("storeId", &config.store_id)?;
-        if root.join("HEAD").exists() {
-            return Err(StoreError::StoreAlreadyInitialized { path: root });
-        }
+        ensure_uninitialized_head(&root)?;
 
         create_restricted_dir(&root)?;
         for sub in ["blobs", "tx", "state", "tmp"] {
@@ -80,9 +80,7 @@ impl PublisherStore {
 
         let limits = config.limits;
         let _lock = StoreLockGuard::acquire(&root, limits)?;
-        if root.join("HEAD").exists() {
-            return Err(StoreError::StoreAlreadyInitialized { path: root });
-        }
+        ensure_uninitialized_head(&root)?;
 
         let state = build_initial_state(config)?;
         let tx = TxPayload {
@@ -159,6 +157,12 @@ impl PublisherStore {
     /// aborted ephemeral staging files, verifies complete cross-table integrity, and
     /// returns both the store handle and its [`RecoveryReport`].
     ///
+    /// **Stale-lock boundary (`SIGKILL` / power loss):** `open_and_recover` intentionally
+    /// acquires `<root>/store.lock` without automatically breaking an existing lock file so
+    /// mutual exclusion with a live writer is never weakened. If a prior writer was
+    /// terminated via `SIGKILL` or abrupt power loss and an operator has confirmed no writer
+    /// process remains alive, call [`Self::break_stale_lock`] explicitly before reopening.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if uninitialized, permissions are insecure, or integrity fails.
@@ -171,6 +175,24 @@ impl PublisherStore {
         let (head, state) = load_head_and_state(&root, limits)?;
         let report = verify_store_integrity(&root, &head, &state, limits, cleaned)?;
         Ok((Self { root, limits }, report))
+    }
+
+    /// Explicitly removes a stale regular `<root>/store.lock` file left behind by an
+    /// uncatchable process termination (`SIGKILL`) or host power loss.
+    ///
+    /// Operators must only call this after confirming no live writer process holds the lock.
+    /// Returns `Ok(true)` if a regular lock file was removed, `Ok(false)` if none existed,
+    /// and fails closed with [`StoreError::DisallowedFileType`] if `<root>/store.lock` is a
+    /// symbolic link or non-regular file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the store is uninitialized, permissions are insecure,
+    /// `store.lock` is a symlink/non-regular file, or removal fails.
+    pub fn break_stale_lock(root: impl AsRef<Path>) -> Result<bool, StoreError> {
+        let root = root.as_ref();
+        check_initialized_and_permissions(root)?;
+        remove_stale_lock_file(root)
     }
 
     /// Root directory path of this protected store.
@@ -193,6 +215,7 @@ impl PublisherStore {
     pub fn read_snapshot(&self) -> Result<StoreSnapshot, StoreError> {
         check_initialized_and_permissions(&self.root)?;
         let (head, state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
         Ok(StoreSnapshot {
             store_id: state.store_id,
             generation: state.generation,
@@ -362,6 +385,7 @@ impl PublisherStore {
         snapshot: &StoreSnapshot,
         candidate: &CommitCandidateInput<'_>,
     ) -> Result<SnapshotPreflight, StoreError> {
+        let candidate_binding_digest = compute_candidate_binding_digest(candidate)?;
         let authorizer = snapshot.authorizer();
         let outcome = evaluate_against_state(
             candidate,
@@ -371,6 +395,8 @@ impl PublisherStore {
             &snapshot.witness_store,
         )?;
         Ok(SnapshotPreflight {
+            store_id: snapshot.store_id.clone(),
+            candidate_binding_digest,
             base_generation: snapshot.generation,
             policy_generation: snapshot.policy_generation,
             policy_registry_digest: snapshot.policy_registry_digest.clone(),
@@ -526,6 +552,7 @@ impl PublisherStore {
         check_initialized_and_permissions(&self.root)?;
         let _lock = StoreLockGuard::acquire(&self.root, self.limits)?;
         let (head, mut state) = load_head_and_state(&self.root, self.limits)?;
+        verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
         let next_gen =
             state
                 .generation
@@ -562,6 +589,7 @@ impl PublisherStore {
     ) -> Result<CommitOutcome, StoreError> {
         validate_store_id("requestId", &candidate.request_id)?;
         validate_store_id("artifactName", &candidate.artifact_name)?;
+        verify_preflight_candidate_binding(preflight, candidate)?;
         check_initialized_and_permissions(&self.root)?;
 
         let mut trace = TransactionTrace {
@@ -597,6 +625,7 @@ impl PublisherStore {
         )?;
         let (head, mut state) = load_head_and_state(&self.root, self.limits)?;
         verify_store_integrity(&self.root, &head, &state, self.limits, Vec::new())?;
+        verify_preflight_store_binding(preflight, &state.store_id)?;
         trace.initial_generation = head.generation;
         trace.final_generation = head.generation;
         push_trace(
@@ -719,6 +748,7 @@ impl PublisherStore {
             &candidate.history_request.candidate_composition_domain,
             history_snapshot,
             &state.overlap_index,
+            &state.ledger,
         );
 
         // Statement 6: StageDomainExposure { domain_index } for each applicable domain
@@ -1171,6 +1201,43 @@ fn stage_delivery_intent_step(
     Ok(delivery_intent)
 }
 
+fn verify_preflight_candidate_binding(
+    preflight: Option<&SnapshotPreflight>,
+    candidate: &CommitCandidateInput<'_>,
+) -> Result<(), StoreError> {
+    let Some(pre) = preflight else {
+        return Ok(());
+    };
+    let actual_binding_digest = compute_candidate_binding_digest(candidate)?;
+    if pre.candidate_binding_digest != actual_binding_digest {
+        return Err(StoreError::PreflightBindingMismatch {
+            detail: format!(
+                "preflight candidate binding digest {} did not match submitted candidate digest {actual_binding_digest}",
+                pre.candidate_binding_digest
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_preflight_store_binding(
+    preflight: Option<&SnapshotPreflight>,
+    live_store_id: &str,
+) -> Result<(), StoreError> {
+    let Some(pre) = preflight else {
+        return Ok(());
+    };
+    if pre.store_id != live_store_id {
+        return Err(StoreError::PreflightBindingMismatch {
+            detail: format!(
+                "preflight store_id {:?} did not match live store_id {:?}",
+                pre.store_id, live_store_id
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn evaluate_or_recheck_preflight(
     preflight: Option<&SnapshotPreflight>,
     candidate: &CommitCandidateInput<'_>,
@@ -1203,7 +1270,13 @@ fn evaluate_or_recheck_preflight(
                 Ok(RecheckResult::Conflict(conflicts))
             }
             CommitConflictPolicy::Reevaluate { max_attempts } => {
-                if max_attempts == 0 {
+                if max_attempts <= 1 {
+                    push_trace(
+                        trace,
+                        1,
+                        CommitStatement::VerifySnapshotAndRecheck,
+                        "preflight conflict detected with max_attempts <= 1; aborting without retry",
+                    );
                     "conflict".clone_into(&mut trace.outcome_label);
                     return Ok(RecheckResult::Conflict(conflicts));
                 }
@@ -1434,19 +1507,100 @@ fn build_initial_state(config: StoreInitConfig) -> Result<DecodedStoreState, Sto
     })
 }
 
-fn check_initialized_and_permissions(root: &Path) -> Result<(), StoreError> {
+fn ensure_uninitialized_head(root: &Path) -> Result<(), StoreError> {
     let head_path = root.join("HEAD");
-    if !root.exists() || !head_path.exists() {
-        return Err(StoreError::StoreNotInitialized {
-            path: root.to_path_buf(),
-        });
+    match fs::symlink_metadata(&head_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::DisallowedFileType {
+                    path: head_path,
+                    detail: "HEAD must not be a symbolic link".to_owned(),
+                });
+            }
+            Err(StoreError::StoreAlreadyInitialized {
+                path: root.to_path_buf(),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(StoreError::Io {
+            operation: "lstat_head_for_init",
+            path: head_path,
+            source,
+        }),
     }
+}
+
+fn check_initialized_and_permissions(root: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::DisallowedFileType {
+                    path: root.to_path_buf(),
+                    detail: "store root must be a real non-symlink directory".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::StoreNotInitialized {
+                path: root.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(StoreError::Io {
+                operation: "lstat_store_root",
+                path: root.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let head_path = root.join("HEAD");
+    match fs::symlink_metadata(&head_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(StoreError::DisallowedFileType {
+                    path: head_path,
+                    detail: "HEAD must be a regular non-symlink file".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::StoreNotInitialized {
+                path: root.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(StoreError::Io {
+                operation: "lstat_head",
+                path: head_path,
+                source,
+            });
+        }
+    }
+
     verify_restricted_permissions(root)?;
     verify_restricted_permissions(&head_path)?;
     for sub in ["blobs", "tx", "state", "tmp"] {
         let sub_path = root.join(sub);
-        if sub_path.exists() {
-            verify_restricted_permissions(&sub_path)?;
+        match fs::symlink_metadata(&sub_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(StoreError::DisallowedFileType {
+                        path: sub_path,
+                        detail: "store subdirectory must be a real non-symlink directory"
+                            .to_owned(),
+                    });
+                }
+                verify_restricted_permissions(&sub_path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(StoreError::Io {
+                    operation: "lstat_store_subdir",
+                    path: sub_path,
+                    source,
+                });
+            }
         }
     }
     Ok(())
@@ -1475,6 +1629,15 @@ fn load_head_and_state(
         });
     }
     let decoded = decode_state_payload(&state_path, state_payload)?;
+    if decoded.store_id != head.store_id || decoded.generation != head.generation {
+        return Err(StoreError::CorruptedRecord {
+            path: state_path,
+            detail: format!(
+                "HEAD ({:?}, gen {}) disagreed with state snapshot ({:?}, gen {})",
+                head.store_id, head.generation, decoded.store_id, decoded.generation
+            ),
+        });
+    }
     Ok((head, decoded))
 }
 
@@ -1519,7 +1682,18 @@ fn cleanup_all_temp_files(root: &Path) -> Result<Vec<String>, StoreError> {
     let mut cleaned = Vec::new();
     for name in names {
         let p = tmp_dir.join(&name);
-        if p.is_file() {
+        let meta = fs::symlink_metadata(&p).map_err(|source| StoreError::Io {
+            operation: "lstat_aborted_temp_file",
+            path: p.clone(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::DisallowedFileType {
+                path: p,
+                detail: "symbolic links are disallowed inside store tmp directory".to_owned(),
+            });
+        }
+        if meta.is_file() {
             fs::remove_file(&p).map_err(|source| StoreError::Io {
                 operation: "cleanup_aborted_temp_file",
                 path: p,
@@ -1679,7 +1853,6 @@ fn check_existing_request_binding(
                 .to_owned(),
         });
     };
-    verify_retry_subject_matches(binding, candidate, staged)?;
 
     let Some(dec_entry) = state.decisions.get(&binding.decision_id) else {
         return Err(StoreError::CorruptedRecord {
@@ -1696,6 +1869,8 @@ fn check_existing_request_binding(
             ),
         });
     };
+
+    verify_retry_subject_matches(binding, intent, candidate, staged)?;
 
     let live_authorizer = ReleaseAuthorizer::new(state.policy_registry.clone());
     let reauth = live_authorizer.authorize(candidate.auth_request);
@@ -1719,6 +1894,7 @@ fn check_existing_request_binding(
 
 fn verify_retry_subject_matches(
     binding: &CommittedRequestBinding,
+    intent: &DeliveryIntentRecord,
     candidate: &CommitCandidateInput<'_>,
     staged: &StagedPublicationCandidate,
 ) -> Result<(), StoreError> {
@@ -1730,6 +1906,44 @@ fn verify_retry_subject_matches(
             request_id: candidate.request_id.clone(),
             detail: "staged byte digest or length disagreed with committed request subject"
                 .to_owned(),
+        });
+    }
+    if staged.candidate_digest() != binding.staged_candidate_digest {
+        return Err(StoreError::RequestIdSubjectConflict {
+            request_id: candidate.request_id.clone(),
+            detail: format!(
+                "staged candidate digest {:?} disagreed with committed digest {:?}",
+                staged.candidate_digest(),
+                binding.staged_candidate_digest
+            ),
+        });
+    }
+    if candidate.auth_request.policy_id != binding.policy_id {
+        return Err(StoreError::RequestIdSubjectConflict {
+            request_id: candidate.request_id.clone(),
+            detail: format!(
+                "policy_id {:?} disagreed with committed policy_id {:?}",
+                candidate.auth_request.policy_id, binding.policy_id
+            ),
+        });
+    }
+    if candidate.auth_request.policy_revision != binding.policy_revision {
+        return Err(StoreError::RequestIdSubjectConflict {
+            request_id: candidate.request_id.clone(),
+            detail: format!(
+                "policy_revision {} disagreed with committed policy_revision {}",
+                candidate.auth_request.policy_revision, binding.policy_revision
+            ),
+        });
+    }
+    if candidate.auth_request.mode != intent.release_mode() {
+        return Err(StoreError::RequestIdSubjectConflict {
+            request_id: candidate.request_id.clone(),
+            detail: format!(
+                "release_mode {:?} disagreed with committed release_mode {:?}",
+                candidate.auth_request.mode,
+                intent.release_mode()
+            ),
         });
     }
     if candidate.auth_request.destination != binding.destination {
@@ -1770,17 +1984,27 @@ fn compute_applicable_write_domains(
     candidate_composition_domain: &str,
     snapshot: &ProtectedHistorySnapshot,
     index: &OverlapIndex,
+    ledger: &ProtectedHistoryLedger,
 ) -> BTreeSet<String> {
     let bound_domains = snapshot.descriptor().applicable_domain_heads();
     match mode {
         ReleaseMode::PublicMaterial => bound_domains.keys().cloned().collect(),
         ReleaseMode::FullDisclosure | ReleaseMode::RestrictedAggregate => {
-            let mut domains: BTreeSet<String> = bound_domains
-                .keys()
-                .filter(|dom| !index.public_domains().contains(*dom))
-                .cloned()
-                .collect();
+            let resolved = snapshot.descriptor().resolved_audiences();
+            let mut domains = BTreeSet::new();
             domains.insert(candidate_composition_domain.to_owned());
+            for rec in index.audiences().values() {
+                let in_closure =
+                    resolved.contains(&rec.audience_id) || !rec.aliases.is_disjoint(resolved);
+                if in_closure {
+                    for dom in &rec.composition_domains {
+                        if !index.public_domains().contains(dom) && ledger.partition(dom).is_some()
+                        {
+                            domains.insert(dom.clone());
+                        }
+                    }
+                }
+            }
             domains
         }
     }
