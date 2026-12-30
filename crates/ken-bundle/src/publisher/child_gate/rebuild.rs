@@ -10,8 +10,8 @@ use thiserror::Error;
 
 use crate::carrier::decode_carrier_v2;
 use crate::html::{
-    HtmlCarrierProfile, base64_encode_digest, extract_carrier_bytes_from_html,
-    offline_reader_asset_digests,
+    HTML_WASM_ELEMENT_ID, HTML_WASM_MIME_TYPE, HtmlCarrierProfile, base64_encode_digest,
+    decode_base64_bounded, extract_carrier_bytes_from_html, offline_reader_asset_digests,
 };
 use crate::v2::{BundleKindV2, PortableBundleV2};
 
@@ -358,12 +358,15 @@ fn build_aggregate_only_audit_summary(
 
 /// Independently verifies that an aggregate-only child bundle and carrier bytes contain
 /// zero parent artifact references, zero branch-only roles, zero branch receipts/overlays,
-/// and zero occurrences of any forbidden private provenance marker (`PR07`, `T14`).
+/// and zero occurrences of any forbidden private provenance marker across top-level bytes,
+/// extracted `.ken` bytes, and (for `HtmlOfflineReaderV1`) decoded embedded WASM bytes
+/// (`PR07`, `T14`).
 ///
 /// # Errors
 ///
 /// Returns [`AggregateOnlyRebuildError::LeakDetected`] if any forbidden artifact or digest
-/// is present anywhere in the bundle manifest, top-level carrier, or extracted `.ken` bytes.
+/// is present anywhere in the bundle manifest, top-level carrier, decoded embedded WASM, or
+/// extracted `.ken` bytes, or if embedded payloads are missing or malformed.
 pub fn verify_aggregate_only_carrier_clean(
     bundle: &PortableBundleV2,
     carrier_bytes: &[u8],
@@ -378,6 +381,13 @@ pub fn verify_aggregate_only_carrier_clean(
     let inner_ken_bytes: Vec<u8> = match carrier_kind {
         StagedCarrierKind::KenBinaryV2 => carrier_bytes.to_vec(),
         StagedCarrierKind::HtmlInertV1 | StagedCarrierKind::HtmlOfflineReaderV1 => {
+            if carrier_kind == StagedCarrierKind::HtmlOfflineReaderV1 {
+                verify_offline_reader_embedded_wasm_clean(
+                    carrier_bytes,
+                    forbidden_markers,
+                    &limits,
+                )?;
+            }
             let extracted =
                 extract_carrier_bytes_from_html(carrier_bytes, HtmlCarrierProfile::V1, limits.html)
                     .map_err(|err| AggregateOnlyRebuildError::LeakDetected {
@@ -400,6 +410,149 @@ pub fn verify_aggregate_only_carrier_clean(
     })?;
     verify_bundle_has_zero_parent_or_branch_roles(&decoded_inner, "decoded_inner_bundle")?;
     Ok(())
+}
+
+/// WebAssembly binary v1 magic header (`\0asm\x01\0\0\0`).
+const WASM_MAGIC_V1: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+fn verify_offline_reader_embedded_wasm_clean(
+    carrier_bytes: &[u8],
+    forbidden_markers: &BTreeSet<String>,
+    limits: &StagingLimits,
+) -> Result<(), AggregateOnlyRebuildError> {
+    let html = std::str::from_utf8(carrier_bytes).map_err(|_| {
+        AggregateOnlyRebuildError::LeakDetected {
+            detail: "html_embedded_wasm: offline reader HTML is not valid UTF-8".to_owned(),
+        }
+    })?;
+    let wasm_b64 = locate_single_embedded_wasm_b64(html)?;
+    let decoded_wasm = decode_base64_bounded(
+        wasm_b64.as_bytes(),
+        limits.offline_reader.max_encoded_wasm_bytes,
+        limits.offline_reader.max_wasm_bytes,
+    )
+    .map_err(|err| AggregateOnlyRebuildError::LeakDetected {
+        detail: format!("html_embedded_wasm: failed decoding embedded WASM base64: {err}"),
+    })?;
+    if !decoded_wasm.starts_with(&WASM_MAGIC_V1) {
+        return Err(AggregateOnlyRebuildError::LeakDetected {
+            detail: "html_embedded_wasm: decoded WASM payload lacked WebAssembly v1 magic header"
+                .to_owned(),
+        });
+    }
+    scan_bytes_for_forbidden_wire_tokens(&decoded_wasm, "html_embedded_wasm")?;
+    scan_bytes_for_forbidden_markers(&decoded_wasm, "html_embedded_wasm", forbidden_markers)?;
+    Ok(())
+}
+
+fn locate_single_embedded_wasm_b64(html: &str) -> Result<&str, AggregateOnlyRebuildError> {
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut found: Option<&str> = None;
+
+    while let Some(rel) = lower.get(cursor..).and_then(|s| s.find("<script")) {
+        let tag_start =
+            cursor
+                .checked_add(rel)
+                .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                    detail: "html_embedded_wasm: tag offset overflow".to_owned(),
+                })?;
+        let after_name = tag_start.checked_add("<script".len()).ok_or_else(|| {
+            AggregateOnlyRebuildError::LeakDetected {
+                detail: "html_embedded_wasm: tag name offset overflow".to_owned(),
+            }
+        })?;
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            cursor = after_name;
+            continue;
+        }
+        let gt_rel = lower
+            .get(after_name..)
+            .and_then(|s| s.find('>'))
+            .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                detail: "html_embedded_wasm: unclosed <script> start tag".to_owned(),
+            })?;
+        let body_start = after_name
+            .checked_add(gt_rel)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                detail: "html_embedded_wasm: script body offset overflow".to_owned(),
+            })?;
+        let (body_end, close_end) = find_script_close_tag(&lower, body_start)?;
+        let start_tag = lower.get(tag_start..body_start).unwrap_or("");
+        if is_wasm_script_open_tag(start_tag) {
+            if found.is_some() {
+                return Err(AggregateOnlyRebuildError::LeakDetected {
+                    detail: "html_embedded_wasm: duplicate embedded WASM <script> elements"
+                        .to_owned(),
+                });
+            }
+            let body = html.get(body_start..body_end).ok_or_else(|| {
+                AggregateOnlyRebuildError::LeakDetected {
+                    detail: "html_embedded_wasm: invalid script body byte slice".to_owned(),
+                }
+            })?;
+            found = Some(body);
+        }
+        cursor = close_end;
+    }
+
+    found.ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+        detail: "html_embedded_wasm: offline reader HTML missing #ken-wasm-engine element"
+            .to_owned(),
+    })
+}
+
+fn find_script_close_tag(
+    html_lower: &str,
+    from: usize,
+) -> Result<(usize, usize), AggregateOnlyRebuildError> {
+    let mut search = from;
+    while let Some(rel) = html_lower.get(search..).and_then(|s| s.find("</script")) {
+        let close_start =
+            search
+                .checked_add(rel)
+                .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                    detail: "html_embedded_wasm: script close offset overflow".to_owned(),
+                })?;
+        let mut end = close_start.checked_add("</script".len()).ok_or_else(|| {
+            AggregateOnlyRebuildError::LeakDetected {
+                detail: "html_embedded_wasm: script close end overflow".to_owned(),
+            }
+        })?;
+        let bytes = html_lower.as_bytes();
+        while matches!(bytes.get(end), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            end = end
+                .checked_add(1)
+                .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                    detail: "html_embedded_wasm: script close whitespace overflow".to_owned(),
+                })?;
+        }
+        if bytes.get(end) == Some(&b'>') {
+            let after_gt =
+                end.checked_add(1)
+                    .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                        detail: "html_embedded_wasm: script close cursor overflow".to_owned(),
+                    })?;
+            return Ok((close_start, after_gt));
+        }
+        search =
+            close_start
+                .checked_add(1)
+                .ok_or_else(|| AggregateOnlyRebuildError::LeakDetected {
+                    detail: "html_embedded_wasm: script close search overflow".to_owned(),
+                })?;
+    }
+    Err(AggregateOnlyRebuildError::LeakDetected {
+        detail: "html_embedded_wasm: unclosed <script> element".to_owned(),
+    })
+}
+
+fn is_wasm_script_open_tag(start_tag_lower: &str) -> bool {
+    start_tag_lower.contains(HTML_WASM_ELEMENT_ID)
+        || start_tag_lower.contains(HTML_WASM_MIME_TYPE)
+        || start_tag_lower.contains("application/wasm+base64")
 }
 
 fn verify_bundle_has_zero_parent_or_branch_roles(
@@ -725,5 +878,143 @@ mod tests {
             ),
             Err(AggregateOnlyRebuildError::LeakDetected { .. })
         ));
+    }
+
+    /// Builds a valid WebAssembly v1 module with a single custom section (section id `0x00`)
+    /// carrying `payload` bytes.
+    fn wasm_with_custom_section(name: &str, payload: &[u8]) -> Vec<u8> {
+        fn push_uleb128(out: &mut Vec<u8>, mut value: usize) {
+            loop {
+                let mut byte = u8::try_from(value & 0x7F).expect("7-bit uleb128 byte");
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut section_body = Vec::new();
+        push_uleb128(&mut section_body, name.len());
+        section_body.extend_from_slice(name.as_bytes());
+        section_body.extend_from_slice(payload);
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        wasm.push(0x00); // custom section id
+        push_uleb128(&mut wasm, section_body.len());
+        wasm.extend_from_slice(&section_body);
+        wasm
+    }
+
+    #[test]
+    fn aggregate_only_clean_verifier_catches_leaks_inside_embedded_offline_reader_wasm() {
+        let bundle = minimal_baseline_bundle();
+        let leaked_parent_digest = "7".repeat(64);
+        let markers = BTreeSet::from([leaked_parent_digest.clone()]);
+
+        // 1. Forbidden private parent digest hidden inside a WASM custom section (base64-only in HTML).
+        let wasm_with_marker =
+            wasm_with_custom_section("ken_private_meta", leaked_parent_digest.as_bytes());
+        let rendered_marker = crate::html::render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &crate::html::OfflineReaderShellSpec::default(),
+            &wasm_with_marker,
+            crate::html::OfflineReaderLimits::default(),
+        )
+        .expect("render offline reader with custom-section marker");
+        assert!(
+            !contains_subslice(&rendered_marker.html_bytes, leaked_parent_digest.as_bytes()),
+            "test precondition: outer HTML must not contain plaintext digest"
+        );
+        assert!(
+            matches!(
+                verify_aggregate_only_carrier_clean(
+                    &bundle,
+                    &rendered_marker.html_bytes,
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    &markers,
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ),
+            "forbidden private digest inside base64 WASM custom section must be rejected"
+        );
+
+        // 2. Forbidden aggregate-only wire token hidden inside a WASM custom section.
+        let wasm_with_wire_token =
+            wasm_with_custom_section("ken_branch_meta", b"ken.branch-receipt/v1");
+        let rendered_wire = crate::html::render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &crate::html::OfflineReaderShellSpec::default(),
+            &wasm_with_wire_token,
+            crate::html::OfflineReaderLimits::default(),
+        )
+        .expect("render offline reader with custom-section wire token");
+        assert!(
+            matches!(
+                verify_aggregate_only_carrier_clean(
+                    &bundle,
+                    &rendered_wire.html_bytes,
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    &markers,
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ),
+            "forbidden wire token inside base64 WASM custom section must be rejected"
+        );
+
+        // 3. Malformed base64 inside #ken-wasm-engine must fail closed.
+        let clean_wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let rendered_clean = crate::html::render_offline_html_reader_v2(
+            &bundle,
+            HtmlCarrierProfile::V1,
+            &crate::html::OfflineReaderShellSpec::default(),
+            &clean_wasm,
+            crate::html::OfflineReaderLimits::default(),
+        )
+        .expect("render clean offline reader");
+        let clean_html = String::from_utf8(rendered_clean.html_bytes).expect("utf8 html");
+        let corrupted_wasm_html = clean_html.replacen("AGFzbQEAAAA=", "!!!not-base64!!!", 1);
+        assert_ne!(corrupted_wasm_html, clean_html);
+        assert!(
+            matches!(
+                verify_aggregate_only_carrier_clean(
+                    &bundle,
+                    corrupted_wasm_html.as_bytes(),
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    &markers,
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ),
+            "malformed embedded WASM base64 must fail closed"
+        );
+
+        // 4. Missing #ken-wasm-engine element must fail closed.
+        let missing_wasm_html = clean_html.replacen(
+            "id=\"ken-wasm-engine\" type=\"application/vnd.ken.wasm+base64\"",
+            "id=\"ken-other-data\" type=\"application/octet-stream\"",
+            1,
+        );
+        assert_ne!(missing_wasm_html, clean_html);
+        assert!(
+            matches!(
+                verify_aggregate_only_carrier_clean(
+                    &bundle,
+                    missing_wasm_html.as_bytes(),
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    &markers,
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ),
+            "missing embedded WASM element must fail closed"
+        );
     }
 }
