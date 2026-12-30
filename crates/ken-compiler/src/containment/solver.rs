@@ -1016,9 +1016,9 @@ fn discharge_requirement(
     let relevant_unestablished = collect_unestablished_gaps(req, unestablished_claims);
 
     if classified.compatible.is_empty() {
-        if let Some(rejection) = check_non_compatible_rejections(req, &classified, &req_parsed) {
+        if let Some(rejections) = check_non_compatible_rejections(req, &classified, &req_parsed) {
             return RequirementDischarge::Rejected {
-                rejections: vec![rejection],
+                rejections,
                 fatal_contradiction: false,
             };
         }
@@ -1033,6 +1033,7 @@ fn discharge_requirement(
         &req_parsed,
         &classified.compatible,
         &classified.partial_projections,
+        &classified.temporal_mismatches,
         relevant_unestablished,
         usage,
     )
@@ -1204,7 +1205,8 @@ fn discharge_partitioned_cells(
     req_parsed: &ParsedDomain,
     candidates: &[PreparedCandidate<'_>],
     partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
-    mut gaps: Vec<CoverageGap>,
+    temporal_mismatches: &[CoverageRejection],
+    relevant_unestablished: Vec<CoverageGap>,
     usage: &mut ProofBudgetUsage,
 ) -> RequirementDischarge {
     let cells = match partition_for_requirement(ctx, req, req_parsed, candidates, usage) {
@@ -1218,6 +1220,7 @@ fn discharge_partitioned_cells(
     };
 
     let mut assignments = Vec::with_capacity(cells.len());
+    let mut cell_gaps = Vec::new();
     let mut hard_rejections = Vec::new();
     let mut accepted_witnesses = BTreeSet::new();
 
@@ -1239,7 +1242,7 @@ fn discharge_partitioned_cells(
             cell,
             usage,
             &mut assignments,
-            &mut gaps,
+            &mut cell_gaps,
             &mut hard_rejections,
             &mut accepted_witnesses,
         );
@@ -1250,8 +1253,10 @@ fn discharge_partitioned_cells(
         obligation_id,
         candidates,
         partial_projections,
+        temporal_mismatches,
         assignments,
-        gaps,
+        cell_gaps,
+        relevant_unestablished,
         hard_rejections,
         accepted_witnesses,
     )
@@ -1449,8 +1454,10 @@ fn finalize_requirement_discharge(
     obligation_id: &str,
     candidates: &[PreparedCandidate<'_>],
     partial_projections: &[(&SegmentDescriptor, BTreeSet<String>)],
+    temporal_mismatches: &[CoverageRejection],
     assignments: Vec<CellAssignment>,
-    gaps: Vec<CoverageGap>,
+    cell_gaps: Vec<CoverageGap>,
+    relevant_unestablished: Vec<CoverageGap>,
     hard_rejections: Vec<CoverageRejection>,
     accepted_witnesses: BTreeSet<String>,
 ) -> RequirementDischarge {
@@ -1461,13 +1468,21 @@ fn finalize_requirement_discharge(
         };
     }
 
-    if !gaps.is_empty() {
+    if !cell_gaps.is_empty() {
+        if !temporal_mismatches.is_empty() {
+            return RequirementDischarge::Rejected {
+                rejections: temporal_mismatches.to_vec(),
+                fatal_contradiction: false,
+            };
+        }
         if let Some(stitch_rej) = detect_projection_stitching(req, partial_projections) {
             return RequirementDischarge::Rejected {
                 rejections: vec![stitch_rej],
                 fatal_contradiction: false,
             };
         }
+        let mut gaps = cell_gaps;
+        gaps.extend(relevant_unestablished);
         let reason_code = gaps
             .first()
             .map_or("MISSING_RANGE_COVERAGE", |g| g.kind.reason_code())
@@ -2202,11 +2217,11 @@ fn check_non_compatible_rejections(
     req: &EvidenceRequirement,
     classified: &ClassifiedCandidates<'_>,
     _req_parsed: &ParsedDomain,
-) -> Option<CoverageRejection> {
-    if let Some(first_temporal) = classified.temporal_mismatches.first() {
-        return Some(first_temporal.clone());
+) -> Option<Vec<CoverageRejection>> {
+    if !classified.temporal_mismatches.is_empty() {
+        return Some(classified.temporal_mismatches.clone());
     }
-    detect_projection_stitching(req, &classified.partial_projections)
+    detect_projection_stitching(req, &classified.partial_projections).map(|rej| vec![rej])
 }
 
 fn detect_projection_stitching(

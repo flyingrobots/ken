@@ -3803,5 +3803,333 @@ mod ken_f06_contract {
                 &verifier,
             );
         }
+
+        fn build_db2_disjoint_unestablished_bundle(
+            subject: &EvidenceSubject,
+            snap_digest: &str,
+        ) -> BuiltManifestBundle {
+            let mut bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![
+                    SegmentSpecInput {
+                        segment_id: "seg-jan1-2".to_owned(),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain: ken_day_domain("2026-01-01", "2026-01-03"),
+                        temporal_axis: Some(day_event_axis()),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                    },
+                    SegmentSpecInput {
+                        segment_id: "seg-jan3-preview".to_owned(),
+                        layer: Layer::Silver,
+                        fields: silver_repo_daily_fields(),
+                        domain: ken_day_domain("2026-01-03", "2026-01-04"),
+                        temporal_axis: Some(day_event_axis()),
+                        completeness_kind: CompletenessKind::CompleteRange,
+                        rows: vec![ken_row("2026-01-03", 70)],
+                    },
+                ],
+            );
+            bundle.manifest.coverage_claims[1].establishment_kind =
+                EstablishmentKind::Unestablished;
+            bundle.manifest.coverage_claims[1].witness_digest = None;
+            bundle.manifest.manifest_digest = None;
+            bundle.manifest.manifest_digest =
+                Some(manifest_digest_hex(&bundle.manifest).expect("rehash manifest"));
+            bundle.claims.remove("claim-seg-jan3-preview");
+            bundle
+        }
+
+        fn build_db2_redundant_expired_claim_bundle(
+            subject: &EvidenceSubject,
+            snap_digest: &str,
+        ) -> BuiltManifestBundle {
+            let mut bundle = build_attested_bundle(
+                subject,
+                snap_digest,
+                vec![SegmentSpecInput {
+                    segment_id: "seg-jan1-2".to_owned(),
+                    layer: Layer::Silver,
+                    fields: silver_repo_daily_fields(),
+                    domain: ken_day_domain("2026-01-01", "2026-01-03"),
+                    temporal_axis: Some(day_event_axis()),
+                    completeness_kind: CompletenessKind::CompleteRange,
+                    rows: vec![ken_row("2026-01-01", 240), ken_row("2026-01-02", 90)],
+                }],
+            );
+            let mut expired_witness = bundle.claims["claim-seg-jan1-2"].witness.clone();
+            "wit-seg-jan1-2-expired".clone_into(&mut expired_witness.witness_id);
+            expired_witness.authority_ref.valid_until = Some("2026-02-01T00:00:00Z".to_owned());
+            expired_witness.witness_digest = None;
+            let expired_digest = witness_digest_hex(&expired_witness).expect("expired digest");
+            expired_witness.witness_digest = Some(expired_digest.clone());
+            let expired_proof = OfflineTrustVerifier::sign_attestation(
+                &expired_witness,
+                snap_digest,
+                AUDIENCE_INTERNAL,
+                ACTIVE_KEY_ID,
+                KEN_HMAC_SHA256_ALG,
+                ACTIVE_SECRET_HEX,
+            )
+            .expect("sign expired witness");
+
+            bundle.manifest.coverage_claims.push(CoverageClaim {
+                claim_id: "claim-seg-jan1-2-expired".to_owned(),
+                segment_id: "seg-jan1-2".to_owned(),
+                witness_digest: Some(expired_digest),
+                establishment_kind: EstablishmentKind::Attested,
+            });
+            bundle.manifest.manifest_digest = None;
+            bundle.manifest.manifest_digest =
+                Some(manifest_digest_hex(&bundle.manifest).expect("rehash manifest"));
+            bundle.claims.insert(
+                "claim-seg-jan1-2-expired".to_owned(),
+                ClaimVerificationInput {
+                    witness: expired_witness,
+                    proof: WitnessProof::Attestation(expired_proof),
+                },
+            );
+            bundle
+        }
+
+        fn ken_obs_time_domain(lower: &str, upper: &str) -> PopulationDomain {
+            PopulationDomain {
+                equalities: vec![FieldEquality {
+                    field_id: "repo".to_owned(),
+                    value: CanonicalValue::String("flyingrobots/ken".to_owned()),
+                }],
+                key_sets: vec![],
+                intervals: vec![FieldInterval {
+                    field_id: "observed_at".to_owned(),
+                    lower_inclusive: Some(CanonicalValue::String(lower.to_owned())),
+                    upper_exclusive: Some(CanonicalValue::String(upper.to_owned())),
+                }],
+                null_constraints: vec![],
+                temporal_role: Some(TemporalRole::ObservationTime),
+                unrestricted: false,
+            }
+        }
+
+        #[test]
+        fn db2_unrelated_or_redundant_unestablished_claim_does_not_block_fully_covered_requirement()
+        {
+            // Oracle (DB-2): an unestablished claim on the same (relation, layer) must not
+            // poison a requirement whose cells are 100% discharged by verified claims, while
+            // still reporting the unestablished claim whenever a genuine cell gap remains.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let two_day_norm = normalize_sql(RFC10_TWO_DAY_KEN_SQL, &subject);
+            let three_day_norm = normalize_sql(RFC10_THREE_DAY_KEN_SQL, &subject);
+
+            // (a) Verified seg-jan1-2 + disjoint unestablished seg-jan3-preview -> Established.
+            let disjoint_bundle = build_db2_disjoint_unestablished_bundle(&subject, &snap_digest);
+            let disjoint_outcome = run_end_to_end(
+                &two_day_norm,
+                &disjoint_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(
+                disjoint_outcome.status(),
+                CoverageDecisionStatus::Established,
+                "disjoint unestablished segment on same (relation, layer) must not block 100% cover"
+            );
+            let disjoint_proposal = disjoint_outcome
+                .proposal()
+                .expect("established proposal for disjoint case");
+            assert_eq!(
+                disjoint_proposal.selected_segment_ids(),
+                &["seg-jan1-2".to_owned()]
+            );
+            assert_eq!(
+                sum_proposal_views(disjoint_proposal, &disjoint_bundle.store),
+                330
+            );
+
+            // (b) Verified seg-jan1-2 + redundant expired claim on same segment -> Established.
+            let redundant_bundle = build_db2_redundant_expired_claim_bundle(&subject, &snap_digest);
+            let redundant_outcome = run_end_to_end(
+                &two_day_norm,
+                &redundant_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(
+                redundant_outcome.status(),
+                CoverageDecisionStatus::Established,
+                "redundant expired claim on already-verified segment must not block 100% cover"
+            );
+            let redundant_proposal = redundant_outcome
+                .proposal()
+                .expect("established proposal for redundant expired claim");
+            assert_eq!(
+                redundant_proposal.selected_segment_ids(),
+                &["seg-jan1-2".to_owned()]
+            );
+            assert_eq!(
+                sum_proposal_views(redundant_proposal, &redundant_bundle.store),
+                330
+            );
+
+            // (c) Genuine gap (day 3 uncovered) + unestablished seg-jan3-preview -> RequiresEvidence
+            // reporting both the uncovered range gap and the unestablished claim explanation.
+            let gap_outcome = run_end_to_end(
+                &three_day_norm,
+                &disjoint_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(
+                gap_outcome.status(),
+                CoverageDecisionStatus::RequiresEvidence
+            );
+            assert!(gap_outcome.proposal().is_none());
+            assert!(
+                gap_outcome
+                    .gaps()
+                    .iter()
+                    .any(|g| g.kind == CoverageGapKind::MissingRangeCoverage),
+                "genuine uncovered cell must still emit MissingRangeCoverage"
+            );
+            assert!(
+                gap_outcome.gaps().iter().any(|g| matches!(
+                    &g.kind,
+                    CoverageGapKind::UnestablishedClaim { claim_id, .. }
+                    if claim_id == "claim-seg-jan3-preview"
+                )),
+                "unestablished claim must still explain genuine uncovered cells"
+            );
+        }
+
+        fn silver_range_segment(
+            segment_id: &str,
+            domain: PopulationDomain,
+            temporal_axis: TemporalAxis,
+            rows: Vec<SegmentRow>,
+        ) -> SegmentSpecInput {
+            SegmentSpecInput {
+                segment_id: segment_id.to_owned(),
+                layer: Layer::Silver,
+                fields: silver_repo_daily_fields(),
+                domain,
+                temporal_axis: Some(temporal_axis),
+                completeness_kind: CompletenessKind::CompleteRange,
+                rows,
+            }
+        }
+
+        #[test]
+        fn db3_partial_adjacent_mixed_temporal_basis_returns_rejected_over_missing_coverage() {
+            // Oracle (DB-3): mixing EventTime and ObservationTime across partial adjacent
+            // partitions must reject with MixedTemporalBasis rather than downgrading to
+            // RequiresEvidence(MissingRangeCoverage), while extra ObservationTime segments
+            // must not block a requirement already 100% covered by compatible EventTime segments.
+            let (snapshot, snap_digest, verifier) = build_trust_env();
+            let subject = subject_for_cut(CUT1_DIGEST);
+            let two_day_norm = normalize_sql(RFC10_TWO_DAY_KEN_SQL, &subject);
+            let obs_axis = TemporalAxis {
+                field_id: "observed_at".to_owned(),
+                temporal_role: TemporalRole::ObservationTime,
+            };
+
+            // Partial adjacent mixed basis: seg-day-01 (EventTime) + seg-day-02 (ObservationTime)
+            // for [2026-01-01, 2026-01-03) EventTime demand -> Rejected(MixedTemporalBasis).
+            let mixed_bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![
+                    silver_range_segment(
+                        "seg-day-01",
+                        ken_day_domain("2026-01-01", "2026-01-02"),
+                        day_event_axis(),
+                        vec![ken_row("2026-01-01", 240)],
+                    ),
+                    silver_range_segment(
+                        "seg-day-02",
+                        ken_obs_time_domain("2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"),
+                        obs_axis.clone(),
+                        vec![ken_row("2026-01-02", 90)],
+                    ),
+                ],
+            );
+            let mixed_outcome = run_end_to_end(
+                &two_day_norm,
+                &mixed_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(
+                mixed_outcome.status(),
+                CoverageDecisionStatus::Rejected,
+                "partial adjacent mixed temporal basis must reject rather than downgrade to MissingRangeCoverage"
+            );
+            assert!(mixed_outcome.proposal().is_none());
+            assert!(mixed_outcome.rejections().iter().any(|r| matches!(
+                &r.kind,
+                CoverageRejectionKind::MixedTemporalBasis {
+                    segment_id,
+                    demand_role: TemporalRole::EventTime,
+                    segment_role: TemporalRole::ObservationTime,
+                } if segment_id == "seg-day-02"
+            )));
+
+            // Positive control: compatible EventTime segments cover [2026-01-01, 2026-01-03)
+            // completely alongside an extra ObservationTime segment -> Established.
+            let covered_bundle = build_attested_bundle(
+                &subject,
+                &snap_digest,
+                vec![
+                    silver_range_segment(
+                        "seg-day-01",
+                        ken_day_domain("2026-01-01", "2026-01-02"),
+                        day_event_axis(),
+                        vec![ken_row("2026-01-01", 240)],
+                    ),
+                    silver_range_segment(
+                        "seg-day-02-event",
+                        ken_day_domain("2026-01-02", "2026-01-03"),
+                        day_event_axis(),
+                        vec![ken_row("2026-01-02", 90)],
+                    ),
+                    silver_range_segment(
+                        "seg-day-02-obs",
+                        ken_obs_time_domain("2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"),
+                        obs_axis,
+                        vec![ken_row("2026-01-02", 90)],
+                    ),
+                ],
+            );
+            let covered_outcome = run_end_to_end(
+                &two_day_norm,
+                &covered_bundle,
+                &snapshot,
+                &snap_digest,
+                &verifier,
+                ProofBudget::DEFAULT,
+            );
+            assert_eq!(
+                covered_outcome.status(),
+                CoverageDecisionStatus::Established,
+                "100% EventTime coverage must remain Established alongside an extra ObservationTime segment"
+            );
+            let proposal = covered_outcome
+                .proposal()
+                .expect("established proposal for positive control");
+            assert_eq!(
+                proposal.selected_segment_ids(),
+                &["seg-day-01".to_owned(), "seg-day-02-event".to_owned()]
+            );
+            assert_eq!(sum_proposal_views(proposal, &covered_bundle.store), 330);
+        }
     }
 }
