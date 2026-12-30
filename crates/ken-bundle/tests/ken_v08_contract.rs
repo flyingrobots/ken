@@ -3993,4 +3993,790 @@ mod ken_v08_contract {
             decision.review_reasons()
         );
     }
+
+    /// F-8 regression (1/3): Stacked pass-through `Project` (`tier = AliasRef("tier")`) below
+    /// `Group` must resolve against the previous stage's alias map instead of overwriting
+    /// `"tier" => AliasRef("tier")` in place and stack-overflowing in `ManagedJoinPublicationGate`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3, V08.
+    #[test]
+    fn f8_stacked_passthrough_project_below_group_commits_without_overflow() {
+        let (_fixture, pair) = load_j07_fixture();
+        let mut spec = build_j07_policy_spec(&pair, false, false);
+        spec.permitted_transformations
+            .insert("agg_count".to_owned());
+        spec.permitted_transformations
+            .insert("count_exact".to_owned());
+        let policy = ReleasePolicy::from_spec(spec).expect("valid policy");
+
+        let dir = TempStoreDir::new("f8-passthrough-below-group");
+        let (gate, submitter_secret, audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        // Project1(tier = JoinField(Left, "offer_label"))
+        //   -> Project2(tier = AliasRef("tier"))
+        //   -> Group(keys = [tier = AliasRef("tier")], measures = [cnt = Count(*)])
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Project {
+                        input: Box::new(QueryNodeV2::Join(JoinNode {
+                            kind: JoinKind::Inner,
+                            relationship: "catalog_listing".to_owned(),
+                            direction: JoinDirection::Forward,
+                            left: silver_scan_v2("PublicOffer"),
+                            right: silver_scan_v2("PublicCategory"),
+                            equality_pairs: vec![JoinEqualityPair {
+                                left_field: "category_code".to_owned(),
+                                right_field: "code".to_owned(),
+                            }],
+                        })),
+                        fields: vec![ProjectedFieldV2 {
+                            alias: "tier".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "offer_label".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        }],
+                    }),
+                    fields: vec![ProjectedFieldV2 {
+                        alias: "tier".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "tier".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    }],
+                }),
+                keys: vec![GroupKeyV2 {
+                    alias: "tier".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "tier".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![MeasureV2 {
+                    alias: "cnt".to_owned(),
+                    op: AggregateOp::Count,
+                    expr: None,
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+
+        let candidate = JoinCandidateSpec {
+            dataset_id: "F8PassthroughBelowGroup".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let inv = JoinDisclosureClassifier::new()
+            .classify_join_candidate(&pair, &candidate, &DisclosureContext::default())
+            .expect("classify pass-through below group");
+        let trusted_labels: BTreeMap<String, String> = inv
+            .disclosure_inventory()
+            .associations()
+            .keys()
+            .filter(|id| !id.starts_with("assoc.join."))
+            .map(|id| (id.clone(), "catalog_listing".to_owned()))
+            .collect();
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"tier": "Starter Pack", "cnt": 2}]),
+        );
+        let mut auth = build_auth_request(
+            &pair,
+            PUBLIC_AUDIENCE,
+            "purpose.j07.public-catalog",
+            DEST_PUBLIC,
+            "PublicOffer",
+            ReleaseMode::PublicMaterial,
+            &["PublicOffer.offer_label"],
+            &["catalog_listing"],
+        );
+        auth.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "rename".to_owned(),
+            "group_key".to_owned(),
+            "agg_count".to_owned(),
+            "count_exact".to_owned(),
+        ]);
+        let hist = build_history_request(PUBLIC_AUDIENCE, "f8-passthrough-below-group.ken");
+        let mut sink = InstrumentedSink::new(DEST_PUBLIC);
+
+        let outcome = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.f8.passthrough-below-group".to_owned(),
+                artifact_name: "f8-passthrough-below-group.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &trusted_labels,
+                coverage: build_coverage("F8PassthroughBelowGroup"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink,
+            &mut audit_log,
+        );
+
+        assert!(
+            outcome.public_response.is_allowed(),
+            "stacked pass-through Project below Group must commit cleanly, got {:?} (audit={:?})",
+            outcome.public_response,
+            audit_log.read_authorized(&audit_secret)
+        );
+        assert!(outcome.delivered_bytes_count > 0);
+        assert_eq!(sink.total_bytes_written(), outcome.delivered_bytes_count);
+
+        let snap = gate
+            .inner_gate()
+            .worker()
+            .store()
+            .read_snapshot()
+            .expect("read store snapshot");
+        let part = snap
+            .ledger()
+            .partition(COMMERCE_DOMAIN)
+            .expect("commerce partition");
+        let exp = part
+            .exposures()
+            .iter()
+            .find(|e| e.artifact_name == "f8-passthrough-below-group.ken")
+            .expect("committed exposure");
+        let summary = exp
+            .release_summary
+            .as_ref()
+            .expect("committed release_summary");
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("PublicOffer", "offer_label")),
+            "committed summary must preserve resolved pass-through field PublicOffer.offer_label: {:?}",
+            summary.exposed_fields
+        );
+    }
+
+    /// F-8 regression (2/3): Stacked swapped `Project` (`a = AliasRef("b"), b = AliasRef("a")`)
+    /// below `Group` must evaluate against the prior stage without cycling and must resolve
+    /// swapped aliases to their true sides in `ManagedJoinPublicationGate`.
+    /// Oracle: RFC 11 §J07, RFC 12 §3, V08.
+    #[test]
+    fn f8_stacked_swapped_project_below_group_resolves_swapped_sides_without_overflow() {
+        let (_fixture, pair) = load_j07_fixture();
+        let policy = build_j07_policy(&pair, true, false);
+        let dir = TempStoreDir::new("f8-swapped-below-group");
+        let (gate, submitter_secret, audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        // Project1(a = Left.cents, b = Right.region)
+        //   -> Project2(a = AliasRef("b"), b = AliasRef("a"))
+        //   -> Group(keys = [region_key = AliasRef("a")], measures = [total_cents = Sum(AliasRef("b"))])
+        let ir = wrap_v2(
+            &pair,
+            QueryNodeV2::Group {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Project {
+                        input: Box::new(QueryNodeV2::Join(JoinNode {
+                            kind: JoinKind::Inner,
+                            relationship: "purchase".to_owned(),
+                            direction: JoinDirection::Forward,
+                            left: silver_scan_v2("Order"),
+                            right: silver_scan_v2("Customer"),
+                            equality_pairs: vec![JoinEqualityPair {
+                                left_field: "buyer".to_owned(),
+                                right_field: "id".to_owned(),
+                            }],
+                        })),
+                        fields: vec![
+                            ProjectedFieldV2 {
+                                alias: "a".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            ProjectedFieldV2 {
+                                alias: "b".to_owned(),
+                                expr: ExprV2::JoinField {
+                                    side: JoinSide::Right,
+                                    field_id: "region".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                        ],
+                    }),
+                    fields: vec![
+                        ProjectedFieldV2 {
+                            alias: "a".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "b".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedFieldV2 {
+                            alias: "b".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "a".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                }),
+                keys: vec![GroupKeyV2 {
+                    alias: "region_key".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "a".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                }],
+                measures: vec![MeasureV2 {
+                    alias: "total_cents".to_owned(),
+                    op: AggregateOp::Sum,
+                    expr: Some(ExprV2::AliasRef {
+                        alias: "b".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    }),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+
+        let candidate = JoinCandidateSpec {
+            dataset_id: "F8SwappedBelowGroup".to_owned(),
+            query: ir.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let inv = JoinDisclosureClassifier::new()
+            .classify_join_candidate(&pair, &candidate, &DisclosureContext::default())
+            .expect("classify swapped below group");
+        let trusted_labels: BTreeMap<String, String> = inv
+            .disclosure_inventory()
+            .associations()
+            .keys()
+            .filter(|id| !id.starts_with("assoc.join."))
+            .map(|id| (id.clone(), "purchase".to_owned()))
+            .collect();
+        let bundle = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir).expect("ir json"),
+            &json!([{"region_key": "us-west", "total_cents": 300}]),
+        );
+        let mut auth = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &["Order.cents", "Customer.region"],
+            &["purchase"],
+        );
+        auth.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "rename".to_owned(),
+            "group_key".to_owned(),
+            "agg_sum".to_owned(),
+            "sum_exact".to_owned(),
+        ]);
+        let hist = build_history_request(COMMERCE_AUDIENCE, "f8-swapped-below-group.ken");
+        let mut sink = InstrumentedSink::new(DEST_COMMERCE);
+
+        let outcome = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.f8.swapped-below-group".to_owned(),
+                artifact_name: "f8-swapped-below-group.ken".to_owned(),
+                auth_request: &auth,
+                catalog_pair: &pair,
+                candidate: &candidate,
+                auxiliary_associations: &[],
+                trusted_association_labels: &trusted_labels,
+                coverage: build_coverage("F8SwappedBelowGroup"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist,
+                bundle: &bundle,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink,
+            &mut audit_log,
+        );
+
+        assert!(
+            outcome.public_response.is_allowed(),
+            "stacked swapped Project below Group must commit cleanly, got {:?} (audit={:?})",
+            outcome.public_response,
+            audit_log.read_authorized(&audit_secret)
+        );
+        assert!(outcome.delivered_bytes_count > 0);
+        assert_eq!(sink.total_bytes_written(), outcome.delivered_bytes_count);
+
+        let snap = gate
+            .inner_gate()
+            .worker()
+            .store()
+            .read_snapshot()
+            .expect("read store snapshot");
+        let part = snap
+            .ledger()
+            .partition(COMMERCE_DOMAIN)
+            .expect("commerce partition");
+        let exp = part
+            .exposures()
+            .iter()
+            .find(|e| e.artifact_name == "f8-swapped-below-group.ken")
+            .expect("committed exposure");
+        let summary = exp
+            .release_summary
+            .as_ref()
+            .expect("committed release_summary");
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Customer", "region")),
+            "committed summary must preserve swapped group key Customer.region: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "cents")),
+            "committed summary must preserve swapped measure field Order.cents: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary
+                .exposed_quasi_fields
+                .contains(&SourceFieldRef::new("Customer", "region")),
+            "committed summary must retain quasi field Customer.region: {:?}",
+            summary.exposed_quasi_fields
+        );
+    }
+
+    /// F-8 regression (3/3): Stacked renaming `Project` nodes above `Group`
+    /// (`ProjectOuter(out = AliasRef("mid")) -> ProjectInner(mid = AggregateRef("cnt")) -> Group`)
+    /// must map `surviving_aliases` backward through each projection scope rather than intersecting
+    /// aliases across distinct scopes and dropping group keys/measures.
+    /// Oracle: RFC 11 §J07, RFC 12 §3 & §5, V08.
+    #[test]
+    fn f8_stacked_renaming_projects_above_group_preserve_keys_and_measures() {
+        let (_fixture, pair) = load_j07_fixture();
+        let mut spec = build_j07_policy_spec(&pair, true, false);
+        spec.permitted_transformations
+            .insert("agg_count".to_owned());
+        spec.permitted_transformations
+            .insert("count_exact".to_owned());
+        let policy = ReleasePolicy::from_spec(spec).expect("valid policy");
+
+        let dir = TempStoreDir::new("f8-stacked-above-group");
+        let (gate, submitter_secret, audit_secret, mut audit_log) =
+            build_gate_and_store(&dir, policy, false);
+        let renderer = build_renderer_approval();
+
+        // Part A: Stacked renaming Projects above Group preserving renamed group key (`Customer.region`),
+        // renamed sum measure (`Order.cents`), and renamed count measure (`Count(*)`).
+        let ir_with_keys = wrap_v2(
+            &pair,
+            QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(QueryNodeV2::Join(JoinNode {
+                            kind: JoinKind::Inner,
+                            relationship: "purchase".to_owned(),
+                            direction: JoinDirection::Forward,
+                            left: silver_scan_v2("Order"),
+                            right: silver_scan_v2("Customer"),
+                            equality_pairs: vec![JoinEqualityPair {
+                                left_field: "buyer".to_owned(),
+                                right_field: "id".to_owned(),
+                            }],
+                        })),
+                        keys: vec![GroupKeyV2 {
+                            alias: "grp_region".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Right,
+                                field_id: "region".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        }],
+                        measures: vec![
+                            MeasureV2 {
+                                alias: "total_cents".to_owned(),
+                                op: AggregateOp::Sum,
+                                expr: Some(ExprV2::JoinField {
+                                    side: JoinSide::Left,
+                                    field_id: "cents".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                }),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            MeasureV2 {
+                                alias: "cnt".to_owned(),
+                                op: AggregateOp::Count,
+                                expr: None,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                    }),
+                    fields: vec![
+                        ProjectedFieldV2 {
+                            alias: "mid_region".to_owned(),
+                            expr: ExprV2::AliasRef {
+                                alias: "grp_region".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                            semantic_type: SemanticType::String,
+                        },
+                        ProjectedFieldV2 {
+                            alias: "mid_sum".to_owned(),
+                            expr: ExprV2::AggregateRef {
+                                alias: "total_cents".to_owned(),
+                                agg: AggregateOp::Sum,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        ProjectedFieldV2 {
+                            alias: "mid_cnt".to_owned(),
+                            expr: ExprV2::AggregateRef {
+                                alias: "cnt".to_owned(),
+                                agg: AggregateOp::Count,
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                    ],
+                }),
+                fields: vec![
+                    ProjectedFieldV2 {
+                        alias: "out_region".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "mid_region".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "out_sum".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "mid_sum".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "out_cnt".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "mid_cnt".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                ],
+            },
+        );
+
+        let candidate_a = JoinCandidateSpec {
+            dataset_id: "F8StackedAboveGroupKeysAndMeasures".to_owned(),
+            query: ir_with_keys.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let inv_a = JoinDisclosureClassifier::new()
+            .classify_join_candidate(&pair, &candidate_a, &DisclosureContext::default())
+            .expect("classify stacked above group");
+        let trusted_labels_a: BTreeMap<String, String> = inv_a
+            .disclosure_inventory()
+            .associations()
+            .keys()
+            .filter(|id| !id.starts_with("assoc.join."))
+            .map(|id| (id.clone(), "purchase".to_owned()))
+            .collect();
+        let bundle_a = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir_with_keys).expect("ir json"),
+            &json!([{"out_region": "us-west", "out_sum": 300, "out_cnt": 2}]),
+        );
+        let mut auth_a = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &["Order.cents", "Customer.region"],
+            &["purchase"],
+        );
+        auth_a.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "rename".to_owned(),
+            "expression".to_owned(),
+            "group_key".to_owned(),
+            "agg_sum".to_owned(),
+            "sum_exact".to_owned(),
+            "agg_count".to_owned(),
+            "count_exact".to_owned(),
+        ]);
+        let hist_a = build_history_request(COMMERCE_AUDIENCE, "f8-stacked-above-group-a.ken");
+        let mut sink_a = InstrumentedSink::new(DEST_COMMERCE);
+
+        let outcome_a = gate.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.f8.stacked-above-group.a".to_owned(),
+                artifact_name: "f8-stacked-above-group-a.ken".to_owned(),
+                auth_request: &auth_a,
+                catalog_pair: &pair,
+                candidate: &candidate_a,
+                auxiliary_associations: &[],
+                trusted_association_labels: &trusted_labels_a,
+                coverage: build_coverage("F8StackedAboveGroupKeysAndMeasures"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_a,
+                bundle: &bundle_a,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_a,
+            &mut audit_log,
+        );
+
+        assert!(
+            outcome_a.public_response.is_allowed(),
+            "stacked renaming Projects above Group must commit cleanly, got {:?} (audit={:?})",
+            outcome_a.public_response,
+            audit_log.read_authorized(&audit_secret)
+        );
+        assert!(outcome_a.delivered_bytes_count > 0);
+        assert_eq!(
+            sink_a.total_bytes_written(),
+            outcome_a.delivered_bytes_count
+        );
+
+        let snap = gate
+            .inner_gate()
+            .worker()
+            .store()
+            .read_snapshot()
+            .expect("read store snapshot");
+        let part = snap
+            .ledger()
+            .partition(COMMERCE_DOMAIN)
+            .expect("commerce partition");
+        let exp = part
+            .exposures()
+            .iter()
+            .find(|e| e.artifact_name == "f8-stacked-above-group-a.ken")
+            .expect("committed exposure");
+        let summary = exp
+            .release_summary
+            .as_ref()
+            .expect("committed release_summary");
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Customer", "region")),
+            "committed summary must preserve renamed group key Customer.region: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary
+                .exposed_fields
+                .contains(&SourceFieldRef::new("Order", "cents")),
+            "committed summary must preserve renamed measure Order.cents: {:?}",
+            summary.exposed_fields
+        );
+        assert!(
+            summary
+                .exposed_quasi_fields
+                .contains(&SourceFieldRef::new("Customer", "region")),
+            "committed summary must retain quasi field Customer.region: {:?}",
+            summary.exposed_quasi_fields
+        );
+
+        // Part B: Pure count shape `ProjectOuter(out = AliasRef("mid")) -> ProjectInner(mid = AggregateRef("cnt")) -> Group(cnt = Count(*))`
+        // also commits and delivers cleanly under a count-only policy.
+        let mut count_only_spec = build_j07_policy_spec(&pair, true, false);
+        count_only_spec.permitted_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "rename".to_owned(),
+            "expression".to_owned(),
+            "agg_count".to_owned(),
+            "count_exact".to_owned(),
+        ]);
+        let count_only_policy =
+            ReleasePolicy::from_spec(count_only_spec).expect("valid count-only policy");
+        let dir_b = TempStoreDir::new("f8-stacked-above-group-cnt");
+        let (gate_b, submitter_secret_b, audit_secret_b, mut audit_log_b) =
+            build_gate_and_store(&dir_b, count_only_policy, false);
+
+        let ir_cnt = wrap_v2(
+            &pair,
+            QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Project {
+                    input: Box::new(QueryNodeV2::Group {
+                        input: Box::new(QueryNodeV2::Join(JoinNode {
+                            kind: JoinKind::Inner,
+                            relationship: "purchase".to_owned(),
+                            direction: JoinDirection::Forward,
+                            left: silver_scan_v2("Order"),
+                            right: silver_scan_v2("Customer"),
+                            equality_pairs: vec![JoinEqualityPair {
+                                left_field: "buyer".to_owned(),
+                                right_field: "id".to_owned(),
+                            }],
+                        })),
+                        keys: Vec::new(),
+                        measures: vec![MeasureV2 {
+                            alias: "cnt".to_owned(),
+                            op: AggregateOp::Count,
+                            expr: None,
+                            semantic_type: SemanticType::ExactInt,
+                        }],
+                    }),
+                    fields: vec![ProjectedFieldV2 {
+                        alias: "mid".to_owned(),
+                        expr: ExprV2::AggregateRef {
+                            alias: "cnt".to_owned(),
+                            agg: AggregateOp::Count,
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                }),
+                fields: vec![ProjectedFieldV2 {
+                    alias: "out".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "mid".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                }],
+            },
+        );
+        let candidate_b = JoinCandidateSpec {
+            dataset_id: "F8StackedAboveGroupCountOnly".to_owned(),
+            query: ir_cnt.clone(),
+            join_receipt: None,
+            extra_surfaces: Vec::new(),
+            stable_references: Vec::new(),
+        };
+        let bundle_b = build_synthetic_join_bundle(
+            &serde_json::to_value(&ir_cnt).expect("ir json"),
+            &json!([{"out": 2}]),
+        );
+        let mut auth_b = build_auth_request(
+            &pair,
+            COMMERCE_AUDIENCE,
+            "purpose.j07.commerce-report",
+            DEST_COMMERCE,
+            "Order",
+            ReleaseMode::FullDisclosure,
+            &[],
+            &["purchase"],
+        );
+        auth_b.requested_transformations = BTreeSet::from([
+            "identity".to_owned(),
+            "rename".to_owned(),
+            "expression".to_owned(),
+            "agg_count".to_owned(),
+            "count_exact".to_owned(),
+        ]);
+        let hist_b = build_history_request(COMMERCE_AUDIENCE, "f8-stacked-above-group-b.ken");
+        let mut sink_b = InstrumentedSink::new(DEST_COMMERCE);
+
+        let outcome_b = gate_b.submit_joined_and_deliver(
+            &ManagedJoinSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: SUBMITTER_ID.to_owned(),
+                submitter_credential: &submitter_secret_b,
+                session_export: SessionExportState::Authorized,
+                request_id: "req.f8.stacked-above-group.b".to_owned(),
+                artifact_name: "f8-stacked-above-group-b.ken".to_owned(),
+                auth_request: &auth_b,
+                catalog_pair: &pair,
+                candidate: &candidate_b,
+                auxiliary_associations: &[],
+                trusted_association_labels: &BTreeMap::new(),
+                coverage: build_coverage("F8StackedAboveGroupCountOnly"),
+                source_cut_digests: BTreeSet::from([CUT_DIGEST.to_owned()]),
+                history_request: &hist_b,
+                bundle: &bundle_b,
+                renderer: &renderer,
+                staging_target: &StagingTarget::KenBinaryV2,
+                protected_markers: BTreeSet::new(),
+                staging_limits: StagingLimits::default(),
+                joined_cells: &[],
+                restricted_value_basis: BranchValueBasis::FrozenContributions,
+                restricted_known_units: &[],
+                staged_projection: None,
+                non_restricted_witness: None,
+                recorded_at_epoch_secs: EVAL_EPOCH_SECS,
+            },
+            &mut sink_b,
+            &mut audit_log_b,
+        );
+
+        assert!(
+            outcome_b.public_response.is_allowed(),
+            "stacked renaming Projects above Count(*) Group must commit cleanly, got {:?} (audit={:?})",
+            outcome_b.public_response,
+            audit_log_b.read_authorized(&audit_secret_b)
+        );
+        assert!(outcome_b.delivered_bytes_count > 0);
+        assert_eq!(
+            sink_b.total_bytes_written(),
+            outcome_b.delivered_bytes_count
+        );
+    }
 }

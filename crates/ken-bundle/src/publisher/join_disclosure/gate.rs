@@ -911,14 +911,16 @@ fn find_outermost_group_context(root: &QueryNodeV2) -> Option<GroupContext<'_>> 
                 return Some((keys, measures, alias_map, surviving_aliases));
             }
             QueryNodeV2::Project { input, fields } => {
-                let mut referenced = BTreeSet::new();
+                let mut next = BTreeSet::new();
                 for f in fields {
-                    collect_v2_alias_refs(&f.expr, &mut referenced);
+                    if surviving_aliases
+                        .as_ref()
+                        .is_none_or(|prev| prev.contains(&f.alias))
+                    {
+                        collect_v2_alias_refs(&f.expr, &mut next);
+                    }
                 }
-                surviving_aliases = Some(match surviving_aliases {
-                    Some(prev) => prev.intersection(&referenced).cloned().collect(),
-                    None => referenced,
-                });
+                surviving_aliases = Some(next);
                 cursor = input.as_ref();
             }
             QueryNodeV2::Filter { input, .. }
@@ -935,17 +937,80 @@ fn collect_inner_project_aliases(node: &QueryNodeV2, alias_map: &mut BTreeMap<St
     match node {
         QueryNodeV2::Project { input, fields } => {
             collect_inner_project_aliases(input, alias_map);
+            let mut next_map = BTreeMap::new();
             for f in fields {
-                alias_map.insert(f.alias.clone(), f.expr.clone());
+                next_map.insert(f.alias.clone(), substitute_v2_aliases(&f.expr, alias_map));
             }
+            *alias_map = next_map;
+        }
+        QueryNodeV2::Group { input, keys, .. } => {
+            collect_inner_project_aliases(input, alias_map);
+            let mut next_map = BTreeMap::new();
+            for key in keys {
+                next_map.insert(
+                    key.alias.clone(),
+                    substitute_v2_aliases(&key.expr, alias_map),
+                );
+            }
+            *alias_map = next_map;
         }
         QueryNodeV2::Filter { input, .. }
         | QueryNodeV2::Sort { input, .. }
-        | QueryNodeV2::Limit { input, .. }
-        | QueryNodeV2::Group { input, .. } => {
+        | QueryNodeV2::Limit { input, .. } => {
             collect_inner_project_aliases(input, alias_map);
         }
         QueryNodeV2::Join(_) => {}
+    }
+}
+
+fn substitute_v2_aliases(expr: &ExprV2, alias_map: &BTreeMap<String, ExprV2>) -> ExprV2 {
+    match expr {
+        ExprV2::AliasRef { alias, .. } => alias_map
+            .get(alias)
+            .cloned()
+            .unwrap_or_else(|| expr.clone()),
+        ExprV2::JoinField { .. } | ExprV2::Literal { .. } | ExprV2::AggregateRef { .. } => {
+            expr.clone()
+        }
+        ExprV2::Compare { cmp, left, right } => ExprV2::Compare {
+            cmp: *cmp,
+            left: Box::new(substitute_v2_aliases(left, alias_map)),
+            right: Box::new(substitute_v2_aliases(right, alias_map)),
+        },
+        ExprV2::Boolean { bool_op, args } => ExprV2::Boolean {
+            bool_op: *bool_op,
+            args: args
+                .iter()
+                .map(|a| substitute_v2_aliases(a, alias_map))
+                .collect(),
+        },
+        ExprV2::IsNull { input, negated } => ExprV2::IsNull {
+            input: Box::new(substitute_v2_aliases(input, alias_map)),
+            negated: *negated,
+        },
+        ExprV2::In {
+            input,
+            values,
+            negated,
+        } => ExprV2::In {
+            input: Box::new(substitute_v2_aliases(input, alias_map)),
+            values: values
+                .iter()
+                .map(|v| substitute_v2_aliases(v, alias_map))
+                .collect(),
+            negated: *negated,
+        },
+        ExprV2::Like {
+            input,
+            pattern,
+            case_insensitive,
+            negated,
+        } => ExprV2::Like {
+            input: Box::new(substitute_v2_aliases(input, alias_map)),
+            pattern: pattern.clone(),
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        },
     }
 }
 
@@ -1031,7 +1096,8 @@ fn mirror_group_keys_for_side(
             continue;
         }
         let mut refs = Vec::new();
-        collect_expr_side_fields(&key.expr, alias_map, &mut refs);
+        let mut visited = BTreeSet::new();
+        collect_expr_side_fields(&key.expr, alias_map, &mut visited, &mut refs);
         let side_fields: Vec<(String, SemanticType)> = refs
             .iter()
             .filter(|(s, f, _)| *s == side && projected_fields.contains(f))
@@ -1044,7 +1110,8 @@ fn mirror_group_keys_for_side(
             .iter()
             .all(|(s, f, _)| *s == side && projected_fields.contains(f));
         if all_same_side
-            && let Some(v1_expr) = translate_v2_expr_for_side(&key.expr, side, alias_map)
+            && let Some(v1_expr) =
+                translate_v2_expr_for_side(&key.expr, side, alias_map, &mut visited)
         {
             let alias = alloc_unique_alias(used_aliases, &key.alias);
             v1_keys.push(GroupKey {
@@ -1093,10 +1160,12 @@ fn mirror_measures_for_side(
             continue;
         };
         let mut refs = Vec::new();
-        collect_expr_side_fields(expr, alias_map, &mut refs);
+        let mut visited = BTreeSet::new();
+        collect_expr_side_fields(expr, alias_map, &mut visited, &mut refs);
         if refs.is_empty() {
             if side == JoinSide::Left
-                && let Some(v1_expr) = translate_v2_expr_for_side(expr, side, alias_map)
+                && let Some(v1_expr) =
+                    translate_v2_expr_for_side(expr, side, alias_map, &mut visited)
             {
                 let alias = alloc_unique_alias(used_aliases, &measure.alias);
                 v1_measures.push(Measure {
@@ -1119,7 +1188,9 @@ fn mirror_measures_for_side(
         let all_same_side = refs
             .iter()
             .all(|(s, f, _)| *s == side && projected_fields.contains(f));
-        if all_same_side && let Some(v1_expr) = translate_v2_expr_for_side(expr, side, alias_map) {
+        if all_same_side
+            && let Some(v1_expr) = translate_v2_expr_for_side(expr, side, alias_map, &mut visited)
+        {
             let alias = alloc_unique_alias(used_aliases, &measure.alias);
             v1_measures.push(Measure {
                 alias,
@@ -1163,6 +1234,7 @@ fn alloc_unique_alias(used: &mut BTreeSet<String>, base: &str) -> String {
 fn collect_expr_side_fields(
     expr: &ExprV2,
     alias_map: &BTreeMap<String, ExprV2>,
+    visited: &mut BTreeSet<String>,
     out: &mut Vec<(JoinSide, String, SemanticType)>,
 ) {
     match expr {
@@ -1172,27 +1244,30 @@ fn collect_expr_side_fields(
             semantic_type,
         } => out.push((*side, field_id.clone(), *semantic_type)),
         ExprV2::AliasRef { alias, .. } => {
-            if let Some(mapped) = alias_map.get(alias) {
-                collect_expr_side_fields(mapped, alias_map, out);
+            if visited.insert(alias.clone()) {
+                if let Some(mapped) = alias_map.get(alias) {
+                    collect_expr_side_fields(mapped, alias_map, visited, out);
+                }
+                visited.remove(alias);
             }
         }
         ExprV2::AggregateRef { .. } | ExprV2::Literal { .. } => {}
         ExprV2::Compare { left, right, .. } => {
-            collect_expr_side_fields(left, alias_map, out);
-            collect_expr_side_fields(right, alias_map, out);
+            collect_expr_side_fields(left, alias_map, visited, out);
+            collect_expr_side_fields(right, alias_map, visited, out);
         }
         ExprV2::Boolean { args, .. } => {
             for arg in args {
-                collect_expr_side_fields(arg, alias_map, out);
+                collect_expr_side_fields(arg, alias_map, visited, out);
             }
         }
         ExprV2::IsNull { input, .. } | ExprV2::Like { input, .. } => {
-            collect_expr_side_fields(input, alias_map, out);
+            collect_expr_side_fields(input, alias_map, visited, out);
         }
         ExprV2::In { input, values, .. } => {
-            collect_expr_side_fields(input, alias_map, out);
+            collect_expr_side_fields(input, alias_map, visited, out);
             for v in values {
-                collect_expr_side_fields(v, alias_map, out);
+                collect_expr_side_fields(v, alias_map, visited, out);
             }
         }
     }
@@ -1202,6 +1277,7 @@ fn translate_v2_expr_for_side(
     expr: &ExprV2,
     target_side: JoinSide,
     alias_map: &BTreeMap<String, ExprV2>,
+    visited: &mut BTreeSet<String>,
 ) -> Option<Expr> {
     match expr {
         ExprV2::JoinField {
@@ -1212,22 +1288,39 @@ fn translate_v2_expr_for_side(
             field_id: field_id.clone(),
             semantic_type: *semantic_type,
         }),
-        ExprV2::AliasRef { alias, .. } => alias_map
-            .get(alias)
-            .and_then(|mapped| translate_v2_expr_for_side(mapped, target_side, alias_map)),
+        ExprV2::AliasRef { alias, .. } => {
+            if !visited.insert(alias.clone()) {
+                return None;
+            }
+            let translated = alias_map.get(alias).and_then(|mapped| {
+                translate_v2_expr_for_side(mapped, target_side, alias_map, visited)
+            });
+            visited.remove(alias);
+            translated
+        }
         ExprV2::AggregateRef { .. } => None,
         ExprV2::Literal { value } => Some(Expr::Literal {
             value: value.clone(),
         }),
         ExprV2::Compare { cmp, left, right } => Some(Expr::Compare {
             cmp: *cmp,
-            left: Box::new(translate_v2_expr_for_side(left, target_side, alias_map)?),
-            right: Box::new(translate_v2_expr_for_side(right, target_side, alias_map)?),
+            left: Box::new(translate_v2_expr_for_side(
+                left,
+                target_side,
+                alias_map,
+                visited,
+            )?),
+            right: Box::new(translate_v2_expr_for_side(
+                right,
+                target_side,
+                alias_map,
+                visited,
+            )?),
         }),
         ExprV2::Boolean { bool_op, args } => {
             let translated = args
                 .iter()
-                .map(|a| translate_v2_expr_for_side(a, target_side, alias_map))
+                .map(|a| translate_v2_expr_for_side(a, target_side, alias_map, visited))
                 .collect::<Option<Vec<_>>>()?;
             Some(Expr::Boolean {
                 bool_op: *bool_op,
@@ -1235,7 +1328,12 @@ fn translate_v2_expr_for_side(
             })
         }
         ExprV2::IsNull { input, negated } => Some(Expr::IsNull {
-            input: Box::new(translate_v2_expr_for_side(input, target_side, alias_map)?),
+            input: Box::new(translate_v2_expr_for_side(
+                input,
+                target_side,
+                alias_map,
+                visited,
+            )?),
             negated: *negated,
         }),
         ExprV2::In {
@@ -1245,10 +1343,15 @@ fn translate_v2_expr_for_side(
         } => {
             let translated_values = values
                 .iter()
-                .map(|v| translate_v2_expr_for_side(v, target_side, alias_map))
+                .map(|v| translate_v2_expr_for_side(v, target_side, alias_map, visited))
                 .collect::<Option<Vec<_>>>()?;
             Some(Expr::In {
-                input: Box::new(translate_v2_expr_for_side(input, target_side, alias_map)?),
+                input: Box::new(translate_v2_expr_for_side(
+                    input,
+                    target_side,
+                    alias_map,
+                    visited,
+                )?),
                 values: translated_values,
                 negated: *negated,
             })
@@ -1259,7 +1362,12 @@ fn translate_v2_expr_for_side(
             case_insensitive,
             negated,
         } => Some(Expr::Like {
-            input: Box::new(translate_v2_expr_for_side(input, target_side, alias_map)?),
+            input: Box::new(translate_v2_expr_for_side(
+                input,
+                target_side,
+                alias_map,
+                visited,
+            )?),
             pattern: pattern.clone(),
             case_insensitive: *case_insensitive,
             negated: *negated,
@@ -1335,5 +1443,204 @@ fn record_blocked(
         committed_intent_id: None,
         delivered_bytes_count: 0,
         private_decision,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ken_compiler::{
+        AggregateOp, CompareOp, JoinDirection, JoinEqualityPair, JoinKind, JoinNode, JoinOperand,
+        ProjectedFieldV2,
+    };
+
+    fn sample_join() -> QueryNodeV2 {
+        QueryNodeV2::Join(JoinNode {
+            kind: JoinKind::Inner,
+            relationship: "purchase".to_owned(),
+            direction: JoinDirection::Forward,
+            left: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Order".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            right: JoinOperand::Scan {
+                relation: RelationRef {
+                    layer: Layer::Silver,
+                    name: "Customer".to_owned(),
+                    schema_digest: None,
+                },
+            },
+            equality_pairs: vec![JoinEqualityPair {
+                left_field: "buyer".to_owned(),
+                right_field: "id".to_owned(),
+            }],
+        })
+    }
+
+    #[test]
+    fn stacked_renaming_projects_above_group_preserve_count_measure_and_drop_unreferenced_keys() {
+        let root = QueryNodeV2::Project {
+            input: Box::new(QueryNodeV2::Project {
+                input: Box::new(QueryNodeV2::Group {
+                    input: Box::new(sample_join()),
+                    keys: vec![
+                        GroupKeyV2 {
+                            alias: "kept_key".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "public_label".to_owned(),
+                                semantic_type: SemanticType::String,
+                            },
+                        },
+                        GroupKeyV2 {
+                            alias: "dropped_key".to_owned(),
+                            expr: ExprV2::JoinField {
+                                side: JoinSide::Left,
+                                field_id: "cents".to_owned(),
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        },
+                    ],
+                    measures: vec![MeasureV2 {
+                        alias: "cnt".to_owned(),
+                        op: AggregateOp::Count,
+                        expr: None,
+                        semantic_type: SemanticType::ExactInt,
+                    }],
+                }),
+                fields: vec![
+                    ProjectedFieldV2 {
+                        alias: "mid_key".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "kept_key".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        semantic_type: SemanticType::String,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "mid_cnt".to_owned(),
+                        expr: ExprV2::AggregateRef {
+                            alias: "cnt".to_owned(),
+                            agg: AggregateOp::Count,
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    ProjectedFieldV2 {
+                        alias: "mid_unused".to_owned(),
+                        expr: ExprV2::AliasRef {
+                            alias: "dropped_key".to_owned(),
+                            semantic_type: SemanticType::ExactInt,
+                        },
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                ],
+            }),
+            fields: vec![
+                ProjectedFieldV2 {
+                    alias: "out_key".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "mid_key".to_owned(),
+                        semantic_type: SemanticType::String,
+                    },
+                    semantic_type: SemanticType::String,
+                },
+                ProjectedFieldV2 {
+                    alias: "out_cnt".to_owned(),
+                    expr: ExprV2::AliasRef {
+                        alias: "mid_cnt".to_owned(),
+                        semantic_type: SemanticType::ExactInt,
+                    },
+                    semantic_type: SemanticType::ExactInt,
+                },
+            ],
+        };
+
+        let projected_left = BTreeSet::from(["public_label".to_owned(), "cents".to_owned()]);
+        let left_bridge = build_side_bridge_root("Order", JoinSide::Left, &root, &projected_left);
+        assert!(
+            matches!(
+                &left_bridge,
+                QueryNode::Group { keys, measures, .. }
+                    if keys.len() == 1
+                        && keys[0].alias == "kept_key"
+                        && measures.len() == 1
+                        && measures[0].alias == "cnt"
+                        && measures[0].op == AggregateOp::Count
+            ),
+            "expected preserved kept_key and cnt measure in left bridge, got {left_bridge:?}"
+        );
+    }
+
+    #[test]
+    fn cycle_guard_stops_cyclic_alias_maps_and_allows_diamond_alias_reuse() {
+        let cyclic_map = BTreeMap::from([
+            (
+                "a".to_owned(),
+                ExprV2::AliasRef {
+                    alias: "b".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            ),
+            (
+                "b".to_owned(),
+                ExprV2::AliasRef {
+                    alias: "a".to_owned(),
+                    semantic_type: SemanticType::String,
+                },
+            ),
+        ]);
+        let start = ExprV2::AliasRef {
+            alias: "a".to_owned(),
+            semantic_type: SemanticType::String,
+        };
+        let mut refs = Vec::new();
+        let mut visited = BTreeSet::new();
+        collect_expr_side_fields(&start, &cyclic_map, &mut visited, &mut refs);
+        assert_eq!(refs, Vec::new());
+        assert_eq!(visited, BTreeSet::new());
+        assert_eq!(
+            translate_v2_expr_for_side(&start, JoinSide::Left, &cyclic_map, &mut visited),
+            None
+        );
+        assert_eq!(visited, BTreeSet::new());
+
+        let diamond_map = BTreeMap::from([(
+            "x".to_owned(),
+            ExprV2::JoinField {
+                side: JoinSide::Left,
+                field_id: "public_label".to_owned(),
+                semantic_type: SemanticType::String,
+            },
+        )]);
+        let diamond_expr = ExprV2::Compare {
+            cmp: CompareOp::Eq,
+            left: Box::new(ExprV2::AliasRef {
+                alias: "x".to_owned(),
+                semantic_type: SemanticType::String,
+            }),
+            right: Box::new(ExprV2::AliasRef {
+                alias: "x".to_owned(),
+                semantic_type: SemanticType::String,
+            }),
+        };
+        let mut diamond_refs = Vec::new();
+        collect_expr_side_fields(&diamond_expr, &diamond_map, &mut visited, &mut diamond_refs);
+        assert_eq!(diamond_refs.len(), 2);
+        let translated =
+            translate_v2_expr_for_side(&diamond_expr, JoinSide::Left, &diamond_map, &mut visited);
+        assert!(
+            matches!(
+                translated,
+                Some(Expr::Compare {
+                    cmp: CompareOp::Eq,
+                    ..
+                })
+            ),
+            "diamond alias reuse must translate both operands cleanly, got {translated:?}"
+        );
     }
 }
