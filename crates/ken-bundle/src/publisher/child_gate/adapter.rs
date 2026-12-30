@@ -27,14 +27,14 @@ use super::super::gate::{
 use super::super::history::{
     HistoryQueryRequest, HistoryResolutionOutcome, resolve_history_snapshot,
 };
-use super::super::policy::ReleasePolicy;
+use super::super::policy::{ReleaseMode, ReleasePolicy};
 use super::super::projection::StagedProjection;
 use super::super::staging::{
     RendererApproval, StagedCarrierKind, StagedPublicationCandidate, StagingBlockReason,
     StagingLimits, StagingOutcome, StagingRequest, StagingTarget, stage_publication,
     verify_and_stage_candidate_bytes,
 };
-use super::super::store::{CommitCandidateInput, FaultPlan, PublisherStore};
+use super::super::store::{CommitCandidateInput, DeliveryIntentState, FaultPlan, PublisherStore};
 use super::inventory::{
     ChildCarrierInventory, ChildParentLinkPolicy, ChildReleaseBindingError,
     inspect_child_carrier_inventory, verify_detached_child_decision,
@@ -165,7 +165,8 @@ pub struct ChildPublishOutcome {
     pub committed_decision_id: Option<String>,
     /// Exact bytes written to the sink during this call (`0` on any pre-handoff refusal).
     pub delivered_bytes_count: u64,
-    /// Private child carrier inventory when a replayable branch was inspected (never serialized).
+    /// Private child carrier inventory when a replayable branch was approved and released
+    /// (present strictly on `Allowed`; never serialized).
     pub child_inventory: Option<ChildCarrierInventory>,
 }
 
@@ -270,6 +271,7 @@ impl ManagedChildPublisher {
             request.submitter_credential,
             request.session_export,
             request.auth_request.session_export,
+            request.auth_request.mode,
         ) {
             Ok(g) => g,
             Err(reason) => return record_blocked_child(audit_log, meta, reason),
@@ -309,13 +311,18 @@ impl ManagedChildPublisher {
             gate.worker().store(),
             gate_outcome.committed_intent_id.as_deref(),
         );
+        let child_inventory = gate_outcome
+            .public_response
+            .is_allowed()
+            .then_some(prepared.child_inventory)
+            .flatten();
         ChildPublishOutcome {
             public_response: gate_outcome.public_response,
             public_log: gate_outcome.public_log,
             committed_intent_id: gate_outcome.committed_intent_id,
             committed_decision_id,
             delivered_bytes_count: gate_outcome.delivered_bytes_count,
-            child_inventory: prepared.child_inventory,
+            child_inventory,
         }
     }
 
@@ -326,6 +333,7 @@ impl ManagedChildPublisher {
         submitter_credential: &SubmitterSecret,
         session_export: SessionExportState,
         request_session_export: SessionExportState,
+        mode: ReleaseMode,
     ) -> Result<&ManagedPublicationGate, PrivilegedAuditReason> {
         if interface.is_offline_reader() {
             return Err(PrivilegedAuditReason::OfflineReaderAuthorityRefused);
@@ -333,21 +341,15 @@ impl ManagedChildPublisher {
         let Some(gate) = &self.gate else {
             return Err(PrivilegedAuditReason::ManagedPublishingDisabled);
         };
-        if !gate.is_enabled() {
-            return Err(PrivilegedAuditReason::ManagedPublishingDisabled);
-        }
-        if submitter_id.trim().is_empty() || submitter_credential.is_blank() {
-            return Err(PrivilegedAuditReason::UnauthorizedSubmitter {
-                submitter_id: submitter_id.to_owned(),
-            });
-        }
-        if session_export != SessionExportState::Authorized
-            || request_session_export != SessionExportState::Authorized
-        {
-            return Err(PrivilegedAuditReason::SessionExportNotAuthorized {
-                detail: "session export authorization required prior to child publication"
-                    .to_owned(),
-            });
+        if let Some(reason) = gate.preflight_gate_checks(
+            interface,
+            submitter_id,
+            submitter_credential,
+            session_export,
+            request_session_export,
+            mode,
+        ) {
+            return Err(reason);
         }
         Ok(gate)
     }
@@ -374,6 +376,7 @@ impl ManagedChildPublisher {
             request.submitter_credential,
             request.session_export,
             request.auth_request.session_export,
+            request.auth_request.mode,
         ) {
             Ok(g) => g,
             Err(reason) => return record_blocked_child(audit_log, meta, reason),
@@ -472,6 +475,15 @@ pub fn verify_committed_child_release(
             detail: format!("delivery intent {intent_id:?} was not found in store"),
         });
     };
+    if !matches!(intent.state(), DeliveryIntentState::Delivered { .. }) {
+        return Err(ChildReleaseBindingError::CommittedAuditFailed {
+            field: "deliveryIntentState",
+            detail: format!(
+                "delivery intent {intent_id:?} is not in Delivered state (found {:?})",
+                intent.state()
+            ),
+        });
+    }
     let Some(decision_entry) = snapshot.decision(intent.decision_id()) else {
         return Err(ChildReleaseBindingError::CommittedAuditFailed {
             field: "releaseDecision",

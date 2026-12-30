@@ -25,34 +25,35 @@ mod ken_t14_contract {
     use std::thread;
 
     use ken_bundle::publisher::{
-        AdapterInterface, AggregateOnlyChildRequest, AggregateOnlyRebuildOutcome, AnalysisLimits,
-        ApprovedColumnSpec, AudienceRecord, BranchValueBasis, CandidateCellComponent,
-        CandidateCellRole, CandidateQuerySpec, CatalogPairBinding, CellResolutionRequest,
-        CheckedCellContributions, ChildCandidateCarrier, ChildParentLinkPolicy,
-        ChildPublishRequest, ChildReleaseBindingError, ChildRetryRequest, CommitCandidateInput,
-        ContributionBounds, ContributionRecord, DisclosureClassifier, DisclosureContext,
-        EffectiveInterval, ExactContributionBounds, FieldClassification, GrantEffect,
-        HistoryAvailability, HistoryQueryRequest, HistoryWatermarkCheck, InstrumentedSink,
-        ManagedChildPublisher, ManagedGateConfig, ManagedPublicResponse, ManagedPublicationGate,
-        ManagedSubmission, OverlapEdge, OverlapIndex, OverlapIndexSpec, OverlapResolution,
-        PreaggregationMode, PrivateBranchProvenance, PrivilegedAuditLog, PrivilegedAuditReason,
-        ProjectedScalar, ProjectionSpec, ProtectionUnitSpec, PublisherDeliveryWorker,
-        PublisherStore, QueryAccessState, RELEASE_BLOCKED_CODE, ReconciledIntentClassification,
-        ReleaseAuthRequest, ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy,
-        ReleasePolicySpec, ReleaseVerdict, RendererApproval, RestrictedAggregateRules,
-        RestrictedCompositionInput, SeparationEvidence, SessionExportState, SinkFaultAction,
-        SourceFanout, StagedCandidateInput, StagedCarrierKind, StagingLimits, StagingOutcome,
-        StagingRequest, StagingTarget, StoreInitConfig, StoreLimits, SubmitterSecret,
-        TracingDeliverySink, UnitKeyValue, UnitMapping, UnitResolutionOutcome,
-        rebuild_aggregate_only_child, replay_projected_claim_bytes, replayable_child_allowed_roles,
-        resolve_cell_contributions, stage_publication, verify_aggregate_only_carrier_clean,
-        verify_committed_child_release, verify_detached_child_decision,
+        AdapterInterface, AggregateOnlyChildRequest, AggregateOnlyRebuildError,
+        AggregateOnlyRebuildOutcome, AnalysisLimits, ApprovedColumnSpec, AudienceRecord,
+        BranchValueBasis, CandidateCellComponent, CandidateCellRole, CandidateQuerySpec,
+        CatalogPairBinding, CellResolutionRequest, CheckedCellContributions, ChildCandidateCarrier,
+        ChildParentLinkPolicy, ChildPublishRequest, ChildReleaseBindingError, ChildRetryRequest,
+        CommitCandidateInput, ContributionBounds, ContributionRecord, DeliveryIntentState,
+        DisclosureClassifier, DisclosureContext, EffectiveInterval, ExactContributionBounds,
+        FieldClassification, GrantEffect, HistoryAvailability, HistoryQueryRequest,
+        HistoryWatermarkCheck, InstrumentedSink, ManagedChildPublisher, ManagedGateConfig,
+        ManagedPublicResponse, ManagedPublicationGate, ManagedSubmission, OverlapEdge,
+        OverlapIndex, OverlapIndexSpec, OverlapResolution, PreaggregationMode,
+        PrivateBranchProvenance, PrivilegedAuditLog, PrivilegedAuditReason, ProjectedScalar,
+        ProjectionSpec, ProtectionUnitSpec, PublisherDeliveryWorker, PublisherStore,
+        QueryAccessState, RELEASE_BLOCKED_CODE, ReconciledIntentClassification, ReleaseAuthRequest,
+        ReleaseCoverageBinding, ReleaseGrant, ReleaseMode, ReleasePolicy, ReleasePolicySpec,
+        ReleaseVerdict, RendererApproval, RestrictedAggregateRules, RestrictedCompositionInput,
+        SeparationEvidence, SessionExportState, SinkFaultAction, SourceFanout,
+        StagedCandidateInput, StagedCarrierKind, StagingLimits, StagingOutcome, StagingRequest,
+        StagingTarget, StoreInitConfig, StoreLimits, SubmitterSecret, TracingDeliverySink,
+        UnitKeyValue, UnitMapping, UnitResolutionOutcome, rebuild_aggregate_only_child,
+        replay_projected_claim_bytes, replayable_child_allowed_roles, resolve_cell_contributions,
+        stage_publication, verify_aggregate_only_carrier_clean, verify_committed_child_release,
+        verify_detached_child_decision,
     };
     use ken_bundle::{
         BundleEntryInputV2, BundleKindV2, BundleLimitsV2, BundleRoleV2, ChildAssemblyLimits,
         ChildAssemblyPolicy, ChildPresentationSpec, ChildReleaseStatus, ChildScenarioSpec,
-        HtmlCarrierLimits, HtmlCarrierProfile, HtmlShellSpec, PortableBundleV2,
-        StagedChildInvestigation, assemble_staged_child_investigation,
+        HtmlCarrierLimits, HtmlCarrierProfile, HtmlShellSpec, OfflineReaderShellSpec,
+        PortableBundleV2, StagedChildInvestigation, assemble_staged_child_investigation,
         build_hypothetical_html_shell, export_bundle_v2, extract_carrier_bytes_from_html,
         render_html_carrier_v2,
     };
@@ -3927,6 +3928,1153 @@ mod ken_t14_contract {
                     assert_eq!(extra_sink.total_bytes_written(), 0);
                 }
             }
+        }
+
+        #[test]
+        fn unauthenticated_submitter_and_disabled_store_block_before_staging_and_return_zero_inventory()
+         {
+            let fx = load_pr07_fixture();
+            let pair = load_dc03_catalog_pair();
+            let dir = TempStoreDir::new("boundary-f1-auth-and-disabled-store");
+
+            let policy = build_policy(
+                &fx,
+                &pair,
+                &fx.policy.policy_id,
+                &fx.identities.public_domain,
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                5,
+                0,
+                100,
+            );
+            let mut init = StoreInitConfig::new(
+                "store.pr07.f1.auth",
+                BTreeSet::from([fx.policy.issuer_id.clone()]),
+                vec![policy.clone()],
+                build_overlap_index(&fx, false),
+            );
+            init.publication_enabled = true;
+            let store = PublisherStore::initialize(dir.path(), init).expect("init store");
+
+            let submitter_secret = SubmitterSecret::new("pr07-f1-submitter");
+            let wrong_secret = SubmitterSecret::new("pr07-f1-wrong-secret");
+            let operator_secret = SubmitterSecret::new("pr07-f1-operator");
+            let audit_secret = SubmitterSecret::new("pr07-f1-audit");
+            let gate_cfg = ManagedGateConfig::opt_in()
+                .with_submitter(&fx.identities.submitter_id, submitter_secret.clone())
+                .with_operator_secret(operator_secret.clone())
+                .with_audit_access_secret(audit_secret.clone())
+                .with_restricted_aggregate_approved(false);
+            let gate =
+                ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+            let publisher = ManagedChildPublisher::enabled(gate);
+
+            let (parent, staged_child) = build_parent_and_staged_child(
+                &fx,
+                &fx.approved_child_scenario.scenario_id,
+                "fact.clinic.1",
+                "f1-parent",
+            );
+            let auth_public = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::PublicMaterial,
+                false,
+                true,
+            );
+            let auth_restricted = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::RestrictedAggregate,
+                false,
+                true,
+            );
+            let queries = [build_candidate_query_spec()];
+            let trusted_labels = BTreeMap::new();
+            let history_req = build_history_request(
+                &fx,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_domain,
+            );
+            let ken_renderer = renderer_for_branch(false);
+            let ken_target = target_for_child(&fx, &staged_child, false);
+            let parent_link_policy = ChildParentLinkPolicy::AuthorizedParent {
+                expected_parent_artifact_digest: parent.artifact_digest().to_owned(),
+                authorized_relationship: fx.policy.authorized_parent_link_relationship.clone(),
+            };
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+
+            // 1. Wrong non-blank submitter credential with valid replayable branch must block
+            // BEFORE staging/inventory and MUST return child_inventory == None.
+            let mut wrong_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let wrong_out = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &wrong_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f1.wrong-cred".to_owned(),
+                    package_id: None,
+                    artifact_name: "wrong-cred.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_public,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: None,
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &staged_child,
+                        target: &ken_target,
+                        renderer: &ken_renderer,
+                        parent_link_policy: parent_link_policy.clone(),
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut wrong_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                wrong_out.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert!(
+                wrong_out.child_inventory.is_none(),
+                "unauthenticated submitter must never receive private ChildCarrierInventory"
+            );
+            assert!(wrong_out.committed_intent_id.is_none());
+            assert!(wrong_out.committed_decision_id.is_none());
+            assert_eq!(wrong_out.delivered_bytes_count, 0);
+            assert_eq!(wrong_sink.call_count(), 0);
+            assert_eq!(wrong_sink.total_bytes_written(), 0);
+
+            // 2. Wrong credential with empty queries must still audit UnauthorizedSubmitter
+            // (not DeliveryWorkerError), proving disclosure/store preflight never ran before auth.
+            let mut wrong_empty_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let wrong_empty_out = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &wrong_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f1.wrong-cred-empty".to_owned(),
+                    package_id: None,
+                    artifact_name: "wrong-cred-empty.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_public,
+                    catalog_pair: &pair,
+                    candidate_queries: &[],
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: None,
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 1,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &staged_child,
+                        target: &ken_target,
+                        renderer: &ken_renderer,
+                        parent_link_policy: parent_link_policy.clone(),
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut wrong_empty_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                wrong_empty_out.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert!(wrong_empty_out.child_inventory.is_none());
+            assert_eq!(wrong_empty_out.delivered_bytes_count, 0);
+
+            // 3. Unapproved RestrictedAggregate mode must fail gate preflight before disclosure/staging.
+            let mut unapproved_mode_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let unapproved_mode_out = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f1.unapproved-restricted".to_owned(),
+                    package_id: None,
+                    artifact_name: "unapproved-restricted.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_restricted,
+                    catalog_pair: &pair,
+                    candidate_queries: &[],
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: None,
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 2,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &staged_child,
+                        target: &ken_target,
+                        renderer: &ken_renderer,
+                        parent_link_policy: parent_link_policy.clone(),
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut unapproved_mode_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                unapproved_mode_out.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert!(unapproved_mode_out.child_inventory.is_none());
+            assert_eq!(unapproved_mode_out.delivered_bytes_count, 0);
+
+            // 4. Operator disables publication on the store -> valid submitter gets uniform
+            // RELEASE_BLOCKED, child_inventory == None, 0 bytes, and PublicationDisabledOnStore.
+            publisher
+                .gate()
+                .expect("attached gate")
+                .rollback_as_operator(&operator_secret)
+                .expect("operator rollback disables store");
+
+            let mut disabled_store_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let disabled_store_out = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f1.disabled-store".to_owned(),
+                    package_id: None,
+                    artifact_name: "disabled-store.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_public,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: None,
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 3,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &staged_child,
+                        target: &ken_target,
+                        renderer: &ken_renderer,
+                        parent_link_policy,
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut disabled_store_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                disabled_store_out.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert!(
+                disabled_store_out.child_inventory.is_none(),
+                "disabled-store call must never return private ChildCarrierInventory"
+            );
+            assert_eq!(disabled_store_out.delivered_bytes_count, 0);
+            assert_eq!(disabled_store_sink.call_count(), 0);
+            assert_eq!(disabled_store_sink.total_bytes_written(), 0);
+
+            // 5. Retry with wrong credential and against disabled store also blocks uniformly.
+            let mut retry_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let retry_wrong = publisher.retry_child_delivery(
+                &ChildRetryRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &wrong_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f1.retry-wrong".to_owned(),
+                    auth_request: &auth_public,
+                    presented_bytes: staged_child.ken_carrier_bytes(),
+                    expected_staged_candidate_digest: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 4,
+                },
+                &mut retry_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                retry_wrong.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert_eq!(retry_wrong.delivered_bytes_count, 0);
+
+            let retry_disabled = publisher.retry_child_delivery(
+                &ChildRetryRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f1.retry-disabled".to_owned(),
+                    auth_request: &auth_public,
+                    presented_bytes: staged_child.ken_carrier_bytes(),
+                    expected_staged_candidate_digest: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 5,
+                },
+                &mut retry_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                retry_disabled.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert_eq!(retry_disabled.delivered_bytes_count, 0);
+            assert_eq!(retry_sink.call_count(), 0);
+
+            let snap = store.read_snapshot().unwrap();
+            assert_eq!(snap.total_exposure_count(), 0);
+            assert_eq!(snap.delivery_intents().len(), 0);
+
+            let records = audit_log.read_authorized(&audit_secret).unwrap();
+            assert!(records.iter().any(|r| {
+                r.request_id == "req.pr07.f1.wrong-cred"
+                    && matches!(
+                        r.reason,
+                        PrivilegedAuditReason::UnauthorizedSubmitter { .. }
+                    )
+            }));
+            assert!(records.iter().any(|r| {
+                r.request_id == "req.pr07.f1.wrong-cred-empty"
+                    && matches!(
+                        r.reason,
+                        PrivilegedAuditReason::UnauthorizedSubmitter { .. }
+                    )
+            }));
+            assert!(records.iter().any(|r| {
+                r.request_id == "req.pr07.f1.unapproved-restricted"
+                    && matches!(
+                        r.reason,
+                        PrivilegedAuditReason::RestrictedAggregateNotApprovedByOperator
+                    )
+            }));
+            assert!(records.iter().any(|r| {
+                r.request_id == "req.pr07.f1.disabled-store"
+                    && matches!(r.reason, PrivilegedAuditReason::PublicationDisabledOnStore)
+            }));
+            assert!(records.iter().any(|r| {
+                r.request_id == "req.pr07.f1.retry-wrong"
+                    && matches!(
+                        r.reason,
+                        PrivilegedAuditReason::UnauthorizedSubmitter { .. }
+                    )
+            }));
+            assert!(records.iter().any(|r| {
+                r.request_id == "req.pr07.f1.retry-disabled"
+                    && matches!(r.reason, PrivilegedAuditReason::PublicationDisabledOnStore)
+            }));
+        }
+
+        #[test]
+        fn aggregate_only_offline_reader_html_succeeds_when_clean_and_rejects_leaks_outside_pinned_reader_js()
+         {
+            const MINIMAL_VALID_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+            let fx = load_pr07_fixture();
+            let pair = load_dc03_catalog_pair();
+            let dir = TempStoreDir::new("boundary-f2-offline-reader-agg-only");
+
+            let catalog_pair = CatalogPairBinding::new(pair.base_digest(), pair.companion_digest())
+                .expect("catalog pair");
+            let effective_interval = EffectiveInterval::new(
+                fx.policy.interval_start_epoch_secs,
+                fx.policy.interval_end_epoch_secs,
+            )
+            .expect("effective interval");
+            let bounds = ContributionBounds::new(0, 1000).expect("bounds");
+            let restricted = RestrictedAggregateRules::new(5, bounds).expect("restricted rules");
+            let rel = fx.policy.authorized_parent_link_relationship.clone();
+            let restricted_grant = ReleaseGrant {
+                grant_id: format!(
+                    "grant.restricted.offline.{}.{}",
+                    fx.identities.public_audience, fx.identities.public_destination
+                ),
+                effect: GrantEffect::Allow,
+                effective_interval,
+                mode: ReleaseMode::RestrictedAggregate,
+                principals: BTreeSet::from([fx.identities.principal.clone()]),
+                audience: fx.identities.public_audience.clone(),
+                purpose: "purpose.child-publication".to_owned(),
+                destination: fx.identities.public_destination.clone(),
+                operations: BTreeSet::from(["export_bundle".to_owned()]),
+                catalog_pair: catalog_pair.clone(),
+                scopes: BTreeSet::from([fx.policy.scope.clone()]),
+                allowed_fields: BTreeSet::from([
+                    "display_name".to_owned(),
+                    "visit_count".to_owned(),
+                ]),
+                allowed_relationships: BTreeSet::from([rel.clone()]),
+                allowed_output_shapes: BTreeSet::from(["html.offline-reader/v1".to_owned()]),
+                allowed_templates: BTreeSet::from(["template.html-offline-reader/v1".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+            };
+            let policy = ReleasePolicy::from_spec(ReleasePolicySpec {
+                version: "ken.release-policy/v1".to_owned(),
+                policy_id: fx.policy.policy_id.clone(),
+                revision: fx.policy.policy_revision,
+                issuer: fx.policy.issuer_id.clone(),
+                effective_interval,
+                permitted_principals: BTreeSet::from([fx.identities.principal.clone()]),
+                permitted_audiences: BTreeSet::from([fx.identities.public_audience.clone()]),
+                permitted_purposes: BTreeSet::from(["purpose.child-publication".to_owned()]),
+                permitted_destinations: BTreeSet::from([fx.identities.public_destination.clone()]),
+                permitted_operations: BTreeSet::from(["export_bundle".to_owned()]),
+                distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
+                catalog_pair,
+                provider_namespaces: BTreeSet::from([fx.policy.provider_namespace.clone()]),
+                permitted_cut_scopes: BTreeSet::from([fx.policy.scope.clone()]),
+                unit_of_protection: Some("employee_id".to_owned()),
+                identity_domains: BTreeSet::from(["domain.employee".to_owned()]),
+                exportable_fields: BTreeSet::from([
+                    "display_name".to_owned(),
+                    "visit_count".to_owned(),
+                ]),
+                exportable_relationships: BTreeSet::from([rel]),
+                permitted_transformations: BTreeSet::from([
+                    "identity".to_owned(),
+                    "rename".to_owned(),
+                    "sum".to_owned(),
+                    "group_key".to_owned(),
+                    "sum_exact".to_owned(),
+                ]),
+                permitted_output_shapes: BTreeSet::from(["html.offline-reader/v1".to_owned()]),
+                permitted_templates: BTreeSet::from(["template.html-offline-reader/v1".to_owned()]),
+                auxiliary_knowledge_assumptions: BTreeSet::from(["none".to_owned()]),
+                composition_domain: fx.identities.public_domain.clone(),
+                protected_facts: BTreeSet::from(["individual_salary".to_owned()]),
+                review_triggers: BTreeSet::from(["trigger.manual-hold".to_owned()]),
+                analysis_limits: default_analysis_limits(),
+                field_classifications: BTreeMap::from([
+                    ("display_name".to_owned(), FieldClassification::Public),
+                    ("visit_count".to_owned(), FieldClassification::Protected),
+                ]),
+                restricted_aggregate: Some(restricted),
+                grants: vec![restricted_grant],
+            })
+            .expect("offline reader policy");
+
+            let mut init = StoreInitConfig::new(
+                "store.pr07.f2.offline-agg",
+                BTreeSet::from([fx.policy.issuer_id.clone()]),
+                vec![policy.clone()],
+                build_overlap_index(&fx, false),
+            );
+            init.publication_enabled = true;
+            let store = PublisherStore::initialize(dir.path(), init).expect("init store");
+
+            let submitter_secret = SubmitterSecret::new("pr07-f2-submitter");
+            let audit_secret = SubmitterSecret::new("pr07-f2-audit");
+            let gate_cfg = ManagedGateConfig::opt_in()
+                .with_submitter(&fx.identities.submitter_id, submitter_secret.clone())
+                .with_audit_access_secret(audit_secret.clone())
+                .with_restricted_aggregate_approved(true);
+            let gate =
+                ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+            let child_publisher = ManagedChildPublisher::enabled(gate);
+
+            let (checked_exec, private_query) =
+                build_checked_aggregate_execution(&fx, &pair, &fx.identities.public_audience);
+            let mut auth_req_offline = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::RestrictedAggregate,
+                true,
+                false,
+            );
+            auth_req_offline.output_shape = "html.offline-reader/v1".to_owned();
+            auth_req_offline.template = "template.html-offline-reader/v1".to_owned();
+
+            let candidate_query = CandidateQuerySpec {
+                dataset_id: "ChildAggregateSummary".to_owned(),
+                query: private_query,
+                hidden_joins: Vec::new(),
+                extra_surfaces: Vec::new(),
+                stable_references: Vec::new(),
+            };
+            let snap = store.read_snapshot().unwrap();
+            let summary_disclosure = DisclosureClassifier::new()
+                .evaluate(
+                    &pair,
+                    &snap.authorizer(),
+                    &auth_req_offline,
+                    &candidate_query,
+                    &DisclosureContext::default(),
+                )
+                .expect("summary disclosure");
+            assert_eq!(summary_disclosure.verdict(), ReleaseVerdict::Allow);
+
+            let public_query = QueryIr {
+                version: DATA_QUERY_IR_VERSION.to_owned(),
+                numeric_profile: EXACT_PROFILE_ID.to_owned(),
+                execution_profile: DEFAULT_EXECUTION_PROFILE.to_owned(),
+                parameters: BTreeMap::new(),
+                root: QueryNode::Sort {
+                    input: Box::new(QueryNode::Project {
+                        input: Box::new(QueryNode::Scan {
+                            relation: RelationRef {
+                                name: fx.aggregate_only_rebuild.public_relation.clone(),
+                                layer: Layer::Silver,
+                                schema_digest: None,
+                            },
+                        }),
+                        fields: vec![
+                            ProjectedField {
+                                alias: "cohort".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "cohort".to_owned(),
+                                    semantic_type: SemanticType::String,
+                                },
+                                semantic_type: SemanticType::String,
+                            },
+                            ProjectedField {
+                                alias: "total_minor_units".to_owned(),
+                                expr: Expr::Field {
+                                    field_id: "total_minor_units".to_owned(),
+                                    semantic_type: SemanticType::ExactInt,
+                                },
+                                semantic_type: SemanticType::ExactInt,
+                            },
+                        ],
+                    }),
+                    keys: vec![SortKey {
+                        expr: Expr::Field {
+                            field_id: "cohort".to_owned(),
+                            semantic_type: SemanticType::String,
+                        },
+                        direction: SortDirection::Asc,
+                        nulls: NullsOrder::Last,
+                    }],
+                },
+            };
+
+            let private_parent_artifact_digest = "7".repeat(64);
+            let private_scenario_digest = "8".repeat(64);
+            let private_branch_receipt_digest = "9".repeat(64);
+            let private_branch_provenance = PrivateBranchProvenance {
+                parent_cut_digest: fx.aggregate_only_rebuild.private_cut_digest.clone(),
+                parent_derivation_digest: "b".repeat(64),
+                overlay_digest: Some("a".repeat(64)),
+                rehearsal_digest: Some(private_branch_receipt_digest.clone()),
+                scenario_id: fx.aggregate_only_rebuild.private_scenario_id.clone(),
+                branch_note: Some(fx.aggregate_only_rebuild.private_branch_note.clone()),
+                parent_reference_domain: "domain.private.parent".to_owned(),
+                parent_link_required_for_full_replay: true,
+            };
+
+            let unit_spec =
+                ProtectionUnitSpec::new("domain.employee", vec!["employee_id".to_owned()]).unwrap();
+            let make_cohort_cell = |cell_id: &str, prefix: &str, contrib: i128| {
+                let records: Vec<ContributionRecord> = (0..5)
+                    .map(|i| ContributionRecord {
+                        grain_id: format!("{prefix}-r{i}"),
+                        mapping: UnitMapping::Resolved(BTreeMap::from([(
+                            "employee_id".to_owned(),
+                            Some(UnitKeyValue::String(format!("{prefix}-u{i}"))),
+                        )])),
+                        contribution_minor_units: contrib,
+                        source_fanout: SourceFanout::None,
+                    })
+                    .collect();
+                match resolve_cell_contributions(&CellResolutionRequest {
+                    cell_id: cell_id.to_owned(),
+                    cut_digest: fx.aggregate_only_rebuild.private_cut_digest.clone(),
+                    measure_name: "total_minor_units".to_owned(),
+                    time_basis: "FISCAL_2026_Q2".to_owned(),
+                    unit_spec: unit_spec.clone(),
+                    min_distinct_units: 5,
+                    bounds: ExactContributionBounds::new(0, 1000).unwrap(),
+                    limits: default_analysis_limits(),
+                    preaggregation: PreaggregationMode::OneRecordPerUnit,
+                    records,
+                })
+                .unwrap()
+                {
+                    UnitResolutionOutcome::Checked(cell) => *cell,
+                    UnitResolutionOutcome::Blocked { reasons, .. } => {
+                        panic!("unexpected block: {reasons:?}")
+                    }
+                }
+            };
+            let cell_north = make_cohort_cell("cell.north", "north", 50);
+            let cell_south = make_cohort_cell("cell.south", "south", 62);
+
+            let mut checked_cell_anchors = BTreeMap::new();
+            checked_cell_anchors.insert(
+                BTreeMap::from([(
+                    "cohort".to_owned(),
+                    ProjectedScalar::String("north".to_owned()),
+                )]),
+                ken_bundle::publisher::CheckedCellAnchor::from_checked_cell(&cell_north),
+            );
+            checked_cell_anchors.insert(
+                BTreeMap::from([(
+                    "cohort".to_owned(),
+                    ProjectedScalar::String("south".to_owned()),
+                )]),
+                ken_bundle::publisher::CheckedCellAnchor::from_checked_cell(&cell_south),
+            );
+
+            let projection_spec = ProjectionSpec {
+                public_relation: fx.aggregate_only_rebuild.public_relation.clone(),
+                approved_labels: vec![ApprovedColumnSpec {
+                    source_field: "cohort".to_owned(),
+                    public_label: "cohort".to_owned(),
+                    semantic_type: SemanticType::String,
+                }],
+                approved_measures: vec![ApprovedColumnSpec {
+                    source_field: "total_minor_units".to_owned(),
+                    public_label: "total_minor_units".to_owned(),
+                    semantic_type: SemanticType::ExactInt,
+                }],
+                approved_cell_keys: None,
+                require_all_approved_cells: false,
+                checked_cell_anchors,
+                public_query,
+            };
+
+            let mut allowed_roles = RendererApproval::standard_baseline_roles();
+            allowed_roles.insert(BundleRoleV2::ResolutionProfile);
+            let offline_renderer = RendererApproval::for_current_offline_reader(
+                "template.html-offline-reader/v1",
+                "html.offline-reader/v1",
+                sha256_hex(MINIMAL_VALID_WASM),
+                allowed_roles,
+            );
+            let offline_target = StagingTarget::HtmlOfflineReaderV1 {
+                profile: HtmlCarrierProfile::V1,
+                shell: OfflineReaderShellSpec {
+                    title: "Approved Offline Reader Cohort Summary".to_owned(),
+                    static_summary: "Aggregate-only offline reader rebuilt over fresh cut."
+                        .to_owned(),
+                    ..OfflineReaderShellSpec::default()
+                },
+                wasm_bytes: MINIMAL_VALID_WASM.to_vec(),
+            };
+
+            // 1. Clean HtmlOfflineReaderV1 aggregate-only rebuild MUST succeed.
+            let rebuilt_outcome = rebuild_aggregate_only_child(&AggregateOnlyChildRequest {
+                private_source: &checked_exec,
+                summary_disclosure_decision: &summary_disclosure,
+                policy: &policy,
+                release_mode: ReleaseMode::RestrictedAggregate,
+                projection_spec,
+                private_branch_provenance,
+                private_parent_artifact_digest: private_parent_artifact_digest.clone(),
+                private_scenario_digest: Some(private_scenario_digest),
+                private_branch_receipt_digest: Some(private_branch_receipt_digest),
+                assessment_id: fx.aggregate_only_rebuild.assessment_id.clone(),
+                residual_partition_digest: None,
+                renderer: &offline_renderer,
+                target: &offline_target,
+                protected_markers: BTreeSet::new(),
+                analysis_limits: default_analysis_limits(),
+                staging_limits: StagingLimits::default(),
+                exec_budget: ExactBudget::default(),
+            })
+            .expect("clean HtmlOfflineReaderV1 aggregate-only rebuild must succeed");
+
+            let AggregateOnlyRebuildOutcome::Rebuilt(rebuilt) = rebuilt_outcome else {
+                panic!("expected clean HtmlOfflineReaderV1 rebuild, got {rebuilt_outcome:?}");
+            };
+            assert_eq!(
+                rebuilt.audit_summary().carrier_kind,
+                StagedCarrierKind::HtmlOfflineReaderV1
+            );
+
+            // 2. End-to-end publication through ManagedChildPublisher succeeds and audits cleanly.
+            let comp_input = RestrictedCompositionInput {
+                cut_digest: fx.aggregate_only_rebuild.private_cut_digest.clone(),
+                measure_name: "total_minor_units".to_owned(),
+                time_basis: "FISCAL_2026_Q2".to_owned(),
+                unit_spec,
+                candidate_cells: vec![
+                    CandidateCellComponent::from_checked(
+                        "agg-north-offline",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell_north,
+                    ),
+                    CandidateCellComponent::from_checked(
+                        "agg-south-offline",
+                        CandidateCellRole::Baseline,
+                        BranchValueBasis::FrozenContributions,
+                        cell_south,
+                    ),
+                ],
+                additional_known_units: Vec::new(),
+            };
+            let history_req = build_history_request(
+                &fx,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_domain,
+            );
+            let queries = [candidate_query];
+            let trusted_labels = BTreeMap::new();
+            let mut sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret);
+
+            let pub_outcome = child_publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: "req.pr07.f2.agg-only.offline-reader".to_owned(),
+                    package_id: None,
+                    artifact_name: "child-aggregate-only-offline.html".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_req_offline,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("values_only".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .aggregate_only_rebuild
+                        .private_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: Some(&comp_input),
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs,
+                    carrier: ChildCandidateCarrier::AggregateOnly {
+                        rebuilt: &rebuilt,
+                        target: &offline_target,
+                        renderer: &offline_renderer,
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut sink,
+                &mut audit_log,
+            );
+            assert!(
+                pub_outcome.public_response.is_allowed(),
+                "aggregate-only HtmlOfflineReaderV1 publication must succeed: {pub_outcome:?}"
+            );
+            let delivered_html = sink.accepted_payloads()[0];
+            let intent_id = pub_outcome.committed_intent_id.expect("intent id");
+            let audit = verify_committed_child_release(
+                &store,
+                &intent_id,
+                delivered_html,
+                rebuilt.bundle().artifact_digest(),
+                StagedCarrierKind::HtmlOfflineReaderV1,
+                None,
+            )
+            .expect("audit HtmlOfflineReaderV1 aggregate-only release");
+            assert!(audit.parent_artifact_digest.is_none());
+
+            // 3. Injecting an extra "parentArtifactDigest" outside pinned READER_JS MUST fail closed.
+            let clean_html = String::from_utf8(delivered_html.to_vec()).expect("utf8 html");
+            let with_extra_token = clean_html.replacen(
+                "Approved Offline Reader Cohort Summary",
+                "Approved parentArtifactDigest Cohort Summary",
+                1,
+            );
+            assert_ne!(with_extra_token, clean_html);
+            assert!(matches!(
+                verify_aggregate_only_carrier_clean(
+                    rebuilt.bundle(),
+                    with_extra_token.as_bytes(),
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    rebuilt.forbidden_provenance_markers(),
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ));
+
+            // 4. Modifying pinned READER_JS (injecting a comment inside <script>) MUST fail closed.
+            let with_modified_reader_js = clean_html.replacen(
+                "</script>\n<script>",
+                "</script>\n<script>/* tampered */",
+                1,
+            );
+            assert_ne!(with_modified_reader_js, clean_html);
+            assert!(matches!(
+                verify_aggregate_only_carrier_clean(
+                    rebuilt.bundle(),
+                    with_modified_reader_js.as_bytes(),
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    rebuilt.forbidden_provenance_markers(),
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ));
+
+            // 5. Injecting a forbidden private provenance marker outside READER_JS MUST fail closed.
+            let with_private_marker = clean_html.replacen(
+                "Approved Offline Reader Cohort Summary",
+                &format!("Approved {private_parent_artifact_digest} Summary"),
+                1,
+            );
+            assert!(matches!(
+                verify_aggregate_only_carrier_clean(
+                    rebuilt.bundle(),
+                    with_private_marker.as_bytes(),
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    rebuilt.forbidden_provenance_markers(),
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ));
+
+            // 6. Duplicating the pinned READER_JS <script> block MUST fail closed.
+            let boot_start = clean_html
+                .find("</script>\n<script>")
+                .expect("bootstrap script start")
+                + "</script>\n".len();
+            let boot_end = clean_html
+                .rfind("</script>\n</body>")
+                .expect("bootstrap script end")
+                + "</script>".len();
+            let boot_script = &clean_html[boot_start..boot_end];
+            let with_duplicate_reader_js =
+                clean_html.replacen("</body>", &format!("{boot_script}\n</body>"), 1);
+            assert!(matches!(
+                verify_aggregate_only_carrier_clean(
+                    rebuilt.bundle(),
+                    with_duplicate_reader_js.as_bytes(),
+                    StagedCarrierKind::HtmlOfflineReaderV1,
+                    rebuilt.forbidden_provenance_markers(),
+                    StagingLimits::default(),
+                ),
+                Err(AggregateOnlyRebuildError::LeakDetected { .. })
+            ));
+        }
+
+        #[test]
+        fn verify_committed_child_release_rejects_undelivered_and_reauth_blocked_intents_until_delivered()
+         {
+            let fx = load_pr07_fixture();
+            let pair = load_dc03_catalog_pair();
+            let dir = TempStoreDir::new("boundary-f3-delivery-intent-state");
+
+            let policy = build_policy(
+                &fx,
+                &pair,
+                &fx.policy.policy_id,
+                &fx.identities.public_domain,
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                5,
+                0,
+                100,
+            );
+            let mut init = StoreInitConfig::new(
+                "store.pr07.f3.intent-state",
+                BTreeSet::from([fx.policy.issuer_id.clone()]),
+                vec![policy.clone()],
+                build_overlap_index(&fx, false),
+            );
+            init.publication_enabled = true;
+            let store = PublisherStore::initialize(dir.path(), init).expect("init store");
+
+            let submitter_secret = SubmitterSecret::new("pr07-f3-submitter");
+            let audit_secret = SubmitterSecret::new("pr07-f3-audit");
+            let gate_cfg = ManagedGateConfig::opt_in()
+                .with_submitter(&fx.identities.submitter_id, submitter_secret.clone())
+                .with_audit_access_secret(audit_secret.clone());
+            let gate =
+                ManagedPublicationGate::new(PublisherDeliveryWorker::new(store.clone()), gate_cfg);
+            let publisher = ManagedChildPublisher::enabled(gate);
+
+            let (parent, staged_child) = build_parent_and_staged_child(
+                &fx,
+                &fx.approved_child_scenario.scenario_id,
+                "fact.clinic.1",
+                "f3-parent",
+            );
+            let expected_bytes = staged_child.ken_carrier_bytes();
+            let auth_req = build_auth_request(
+                &fx,
+                &pair,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_destination,
+                ReleaseMode::PublicMaterial,
+                false,
+                true,
+            );
+            let queries = [build_candidate_query_spec()];
+            let trusted_labels = BTreeMap::new();
+            let history_req = build_history_request(
+                &fx,
+                policy.policy_id(),
+                &fx.identities.public_audience,
+                &fx.identities.public_domain,
+            );
+            let renderer = renderer_for_branch(false);
+            let target = target_for_child(&fx, &staged_child, false);
+            let req_id = "req.pr07.f3.interrupted-intent".to_owned();
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret);
+
+            // 1. Interrupt delivery mid-write so the committed intent remains InProgress.
+            let mut interrupted_sink = InstrumentedSink::with_actions(
+                &fx.identities.public_destination,
+                [SinkFaultAction::InterruptAfterBytes {
+                    bytes_to_write: 16,
+                    detail: "simulated partial transfer interruption".to_owned(),
+                }],
+            );
+            let attempt1 = publisher.publish_child(
+                &ChildPublishRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: req_id.clone(),
+                    package_id: None,
+                    artifact_name: "f3-child.ken".to_owned(),
+                    policy: &policy,
+                    auth_request: &auth_req,
+                    catalog_pair: &pair,
+                    candidate_queries: &queries,
+                    auxiliary_associations: &[],
+                    trusted_association_labels: &trusted_labels,
+                    coverage: ReleaseCoverageBinding {
+                        query_access: QueryAccessState::Established,
+                        coverage_decision_digest: None,
+                        footprint_digest: None,
+                        operation_kind: Some("source_retraction".to_owned()),
+                    },
+                    source_cut_digests: BTreeSet::from([fx
+                        .approved_child_scenario
+                        .base_cut_digest
+                        .clone()]),
+                    history_request: &history_req,
+                    restricted_composition: None,
+                    cross_policy_comparison: None,
+                    non_restricted_witness: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs,
+                    carrier: ChildCandidateCarrier::ReplayableBranch {
+                        staged_child: &staged_child,
+                        target: &target,
+                        renderer: &renderer,
+                        parent_link_policy: ChildParentLinkPolicy::AuthorizedParent {
+                            expected_parent_artifact_digest: parent.artifact_digest().to_owned(),
+                            authorized_relationship: fx
+                                .policy
+                                .authorized_parent_link_relationship
+                                .clone(),
+                        },
+                        candidate_bytes_override: None,
+                        protected_markers: BTreeSet::new(),
+                        staging_limits: StagingLimits::default(),
+                    },
+                },
+                &mut interrupted_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                attempt1.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+
+            let snap_interrupted = store.read_snapshot().unwrap();
+            let intent = snap_interrupted
+                .delivery_intents()
+                .values()
+                .find(|i| i.request_id() == req_id)
+                .expect("committed interrupted intent");
+            let intent_id = intent.intent_id().to_owned();
+            assert!(
+                matches!(intent.state(), DeliveryIntentState::InProgress { .. }),
+                "expected InProgress intent after partial transfer, got {:?}",
+                intent.state()
+            );
+
+            // verify_committed_child_release MUST reject the InProgress intent.
+            let in_progress_err = verify_committed_child_release(
+                &store,
+                &intent_id,
+                expected_bytes,
+                staged_child.bundle().artifact_digest(),
+                StagedCarrierKind::KenBinaryV2,
+                Some(parent.artifact_digest()),
+            )
+            .expect_err("InProgress intent must be rejected by verify_committed_child_release");
+            assert!(matches!(
+                in_progress_err,
+                ChildReleaseBindingError::CommittedAuditFailed {
+                    field: "deliveryIntentState",
+                    ..
+                }
+            ));
+
+            // 2. Retry with an expired authorization timestamp so intent becomes BlockedOnReauthorization.
+            let mut expired_auth = auth_req.clone();
+            expired_auth.evaluated_at_epoch_secs = fx.policy.interval_end_epoch_secs + 100;
+            let mut blocked_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let blocked_retry = publisher.retry_child_delivery(
+                &ChildRetryRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: req_id.clone(),
+                    auth_request: &expired_auth,
+                    presented_bytes: expected_bytes,
+                    expected_staged_candidate_digest: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 1,
+                },
+                &mut blocked_sink,
+                &mut audit_log,
+            );
+            assert_eq!(
+                blocked_retry.public_response.blocked_code(),
+                Some(RELEASE_BLOCKED_CODE)
+            );
+            assert_eq!(blocked_sink.call_count(), 0);
+
+            let snap_blocked = store.read_snapshot().unwrap();
+            let blocked_intent = snap_blocked
+                .delivery_intent(&intent_id)
+                .expect("intent after reauth block");
+            assert!(
+                matches!(
+                    blocked_intent.state(),
+                    DeliveryIntentState::BlockedOnReauthorization { .. }
+                ),
+                "expected BlockedOnReauthorization state, got {:?}",
+                blocked_intent.state()
+            );
+
+            // verify_committed_child_release MUST reject the BlockedOnReauthorization intent.
+            let reauth_err = publisher
+                .audit_committed_child_release(
+                    &intent_id,
+                    expected_bytes,
+                    staged_child.bundle().artifact_digest(),
+                    StagedCarrierKind::KenBinaryV2,
+                    Some(parent.artifact_digest()),
+                )
+                .expect_err("BlockedOnReauthorization intent must be rejected");
+            assert!(matches!(
+                reauth_err,
+                ChildReleaseBindingError::CommittedAuditFailed {
+                    field: "deliveryIntentState",
+                    ..
+                }
+            ));
+
+            // 3. Complete retry with valid reauthorization -> intent transitions to Delivered and audit succeeds!
+            let mut healthy_sink = InstrumentedSink::new(&fx.identities.public_destination);
+            let good_retry = publisher.retry_child_delivery(
+                &ChildRetryRequest {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: fx.identities.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    request_id: req_id,
+                    auth_request: &auth_req,
+                    presented_bytes: expected_bytes,
+                    expected_staged_candidate_digest: None,
+                    recorded_at_epoch_secs: fx.policy.evaluated_at_epoch_secs + 2,
+                },
+                &mut healthy_sink,
+                &mut audit_log,
+            );
+            assert!(
+                good_retry.public_response.is_allowed(),
+                "valid retry must complete delivery: {good_retry:?}"
+            );
+
+            let snap_delivered = store.read_snapshot().unwrap();
+            let delivered_intent = snap_delivered
+                .delivery_intent(&intent_id)
+                .expect("delivered intent");
+            assert!(matches!(
+                delivered_intent.state(),
+                DeliveryIntentState::Delivered { .. }
+            ));
+
+            let audit = verify_committed_child_release(
+                &store,
+                &intent_id,
+                expected_bytes,
+                staged_child.bundle().artifact_digest(),
+                StagedCarrierKind::KenBinaryV2,
+                Some(parent.artifact_digest()),
+            )
+            .expect("Delivered intent must pass verify_committed_child_release");
+            assert_eq!(audit.intent_id, intent_id);
+            assert_eq!(audit.exposure_ids.len(), 1);
         }
     }
 }

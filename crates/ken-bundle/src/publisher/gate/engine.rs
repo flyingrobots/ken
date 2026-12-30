@@ -223,7 +223,7 @@ impl ManagedPublicationGate {
         Ok(self.worker.store().disable_publication()?)
     }
 
-    fn preflight_gate_checks(
+    pub(crate) fn preflight_gate_checks(
         &self,
         interface: AdapterInterface,
         submitter_id: &str,
