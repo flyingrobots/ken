@@ -383,7 +383,7 @@ mod ken_z03_contract {
             body = module_body(body, module)?;
         }
         if let Ok(module) = module_body(body, leaf) {
-            if find_code(module, "#[ignore]").is_some() {
+            if contains_ignore_attribute(module) {
                 return Err(format!(
                     "named run {test_name} in {suite_name} contains an ignored test"
                 ));
@@ -412,7 +412,7 @@ mod ken_z03_contract {
         };
         let prefix = &body[..start];
         let attr_window = prefix.rsplit("\n\n").next().unwrap_or(prefix);
-        if attr_window.contains("#[ignore]") {
+        if contains_ignore_attribute(attr_window) {
             return Err(format!(
                 "named run {test_name} in {suite_name} contains an ignored test"
             ));
@@ -423,6 +423,122 @@ mod ken_z03_contract {
             ));
         }
         Ok(())
+    }
+
+    fn contains_ignore_attribute(source: &str) -> bool {
+        let bytes = source.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if let Some(next) = skip_non_code(source, index) {
+                index = next;
+                continue;
+            }
+            if bytes[index] == b'#'
+                && let Some((body, end)) = attribute_body_at(source, index)
+            {
+                if attribute_marks_ignored(body) {
+                    return true;
+                }
+                index = end;
+                continue;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn attribute_body_at(source: &str, hash: usize) -> Option<(&str, usize)> {
+        let bytes = source.as_bytes();
+        let mut cursor = hash.checked_add(1)?;
+        cursor = skip_ascii_whitespace(bytes, cursor);
+        if bytes.get(cursor) == Some(&b'!') {
+            cursor = skip_ascii_whitespace(bytes, cursor.checked_add(1)?);
+        }
+        if bytes.get(cursor) != Some(&b'[') {
+            return None;
+        }
+        let body_start = cursor.checked_add(1)?;
+        let mut depth = 1_i32;
+        cursor = body_start;
+        while cursor < bytes.len() {
+            if let Some(next) = skip_non_code(source, cursor) {
+                cursor = next;
+                continue;
+            }
+            match bytes[cursor] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&source[body_start..cursor], cursor + 1));
+                    }
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        None
+    }
+
+    fn skip_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        index
+    }
+
+    fn attribute_marks_ignored(body: &str) -> bool {
+        let body = body.trim();
+        if meta_is_ignore(body) {
+            return true;
+        }
+        let Some(inner) = cfg_attr_arguments(body) else {
+            return false;
+        };
+        split_top_level_commas(inner)
+            .into_iter()
+            .skip(1)
+            .any(attribute_marks_ignored)
+    }
+
+    fn cfg_attr_arguments(body: &str) -> Option<&str> {
+        let rest = body.strip_prefix("cfg_attr")?.trim_start();
+        let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+        Some(inner)
+    }
+
+    fn meta_is_ignore(meta: &str) -> bool {
+        let Some(rest) = meta.trim().strip_prefix("ignore") else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        rest.is_empty() || rest.starts_with('=')
+    }
+
+    fn split_top_level_commas(source: &str) -> Vec<&str> {
+        let bytes = source.as_bytes();
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut depth = 0_i32;
+        let mut index = 0;
+        while index < bytes.len() {
+            if let Some(next) = skip_non_code(source, index) {
+                index = next;
+                continue;
+            }
+            match bytes[index] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b',' if depth == 0 => {
+                    parts.push(source[start..index].trim());
+                    start = index + 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        parts.push(source[start..].trim());
+        parts
     }
 
     fn build_legacy_v1_bundle(fx: &Z03Fixture) -> PortableBundle {
@@ -3087,7 +3203,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: attributed ignore forms are not yet rejected"]
         fn named_run_inspection_rejects_attributed_ignore_forms() {
             let dir = TempDirGuard::new("boundary-attributed-ignore");
             fs::create_dir_all(dir.path()).expect("attributed-ignore scratch");
