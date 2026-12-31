@@ -3,7 +3,7 @@ title: "KEN — Engineering Canon"
 summary: "Navigation spine and reading order for all durable KEN architecture decisions, verification ledgers, and delivery plans."
 type: reference
 created: 2026-12-25T05:15:43-08:00
-updated: 2026-12-29T02:27:00-08:00
+updated: 2026-12-30T18:35:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -44,8 +44,8 @@ Start with integration rules in Table 1 before moving to domain-specific RFCs, v
 | [adr/rfc-12-disclosure.md](adr/rfc-12-disclosure.md) | Specification (draft) | Whole-carrier disclosure and release composition (`DC01`–`DC08`) |
 | [adr/rfc-13-portable-replay.md](adr/rfc-13-portable-replay.md) | Specification (draft) | Hypothetical source retractions and portable replay (`PR01`–`PR08`) |
 | [topics/connected-reader/README.md](topics/connected-reader/README.md) | Reference | Opt-in local Parley-vous provider configuration and `ken reader` usage (`PR08`, `T13`), separate from offline HTML distribution |
-| [topics/publishing/README.md](topics/publishing/README.md) | Reference | Opt-in managed CLI and workbench publication setup, operator recovery and rollback, and the offline reader boundary (`DC08`, `U13`) |
-| [topics/publishing/release-notes.md](topics/publishing/release-notes.md) | Reference | Release notes recording the opt-in managed release gate, safe defaults, and rollback guarantees (`DC08`, `U13`) |
+| [topics/publishing/README.md](topics/publishing/README.md) | Reference | Opt-in managed CLI and workbench publication setup, version support matrix, staged migration, incident runbook, operator recovery and rollback, and the offline reader boundary (`DC06`, `DC08`, `EF10`, `U13`, `Z03`) |
+| [topics/publishing/release-notes.md](topics/publishing/release-notes.md) | Reference | Release notes recording the opt-in managed release gate, `Z03` release-checklist and disabled-rollout rehearsal, safe defaults, and rollback guarantees (`DC06`, `DC08`, `EF10`, `U13`, `Z03`) |
 | [topics/delivery/README.md](topics/delivery/README.md) | Topic index | Delivery planning and task graph overview |
 | [topics/delivery/build-plan.md](topics/delivery/build-plan.md) | Reference | Gate DAG and implementation tickets |
 | [tasks.json](tasks.json) | Data | Portable proposed task DAG, not a Taskalisk import schema |
