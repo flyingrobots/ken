@@ -3247,4 +3247,68 @@ mod ken_z03_contract {
                 .expect("a comment must not count as an ignored named run");
         }
     }
+
+    // Kept outside `boundary` so a temporary red-commit `#[ignore]` cannot make the
+    // cited named run `ken_z03_contract::boundary` look skipped.
+    mod named_run_inspection {
+        use super::*;
+
+        #[test]
+        #[ignore = "red: blank-line function ignore is accepted on fda72bc"]
+        fn rejects_ignore_separated_from_test_by_blank_line() {
+            let dir = TempDirGuard::new("boundary-blank-line-ignore");
+            fs::create_dir_all(dir.path()).expect("blank-line ignore scratch");
+            let cases = [
+                (
+                    "blank_ignore_suite.rs",
+                    "#[ignore]\n\n#[test]\nfn boundary() {}\n",
+                ),
+                (
+                    "blank_reason_suite.rs",
+                    "#[ignore = \"later\"]\n\n#[test]\nfn boundary() {}\n",
+                ),
+                (
+                    "comment_gap_suite.rs",
+                    "#[ignore]\n// parked\n\n#[test]\nfn boundary() {}\n",
+                ),
+                (
+                    "blank_after_test_suite.rs",
+                    "#[test]\n\n#[ignore]\nfn boundary() {}\n",
+                ),
+            ];
+            for (suite, source) in cases {
+                fs::write(dir.path().join(suite), source).expect("write blank-line ignore suite");
+                let err = inspect_named_run(dir.path(), suite, "boundary")
+                    .expect_err("ignore separated from the test attribute must be rejected");
+                assert!(
+                    err.contains("ignored"),
+                    "separated ignore in {suite} must be rejected, got {err}"
+                );
+            }
+
+            fs::write(
+                dir.path().join("live_blank_suite.rs"),
+                "#[test]\n\nfn boundary() {}\n",
+            )
+            .expect("write live blank-line suite");
+            inspect_named_run(dir.path(), "live_blank_suite.rs", "boundary")
+                .expect("a blank line before the function must not hide #[test]");
+
+            fs::write(
+                dir.path().join("neighbor_suite.rs"),
+                "#[test]\n#[ignore]\nfn other() {}\n\n#[test]\nfn boundary() {}\n",
+            )
+            .expect("write neighboring ignored function");
+            inspect_named_run(dir.path(), "neighbor_suite.rs", "boundary")
+                .expect("an ignored neighbor must not mark the named run ignored");
+
+            fs::write(
+                dir.path().join("live_comment_suite.rs"),
+                "#[test]\nfn boundary() {}\n// #[ignore]\n",
+            )
+            .expect("write live comment suite");
+            inspect_named_run(dir.path(), "live_comment_suite.rs", "boundary")
+                .expect("a comment must not count as an ignored named run");
+        }
+    }
 }
