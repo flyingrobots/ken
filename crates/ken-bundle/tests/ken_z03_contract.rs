@@ -3420,5 +3420,85 @@ mod ken_z03_contract {
             inspect_named_run(dir.path(), "live_comment_suite.rs", "boundary")
                 .expect("a comment must not count as an ignored named run");
         }
+
+        #[test]
+        #[ignore = "red: inner #![ignore] on a function-style named run is not rejected yet"]
+        fn rejects_inner_ignore_on_function_style_named_run() {
+            let dir = TempDirGuard::new("function-inner-ignore");
+            fs::write(
+                dir.path().join("inner_ignore_suite.rs"),
+                "#[test]\nfn boundary() {\n    #![ignore]\n}\n",
+            )
+            .expect("write inner-ignore suite");
+            let err = inspect_named_run(dir.path(), "inner_ignore_suite.rs", "boundary")
+                .expect_err("inner #![ignore] on a function-style named run must be rejected");
+            assert!(
+                err.contains("ignored"),
+                "inner ignore must be rejected, got {err}"
+            );
+        }
+
+        #[test]
+        #[ignore = "red: a prefix function can hide an ignored named run"]
+        fn rejects_prefix_function_that_hides_ignored_named_run() {
+            let dir = TempDirGuard::new("prefix-function-ignore");
+            fs::write(
+                dir.path().join("prefix_function_suite.rs"),
+                "#[test]\nfn boundary_helper() {}\n\n#[ignore]\n#[test]\nfn boundary() {}\n",
+            )
+            .expect("write prefix-function suite");
+            let err = inspect_named_run(dir.path(), "prefix_function_suite.rs", "boundary")
+                .expect_err("a prefix helper must not hide an ignored named run");
+            assert!(
+                err.contains("ignored"),
+                "ignored named run behind a prefix helper must be rejected, got {err}"
+            );
+        }
+
+        #[test]
+        #[ignore = "red: a prefix module can hide an ignored named run"]
+        fn rejects_prefix_module_that_hides_ignored_named_run() {
+            let dir = TempDirGuard::new("prefix-module-ignore");
+            fs::write(
+                dir.path().join("prefix_module_suite.rs"),
+                "mod boundary_helpers {\n    #[test]\n    fn ok() {}\n}\n\nmod boundary {\n    #[ignore]\n    #[test]\n    fn denial() {}\n}\n",
+            )
+            .expect("write prefix-module suite");
+            let err = inspect_named_run(dir.path(), "prefix_module_suite.rs", "boundary")
+                .expect_err("a prefix module must not hide an ignored named run");
+            assert!(
+                err.contains("ignored"),
+                "ignored named module behind a prefix module must be rejected, got {err}"
+            );
+        }
+
+        #[test]
+        #[ignore = "red: a prefix helper can satisfy a missing named run"]
+        fn missing_named_run_is_not_satisfied_by_prefix_helper() {
+            let dir = TempDirGuard::new("prefix-helper-missing");
+            fs::write(
+                dir.path().join("helper_only_suite.rs"),
+                "#[test]\nfn boundary_helper() {}\n",
+            )
+            .expect("write helper-only suite");
+            let err = inspect_named_run(dir.path(), "helper_only_suite.rs", "boundary")
+                .expect_err("a prefix helper must not satisfy a missing named run");
+            assert!(
+                err.contains("missing"),
+                "missing named run must stay missing, got {err}"
+            );
+        }
+
+        #[test]
+        fn live_named_run_still_resolves_beside_prefix_helper() {
+            let dir = TempDirGuard::new("prefix-helper-live");
+            fs::write(
+                dir.path().join("helper_and_live_suite.rs"),
+                "#[test]\nfn boundary_helper() {}\n\n#[test]\nfn boundary() {}\n",
+            )
+            .expect("write live suite beside prefix helper");
+            inspect_named_run(dir.path(), "helper_and_live_suite.rs", "boundary")
+                .expect("a live named run must still resolve when a prefix helper exists");
+        }
     }
 }
