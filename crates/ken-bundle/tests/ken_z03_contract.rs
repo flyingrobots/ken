@@ -245,6 +245,186 @@ mod ken_z03_contract {
             .expect("resolve workspace root")
     }
 
+    fn module_body<'a>(source: &'a str, module: &str) -> Result<&'a str, String> {
+        let markers = [format!("mod {module}"), format!("pub mod {module}")];
+        let start = markers
+            .iter()
+            .find_map(|marker| find_code(source, marker))
+            .ok_or_else(|| format!("named module {module} is missing"))?;
+        let open = find_code(&source[start..], "{")
+            .map(|offset| start + offset)
+            .ok_or_else(|| format!("named module {module} has no body"))?;
+        let mut depth = 0_i32;
+        let bytes = source.as_bytes();
+        let mut index = open;
+        while index < bytes.len() {
+            if let Some(next) = skip_non_code(source, index) {
+                index = next;
+                continue;
+            }
+            match bytes[index] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(&source[open + 1..index]);
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        Err(format!("named module {module} body is unterminated"))
+    }
+
+    fn find_code(source: &str, needle: &str) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if let Some(next) = skip_non_code(source, index) {
+                index = next;
+                continue;
+            }
+            if source[index..].starts_with(needle) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn skip_non_code(source: &str, index: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        if index >= bytes.len() {
+            return None;
+        }
+        if source[index..].starts_with("//") {
+            return Some(
+                source[index..]
+                    .find('\n')
+                    .map_or(bytes.len(), |offset| index + offset + 1),
+            );
+        }
+        if source[index..].starts_with("/*") {
+            return Some(
+                source[index + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |offset| index + 2 + offset + 2),
+            );
+        }
+        if bytes[index] == b'r' {
+            return skip_raw_string(source, index);
+        }
+        if bytes[index] == b'"' {
+            return Some(skip_quoted(bytes, index, b'"'));
+        }
+        if bytes[index] == b'\'' && is_char_literal(bytes, index) {
+            return Some(skip_quoted(bytes, index, b'\''));
+        }
+        None
+    }
+
+    fn skip_raw_string(source: &str, index: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let mut cursor = index + 1;
+        let mut hashes = 0_usize;
+        while cursor < bytes.len() && bytes[cursor] == b'#' {
+            hashes += 1;
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'"' {
+            return None;
+        }
+        cursor += 1;
+        let closer = format!("\"{}", "#".repeat(hashes));
+        source[cursor..]
+            .find(&closer)
+            .map(|offset| cursor + offset + closer.len())
+            .or(Some(bytes.len()))
+    }
+
+    fn is_char_literal(bytes: &[u8], index: usize) -> bool {
+        let Some(&next) = bytes.get(index + 1) else {
+            return false;
+        };
+        if next == b'\\' {
+            return true;
+        }
+        bytes.get(index + 2) == Some(&b'\'')
+    }
+
+    fn skip_quoted(bytes: &[u8], index: usize, quote: u8) -> usize {
+        let mut cursor = index + 1;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'\\' {
+                cursor = cursor.saturating_add(2);
+                continue;
+            }
+            if bytes[cursor] == quote {
+                return cursor + 1;
+            }
+            cursor += 1;
+        }
+        bytes.len()
+    }
+
+    fn inspect_named_run(root: &Path, suite_name: &str, test_name: &str) -> Result<(), String> {
+        let source = fs::read_to_string(root.join(suite_name))
+            .map_err(|err| format!("cannot read named suite {suite_name}: {err}"))?;
+        let segments: Vec<&str> = test_name.split("::").collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return Err(format!("named run {test_name} has an empty path segment"));
+        }
+        let (leaf, parents) = segments
+            .split_last()
+            .ok_or_else(|| format!("named run {test_name} is empty"))?;
+        let mut body = source.as_str();
+        for module in parents {
+            body = module_body(body, module)?;
+        }
+        if let Ok(module) = module_body(body, leaf) {
+            if find_code(module, "#[ignore]").is_some() {
+                return Err(format!(
+                    "named run {test_name} in {suite_name} contains an ignored test"
+                ));
+            }
+            if find_code(module, "#[test]").is_none() {
+                return Err(format!(
+                    "named run {test_name} in {suite_name} declares no executable test"
+                ));
+            }
+            return Ok(());
+        }
+        inspect_named_function(body, leaf, test_name, suite_name)
+    }
+
+    fn inspect_named_function(
+        body: &str,
+        leaf: &str,
+        test_name: &str,
+        suite_name: &str,
+    ) -> Result<(), String> {
+        let marker = format!("fn {leaf}");
+        let Some(start) = find_code(body, &marker) else {
+            return Err(format!(
+                "named run {test_name} is missing from {suite_name}"
+            ));
+        };
+        let prefix = &body[..start];
+        let attr_window = prefix.rsplit("\n\n").next().unwrap_or(prefix);
+        if attr_window.contains("#[ignore]") {
+            return Err(format!(
+                "named run {test_name} in {suite_name} contains an ignored test"
+            ));
+        }
+        if !attr_window.contains("#[test]") {
+            return Err(format!(
+                "named run {test_name} in {suite_name} declares no executable test"
+            ));
+        }
+        Ok(())
+    }
+
     fn build_legacy_v1_bundle(fx: &Z03Fixture) -> PortableBundle {
         let v1 = &fx.legacy_v1_fixture;
         let files = BTreeMap::from([
@@ -2538,6 +2718,334 @@ mod ken_z03_contract {
                 ReleaseChecklist::from_json_str(&dup_checklist_json),
                 Err(ChecklistError::InvalidJson { .. })
             ));
+        }
+        #[test]
+        #[ignore = "red: Z03 review regression"]
+        fn j02_unrelated_only_version_pin_blocks_structural_interchange() {
+            let fx = load_fixture();
+            let v1_bundle = build_legacy_v1_bundle(&fx);
+            let expected_pins = default_canonical_version_pins();
+            let req = opt_in_with_prerequisites(
+                CapabilityProfile::StructuralInterchange,
+                &fx.owner_signoff_ref,
+            );
+
+            let mut checklist = build_complete_checklist(&fx, &v1_bundle);
+            checklist
+                .probe_runs
+                .get_mut(&EvidenceProbeId::J02)
+                .expect("J02")
+                .version_pins =
+                BTreeMap::from([("bundle.v1".to_owned(), BUNDLE_FORMAT_VERSION.to_owned())]);
+            checklist.checklist_index_digest = checklist.compute_index_digest().expect("reseal");
+
+            let eval = checklist.evaluate_rollout(&req, &fx.candidate_digest, &expected_pins);
+            assert_eq!(eval.overall_verdict, RolloutRehearsalVerdict::Blocked);
+            assert!(
+                !eval
+                    .enabled_capabilities
+                    .contains(&CapabilityProfile::StructuralInterchange)
+            );
+            let reasons = eval
+                .blocked_enablement_requests
+                .get(&CapabilityProfile::StructuralInterchange)
+                .expect("blocked reasons");
+            assert!(
+                reasons.iter().any(|reason| matches!(
+                    reason,
+                    GateBlockReason::ProbeRunNotVerified { probe, detail }
+                    if *probe == EvidenceProbeId::J02
+                        && (detail.contains("catalog.base") || detail.contains("catalog.companion"))
+                ) || matches!(
+                    reason,
+                    GateBlockReason::VersionPinMismatch { component, .. }
+                    if component == "catalog.base" || component == "catalog.companion"
+                )),
+                "J02 must refuse an unrelated-only pin set, got {reasons:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "red: Z03 review regression"]
+        fn lost_history_rehearsal_rejects_disabled_gate_without_missing_history() {
+            let fx = load_fixture();
+            let op = &fx.operational_rehearsal;
+            let pair = load_clinic_pair();
+            let policy =
+                build_rehearsal_policy(op, &pair, Some(GrantEffect::Allow), BTreeSet::new());
+            let dir = TempDirGuard::new("boundary-lost-history-disabled-gate");
+            let store = init_store(&dir, op, &policy, "store.z03.lost-history-disabled", true);
+            let submitter_secret = SubmitterSecret::new("z03-submitter-secret");
+            let audit_secret = SubmitterSecret::new("z03-audit-secret");
+            let operator_secret = SubmitterSecret::new("z03-operator-secret");
+            let enabled_gate = ManagedPublicationGate::new(
+                PublisherDeliveryWorker::new(store.clone()),
+                ManagedGateConfig::opt_in()
+                    .with_submitter(&op.submitter_id, submitter_secret.clone())
+                    .with_audit_access_secret(audit_secret.clone())
+                    .with_operator_secret(operator_secret.clone()),
+            );
+            let auth_req = build_auth_request(
+                op,
+                &pair,
+                &op.audience_partner,
+                &op.destination_partner,
+                op.evaluated_at_epoch_secs,
+                HistoryAvailability::Available,
+            );
+            let query_spec = build_candidate_query();
+            let bundle = build_public_bundle("Healthy");
+            let staged = stage_public_candidate(
+                &op.issuer_id,
+                &pair,
+                &policy,
+                &auth_req,
+                &query_spec,
+                &bundle,
+                op.protected_markers.iter().cloned().collect(),
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                &op.audience_partner,
+                "healthy.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let empty_labels = BTreeMap::new();
+            let mut sink = InstrumentedSink::new(&op.destination_partner);
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+            let seeded = enabled_gate.submit_and_deliver(
+                &ManagedSubmission {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: op.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    candidate: build_commit_candidate(
+                        "req.z03.healthy-seed",
+                        "healthy.ken",
+                        &auth_req,
+                        &pair,
+                        std::slice::from_ref(&query_spec),
+                        &empty_labels,
+                        &history_req,
+                        &staged,
+                        op.evaluated_at_epoch_secs,
+                    ),
+                },
+                &mut sink,
+                &mut audit_log,
+            );
+            assert!(seeded.public_response.is_allowed());
+
+            let disabled_gate = ManagedPublicationGate::new(
+                PublisherDeliveryWorker::new(store),
+                ManagedGateConfig::disabled()
+                    .with_submitter(&op.submitter_id, submitter_secret.clone())
+                    .with_audit_access_secret(audit_secret)
+                    .with_operator_secret(operator_secret.clone()),
+            );
+            let healthy_submission = ManagedSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: op.submitter_id.clone(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                candidate: build_commit_candidate(
+                    "req.z03.healthy-available-history",
+                    "healthy_follow_up.ken",
+                    &auth_req,
+                    &pair,
+                    std::slice::from_ref(&query_spec),
+                    &empty_labels,
+                    &history_req,
+                    &staged,
+                    op.evaluated_at_epoch_secs + 10,
+                ),
+            };
+            let result = rehearse_lost_history_and_operator_recovery(
+                &disabled_gate,
+                &operator_secret,
+                &healthy_submission,
+                &mut sink,
+                &mut audit_log,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(ken_bundle::publisher::rollout::RehearsalError::InvariantViolated { .. })
+                ),
+                "disabled-gate preflight must not count as a missing-history rehearsal, got {result:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "red: Z03 review regression"]
+        fn withdrawn_authority_rehearsal_rejects_unknown_retry_request() {
+            let fx = load_fixture();
+            let op = &fx.operational_rehearsal;
+            let pair = load_clinic_pair();
+            let policy =
+                build_rehearsal_policy(op, &pair, Some(GrantEffect::Allow), BTreeSet::new());
+            let dir = TempDirGuard::new("boundary-withdrawn-unknown-retry");
+            let store = init_store(&dir, op, &policy, "store.z03.unknown-retry", true);
+            let submitter_secret = SubmitterSecret::new("z03-submitter-secret");
+            let audit_secret = SubmitterSecret::new("z03-audit-secret");
+            let gate = ManagedPublicationGate::new(
+                PublisherDeliveryWorker::new(store.clone()),
+                ManagedGateConfig::opt_in()
+                    .with_submitter(&op.submitter_id, submitter_secret.clone())
+                    .with_audit_access_secret(audit_secret.clone()),
+            );
+            let auth_req = build_auth_request(
+                op,
+                &pair,
+                &op.audience_partner,
+                &op.destination_partner,
+                op.evaluated_at_epoch_secs,
+                HistoryAvailability::Available,
+            );
+            let query_spec = build_candidate_query();
+            let bundle = build_public_bundle("Seed");
+            let staged = stage_public_candidate(
+                &op.issuer_id,
+                &pair,
+                &policy,
+                &auth_req,
+                &query_spec,
+                &bundle,
+                op.protected_markers.iter().cloned().collect(),
+            );
+            let history_req = HistoryQueryRequest::from_policy(
+                &policy,
+                &op.audience_partner,
+                "seed.ken",
+                HistoryWatermarkCheck::LedgerOnly,
+            );
+            let empty_labels = BTreeMap::new();
+            let mut sink = InstrumentedSink::new(&op.destination_partner);
+            let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
+            let seeded = gate.submit_and_deliver(
+                &ManagedSubmission {
+                    interface: AdapterInterface::Cli,
+                    submitter_id: op.submitter_id.clone(),
+                    submitter_credential: &submitter_secret,
+                    session_export: SessionExportState::Authorized,
+                    candidate: build_commit_candidate(
+                        "req.z03.seed-exposure",
+                        "seed.ken",
+                        &auth_req,
+                        &pair,
+                        std::slice::from_ref(&query_spec),
+                        &empty_labels,
+                        &history_req,
+                        &staged,
+                        op.evaluated_at_epoch_secs,
+                    ),
+                },
+                &mut sink,
+                &mut audit_log,
+            );
+            assert!(seeded.public_response.is_allowed());
+
+            let superseded_policy = build_rehearsal_policy(
+                op,
+                &pair,
+                Some(GrantEffect::Deny),
+                BTreeSet::from(["clinic_salary".to_owned()]),
+            );
+            let fresh_bundle = build_public_bundle("AfterWithdrawal");
+            let fresh_staged = stage_public_candidate(
+                &op.issuer_id,
+                &pair,
+                &policy,
+                &auth_req,
+                &query_spec,
+                &fresh_bundle,
+                op.protected_markers.iter().cloned().collect(),
+            );
+            let fresh_submission = ManagedSubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: op.submitter_id.clone(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                candidate: build_commit_candidate(
+                    "req.z03.after-withdrawal",
+                    "after_withdrawal.ken",
+                    &auth_req,
+                    &pair,
+                    std::slice::from_ref(&query_spec),
+                    &empty_labels,
+                    &history_req,
+                    &fresh_staged,
+                    op.evaluated_at_epoch_secs + 20,
+                ),
+            };
+            let unknown_retry = ManagedRetrySubmission {
+                interface: AdapterInterface::Cli,
+                submitter_id: op.submitter_id.clone(),
+                submitter_credential: &submitter_secret,
+                session_export: SessionExportState::Authorized,
+                handoff: HandoffRequest {
+                    request_id: "req.z03.unknown-retry".to_owned(),
+                    auth_request: &auth_req,
+                    expected_subject: ExpectedDeliverySubject::default(),
+                    recorded_at_epoch_secs: op.evaluated_at_epoch_secs + 25,
+                },
+            };
+            let result = rehearse_withdrawn_authority_preserves_exposures(
+                &gate,
+                &op.issuer_id,
+                superseded_policy,
+                &fresh_submission,
+                &unknown_retry,
+                &mut sink,
+                &mut audit_log,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(ken_bundle::publisher::rollout::RehearsalError::InvariantViolated { .. })
+                ),
+                "unknown retry request must not count as an existing-intent withdrawal rehearsal, got {result:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "red: Z03 review regression"]
+        fn named_run_inspection_rejects_ignored_or_missing_boundary_module() {
+            let dir = TempDirGuard::new("boundary-named-run-inspection");
+            fs::create_dir_all(dir.path()).expect("named-run scratch");
+            let ignored = dir.path().join("ignored_suite.rs");
+            fs::write(
+                &ignored,
+                "mod ken_example_contract {\n    mod boundary {\n        #[test]\n        #[ignore]\n        fn denial() {}\n    }\n}\n",
+            )
+            .expect("write ignored suite");
+            let ignored_err = inspect_named_run(
+                dir.path(),
+                "ignored_suite.rs",
+                "ken_example_contract::boundary",
+            )
+            .expect_err("ignored named run");
+            assert!(
+                ignored_err.contains("ignored"),
+                "ignored named run must be rejected, got {ignored_err}"
+            );
+
+            let missing = dir.path().join("missing_suite.rs");
+            fs::write(
+                &missing,
+                "mod ken_example_contract {\n    mod golden {\n        #[test]\n        fn present() {}\n    }\n}\n",
+            )
+            .expect("write missing-boundary suite");
+            let missing_err = inspect_named_run(
+                dir.path(),
+                "missing_suite.rs",
+                "ken_example_contract::boundary",
+            )
+            .expect_err("missing named run");
+            assert!(
+                missing_err.contains("missing"),
+                "missing named run must be rejected, got {missing_err}"
+            );
         }
     }
 }
