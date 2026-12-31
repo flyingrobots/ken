@@ -245,157 +245,6 @@ mod ken_z03_contract {
             .expect("resolve workspace root")
     }
 
-    fn module_body<'a>(source: &'a str, module: &str) -> Result<&'a str, String> {
-        let markers = [format!("mod {module}"), format!("pub mod {module}")];
-        let start = markers
-            .iter()
-            .find_map(|marker| find_code(source, marker))
-            .ok_or_else(|| format!("named module {module} is missing"))?;
-        braced_body(source, start).ok_or_else(|| format!("named module {module} has no body"))
-    }
-
-    fn braced_body(source: &str, from: usize) -> Option<&str> {
-        let open = find_code(&source[from..], "{").map(|offset| from + offset)?;
-        let mut depth = 0_i32;
-        let bytes = source.as_bytes();
-        let mut index = open;
-        while index < bytes.len() {
-            if let Some(next) = skip_non_code(source, index) {
-                index = next;
-                continue;
-            }
-            match bytes[index] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(&source[open + 1..index]);
-                    }
-                }
-                _ => {}
-            }
-            index += 1;
-        }
-        None
-    }
-
-    fn find_code(source: &str, needle: &str) -> Option<usize> {
-        let bytes = source.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            if let Some(next) = skip_non_code(source, index) {
-                index = next;
-                continue;
-            }
-            if source[index..].starts_with(needle) && identifier_bounds_match(source, index, needle)
-            {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
-    }
-
-    fn identifier_bounds_match(source: &str, index: usize, needle: &str) -> bool {
-        let bytes = source.as_bytes();
-        let needle_bytes = needle.as_bytes();
-        if needle_bytes
-            .first()
-            .is_some_and(|byte| is_ident_byte(*byte))
-            && index > 0
-            && is_ident_byte(bytes[index - 1])
-        {
-            return false;
-        }
-        if needle_bytes.last().is_some_and(|byte| is_ident_byte(*byte))
-            && bytes
-                .get(index + needle.len())
-                .is_some_and(|byte| is_ident_byte(*byte))
-        {
-            return false;
-        }
-        true
-    }
-
-    fn is_ident_byte(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || byte == b'_'
-    }
-
-    fn skip_non_code(source: &str, index: usize) -> Option<usize> {
-        let bytes = source.as_bytes();
-        if index >= bytes.len() {
-            return None;
-        }
-        if source[index..].starts_with("//") {
-            return Some(
-                source[index..]
-                    .find('\n')
-                    .map_or(bytes.len(), |offset| index + offset + 1),
-            );
-        }
-        if source[index..].starts_with("/*") {
-            return Some(
-                source[index + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |offset| index + 2 + offset + 2),
-            );
-        }
-        if bytes[index] == b'r' {
-            return skip_raw_string(source, index);
-        }
-        if bytes[index] == b'"' {
-            return Some(skip_quoted(bytes, index, b'"'));
-        }
-        if bytes[index] == b'\'' && is_char_literal(bytes, index) {
-            return Some(skip_quoted(bytes, index, b'\''));
-        }
-        None
-    }
-
-    fn skip_raw_string(source: &str, index: usize) -> Option<usize> {
-        let bytes = source.as_bytes();
-        let mut cursor = index + 1;
-        let mut hashes = 0_usize;
-        while cursor < bytes.len() && bytes[cursor] == b'#' {
-            hashes += 1;
-            cursor += 1;
-        }
-        if cursor >= bytes.len() || bytes[cursor] != b'"' {
-            return None;
-        }
-        cursor += 1;
-        let closer = format!("\"{}", "#".repeat(hashes));
-        source[cursor..]
-            .find(&closer)
-            .map(|offset| cursor + offset + closer.len())
-            .or(Some(bytes.len()))
-    }
-
-    fn is_char_literal(bytes: &[u8], index: usize) -> bool {
-        let Some(&next) = bytes.get(index + 1) else {
-            return false;
-        };
-        if next == b'\\' {
-            return true;
-        }
-        bytes.get(index + 2) == Some(&b'\'')
-    }
-
-    fn skip_quoted(bytes: &[u8], index: usize, quote: u8) -> usize {
-        let mut cursor = index + 1;
-        while cursor < bytes.len() {
-            if bytes[cursor] == b'\\' {
-                cursor = cursor.saturating_add(2);
-                continue;
-            }
-            if bytes[cursor] == quote {
-                return cursor + 1;
-            }
-            cursor += 1;
-        }
-        bytes.len()
-    }
-
     fn inspect_named_run(root: &Path, suite_name: &str, test_name: &str) -> Result<(), String> {
         let source = fs::read_to_string(root.join(suite_name))
             .map_err(|err| format!("cannot read named suite {suite_name}: {err}"))?;
@@ -406,52 +255,20 @@ mod ken_z03_contract {
         let (leaf, parents) = segments
             .split_last()
             .ok_or_else(|| format!("named run {test_name} is empty"))?;
-        let mut body = source.as_str();
-        for module in parents {
-            body = module_body(body, module)?;
+        let file = syn::parse_file(&source)
+            .map_err(|err| format!("cannot parse named suite {suite_name}: {err}"))?;
+        let missing = || format!("named run {test_name} is missing from {suite_name}");
+        let mut items = file.items.as_slice();
+        for parent in parents {
+            let syn::Item::Mod(module) = named_item(items, parent).ok_or_else(missing)? else {
+                return Err(missing());
+            };
+            items = &module.content.as_ref().ok_or_else(missing)?.1;
         }
-        if let Ok(module) = module_body(body, leaf) {
-            if contains_ignore_attribute(module) {
-                return Err(format!(
-                    "named run {test_name} in {suite_name} contains an ignored test"
-                ));
-            }
-            if find_code(module, "#[test]").is_none() {
-                return Err(format!(
-                    "named run {test_name} in {suite_name} declares no executable test"
-                ));
-            }
-            return Ok(());
-        }
-        inspect_named_function(body, leaf, test_name, suite_name)
-    }
-
-    fn inspect_named_function(
-        body: &str,
-        leaf: &str,
-        test_name: &str,
-        suite_name: &str,
-    ) -> Result<(), String> {
-        let marker = format!("fn {leaf}");
-        let Some(start) = find_code(body, &marker) else {
-            return Err(format!(
-                "named run {test_name} is missing from {suite_name}"
-            ));
-        };
-        let attr_window = attached_function_prefix(&body[..start]);
-        if contains_ignore_attribute(attr_window) {
-            return Err(format!(
-                "named run {test_name} in {suite_name} contains an ignored test"
-            ));
-        }
-        let function_body = braced_body(body, start)
-            .ok_or_else(|| format!("named run {test_name} in {suite_name} has no function body"))?;
-        if contains_ignore_attribute(function_body) {
-            return Err(format!(
-                "named run {test_name} in {suite_name} contains an ignored test"
-            ));
-        }
-        if find_code(attr_window, "#[test]").is_none() {
+        let item = named_item(items, leaf).ok_or_else(missing)?;
+        let count = count_active_tests(item)
+            .map_err(|err| format!("named run {test_name} in {suite_name}: {err}"))?;
+        if count == 0 {
             return Err(format!(
                 "named run {test_name} in {suite_name} declares no executable test"
             ));
@@ -459,232 +276,65 @@ mod ken_z03_contract {
         Ok(())
     }
 
-    fn attached_function_prefix(prefix: &str) -> &str {
-        let bytes = prefix.as_bytes();
-        let mut index = 0;
-        let mut attached_start = 0;
-        while index < bytes.len() {
-            if bytes[index].is_ascii_whitespace() {
-                index += 1;
-                continue;
-            }
-            if let Some(next) = skip_comment(prefix, index) {
-                index = next;
-                continue;
-            }
-            if bytes[index] == b'#'
-                && let Some((_, end)) = attribute_body_at(prefix, index)
-            {
-                index = end;
-                continue;
-            }
-            if let Some(end) = function_qualifier_end(prefix, index) {
-                index = end;
-                continue;
-            }
-            index = skip_unrelated_prefix_token(prefix, index);
-            attached_start = index;
-        }
-        &prefix[attached_start..]
+    // Refuse ambiguous definitions rather than guessing which cfg branch runs.
+    fn named_item<'a>(items: &'a [syn::Item], name: &str) -> Option<&'a syn::Item> {
+        let mut matches = items.iter().filter(|item| match item {
+            syn::Item::Mod(module) => module.ident == name,
+            syn::Item::Fn(function) => function.sig.ident == name,
+            _ => false,
+        });
+        let item = matches.next()?;
+        matches.next().is_none().then_some(item)
     }
 
-    fn skip_comment(source: &str, index: usize) -> Option<usize> {
-        let bytes = source.as_bytes();
-        if source[index..].starts_with("//") {
-            return Some(
-                source[index..]
-                    .find('\n')
-                    .map_or(bytes.len(), |offset| index + offset + 1),
-            );
-        }
-        if source[index..].starts_with("/*") {
-            return Some(
-                source[index + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |offset| index + 2 + offset + 2),
-            );
-        }
-        None
-    }
-
-    fn skip_unrelated_prefix_token(source: &str, index: usize) -> usize {
-        if let Some(next) = skip_non_code(source, index) {
-            return next;
-        }
-        index + source[index..].chars().next().map_or(1, char::len_utf8)
-    }
-
-    fn function_qualifier_end(source: &str, index: usize) -> Option<usize> {
-        let rest = source.get(index..)?;
-        for word in ["async", "const", "unsafe"] {
-            if let Some(len) = identifier_len(rest, word) {
-                return Some(index + len);
-            }
-        }
-        if let Some(len) = identifier_len(rest, "extern") {
-            let mut cursor = skip_ascii_whitespace(source.as_bytes(), index + len);
-            if source.as_bytes().get(cursor) == Some(&b'"') {
-                cursor = skip_quoted(source.as_bytes(), cursor, b'"');
-            }
-            return Some(cursor);
-        }
-        let len = identifier_len(rest, "pub")?;
-        let mut cursor = skip_ascii_whitespace(source.as_bytes(), index + len);
-        if source.as_bytes().get(cursor) == Some(&b'(') {
-            cursor = skip_balanced_parens(source, cursor)?;
-        }
-        Some(cursor)
-    }
-
-    fn identifier_len(rest: &str, word: &str) -> Option<usize> {
-        if !rest.starts_with(word) {
-            return None;
-        }
-        let next = rest[word.len()..].chars().next();
-        if next.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-            return None;
-        }
-        Some(word.len())
-    }
-
-    fn skip_balanced_parens(source: &str, open: usize) -> Option<usize> {
-        let bytes = source.as_bytes();
-        let mut depth = 0_i32;
-        let mut cursor = open;
-        while cursor < bytes.len() {
-            if let Some(next) = skip_non_code(source, cursor) {
-                cursor = next;
-                continue;
-            }
-            match bytes[cursor] {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(cursor + 1);
+    // Inspect declarations only. The release procedure checks actual execution separately.
+    fn count_active_tests(item: &syn::Item) -> Result<usize, String> {
+        match item {
+            syn::Item::Fn(function) => {
+                for attr in &function.attrs {
+                    if marks_ignored(&attr.meta)? {
+                        return Err("contains an ignored test".to_owned());
                     }
                 }
-                _ => {}
+                Ok(usize::from(
+                    function
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident("test")),
+                ))
             }
-            cursor += 1;
+            syn::Item::Mod(module) => {
+                let Some((_, children)) = &module.content else {
+                    return Err("cannot inspect external module".to_owned());
+                };
+                children
+                    .iter()
+                    .try_fold(0, |count, child| Ok(count + count_active_tests(child)?))
+            }
+            _ => Ok(0),
         }
-        None
     }
 
-    fn contains_ignore_attribute(source: &str) -> bool {
-        let bytes = source.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            if let Some(next) = skip_non_code(source, index) {
-                index = next;
-                continue;
-            }
-            if bytes[index] == b'#'
-                && let Some((body, end)) = attribute_body_at(source, index)
-            {
-                if attribute_marks_ignored(body) {
-                    return true;
+    fn marks_ignored(meta: &syn::Meta) -> Result<bool, String> {
+        if meta.path().is_ident("ignore") {
+            return Ok(true);
+        }
+        if let syn::Meta::List(list) = meta
+            && list.path.is_ident("cfg_attr")
+        {
+            // Conservatively reject a conditional ignore under any configuration.
+            let args = list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .map_err(|err| format!("cannot inspect cfg_attr: {err}"))?;
+            for attr in args.iter().skip(1) {
+                if marks_ignored(attr)? {
+                    return Ok(true);
                 }
-                index = end;
-                continue;
             }
-            index += 1;
         }
-        false
-    }
-
-    fn attribute_body_at(source: &str, hash: usize) -> Option<(&str, usize)> {
-        let bytes = source.as_bytes();
-        let mut cursor = hash.checked_add(1)?;
-        cursor = skip_ascii_whitespace(bytes, cursor);
-        if bytes.get(cursor) == Some(&b'!') {
-            cursor = skip_ascii_whitespace(bytes, cursor.checked_add(1)?);
-        }
-        if bytes.get(cursor) != Some(&b'[') {
-            return None;
-        }
-        let body_start = cursor.checked_add(1)?;
-        let mut depth = 1_i32;
-        cursor = body_start;
-        while cursor < bytes.len() {
-            if let Some(next) = skip_non_code(source, cursor) {
-                cursor = next;
-                continue;
-            }
-            match bytes[cursor] {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((&source[body_start..cursor], cursor + 1));
-                    }
-                }
-                _ => {}
-            }
-            cursor += 1;
-        }
-        None
-    }
-
-    fn skip_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        index
-    }
-
-    fn attribute_marks_ignored(body: &str) -> bool {
-        let body = body.trim();
-        if meta_is_ignore(body) {
-            return true;
-        }
-        let Some(inner) = cfg_attr_arguments(body) else {
-            return false;
-        };
-        split_top_level_commas(inner)
-            .into_iter()
-            .skip(1)
-            .any(attribute_marks_ignored)
-    }
-
-    fn cfg_attr_arguments(body: &str) -> Option<&str> {
-        let rest = body.strip_prefix("cfg_attr")?.trim_start();
-        let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
-        Some(inner)
-    }
-
-    fn meta_is_ignore(meta: &str) -> bool {
-        let Some(rest) = meta.trim().strip_prefix("ignore") else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        rest.is_empty() || rest.starts_with('=')
-    }
-
-    fn split_top_level_commas(source: &str) -> Vec<&str> {
-        let bytes = source.as_bytes();
-        let mut parts = Vec::new();
-        let mut start = 0;
-        let mut depth = 0_i32;
-        let mut index = 0;
-        while index < bytes.len() {
-            if let Some(next) = skip_non_code(source, index) {
-                index = next;
-                continue;
-            }
-            match bytes[index] {
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth -= 1,
-                b',' if depth == 0 => {
-                    parts.push(source[start..index].trim());
-                    start = index + 1;
-                }
-                _ => {}
-            }
-            index += 1;
-        }
-        parts.push(source[start..].trim());
-        parts
+        Ok(false)
     }
 
     fn build_legacy_v1_bundle(fx: &Z03Fixture) -> PortableBundle {
@@ -3518,6 +3168,70 @@ mod ken_z03_contract {
                 err.contains("missing"),
                 "missing named run must stay missing, got {err}"
             );
+        }
+        #[test]
+        fn scanner_requires_exact_unicode_identifier_boundaries() {
+            let dir = TempDirGuard::new("unicode-suffix");
+            for suffix in ["é", "界", "\u{301}"] {
+                for source in [
+                    format!("#[test] fn boundary{suffix}() {{}}"),
+                    format!("mod boundary{suffix} {{ #[test] fn denial() {{}} }}"),
+                ] {
+                    fs::write(dir.path().join("suite.rs"), source).expect("write Unicode neighbor");
+                    let err = inspect_named_run(dir.path(), "suite.rs", "boundary")
+                        .expect_err("Unicode suffix must distinguish a different run");
+                    assert!(err.contains("missing"), "{err}");
+                }
+            }
+        }
+
+        #[test]
+        fn scanner_recognizes_ignore_around_nested_comments() {
+            let dir = TempDirGuard::new("ignore-comment");
+            let comment = "/* outer /* inner */ tail */";
+            for attr in [
+                format!("{comment} ignore"),
+                format!("ignore {comment}"),
+                format!("cfg_attr(all(), {comment} ignore)"),
+            ] {
+                let source = format!("#[test] #[{attr}] fn boundary() {{}}");
+                fs::write(dir.path().join("suite.rs"), source).expect("write ignored suite");
+                let err = inspect_named_run(dir.path(), "suite.rs", "boundary")
+                    .expect_err("comments must not hide ignore");
+                assert!(err.contains("ignored"), "{err}");
+            }
+        }
+
+        #[test]
+        fn scanner_accepts_unicode() {
+            let dir = TempDirGuard::new("unicode");
+            for token in ["'é'", "'界'", "'🦀'", "{ let café = 1; café }"] {
+                let source = format!(
+                    "mod boundary {{ #[test] fn denial() {{ assert_eq!({token}, {token}); }} }}"
+                );
+                fs::write(dir.path().join("suite.rs"), source).expect("write Unicode suite");
+                inspect_named_run(dir.path(), "suite.rs", "boundary").expect("live Unicode test");
+            }
+        }
+
+        #[test]
+        fn scanner_skips_nested_comments() {
+            let dir = TempDirGuard::new("nested-comments");
+            for depth in 1..=4 {
+                let comment = format!(
+                    "{}{} #[ignore] */",
+                    "/* ".repeat(depth + 1),
+                    "*/ ".repeat(depth)
+                );
+                for source in [
+                    format!("mod boundary {{ {comment} #[test] fn denial() {{}} }}"),
+                    format!("#[test] {comment} fn boundary() {{}}"),
+                ] {
+                    fs::write(dir.path().join("suite.rs"), source).expect("write nested comments");
+                    inspect_named_run(dir.path(), "suite.rs", "boundary")
+                        .expect("commented ignore is inert");
+                }
+            }
         }
 
         #[test]

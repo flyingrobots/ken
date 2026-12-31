@@ -628,12 +628,12 @@ mod tests {
             distribution_conditions: BTreeSet::from(["cond.no-redistribution".to_owned()]),
             catalog_pair: catalog_pair.clone(),
             provider_namespaces: BTreeSet::from(["parley.rehearsal".to_owned()]),
-            permitted_cut_scopes: BTreeSet::from(["clinic_public_roster".to_owned()]),
+            permitted_cut_scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
             unit_of_protection: Some("employee_id".to_owned()),
             identity_domains: BTreeSet::from(["clinic.record/v1".to_owned()]),
             exportable_fields: BTreeSet::from(["display_name".to_owned()]),
             exportable_relationships: BTreeSet::new(),
-            permitted_transformations: BTreeSet::from(["identity".to_owned()]),
+            permitted_transformations: BTreeSet::from(["identity".to_owned(), "rename".to_owned()]),
             permitted_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
             permitted_templates: BTreeSet::from(["template.ken-v2/v1".to_owned()]),
             auxiliary_knowledge_assumptions: BTreeSet::from(["none".to_owned()]),
@@ -662,7 +662,7 @@ mod tests {
                 destination: DESTINATION_ID.to_owned(),
                 operations: BTreeSet::from(["export_bundle".to_owned()]),
                 catalog_pair,
-                scopes: BTreeSet::from(["clinic_public_roster".to_owned()]),
+                scopes: BTreeSet::from(["ClinicRoster".to_owned()]),
                 allowed_fields: BTreeSet::from(["display_name".to_owned()]),
                 allowed_relationships: BTreeSet::new(),
                 allowed_output_shapes: BTreeSet::from(["bundle.portable/v2".to_owned()]),
@@ -770,7 +770,7 @@ mod tests {
             operation: "export_bundle".to_owned(),
             catalog_pair,
             provider_namespace: "parley.rehearsal".to_owned(),
-            scope: "clinic_public_roster".to_owned(),
+            scope: "ClinicRoster".to_owned(),
             mode: ReleaseMode::PublicMaterial,
             requested_fields: BTreeSet::from(["display_name".to_owned()]),
             requested_relationships: BTreeSet::new(),
@@ -788,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn rehearse_lost_history_rejects_unreconciled_generation_zero_store() {
+    fn rehearse_lost_history_reconciles_first_refusal_on_generation_zero_store() {
         let pair = load_catalog_pair();
         let policy = build_policy(&pair);
         let dir = TempDirGuard::new("gen0-unreconciled");
@@ -808,7 +808,7 @@ mod tests {
         let operator_secret = SubmitterSecret::new("rehearsal-operator-secret");
         let gate = ManagedPublicationGate::new(
             PublisherDeliveryWorker::new(store),
-            ManagedGateConfig::disabled()
+            ManagedGateConfig::opt_in()
                 .with_submitter(SUBMITTER_ID, submitter_secret.clone())
                 .with_audit_access_secret(audit_secret.clone())
                 .with_operator_secret(operator_secret.clone()),
@@ -868,10 +868,12 @@ mod tests {
             &mut audit_log,
             &audit_secret,
         );
-        assert!(
-            matches!(result, Err(RehearsalError::InvariantViolated { .. })),
-            "unreconciled generation-0 store must fail with InvariantViolated, got {result:?}"
-        );
+        let report = result.expect("missing-history refusal must reconcile before rollback");
+        assert!(report.reconciled_before_rollback);
+        assert_eq!(report.exposures_before, 0);
+        assert_eq!(report.exposures_after, 0);
+        // The refusal commits generation one, then rollback commits generation two.
+        assert_eq!(report.rollback_generation, 2);
     }
 
     #[test]
@@ -891,15 +893,18 @@ mod tests {
 
     #[test]
     fn reconciliation_invariant_rejects_generation_zero_or_exposure_mismatch() {
-        assert!(matches!(
-            ensure_reconciled_before_rollback(1, 1, 0),
-            Err(RehearsalError::InvariantViolated { .. })
-        ));
+        for exposures in [0, 1, 2] {
+            assert!(matches!(
+                ensure_reconciled_before_rollback(exposures, exposures, 0),
+                Err(RehearsalError::InvariantViolated { detail })
+                    if detail.ends_with("committed_generation=0")
+            ));
+            assert!(ensure_reconciled_before_rollback(exposures, exposures, 1).is_ok());
+        }
         assert!(matches!(
             ensure_reconciled_before_rollback(2, 1, 3),
             Err(RehearsalError::InvariantViolated { .. })
         ));
-        assert!(ensure_reconciled_before_rollback(2, 2, 1).is_ok());
     }
 
     #[test]
