@@ -969,13 +969,47 @@ mod ken_z03_contract {
                         entry.probe,
                         nc.suite_name
                     );
+                    inspect_named_run(&root, &nc.suite_name, &nc.test_name).unwrap_or_else(|err| {
+                        panic!(
+                            "probe {} negative control {} is not an executable named run: {err}",
+                            entry.probe, nc.control_id
+                        )
+                    });
                 }
+                let suite_stem = Path::new(&entry.contract_suite)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .expect("contract suite file stem");
+                inspect_named_run(
+                    &root,
+                    &entry.contract_suite,
+                    &format!("{suite_stem}::golden"),
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "probe {} contract suite golden run is missing or ignored: {err}",
+                        entry.probe
+                    )
+                });
             }
 
             // Build the tamper-evident checklist covering all 34 probes across all 4 evidence families.
             let checklist = build_complete_checklist(&fx, &v1_bundle);
             assert_eq!(checklist.version, RELEASE_CHECKLIST_VERSION);
             assert_eq!(checklist.probe_runs.len(), EvidenceProbeId::ALL.len());
+            for probe in EvidenceProbeId::ALL {
+                let run = checklist.probe_runs.get(&probe).expect("probe run");
+                let required: BTreeSet<&str> =
+                    probe.required_version_pin_keys().iter().copied().collect();
+                let declared: BTreeSet<&str> =
+                    run.version_pins.keys().map(String::as_str).collect();
+                assert_eq!(
+                    declared,
+                    required,
+                    "probe {} retained pins must match its required component keys",
+                    probe.as_str()
+                );
+            }
             for family in EvidenceFamily::ALL {
                 let family_probes: Vec<_> = EvidenceProbeId::ALL
                     .into_iter()
@@ -1184,6 +1218,7 @@ mod ken_z03_contract {
                 &follow_up_submission,
                 &mut sink,
                 &mut audit_log,
+                &audit_secret,
             )
             .expect("disabled publisher rollback rehearsal");
 
@@ -1631,6 +1666,7 @@ mod ken_z03_contract {
                 &retry_existing,
                 &mut sink,
                 &mut audit_log,
+                &audit_secret,
             )
             .expect("withdrawn authority rehearsal");
 
@@ -1819,22 +1855,24 @@ mod ken_z03_contract {
                 &bundle_2,
                 op.protected_markers.iter().cloned().collect(),
             );
+            let mut blocked_candidate = build_commit_candidate(
+                "req.z03.missing-history",
+                "blocked_loss.ken",
+                &missing_hist_auth,
+                &pair,
+                std::slice::from_ref(&query_spec),
+                &empty_labels,
+                &history_req,
+                &staged_2,
+                op.evaluated_at_epoch_secs + 10,
+            );
+            blocked_candidate.staged_candidate = StagedCandidateInput::NotReached;
             let blocked_submission = ManagedSubmission {
                 interface: AdapterInterface::Cli,
                 submitter_id: op.submitter_id.clone(),
                 submitter_credential: &submitter_secret,
                 session_export: SessionExportState::Authorized,
-                candidate: build_commit_candidate(
-                    "req.z03.missing-history",
-                    "blocked_loss.ken",
-                    &missing_hist_auth,
-                    &pair,
-                    std::slice::from_ref(&query_spec),
-                    &empty_labels,
-                    &history_req,
-                    &staged_2,
-                    op.evaluated_at_epoch_secs + 10,
-                ),
+                candidate: blocked_candidate,
             };
 
             let recovery_report = rehearse_lost_history_and_operator_recovery(
@@ -1843,6 +1881,7 @@ mod ken_z03_contract {
                 &blocked_submission,
                 &mut sink,
                 &mut audit_log,
+                &audit_secret,
             )
             .expect("lost history and operator recovery rehearsal");
 
@@ -2719,8 +2758,8 @@ mod ken_z03_contract {
                 Err(ChecklistError::InvalidJson { .. })
             ));
         }
+
         #[test]
-        #[ignore = "red: Z03 review regression"]
         fn j02_unrelated_only_version_pin_blocks_structural_interchange() {
             let fx = load_fixture();
             let v1_bundle = build_legacy_v1_bundle(&fx);
@@ -2766,7 +2805,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: Z03 review regression"]
         fn lost_history_rehearsal_rejects_disabled_gate_without_missing_history() {
             let fx = load_fixture();
             let op = &fx.operational_rehearsal;
@@ -2866,6 +2904,7 @@ mod ken_z03_contract {
                 &healthy_submission,
                 &mut sink,
                 &mut audit_log,
+                &SubmitterSecret::new("z03-audit-secret"),
             );
             assert!(
                 matches!(
@@ -2877,7 +2916,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: Z03 review regression"]
         fn withdrawn_authority_rehearsal_rejects_unknown_retry_request() {
             let fx = load_fixture();
             let op = &fx.operational_rehearsal;
@@ -2998,6 +3036,7 @@ mod ken_z03_contract {
                 &unknown_retry,
                 &mut sink,
                 &mut audit_log,
+                &audit_secret,
             );
             assert!(
                 matches!(
@@ -3009,7 +3048,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: Z03 review regression"]
         fn named_run_inspection_rejects_ignored_or_missing_boundary_module() {
             let dir = TempDirGuard::new("boundary-named-run-inspection");
             fs::create_dir_all(dir.path()).expect("named-run scratch");

@@ -323,6 +323,45 @@ impl EvidenceProbeId {
             | Self::Pr08 => EvidenceFamily::PortableReplay,
         }
     }
+
+    /// Canonical version-pin component keys that this probe run must declare.
+    #[must_use]
+    pub const fn required_version_pin_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Ef01 => &["evidence_rules", "query_ir.v1"],
+            Self::Ef02 | Self::Ef03 | Self::Ef04 => &["coverage_check"],
+            Self::Ef05 => &["derivation_receipt"],
+            Self::Ef06 | Self::Ef07 | Self::Ef09 => &["evidence_rules"],
+            Self::Ef08 => &["checked_execution_receipt"],
+            Self::Ef10 => &["checked_execution_receipt", "release_checklist"],
+            Self::J01 | Self::J02 => &["catalog.base", "catalog.companion"],
+            Self::J03 => &["query_ir.v1", "query_ir.v2"],
+            Self::J04 => &["coverage_check", "query_ir.v2"],
+            Self::J05 | Self::J06 => &["join_receipt", "query_ir.v2"],
+            Self::J07 => &["join_disclosure_inventory", "join_receipt"],
+            Self::J08 => &["join_exam_ledger"],
+            Self::Dc01 => &["release_policy"],
+            Self::Dc02 => &["projected_claim", "staged_byte_inventory"],
+            Self::Dc03 => &["disclosure_inventory", "release_policy"],
+            Self::Dc04 => &["disclosure_rules"],
+            Self::Dc05 => &["disclosure_rules", "release_decision"],
+            Self::Dc06 => &["publisher_store", "release_decision"],
+            Self::Dc07 => &["publisher_store"],
+            Self::Dc08 => &[
+                "managed_publish_config",
+                "managed_release_audit",
+                "release_checklist",
+            ],
+            Self::Pr01 => &["assertion_overlay", "offline_reader_shell"],
+            Self::Pr02 => &["assertion_overlay"],
+            Self::Pr03 => &["branch_receipt"],
+            Self::Pr04 => &["bundle.v1", "bundle.v2", "html_carrier"],
+            Self::Pr05 => &["bundle.v2", "html_carrier"],
+            Self::Pr06 => &["offline_reader_shell", "replay_parity_report"],
+            Self::Pr07 => &["child_carrier_inventory", "release_decision"],
+            Self::Pr08 => &["local_provider_config"],
+        }
+    }
 }
 
 /// Seven independently gated capability profiles from `docs/topics/verification/evidence-exam.md` §3.

@@ -3,7 +3,7 @@ title: "KEN Managed Publishing Guide"
 summary: "Opt-in setup, version support matrix, staged migration, incident runbook, operator recovery and rollback, and the offline reader boundary for managed KEN publication."
 type: reference
 created: 2026-12-30T00:00:00-08:00
-updated: 2026-12-30T18:52:00-08:00
+updated: 2026-12-30T19:40:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -40,7 +40,7 @@ All additive capabilities pin exact wire schemas and stay disabled by default (`
 | Query IR (v1 vs v2) | `data-query-ir/v1` (no joins), `data-query-ir/v2` (bounded Silver equijoin) | `v1` refuses joins; `v2` disabled by default (`joined_execution`, `joined_scenario_and_export`) | Disable v2 independently without altering v1 refusal semantics |
 | Release policy, decision, and store | `ken.release-policy/v1`, `ken.release-decision/v1`, `ken.publisher-store/v1` | Disabled by default (`managed_delivery`, `publication_enabled = false`) | Disable publication while preserving 100% of committed exposures and audit history |
 | Managed gate config and audit | `ken.managed-publish-config/v1`, `ken.managed-release-audit/v1` | `enabled: false`, `allowRestrictedAggregate: false` | Set `enabled: false` or run `ken publish rollback`; zero delivered bytes on refusal |
-| Release checklist and rehearsal report | `ken.release-checklist/v1`, `ken.rollout-rehearsal-report/v1` | Enforced before enabling any profile (`Z03`) | Any missing probe, skipped negative control, pin drift, or missing signoff blocks enablement |
+| Release checklist and rehearsal report | `ken.release-checklist/v1`, `ken.rollout-rehearsal-report/v1` | Manual prerequisite before enabling any profile (`Z03`); `PublisherStore::enable_publication` and `ManagedPublicationGate::new` do not read the checklist | Any missing probe, skipped negative control, pin drift, or missing signoff blocks `ReleaseChecklist::evaluate_rollout` |
 | Connected local reader | `ken.local-provider-config/v1` | Disabled by default (`connected_reader`) | Disable local provider connection while preserving pinned offline attachments |
 
 _Table 2. Canonical version support matrix pinned by `default_canonical_version_pins()` in [catalog.rs](../../../crates/ken-bundle/src/publisher/rollout/catalog.rs). Multi-provider joins, differential privacy, and default production enablement remain explicitly out of scope._
@@ -85,18 +85,18 @@ Pass `--submitter-credential-file`, `--audit-credential-file`, and `--operator-c
 
 ## Staged migration
 
-Enable new capabilities incrementally on a staging build first, verifying the full `ken.release-checklist/v1` index (`ken_z03_contract`) before requesting data-owner signoff for any target deployment. Deployment approval remains with the relevant data owner; no build or exam packet enables production publication by default.
+Enable new capabilities incrementally on a staging build first. `ken_z03_contract` is the fixture rehearsal for the checklist verifier and disabled-rollout harness; passing it does not prove a target candidate. Before requesting data-owner signoff, collect that candidate’s retained probe runs and negative-control records, seal a `ken.release-checklist/v1` bound to the candidate digest, and inspect `ReleaseChecklist::evaluate_rollout` for the requested profiles. Deployment approval remains with the relevant data owner; no build or exam packet enables production publication by default.
 
 | Stage | Enabled capabilities | Required exit gate before advancing | Safe fallback state |
 | --- | --- | --- | --- |
 | Stage 0 — Legacy baseline | Legacy v1 (`G6`) offline bundles only; all 7 new profiles disabled | Verify legacy v1 bundles load and pass `verify_bundle` unchanged | Stay on v1 baseline (`ReleaseRolloutProfile::all_disabled()`) |
 | Stage 1 — Dark-launch store and checklist | Protected `0o700` `PublisherStore` initialized with `publication_enabled = false` and `enabled = false` | Run `ken_z03_contract::golden` and `ken_z03_contract::boundary`; verify every required probe has an independent `VerifiedDenial` negative control | All submissions return `RELEASE_BLOCKED` with zero delivered bytes |
 | Stage 2 — Public or full-disclosure opt-in | `evidence_backed_execution`, `private_offline_source_replay`, and `managed_delivery` (`allowRestrictedAggregate = false`) | Complete `EF01`–`EF10`, `J01`, `DC01`–`DC08`, `PR01`–`PR07`, matching version pins, and recorded owner signoff | Run `ken publish rollback` while keeping 100% of committed exposures |
-| Stage 3 — Restricted aggregates and opt-in joins | Separate opt-in for `allowRestrictedAggregate = true`, `joined_execution`, `joined_scenario_and_export`, or `connected_reader` | Complete `J01`–`J08` (including `J07` disclosure and `V09` exam ledger) or `PR08`, plus explicit data-owner risk-model approval | Disable v2 joins or restricted sums independently without touching earlier exposures |
+| Stage 3 — Restricted aggregates and opt-in joins | Separate opt-in for `allowRestrictedAggregate = true`, `joined_execution`, `joined_scenario_and_export`, or `connected_reader` | Complete `J01`–`J08` (including `J07` disclosure and `V09` exam ledger) or `PR08`, plus explicit data-owner risk-model approval; `joined_scenario_and_export` also requires `joined_execution` to be enabled and signed off | Disable v2 joins or restricted sums independently without touching earlier exposures |
 
 _Table 4. Four-stage migration sequence from the legacy v1 baseline to opt-in managed publication and bounded joins. Every incomplete stage stays closed without erasing recorded exposures._
 
-Never advance a stage on an aggregate green CI summary alone: inspect `RolloutGateEvaluation` to confirm zero skipped probes, zero ignored negative controls, zero version-pin mismatches, and explicit owner signoff for each requested profile.
+Never advance a stage on an aggregate green CI summary alone. For the target candidate, run the named contract suites cited by the checklist, reject any missing or `#[ignore]` named run, seal the retained records into `ken.release-checklist/v1`, and call `ReleaseChecklist::evaluate_rollout`. Confirm zero skipped probes, zero ignored negative controls, zero version-pin mismatches, and explicit owner signoff for each requested profile. Only after that evaluation passes may an operator call `PublisherStore::enable_publication` or attach an enabled managed gate.
 
 ## Incident runbook and operator recovery
 
@@ -109,7 +109,7 @@ Table 5 maps the four primary operational failure modes rehearsed by `Z03` ([reh
 | --- | --- | --- |
 | Emergency stop or disabled publisher (`enabled = false` / `publication_enabled = false`) | `ManagedPublicationGate`, `ManagedJoinPublicationGate`, and `ManagedChildPublisher` emit `RELEASE_BLOCKED` and `0` delivered bytes | Run `ken publish rollback`, verify `preservedExposureCount`, confirm legacy v1 bundles remain readable, and re-enable only after root-cause signoff |
 | Withdrawn authority (revoked issuer, expired grant, or superseded policy digest) | Fresh submissions and retries of earlier committed intents block with `RELEASE_BLOCKED` and `0` delivered bytes | Revoke the issuer (`revoke_trusted_issuer`) or supersede the policy (`update_policy`), inspect `ken publish audit`, and re-evaluate under a newly issued policy without altering earlier exposures |
-| Lost domain head, missing ledger partition, missing overlap history, or deleted `tx/` segment | `resolve_history_snapshot` returns `Review` and `PublisherStore` fails closed with `IntegrityViolation` / `RELEASE_BLOCKED` and `0` delivered bytes | For intact-store history gaps, run `ken publish rollback` to disable publication while preserving surviving domains and audit logs. For corrupted stores or deleted `tx/` segments (where `ken publish rollback` fails with `STORE_ERROR` because `PublisherStore::open` verifies store integrity first), immediately set `"enabled": false` in `ken.managed-publish-config/v1` so managed workers stay closed during restoration, preserve surviving store files and audit logs, restore verified backups against recorded watermarks, and run `ken publish recover` and `ken publish rollback` once store integrity is restored |
+| Lost domain head, missing ledger partition, missing overlap history, or deleted `tx/` segment | `resolve_history_snapshot` returns `Review` and `PublisherStore` fails closed with `IntegrityViolation` / `RELEASE_BLOCKED` and `0` delivered bytes | For intact-store history gaps, run `ken publish rollback` to disable publication while preserving surviving domains and audit logs. For corrupted stores or deleted `tx/` segments (where `ken publish rollback` fails with `STORE_ERROR` because `PublisherStore::open` verifies store integrity first), stop or disable every running workbench publisher and CLI worker before restoration, keep them stopped until `ken publish rollback` succeeds, set `"enabled": false` in `ken.managed-publish-config/v1`, preserve surviving store files and audit logs, restore verified backups against recorded watermarks, and run `ken publish recover` and `ken publish rollback` once store integrity is restored |
 | Abrupt host crash leaving stale locks (`store.lock` or `locks/intent-*.lock`) | New writers refuse to contend over an active lock; interrupted intents remain recorded as potentially seen | Confirm no writer or delivery worker process remains alive, run `PublisherStore::break_stale_lock`, then run `ken publish recover` to reconcile every pending or ambiguous intent |
 
 _Table 5. Incident response matrix for disabled rollout, withdrawn authority, missing policy or ledger history, and crash recovery (`DC06`, `DC07`, `DC08`, `EF10`, `Z03`). Every failure mode stops new handoff with zero bytes and preserves surviving exposure history._
@@ -146,7 +146,7 @@ Unmanaged copies already held by recipients are outside KEN control and have no 
 
 ## Colophon
 
-This reference page was updated by Antigravity on 2026-12-30 and is pending human review.
+This reference page was updated by Composer on 2026-12-30 and is pending human review.
 
 | Field | Value |
 | --- | --- |

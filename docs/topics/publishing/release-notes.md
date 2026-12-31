@@ -3,7 +3,7 @@ title: "KEN Publishing Release Notes"
 summary: "Release notes recording the opt-in managed CLI and workbench publication gate, Z03 release-checklist and disabled-rollout rehearsal, safe defaults, and rollback guarantees."
 type: reference
 created: 2026-12-30T00:00:00-08:00
-updated: 2026-12-30T18:52:00-08:00
+updated: 2026-12-30T19:40:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -20,7 +20,7 @@ KEN adds an independent tamper-evident release checklist ([`ReleaseChecklist`](.
 
 | Change | Scope and contract | Rollout and rollback posture |
 | --- | --- | --- |
-| Release checklist and capability matrix (`ken.release-checklist/v1`) | Maps all 34 probes (`EF01`–`EF10`, `J01`–`J08`, `DC01`–`DC08`, `PR01`–`PR08`) across 7 capability profiles to named contract suites, on-disk fixtures, pinned schema versions, ratified ADRs, and independently checked negative controls | Every new capability profile defaults to disabled (`ReleaseRolloutProfile::all_disabled()`); any missing proof, skipped or ignored negative control, pin drift, or missing owner signoff blocks enablement |
+| Release checklist and capability matrix (`ken.release-checklist/v1`) | Maps all 34 probes (`EF01`–`EF10`, `J01`–`J08`, `DC01`–`DC08`, `PR01`–`PR08`) across 7 capability profiles to named contract suites, on-disk fixtures, pinned schema versions, ratified ADRs, and independently checked negative controls | Every new capability profile defaults to disabled (`ReleaseRolloutProfile::all_disabled()`); any missing proof, omitted required probe pin, skipped or ignored negative control, pin drift, or missing owner signoff blocks `ReleaseChecklist::evaluate_rollout`. `PublisherStore::enable_publication` does not read the checklist; operators evaluate it before enablement |
 | Disabled-rollout and failure rehearsal ([rehearsal.rs](../../../crates/ken-bundle/src/publisher/rollout/rehearsal.rs) and [ken_z03_contract.rs](../../../crates/ken-bundle/tests/ken_z03_contract.rs)) | Spans `rehearsal.rs` (exercising real `verify_bundle` on legacy v1 `G6`, `PublisherStore`, and `ManagedPublicationGate`) and `ken_z03_contract.rs` (also exercising `ManagedJoinPublicationGate`, `ManagedChildPublisher`, and `ProtectedHistoryLedger`) under disabled gates, withdrawn authority, expired grants, superseded policies, lost domain heads, and missing ledger segments | Stops publication with `RELEASE_BLOCKED` and `0` delivered bytes while preserving 100% of surviving recorded exposures and keeping legacy v1 (`G6`) bundles readable unchanged |
 | CI release-rehearsal gate and operational runbook | Adds an explicit `Z03` release-rehearsal gate step to [ci.yml](../../../.github/workflows/ci.yml) and documents the version support matrix, four-stage migration sequence, and incident runbook in [README.md](README.md) | Preserves the historical [G6 exam receipt](../verification/g6-exam-receipt.md); multi-provider joins, differential privacy, and default production enablement stay explicitly out of scope |
 

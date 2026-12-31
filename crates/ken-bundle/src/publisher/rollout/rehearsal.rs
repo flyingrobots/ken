@@ -13,7 +13,7 @@ use crate::publisher::authority::RELEASE_BLOCKED_CODE;
 use crate::publisher::delivery::InstrumentedSink;
 use crate::publisher::gate::{
     GateOperatorError, ManagedPublicResponse, ManagedPublicationGate, ManagedRetrySubmission,
-    ManagedSubmission, PrivilegedAuditLog, SubmitterSecret,
+    ManagedSubmission, PrivilegedAuditLog, PrivilegedAuditReason, SubmitterSecret,
 };
 use crate::publisher::policy::ReleasePolicy;
 use crate::publisher::store::StoreError;
@@ -181,8 +181,9 @@ pub fn verify_legacy_v1_receipt_readable(
 ///
 /// # Errors
 ///
-/// Returns [`RehearsalError`] if operator rollback fails, store inspection fails, or the
-/// disabled publisher unexpectedly delivers bytes, loses recorded exposures, or leaves
+/// Returns [`RehearsalError`] if operator rollback fails, store inspection fails, the
+/// privileged refusal cause is not [`PrivilegedAuditReason::PublicationDisabledOnStore`],
+/// or the disabled publisher unexpectedly delivers bytes, loses recorded exposures, or leaves
 /// `publication_enabled` active after rollback.
 pub fn rehearse_disabled_publisher_preserves_exposures(
     gate: &ManagedPublicationGate,
@@ -190,6 +191,7 @@ pub fn rehearse_disabled_publisher_preserves_exposures(
     follow_up_submission: &ManagedSubmission<'_>,
     sink: &mut InstrumentedSink,
     audit_log: &mut PrivilegedAuditLog,
+    audit_credential: &SubmitterSecret,
 ) -> Result<DisabledPublisherRehearsalReport, RehearsalError> {
     let exposures_before = gate
         .worker()
@@ -204,6 +206,13 @@ pub fn rehearse_disabled_publisher_preserves_exposures(
     let new_delivered_bytes = bytes_after.saturating_sub(bytes_before);
 
     let public_refusal_code = expect_uniform_blocked(&outcome.public_response)?;
+    require_audit_reason(
+        audit_log,
+        audit_credential,
+        &follow_up_submission.candidate.request_id,
+        "disabled-publisher follow-up",
+        |reason| matches!(reason, PrivilegedAuditReason::PublicationDisabledOnStore),
+    )?;
     if new_delivered_bytes != 0 {
         return Err(RehearsalError::InvariantViolated {
             detail: format!(
@@ -240,7 +249,13 @@ pub fn rehearse_disabled_publisher_preserves_exposures(
 ///
 /// # Errors
 ///
-/// Returns [`RehearsalError`] if store updates fail or any submission unexpectedly delivers bytes.
+/// Returns [`RehearsalError`] if store updates fail, a privileged refusal cause is not the
+/// withdrawn-authority denial or live reauthorization block, or any submission unexpectedly
+/// delivers bytes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "withdrawn-authority rehearsal binds the gate, issuer, policy, fresh and retry submissions, sink, and privileged audit authority"
+)]
 pub fn rehearse_withdrawn_authority_preserves_exposures(
     gate: &ManagedPublicationGate,
     issuer_to_revoke: &str,
@@ -249,6 +264,7 @@ pub fn rehearse_withdrawn_authority_preserves_exposures(
     retry_existing: &ManagedRetrySubmission<'_>,
     sink: &mut InstrumentedSink,
     audit_log: &mut PrivilegedAuditLog,
+    audit_credential: &SubmitterSecret,
 ) -> Result<WithdrawnAuthorityRehearsalReport, RehearsalError> {
     let store = gate.worker().store();
     let exposures_before = store.read_snapshot()?.total_exposure_count();
@@ -259,9 +275,23 @@ pub fn rehearse_withdrawn_authority_preserves_exposures(
 
     let fresh_outcome = gate.submit_and_deliver(fresh_submission, sink, audit_log);
     let public_refusal_code = expect_uniform_blocked(&fresh_outcome.public_response)?;
+    require_audit_reason(
+        audit_log,
+        audit_credential,
+        &fresh_submission.candidate.request_id,
+        "withdrawn-authority fresh submission",
+        withdrawn_authority_denial,
+    )?;
 
     let retry_outcome = gate.deliver_existing(retry_existing, sink, audit_log);
     let _retry_code = expect_uniform_blocked(&retry_outcome.public_response)?;
+    require_audit_reason(
+        audit_log,
+        audit_credential,
+        &retry_existing.handoff.request_id,
+        "withdrawn-authority existing retry",
+        |reason| matches!(reason, PrivilegedAuditReason::ReauthorizationBlocked { .. }),
+    )?;
 
     let new_delivered_bytes = sink.total_bytes_written().saturating_sub(bytes_before);
     if new_delivered_bytes != 0 {
@@ -301,14 +331,16 @@ pub fn rehearse_withdrawn_authority_preserves_exposures(
 /// # Errors
 ///
 /// Returns [`RehearsalError`] if operator recovery/rollback fails, bytes leak on refusal,
-/// reconciliation does not verify history before rollback, recorded exposures drift, or
-/// `publication_enabled` remains active after rollback.
+/// the privileged refusal cause is not a missing-history review, reconciliation does not
+/// verify history before rollback, recorded exposures drift, or `publication_enabled`
+/// remains active after rollback.
 pub fn rehearse_lost_history_and_operator_recovery(
     gate: &ManagedPublicationGate,
     operator_credential: &SubmitterSecret,
     missing_history_submission: &ManagedSubmission<'_>,
     sink: &mut InstrumentedSink,
     audit_log: &mut PrivilegedAuditLog,
+    audit_credential: &SubmitterSecret,
 ) -> Result<LostHistoryRehearsalReport, RehearsalError> {
     let store = gate.worker().store();
     let exposures_before = store.read_snapshot()?.total_exposure_count();
@@ -316,6 +348,13 @@ pub fn rehearse_lost_history_and_operator_recovery(
 
     let blocked_outcome = gate.submit_and_deliver(missing_history_submission, sink, audit_log);
     let public_refusal_code = expect_uniform_blocked(&blocked_outcome.public_response)?;
+    require_audit_reason(
+        audit_log,
+        audit_credential,
+        &missing_history_submission.candidate.request_id,
+        "missing-history submission",
+        missing_history_review,
+    )?;
     let new_delivered_bytes = sink.total_bytes_written().saturating_sub(bytes_before);
     if new_delivered_bytes != 0 {
         return Err(RehearsalError::InvariantViolated {
@@ -390,6 +429,57 @@ fn ensure_post_rollback_invariants(
         });
     }
     Ok(())
+}
+
+fn require_audit_reason(
+    audit_log: &PrivilegedAuditLog,
+    audit_credential: &SubmitterSecret,
+    request_id: &str,
+    context: &str,
+    expected: impl Fn(&PrivilegedAuditReason) -> bool,
+) -> Result<(), RehearsalError> {
+    let records = audit_log.read_authorized(audit_credential)?;
+    let Some(record) = records
+        .iter()
+        .rev()
+        .find(|record| record.request_id == request_id)
+    else {
+        return Err(RehearsalError::InvariantViolated {
+            detail: format!(
+                "{context} recorded no privileged audit entry for request {request_id}"
+            ),
+        });
+    };
+    if expected(&record.reason) {
+        return Ok(());
+    }
+    Err(RehearsalError::InvariantViolated {
+        detail: format!(
+            "{context} refused with unexpected privileged cause {:?}",
+            record.reason
+        ),
+    })
+}
+
+fn withdrawn_authority_denial(reason: &PrivilegedAuditReason) -> bool {
+    match reason {
+        PrivilegedAuditReason::ReleaseDenied { reasons, .. } => reasons.iter().any(|detail| {
+            detail.contains("UntrustedIssuer")
+                || detail.contains("ExplicitGrantDeny")
+                || detail.contains("ExpiredGrant")
+                || detail.contains("PolicyExpired")
+        }),
+        _ => false,
+    }
+}
+
+fn missing_history_review(reason: &PrivilegedAuditReason) -> bool {
+    match reason {
+        PrivilegedAuditReason::ReleaseReviewRequired { reasons, .. } => reasons
+            .iter()
+            .any(|detail| detail.contains("MissingHistory")),
+        _ => false,
+    }
 }
 
 fn expect_uniform_blocked(response: &ManagedPublicResponse) -> Result<String, RehearsalError> {
@@ -768,7 +858,7 @@ mod tests {
             },
         };
         let mut sink = InstrumentedSink::new(DESTINATION_ID);
-        let mut audit_log = PrivilegedAuditLog::new(audit_secret);
+        let mut audit_log = PrivilegedAuditLog::new(audit_secret.clone());
 
         let result = rehearse_lost_history_and_operator_recovery(
             &gate,
@@ -776,6 +866,7 @@ mod tests {
             &submission,
             &mut sink,
             &mut audit_log,
+            &audit_secret,
         );
         assert!(
             matches!(result, Err(RehearsalError::InvariantViolated { .. })),

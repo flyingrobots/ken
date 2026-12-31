@@ -824,6 +824,14 @@ fn check_probe_version_pins(
         });
         return;
     }
+    for &component in probe.required_version_pin_keys() {
+        if !run.version_pins.contains_key(component) {
+            reasons.push(GateBlockReason::ProbeRunNotVerified {
+                probe,
+                detail: format!("probe run omitted required version pin {component}"),
+            });
+        }
+    }
     for (component, observed_version) in &run.version_pins {
         match expected_pins.get(component) {
             Some(expected) if expected.schema_version == *observed_version => {}
@@ -928,6 +936,18 @@ mod tests {
         }
         for probe in EvidenceProbeId::ALL {
             assert_eq!(EvidenceProbeId::parse(probe.as_str()), Some(probe));
+            assert!(
+                !probe.required_version_pin_keys().is_empty(),
+                "probe {} must declare required version-pin keys",
+                probe.as_str()
+            );
+            for key in probe.required_version_pin_keys() {
+                assert!(
+                    pins.contains_key(*key),
+                    "missing canonical version pin {key:?} required by probe {}",
+                    probe.as_str()
+                );
+            }
         }
     }
 
