@@ -3085,5 +3085,51 @@ mod ken_z03_contract {
                 "missing named run must be rejected, got {missing_err}"
             );
         }
+
+        #[test]
+        #[ignore = "red: attributed ignore forms are not yet rejected"]
+        fn named_run_inspection_rejects_attributed_ignore_forms() {
+            let dir = TempDirGuard::new("boundary-attributed-ignore");
+            fs::create_dir_all(dir.path()).expect("attributed-ignore scratch");
+            let cases = [
+                (
+                    "reason_suite.rs",
+                    "ken_example_contract::boundary",
+                    "mod ken_example_contract {\n    mod boundary {\n        #[test]\n        #[ignore = \"later\"]\n        fn denial() {}\n    }\n}\n",
+                ),
+                (
+                    "cfg_suite.rs",
+                    "ken_example_contract::boundary",
+                    "mod ken_example_contract {\n    mod boundary {\n        #[test]\n        #[cfg_attr(all(), ignore)]\n        fn denial() {}\n    }\n}\n",
+                ),
+                (
+                    "compact_suite.rs",
+                    "boundary",
+                    "#[test]\n#[ignore=\"later\"]\nfn boundary() {}\n",
+                ),
+                (
+                    "spaced_suite.rs",
+                    "boundary",
+                    "#[test]\n#[ ignore ]\nfn boundary() {}\n",
+                ),
+            ];
+            for (suite, test_name, source) in cases {
+                fs::write(dir.path().join(suite), source).expect("write attributed ignore suite");
+                let err = inspect_named_run(dir.path(), suite, test_name)
+                    .expect_err("attributed ignore must be rejected");
+                assert!(
+                    err.contains("ignored"),
+                    "attributed ignore in {suite} must be rejected, got {err}"
+                );
+            }
+
+            fs::write(
+                dir.path().join("live_suite.rs"),
+                "#[test]\nfn boundary() {}\n// #[ignore = \"later\"]\n",
+            )
+            .expect("write live suite");
+            inspect_named_run(dir.path(), "live_suite.rs", "boundary")
+                .expect("a comment must not count as an ignored named run");
+        }
     }
 }
