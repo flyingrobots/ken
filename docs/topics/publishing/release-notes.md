@@ -3,7 +3,7 @@ title: "KEN Publishing Release Notes"
 summary: "Release notes recording the opt-in managed CLI and workbench publication gate, Z03 release-checklist and disabled-rollout rehearsal, safe defaults, and rollback guarantees."
 type: reference
 created: 2026-12-30T00:00:00-08:00
-updated: 2026-12-30T19:40:00-08:00
+updated: 2026-12-30T20:55:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -26,7 +26,7 @@ KEN adds an independent tamper-evident release checklist ([`ReleaseChecklist`](.
 
 _Table 1. Summary of the `Z03` release-checklist gate and disabled-rollout rehearsal (`DC06`, `DC08`, `EF10`). Contract verification lives in `crates/ken-bundle/tests/ken_z03_contract.rs` (`ken_z03_contract::golden` and `ken_z03_contract::boundary`) with synthetic fixtures in `fixtures/publisher/z03_rollout_rehearsal_cases.json`._
 
-Deployment approval for any enabled capability remains with the relevant data owner; no build unlocks production publication automatically.
+The [managed publishing guide](README.md) names the candidate checklist procedure: run each cited suite, reject a missing or ignored named run, seal `ken.release-checklist/v1`, and call `ReleaseChecklist::evaluate_rollout`. `ken publish` has no checklist subcommand. Candidate-digest construction and proof-digest construction remain undefined, so a finished candidate exam is still blocked on those rules. Deployment approval for any enabled capability remains with the relevant data owner; no build unlocks production publication automatically.
 
 ## Unreleased — opt-in managed release gate (`U13`, `DC08`)
 
@@ -45,7 +45,7 @@ See the [managed publishing guide](README.md) for opt-in setup, version support 
 
 ## Colophon
 
-These release notes were updated by Antigravity on 2026-12-30 and are pending human review.
+These release notes were updated by Composer on 2026-12-30 and are pending human review.
 
 | Field | Value |
 | --- | --- |

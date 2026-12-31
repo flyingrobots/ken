@@ -3,7 +3,7 @@ title: "KEN Managed Publishing Guide"
 summary: "Opt-in setup, version support matrix, staged migration, incident runbook, operator recovery and rollback, and the offline reader boundary for managed KEN publication."
 type: reference
 created: 2026-12-30T00:00:00-08:00
-updated: 2026-12-31T03:40:00Z
+updated: 2026-12-31T04:55:00Z
 visibility: public
 authors:
   - James Ross
@@ -49,7 +49,7 @@ Every capability enablement request must match the exact pinned schema versions 
 
 ## Opt-in setup (`ken.managed-publish-config/v1`)
 
-Managed publishing stays off until an operator initializes a protected `0o700` `PublisherStore` with trusted policy issuers, calls `PublisherStore::enable_publication`, and supplies an explicit `ken.managed-publish-config/v1` file parsed strictly by [config.rs](../../../crates/ken-cli/src/publish/config.rs). Restricted exact-sum publication (`ReleaseMode::RestrictedAggregate`) stays blocked even when managed publishing is enabled unless the operator additionally sets `allowRestrictedAggregate` to `true` and the bound `ken.release-policy/v1` approves the restricted aggregate risk model.
+Managed publishing stays off until an operator initializes a protected `0o700` `PublisherStore` with trusted policy issuers, completes the candidate checklist procedure below for the target candidate, calls `PublisherStore::enable_publication`, and supplies an explicit `ken.managed-publish-config/v1` file parsed strictly by [config.rs](../../../crates/ken-cli/src/publish/config.rs). `PublisherStore::enable_publication` sets `publication_enabled` and does not read the checklist. Restricted exact-sum publication (`ReleaseMode::RestrictedAggregate`) stays blocked even when managed publishing is enabled unless the operator additionally sets `allowRestrictedAggregate` to `true` and the bound `ken.release-policy/v1` approves the restricted aggregate risk model.
 
 | Field | Type | Default and enforcement |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ Pass `--submitter-credential-file`, `--audit-credential-file`, and `--operator-c
 
 ## Staged migration
 
-Enable new capabilities incrementally on a staging build first. `ken_z03_contract` is the fixture rehearsal for the checklist verifier and disabled-rollout harness; passing it does not prove a target candidate. Before requesting data-owner signoff, collect that candidate’s retained probe runs and negative-control records, seal a `ken.release-checklist/v1` bound to the candidate digest, and inspect `ReleaseChecklist::evaluate_rollout` for the requested profiles. Deployment approval remains with the relevant data owner; no build or exam packet enables production publication by default.
+Enable new capabilities incrementally on a staging build first. `ken_z03_contract` is the fixture rehearsal for the checklist verifier and disabled-rollout harness; passing it does not prove a target candidate. Before requesting data-owner signoff, follow the candidate checklist procedure below for that candidate. Deployment approval remains with the relevant data owner; no build or exam packet enables production publication by default.
 
 | Stage | Enabled capabilities | Required exit gate before advancing | Safe fallback state |
 | --- | --- | --- | --- |
@@ -96,14 +96,103 @@ Enable new capabilities incrementally on a staging build first. `ken_z03_contrac
 
 _Table 4. Four-stage migration sequence from the legacy v1 baseline to opt-in managed publication and bounded joins. Every incomplete stage stays closed without erasing recorded exposures._
 
-Never advance a stage on an aggregate green CI summary alone. For the target candidate, run the named contract suites cited by the checklist, reject any missing named run or any named run skipped by `#[ignore]`, including a reason string, spaced attribute, `cfg_attr`, or an ignore attribute separated from `#[test]` by a blank line, seal the retained records into `ken.release-checklist/v1`, and call `ReleaseChecklist::evaluate_rollout`. Confirm zero skipped probes, zero ignored negative controls, zero version-pin mismatches, and explicit owner signoff for each requested profile. Only after that evaluation passes may an operator call `PublisherStore::enable_publication` or attach an enabled managed gate.
+Never advance a stage on an aggregate green CI summary alone. For the target candidate, run the named contract suites cited by the checklist, reject any missing named run or any named run skipped by `#[ignore]`, including a reason string, spaced attribute, `cfg_attr`, an ignore attribute separated from `#[test]` by a blank line, or an inner `#![ignore]` inside a function-style named run. Match the cited module or function name on identifier boundaries, so a longer name that only shares the cited prefix is a different run. Then seal the retained records into `ken.release-checklist/v1` and call `ReleaseChecklist::evaluate_rollout`. Confirm zero skipped probes, zero ignored negative controls, zero version-pin mismatches, and explicit owner signoff for each requested profile. Only after that evaluation passes may an operator call `PublisherStore::enable_publication` or attach an enabled managed gate. Reject the ignore forms named in this paragraph. Other ways a test can fail to run stay outside that list.
+
+## Candidate checklist procedure
+
+A target candidate is examined with the library types in [`checklist.rs`](../../../crates/ken-bundle/src/publisher/rollout/checklist.rs) and [`catalog.rs`](../../../crates/ken-bundle/src/publisher/rollout/catalog.rs). `ken publish` accepts only `submit`, `recover`, `rollback`, and `audit`. The repository leaves candidate-digest construction undefined, and it leaves proof-digest construction undefined. Until those rules exist, an operator can run the cited suites and name the record fields, and the candidate exam remains unbound to a constructed candidate digest or proof digest.
+
+`ReleaseChecklist::seal` takes `candidate_digest` as an input `String`. `ReleaseChecklist::verify_integrity` accepts that string only when it is 64 characters of lowercase hexadecimal, and then requires the checklist digest and every probe-run digest to equal it. `is_sha256_hex` checks that shape. No command in this repository computes the digest, and no document names the bytes that are hashed. The Z03 fixture value `a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90` is a rehearsal constant. A Git commit id is a different identifier. Record a supplied 64-hex string only together with the statement that its construction rule is undefined.
+
+The probe catalog is `probeCatalog` in [`fixtures/publisher/z03_rollout_rehearsal_cases.json`](../../../fixtures/publisher/z03_rollout_rehearsal_cases.json). It names 34 probes. Each entry cites `contractSuite`. The golden named run for that suite is the file stem plus `::golden`. Each negative control cites `suiteName` and `testName`. Some negative controls live in a different suite from the probe's contract suite, including `ken_z03_contract::boundary`, `ken_t04_contract::boundary`, and `ken_t06_contract::boundary`.
+
+`inspect_named_run` is a private helper in [`ken_z03_contract.rs`](../../../crates/ken-bundle/tests/ken_z03_contract.rs). The Z03 fixture rehearsal calls it on the current checkout. `ReleaseChecklist::evaluate_rollout` reads the sealed records and does not re-read suite source. Passing `ken_z03_contract` therefore does not prove that a target candidate's suites ran.
+
+Run each cited suite from the repository root. A contract path `crates/<crate>/tests/<stem>.rs` uses this command shape. The `ken_f02_contract` run below was executed on this checkout and reported 18 passed, 0 failed, and 0 ignored. The other cited suites use the same shape and were not all re-executed for this page.
+
+```bash
+cargo test -p ken-compiler --test ken_f02_contract --locked -- --nocapture
+cargo test -p ken-compiler --test ken_f02_contract --locked -- --ignored --list
+cargo test -p ken-compiler --test ken_f02_contract --locked -- ken_f02_contract::golden
+```
+
+_Listing 2. Observed `cargo test` commands for the cited `ken_f02_contract` suite, including the ignored-test listing and the module golden filter. The full suite reported 18 passed, 0 failed, and 0 ignored. The ignored listing printed `0 tests, 0 benchmarks`. The module filter ran 8 golden tests._
+
+Reject the suite when the command exits nonzero, when any test fails, when the command runs zero tests, or when the ignored listing names the cited golden run or a cited negative-control run. A module named run and a function-style named run need different filters. `cargo test -p ken-compiler --test ken_f02_contract --locked -- ken_f02_contract::golden` ran 8 tests and passed. Adding `--exact` to that module name ran 0 tests and still exited 0, so a zero-test result is a rejection. This function-style command was executed and reported `ken_t02_contract::golden` passed:
+
+```bash
+cargo test -p ken-history --test ken_t02_contract --locked -- ken_t02_contract::golden --exact
+```
+
+_Listing 3. Observed exact filter for the function-style named run `ken_t02_contract::golden`._
+
+Also read the cited source. Reject a missing named run. Reject an ignore attribute on that run, including `#[ignore]`, `#[ignore = "reason"]`, `#[ignore="reason"]`, `#[ ignore ]`, `#[cfg_attr(..., ignore)]`, an ignore separated from `#[test]` by a blank line, and an inner `#![ignore]` inside a function-style run. A comment that contains the same text is not an ignore attribute. A live neighbor whose name only starts with the cited name does not satisfy the cited run.
+
+Build one `RetainedProbeRun` per probe from the observed run. JSON field names are camelCase. `evaluate_rollout` requires `verdict` `pass`, a candidate digest equal to the checklist digest, a non-empty `contractSuite`, non-empty `fixturePaths`, a non-empty `summary`, `casesExecuted` of at least 1, and zero skipped, ignored, and failed cases. Each negative control requires `verdict` `verified_denial`, at least one refusal case, zero unexpected allows, zero delivered bytes on refusal, and a lowercase 64-hex `proofDigest`. The library checks that digest shape. It does not define which bytes produce `proofDigest` or a negative-control `proofDigest`. The fixture proof digests are rehearsal constants.
+
+| Field | Recorded from |
+| --- | --- |
+| `probe` | Probe id from the catalog entry |
+| `verdict` | `pass` only when the cited suite command and the named-run checks above succeed |
+| `candidateDigest` | The supplied 64-hex candidate string, whose construction rule is undefined |
+| `contractSuite` | Catalog `contractSuite` path |
+| `fixturePaths` | Catalog `fixturePaths` |
+| `versionPins` | Catalog pins. `evaluate_rollout` compares each recorded schema version with the expected pin map passed by the caller |
+| `casesExecuted`, `casesSkipped`, `casesIgnored`, `casesFailed` | Counts from the suite command |
+| `proofDigest` | A lowercase 64-hex value; construction is undefined |
+| `negativeControls` | One `NegativeControlProof` per catalog control, with observed denial counts |
+| `summary` | Short statement of what the suite command and named-run checks observed |
+
+_Table 5. `RetainedProbeRun` fields an operator fills from an observed candidate run. Fixture constants are rehearsal inputs for `ken_z03_contract`._
+
+Seal the checklist with `ReleaseChecklist::seal`. The legacy anchor is `LegacyV1ReceiptAnchor`: `receiptDocPath`, `bundleFormatVersion` pinned to `ken.investigation-bundle/v1`, and `manifestDigest` of the verified v1 regression bundle. Pass `RatifiedAdrId::ALL` and `default_canonical_version_pins()`. `seal` computes `checklistIndexDigest`. It accepts a partial checklist. `evaluate_rollout` enforces the full gates.
+
+The listing below is illustrative. It shows the library calls and omits record assembly. It was not compiled as a standalone operator program, and the digest placeholders are not a construction rule.
+
+```rust
+use std::collections::{BTreeMap, BTreeSet};
+use ken_bundle::publisher::{
+    default_canonical_version_pins, LegacyV1ReceiptAnchor, RatifiedAdrId, ReleaseChecklist,
+    ReleaseRolloutProfile, RetainedProbeRun,
+};
+
+let checklist = ReleaseChecklist::seal(
+    candidate_digest,
+    legacy_v1_anchor,
+    RatifiedAdrId::ALL.into_iter().collect::<BTreeSet<_>>(),
+    default_canonical_version_pins(),
+    probe_runs,
+)?;
+let evaluation = checklist.evaluate_rollout(
+    &requested,
+    &candidate_digest,
+    &default_canonical_version_pins(),
+);
+```
+
+_Listing 4. Illustrative `ReleaseChecklist::seal` and `ReleaseChecklist::evaluate_rollout` calls. `requested` is a `ReleaseRolloutProfile`; an enabled profile needs `CapabilityProfileRequest::opt_in` and a non-empty owner signoff reference._
+
+Require `evaluation.overall_verdict` to be `Passed` for the requested profiles before asking the data owner for deployment approval. The repository defines no data-owner packet schema. The records an operator can hand over are the sealed checklist JSON from `ReleaseChecklist`, the `RolloutGateEvaluation`, the candidate digest string, and the cargo transcripts. That handoff does not approve deployment. `PublisherStore::enable_publication` still does not read those records.
+
+| Gap | What the repository currently defines |
+| --- | --- |
+| Candidate digest | Lowercase 64-hex shape and equality across the checklist and probe runs. No construction rule and no computing command. |
+| Proof digest | Lowercase 64-hex shape on each probe run and negative control. No construction rule. |
+| Checklist command | `ken publish` has no seal, evaluate, or enable subcommand. The calls are library functions. |
+| Named-run inspection | `inspect_named_run` is private to the Z03 test. Operators use the suite command, the ignored listing, and the source checks above. |
+| Evaluation scope | `evaluate_rollout` checks sealed records. It does not re-execute suites or re-read their source. |
+| Enablement | `enable_publication` sets `publication_enabled` and does not read the checklist. |
+
+_Table 6. Remaining gaps between the shipped library and a finished candidate exam. These gaps stay open until the repository defines the missing rules or commands._
+
+The candidate exam stays incomplete while the digest rules are undefined. Suite commands, named-run rejection, record fields, and the seal and evaluate calls above are the executable steps the current library supports.
 
 ## Incident runbook and operator recovery
 
 > [!WARNING]
 > `ken publish rollback` disables future managed handoff on the protected store (`publication_enabled = false`) for all connected workers until an operator explicitly re-enables publication. Always confirm rollback scope, keep the `0o700` store directory intact, and verify the returned `preservedExposureCount` rather than deleting or truncating ledger files.
 
-Table 5 maps the four primary operational failure modes rehearsed by `Z03` ([rehearsal.rs](../../../crates/ken-bundle/src/publisher/rollout/rehearsal.rs)) to their immediate fail-closed behavior and operator recovery steps.
+Table 7 maps the four primary operational failure modes rehearsed by `Z03` ([rehearsal.rs](../../../crates/ken-bundle/src/publisher/rollout/rehearsal.rs)) to their immediate fail-closed behavior and operator recovery steps.
 
 | Incident scenario | Immediate fail-closed behavior | Operator response and recovery |
 | --- | --- | --- |
@@ -112,7 +201,7 @@ Table 5 maps the four primary operational failure modes rehearsed by `Z03` ([reh
 | Lost domain head, missing ledger partition, missing overlap history, or deleted `tx/` segment | `resolve_history_snapshot` returns `Review` and `PublisherStore` fails closed with `IntegrityViolation` / `RELEASE_BLOCKED` and `0` delivered bytes | For intact-store history gaps, run `ken publish rollback` to disable publication while preserving surviving domains and audit logs. For corrupted stores or deleted `tx/` segments (where `ken publish rollback` fails with `STORE_ERROR` because `PublisherStore::open` verifies store integrity first), stop or disable every running workbench publisher and CLI worker before restoration, keep them stopped until `ken publish rollback` succeeds, set `"enabled": false` in `ken.managed-publish-config/v1`, preserve surviving store files and audit logs, restore verified backups against recorded watermarks, and run `ken publish recover` and `ken publish rollback` once store integrity is restored |
 | Abrupt host crash leaving stale locks (`store.lock` or `locks/intent-*.lock`) | New writers refuse to contend over an active lock; interrupted intents remain recorded as potentially seen | Confirm no writer or delivery worker process remains alive, run `PublisherStore::break_stale_lock`, then run `ken publish recover` to reconcile every pending or ambiguous intent |
 
-_Table 5. Incident response matrix for disabled rollout, withdrawn authority, missing policy or ledger history, and crash recovery (`DC06`, `DC07`, `DC08`, `EF10`, `Z03`). Every failure mode stops new handoff with zero bytes and preserves surviving exposure history._
+_Table 7. Incident response matrix for disabled rollout, withdrawn authority, missing policy or ledger history, and crash recovery (`DC06`, `DC07`, `DC08`, `EF10`, `Z03`). Every failure mode stops new handoff with zero bytes and preserves surviving exposure history._
 
 Operators execute reconciliation, privileged audit inspection, and rollback through authenticated subcommands backed by `PublisherDeliveryWorker::open_and_reconcile` and `PublisherStore::disable_publication`.
 
@@ -121,7 +210,7 @@ Operators execute reconciliation, privileged audit inspection, and rollback thro
 3. Inspect detailed refusal causes (`release_denied`, `release_review_required`, `unauthorized_submitter`, `reauthorization_blocked`, `delivery_worker_error`) only with the separate audit credential via `ken publish audit`.
 4. To stop managed delivery immediately during an incident or rollback, run `ken publish rollback`; future submissions through CLI, workbench, joined, and child gates immediately return `RELEASE_BLOCKED` with zero delivered bytes while every previously committed exposure, decision, and audit record stays preserved on disk.
 
-The illustrative commands in Listing 2 run operator recovery, privileged audit inspection, and rollback using fail-loud environment variables.
+The illustrative commands in Listing 5 run operator recovery, privileged audit inspection, and rollback using fail-loud environment variables.
 
 ```bash
 PUB_CONFIG="${PUB_CONFIG:?set PUB_CONFIG to a ken.managed-publish-config/v1 JSON file}"
@@ -134,7 +223,7 @@ ken publish audit --config "$PUB_CONFIG" --audit-credential-file "$AUDIT_CRED" -
 ken publish rollback --config "$PUB_CONFIG" --operator-credential-file "$OP_CRED"
 ```
 
-_Listing 2. Illustrative operator recovery, privileged audit inspection, and rollback commands. Never delete exposure ledger files during rollback._
+_Listing 5. Illustrative operator recovery, privileged audit inspection, and rollback commands. Never delete exposure ledger files during rollback._
 
 Preserving the exposure ledger across rollback guarantees that re-enabling publication later cannot forget prior audience disclosures (`ADR 0003`).
 
@@ -146,7 +235,7 @@ Unmanaged copies already held by recipients are outside KEN control and have no 
 
 ## Colophon
 
-This reference page was updated by Composer on 2026-12-30 and is pending human review.
+This reference page was updated by Composer on 2026-12-30 and is pending human review. The candidate checklist procedure is agent-written from the current library types and the observed cargo commands named above.
 
 | Field | Value |
 | --- | --- |
@@ -155,6 +244,6 @@ This reference page was updated by Composer on 2026-12-30 and is pending human r
 | Anchors | `crates/ken-bundle/src/publisher/gate/`, `crates/ken-bundle/src/publisher/rollout/`, `crates/ken-workbench/src/managed_publish.rs`, `crates/ken-cli/src/publish/`, `crates/ken-cli/src/publish_cmd.rs`, `crates/ken-cli/tests/ken_u13_contract.rs`, `crates/ken-bundle/tests/ken_z03_contract.rs`, `fixtures/publisher/dc08_managed_publication_cases.json`, `fixtures/publisher/z03_rollout_rehearsal_cases.json` |
 | Review status | Pending human review |
 
-_Table 6. Documentation colophon for `docs/topics/publishing/README.md`._
+_Table 8. Documentation colophon for `docs/topics/publishing/README.md`._
 
 Keep managed publishing and all additive capability profiles disabled until trusted policy, protected storage, verified negative controls, and explicit data-owner signoff are in place for the target deployment.
