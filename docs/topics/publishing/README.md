@@ -102,7 +102,7 @@ Never advance a stage on an aggregate green CI summary alone. For the target can
 
 A target candidate is examined with the library types in [`checklist.rs`](../../../crates/ken-bundle/src/publisher/rollout/checklist.rs) and [`catalog.rs`](../../../crates/ken-bundle/src/publisher/rollout/catalog.rs). `ken publish` accepts only `submit`, `recover`, `rollback`, and `audit`. The repository leaves candidate-digest construction undefined, and it leaves proof-digest construction undefined. Until those rules exist, an operator can run the cited suites and name the record fields, and the candidate exam remains unbound to a constructed candidate digest or proof digest.
 
-`ReleaseChecklist::seal` takes `candidate_digest` as an input `String`. `ReleaseChecklist::verify_integrity` accepts that string only when it is 64 characters of lowercase hexadecimal, and then requires the checklist digest and every probe-run digest to equal it. `is_sha256_hex` checks that shape. No command in this repository computes the digest, and no document names the bytes that are hashed. The Z03 fixture value `a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90` is a rehearsal constant. A Git commit id is a different identifier. Record a supplied 64-hex string only together with the statement that its construction rule is undefined.
+`ReleaseChecklist::seal` takes `candidate_digest` as an input `String`. `ReleaseChecklist::verify_integrity` checks that the expected candidate digest is 64 lowercase hexadecimal characters and matches the checklist’s `candidateDigest`. It independently recomputes `checklistIndexDigest` over the sealed records. Rollout evaluation checks the `candidateDigest` of each required probe run against the expected candidate digest. No command in this repository computes the candidate digest, and no document names the bytes that are hashed. The Z03 fixture value `a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90` is a rehearsal constant. A Git commit id is a different identifier. Record a supplied 64-hex string only together with the statement that its construction rule is undefined.
 
 The probe catalog is `probeCatalog` in [`fixtures/publisher/z03_rollout_rehearsal_cases.json`](../../../fixtures/publisher/z03_rollout_rehearsal_cases.json). It names 34 probes. Each entry cites `contractSuite`. The golden named run for that suite is the file stem plus `::golden`. Each negative control cites `suiteName` and `testName`. Some negative controls live in a different suite from the probe's contract suite, including `ken_z03_contract::boundary`, `ken_t04_contract::boundary`, and `ken_t06_contract::boundary`.
 
@@ -113,12 +113,12 @@ Run each cited suite from the repository root. A contract path `crates/<crate>/t
 ```bash
 cargo test -p ken-compiler --test ken_f02_contract --locked -- --nocapture
 cargo test -p ken-compiler --test ken_f02_contract --locked -- --ignored --list
-cargo test -p ken-compiler --test ken_f02_contract --locked -- ken_f02_contract::golden
+cargo test -p ken-compiler --test ken_f02_contract --locked -- ken_f02_contract::golden::
 ```
 
 _Listing 2. Observed `cargo test` commands for the cited `ken_f02_contract` suite, including the ignored-test listing and the module golden filter. The full suite reported 18 passed, 0 failed, and 0 ignored. The ignored listing printed `0 tests, 0 benchmarks`. The module filter ran 8 golden tests._
 
-Reject the suite when the command exits nonzero, when any test fails, when the command runs zero tests, or when the ignored listing names the cited golden run or a cited negative-control run. A module named run and a function-style named run need different filters. `cargo test -p ken-compiler --test ken_f02_contract --locked -- ken_f02_contract::golden` ran 8 tests and passed. Adding `--exact` to that module name ran 0 tests and still exited 0, so a zero-test result is a rejection. This function-style command was executed and reported `ken_t02_contract::golden` passed:
+Reject the suite when the command exits nonzero, when any test fails, when the command runs zero tests, or when the ignored listing names the cited golden run or a cited negative-control run. A module named run and a function-style named run need different filters. `cargo test -p ken-compiler --test ken_f02_contract --locked -- ken_f02_contract::golden::` ran 8 tests and passed. Keep the trailing `::` to exclude sibling modules such as `golden_helper`. Check the reported test paths start with the full cited module prefix because the runner uses substring matching. Adding `--exact` to that module name ran 0 tests and still exited 0, so a zero-test result is a rejection. This function-style command was executed and reported `ken_t02_contract::golden` passed:
 
 ```bash
 cargo test -p ken-history --test ken_t02_contract --locked -- ken_t02_contract::golden --exact
@@ -128,7 +128,7 @@ _Listing 3. Observed exact filter for the function-style named run `ken_t02_cont
 
 Also read the cited source. Reject a missing named run. Reject an ignore attribute on that run, including `#[ignore]`, `#[ignore = "reason"]`, `#[ignore="reason"]`, `#[ ignore ]`, `#[cfg_attr(..., ignore)]`, an ignore separated from `#[test]` by a blank line, and an inner `#![ignore]` inside a function-style run. A comment that contains the same text is not an ignore attribute. A live neighbor whose name only starts with the cited name does not satisfy the cited run.
 
-Build one `RetainedProbeRun` per probe from the observed run. JSON field names are camelCase. `evaluate_rollout` requires `verdict` `pass`, a candidate digest equal to the checklist digest, a non-empty `contractSuite`, non-empty `fixturePaths`, a non-empty `summary`, `casesExecuted` of at least 1, and zero skipped, ignored, and failed cases. Each negative control requires `verdict` `verified_denial`, at least one refusal case, zero unexpected allows, zero delivered bytes on refusal, and a lowercase 64-hex `proofDigest`. The library checks that digest shape. It does not define which bytes produce `proofDigest` or a negative-control `proofDigest`. The fixture proof digests are rehearsal constants.
+Build one `RetainedProbeRun` per probe from the observed run. JSON field names are camelCase. `evaluate_rollout` requires `verdict` `pass`, a `candidateDigest` equal to the expected candidate digest supplied to `evaluate_rollout`, a non-empty `contractSuite`, non-empty `fixturePaths`, a non-empty `summary`, `casesExecuted` of at least 1, and zero skipped, ignored, and failed cases. Keep `checklistIndexDigest` and each `proofDigest` separate from `candidateDigest`. Each negative control requires `verdict` `verified_denial`, at least one refusal case, zero unexpected allows, zero delivered bytes on refusal, and a lowercase 64-hex `proofDigest`. The library checks that digest shape. It does not define which bytes produce `proofDigest` or a negative-control `proofDigest`. The fixture proof digests are rehearsal constants.
 
 | Field | Recorded from |
 | --- | --- |
@@ -147,7 +147,7 @@ _Table 5. `RetainedProbeRun` fields an operator fills from an observed candidate
 
 Seal the checklist with `ReleaseChecklist::seal`. The legacy anchor is `LegacyV1ReceiptAnchor`: `receiptDocPath`, `bundleFormatVersion` pinned to `ken.investigation-bundle/v1`, and `manifestDigest` of the verified v1 regression bundle. Pass `RatifiedAdrId::ALL` and `default_canonical_version_pins()`. `seal` computes `checklistIndexDigest`. It accepts a partial checklist. `evaluate_rollout` enforces the full gates.
 
-The listing below is illustrative. It shows the library calls and omits record assembly. It was not compiled as a standalone operator program, and the digest placeholders are not a construction rule.
+The listing shows the library calls with record assembly omitted. Preserve the independently supplied candidate digest for evaluation. Pass a clone to `seal`, which takes ownership.
 
 ```rust
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,7 +157,7 @@ use ken_bundle::publisher::{
 };
 
 let checklist = ReleaseChecklist::seal(
-    candidate_digest,
+    candidate_digest.clone(),
     legacy_v1_anchor,
     RatifiedAdrId::ALL.into_iter().collect::<BTreeSet<_>>(),
     default_canonical_version_pins(),
