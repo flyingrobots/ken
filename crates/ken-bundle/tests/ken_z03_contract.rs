@@ -410,19 +410,130 @@ mod ken_z03_contract {
                 "named run {test_name} is missing from {suite_name}"
             ));
         };
-        let prefix = &body[..start];
-        let attr_window = prefix.rsplit("\n\n").next().unwrap_or(prefix);
+        let attr_window = attached_function_prefix(&body[..start]);
         if contains_ignore_attribute(attr_window) {
             return Err(format!(
                 "named run {test_name} in {suite_name} contains an ignored test"
             ));
         }
-        if !attr_window.contains("#[test]") {
+        if find_code(attr_window, "#[test]").is_none() {
             return Err(format!(
                 "named run {test_name} in {suite_name} declares no executable test"
             ));
         }
         Ok(())
+    }
+
+    fn attached_function_prefix(prefix: &str) -> &str {
+        let bytes = prefix.as_bytes();
+        let mut index = 0;
+        let mut attached_start = 0;
+        while index < bytes.len() {
+            if bytes[index].is_ascii_whitespace() {
+                index += 1;
+                continue;
+            }
+            if let Some(next) = skip_comment(prefix, index) {
+                index = next;
+                continue;
+            }
+            if bytes[index] == b'#'
+                && let Some((_, end)) = attribute_body_at(prefix, index)
+            {
+                index = end;
+                continue;
+            }
+            if let Some(end) = function_qualifier_end(prefix, index) {
+                index = end;
+                continue;
+            }
+            index = skip_unrelated_prefix_token(prefix, index);
+            attached_start = index;
+        }
+        &prefix[attached_start..]
+    }
+
+    fn skip_comment(source: &str, index: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        if source[index..].starts_with("//") {
+            return Some(
+                source[index..]
+                    .find('\n')
+                    .map_or(bytes.len(), |offset| index + offset + 1),
+            );
+        }
+        if source[index..].starts_with("/*") {
+            return Some(
+                source[index + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |offset| index + 2 + offset + 2),
+            );
+        }
+        None
+    }
+
+    fn skip_unrelated_prefix_token(source: &str, index: usize) -> usize {
+        if let Some(next) = skip_non_code(source, index) {
+            return next;
+        }
+        index + source[index..].chars().next().map_or(1, char::len_utf8)
+    }
+
+    fn function_qualifier_end(source: &str, index: usize) -> Option<usize> {
+        let rest = source.get(index..)?;
+        for word in ["async", "const", "unsafe"] {
+            if let Some(len) = identifier_len(rest, word) {
+                return Some(index + len);
+            }
+        }
+        if let Some(len) = identifier_len(rest, "extern") {
+            let mut cursor = skip_ascii_whitespace(source.as_bytes(), index + len);
+            if source.as_bytes().get(cursor) == Some(&b'"') {
+                cursor = skip_quoted(source.as_bytes(), cursor, b'"');
+            }
+            return Some(cursor);
+        }
+        let len = identifier_len(rest, "pub")?;
+        let mut cursor = skip_ascii_whitespace(source.as_bytes(), index + len);
+        if source.as_bytes().get(cursor) == Some(&b'(') {
+            cursor = skip_balanced_parens(source, cursor)?;
+        }
+        Some(cursor)
+    }
+
+    fn identifier_len(rest: &str, word: &str) -> Option<usize> {
+        if !rest.starts_with(word) {
+            return None;
+        }
+        let next = rest[word.len()..].chars().next();
+        if next.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            return None;
+        }
+        Some(word.len())
+    }
+
+    fn skip_balanced_parens(source: &str, open: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let mut depth = 0_i32;
+        let mut cursor = open;
+        while cursor < bytes.len() {
+            if let Some(next) = skip_non_code(source, cursor) {
+                cursor = next;
+                continue;
+            }
+            match bytes[cursor] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(cursor + 1);
+                    }
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        None
     }
 
     fn contains_ignore_attribute(source: &str) -> bool {
@@ -3254,7 +3365,6 @@ mod ken_z03_contract {
         use super::*;
 
         #[test]
-        #[ignore = "red: blank-line function ignore is accepted on fda72bc"]
         fn rejects_ignore_separated_from_test_by_blank_line() {
             let dir = TempDirGuard::new("boundary-blank-line-ignore");
             fs::create_dir_all(dir.path()).expect("blank-line ignore scratch");

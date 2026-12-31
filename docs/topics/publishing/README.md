@@ -3,7 +3,7 @@ title: "KEN Managed Publishing Guide"
 summary: "Opt-in setup, version support matrix, staged migration, incident runbook, operator recovery and rollback, and the offline reader boundary for managed KEN publication."
 type: reference
 created: 2026-12-30T00:00:00-08:00
-updated: 2026-12-31T03:25:00Z
+updated: 2026-12-31T03:40:00Z
 visibility: public
 authors:
   - James Ross
@@ -96,7 +96,7 @@ Enable new capabilities incrementally on a staging build first. `ken_z03_contrac
 
 _Table 4. Four-stage migration sequence from the legacy v1 baseline to opt-in managed publication and bounded joins. Every incomplete stage stays closed without erasing recorded exposures._
 
-Never advance a stage on an aggregate green CI summary alone. For the target candidate, run the named contract suites cited by the checklist, reject any missing named run or any named run skipped by `#[ignore]`, including a reason string, spaced attribute, or `cfg_attr`, seal the retained records into `ken.release-checklist/v1`, and call `ReleaseChecklist::evaluate_rollout`. Confirm zero skipped probes, zero ignored negative controls, zero version-pin mismatches, and explicit owner signoff for each requested profile. Only after that evaluation passes may an operator call `PublisherStore::enable_publication` or attach an enabled managed gate.
+Never advance a stage on an aggregate green CI summary alone. For the target candidate, run the named contract suites cited by the checklist, reject any missing named run or any named run skipped by `#[ignore]`, including a reason string, spaced attribute, `cfg_attr`, or an ignore attribute separated from `#[test]` by a blank line, seal the retained records into `ken.release-checklist/v1`, and call `ReleaseChecklist::evaluate_rollout`. Confirm zero skipped probes, zero ignored negative controls, zero version-pin mismatches, and explicit owner signoff for each requested profile. Only after that evaluation passes may an operator call `PublisherStore::enable_publication` or attach an enabled managed gate.
 
 ## Incident runbook and operator recovery
 
