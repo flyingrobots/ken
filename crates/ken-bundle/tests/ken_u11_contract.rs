@@ -3281,6 +3281,11 @@ mod ken_u11_contract {
                 "dropping ChildGuard must kill and reap live child immediately"
             );
 
+            // Accepted sockets can inherit nonblocking mode from the listener.
+            // Let the read timeout bound the wait for the peer close.
+            peer_stream
+                .set_nonblocking(false)
+                .expect("set blocking mode on sibling peer socket");
             peer_stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .expect("set read timeout on sibling peer socket");
