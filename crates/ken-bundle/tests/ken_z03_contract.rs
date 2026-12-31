@@ -251,9 +251,11 @@ mod ken_z03_contract {
             .iter()
             .find_map(|marker| find_code(source, marker))
             .ok_or_else(|| format!("named module {module} is missing"))?;
-        let open = find_code(&source[start..], "{")
-            .map(|offset| start + offset)
-            .ok_or_else(|| format!("named module {module} has no body"))?;
+        braced_body(source, start).ok_or_else(|| format!("named module {module} has no body"))
+    }
+
+    fn braced_body(source: &str, from: usize) -> Option<&str> {
+        let open = find_code(&source[from..], "{").map(|offset| from + offset)?;
         let mut depth = 0_i32;
         let bytes = source.as_bytes();
         let mut index = open;
@@ -267,14 +269,14 @@ mod ken_z03_contract {
                 b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(&source[open + 1..index]);
+                        return Some(&source[open + 1..index]);
                     }
                 }
                 _ => {}
             }
             index += 1;
         }
-        Err(format!("named module {module} body is unterminated"))
+        None
     }
 
     fn find_code(source: &str, needle: &str) -> Option<usize> {
@@ -285,12 +287,38 @@ mod ken_z03_contract {
                 index = next;
                 continue;
             }
-            if source[index..].starts_with(needle) {
+            if source[index..].starts_with(needle) && identifier_bounds_match(source, index, needle)
+            {
                 return Some(index);
             }
             index += 1;
         }
         None
+    }
+
+    fn identifier_bounds_match(source: &str, index: usize, needle: &str) -> bool {
+        let bytes = source.as_bytes();
+        let needle_bytes = needle.as_bytes();
+        if needle_bytes
+            .first()
+            .is_some_and(|byte| is_ident_byte(*byte))
+            && index > 0
+            && is_ident_byte(bytes[index - 1])
+        {
+            return false;
+        }
+        if needle_bytes.last().is_some_and(|byte| is_ident_byte(*byte))
+            && bytes
+                .get(index + needle.len())
+                .is_some_and(|byte| is_ident_byte(*byte))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn is_ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
     }
 
     fn skip_non_code(source: &str, index: usize) -> Option<usize> {
@@ -412,6 +440,13 @@ mod ken_z03_contract {
         };
         let attr_window = attached_function_prefix(&body[..start]);
         if contains_ignore_attribute(attr_window) {
+            return Err(format!(
+                "named run {test_name} in {suite_name} contains an ignored test"
+            ));
+        }
+        let function_body = braced_body(body, start)
+            .ok_or_else(|| format!("named run {test_name} in {suite_name} has no function body"))?;
+        if contains_ignore_attribute(function_body) {
             return Err(format!(
                 "named run {test_name} in {suite_name} contains an ignored test"
             ));
@@ -3422,7 +3457,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: inner #![ignore] on a function-style named run is not rejected yet"]
         fn rejects_inner_ignore_on_function_style_named_run() {
             let dir = TempDirGuard::new("function-inner-ignore");
             fs::write(
@@ -3439,7 +3473,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: a prefix function can hide an ignored named run"]
         fn rejects_prefix_function_that_hides_ignored_named_run() {
             let dir = TempDirGuard::new("prefix-function-ignore");
             fs::write(
@@ -3456,7 +3489,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: a prefix module can hide an ignored named run"]
         fn rejects_prefix_module_that_hides_ignored_named_run() {
             let dir = TempDirGuard::new("prefix-module-ignore");
             fs::write(
@@ -3473,7 +3505,6 @@ mod ken_z03_contract {
         }
 
         #[test]
-        #[ignore = "red: a prefix helper can satisfy a missing named run"]
         fn missing_named_run_is_not_satisfied_by_prefix_helper() {
             let dir = TempDirGuard::new("prefix-helper-missing");
             fs::write(
